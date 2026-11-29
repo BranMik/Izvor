@@ -313,6 +313,33 @@ TURN_CHECKPOINTS_GENERATION_STATEMENTS = [
     "ALTER TABLE turn_checkpoints ADD COLUMN my_generation INTEGER DEFAULT NULL;",
 ]
 
+TURN_CHECKPOINTS_CLAIMED_AT_STATEMENTS = [
+    "ALTER TABLE turn_checkpoints ADD COLUMN claimed_at REAL DEFAULT NULL;",
+]
+
+THREAD_RETRY_STATE_STATEMENTS = [
+    """
+    CREATE TABLE IF NOT EXISTS thread_retry_state (
+        channel_id TEXT NOT NULL,
+        thread_ts TEXT NOT NULL,
+        retry_queue_json TEXT NOT NULL DEFAULT '[]',
+        already_retried_json TEXT NOT NULL DEFAULT '[]',
+        errored_503_json TEXT NOT NULL DEFAULT '[]',
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (channel_id, thread_ts)
+    );
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS thread_generations (
+        channel_id TEXT NOT NULL,
+        thread_ts TEXT NOT NULL,
+        generation INTEGER NOT NULL DEFAULT 0,
+        updated_at REAL NOT NULL,
+        PRIMARY KEY (channel_id, thread_ts)
+    );
+    """,
+]
+
 MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (1, "baseline_schema", BASELINE_SCHEMA_STATEMENTS),
     (2, "audit_anchors_and_indices", AUDIT_ANCHORS_STATEMENTS),
@@ -322,6 +349,8 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (6, "thread_sessions_active_prompt_and_pure_skill", SESSION_ACTIVE_PROMPT_STATEMENTS),
     (7, "turn_checkpoints_prompt_column", TURN_CHECKPOINTS_PROMPT_STATEMENTS),
     (8, "turn_checkpoints_generation_column", TURN_CHECKPOINTS_GENERATION_STATEMENTS),
+    (9, "thread_retry_state_and_generations", THREAD_RETRY_STATE_STATEMENTS),
+    (10, "turn_checkpoints_claimed_at_column", TURN_CHECKPOINTS_CLAIMED_AT_STATEMENTS),
 ]
 
 

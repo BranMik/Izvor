@@ -205,10 +205,16 @@ async def _handle_resume_sequence(
                 thread_state_manager.dispatch_discussion_task(channel_id, thread_ts, _run_stage4_cb_resume())
                 return None
 
-            if not turn_checkpoint_store.claim_for_resume(chk.checkpoint_id):
-                return None
-            resumed_history = list(chk.accumulated_history) if chk.accumulated_history else None
-            turn_checkpoint_store.mark_resumed(chk.checkpoint_id)
+            # Claim and mark resumed atomically: both store calls nest into this outer
+            # transaction (savepoints), so a crash between them cannot leave a checkpoint
+            # claimed-but-not-resumed nor resumed-but-claimable by a second handler.
+            from core.database import get_db_transaction
+
+            with get_db_transaction(immediate=True):
+                if not turn_checkpoint_store.claim_for_resume(chk.checkpoint_id):
+                    return None
+                resumed_history = list(chk.accumulated_history) if chk.accumulated_history else None
+                turn_checkpoint_store.mark_resumed(chk.checkpoint_id)
             target_agent = chk.agent_key
             remaining = thread_state_manager.get_remaining_agents(channel_id, thread_ts)
             if target_agent and target_agent not in remaining:

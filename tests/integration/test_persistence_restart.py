@@ -1,0 +1,141 @@
+"""DA-203 / DA-210: durability of retry/generation state and stale RESUMING recovery across restarts.
+
+The retry store is DB-backed, so a "restart" is simulated by constructing a fresh store instance
+against the same database file: all state must remain visible. Checkpoints claimed (RESUMING)
+by a crashed process must be recoverable via recover_stale_resuming once the claim is stale.
+"""
+
+import time
+
+import pytest
+
+from core.database import get_db_transaction
+from core.domain import TurnCheckpoint
+from orchestration.state.retry_store import TurnRetryStateStore
+from services.turn_checkpoint_store import turn_checkpoint_store
+
+CHANNEL = "C_PERSIST"
+THREAD = "1700000100.0001"
+
+
+def _make_checkpoint(status: str = "PENDING", claimed_at: float | None = None) -> TurnCheckpoint:
+    chk = TurnCheckpoint(
+        checkpoint_id="",
+        session_id=f"{CHANNEL}:{THREAD}",
+        channel_id=CHANNEL,
+        thread_ts=THREAD,
+        agent_key="agent-10011",
+        pause_reason="hitl",
+        status=status,
+    )
+    turn_checkpoint_store.save_checkpoint(chk)
+    if claimed_at is not None:
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute(
+                "UPDATE turn_checkpoints SET claimed_at = ? WHERE checkpoint_id = ?;",
+                (claimed_at, chk.checkpoint_id),
+            )
+    return chk
+
+
+def test_retry_state_survives_fresh_store_instance():
+    """A fresh store instance (simulated restart on the same DB file) sees all prior state."""
+    store_a = TurnRetryStateStore()
+    store_a.add_to_retry_queue(CHANNEL, THREAD, "agent-10011")
+    store_a.add_to_retry_queue(CHANNEL, THREAD, "agent-10002")
+    store_a.mark_already_retried(CHANNEL, THREAD, "agent-10011")
+    store_a.mark_agent_503_errored(CHANNEL, THREAD, "agent-10001")
+    assert store_a.increment_generation(CHANNEL, THREAD) == 1
+    assert store_a.increment_generation(CHANNEL, THREAD) == 2
+
+    # Simulated restart: brand-new instance, same database file
+    store_b = TurnRetryStateStore()
+    assert store_b.get_retry_queue(CHANNEL, THREAD) == ["agent-10011", "agent-10002"]
+    assert store_b.has_pending_retries(CHANNEL, THREAD) is True
+    assert store_b.is_already_retried(CHANNEL, THREAD, "agent-10011") is True
+    assert store_b.get_already_retried(CHANNEL, THREAD) == {"agent-10011"}
+    assert store_b.has_agent_503_errored(CHANNEL, THREAD, "agent-10001") is True
+    assert store_b.get_503_errored_agents(CHANNEL, THREAD) == {"agent-10001"}
+    assert store_b.get_generation(CHANNEL, THREAD) == 2
+    assert store_b.increment_generation(CHANNEL, THREAD) == 3
+
+    # Writes through the "restarted" instance are visible to the original one
+    assert store_a.get_generation(CHANNEL, THREAD) == 3
+    assert store_b.pop_retry_agent(CHANNEL, THREAD) == "agent-10011"
+    assert store_a.get_retry_queue(CHANNEL, THREAD) == ["agent-10002"]
+
+    # clear_thread through either instance purges everywhere
+    store_b.clear_thread(CHANNEL, THREAD)
+    assert store_a.has_pending_retries(CHANNEL, THREAD) is False
+    assert store_a.get_already_retried(CHANNEL, THREAD) == set()
+    assert store_a.get_503_errored_agents(CHANNEL, THREAD) == set()
+    assert store_a.get_generation(CHANNEL, THREAD) == 0
+
+
+def test_stale_resuming_checkpoint_recovered_to_active():
+    """A RESUMING checkpoint with an old claimed_at is reclaimed; a fresh claim is not."""
+    stale = _make_checkpoint(status="RESUMING", claimed_at=time.time() - 600.0)
+    fresh = _make_checkpoint(status="RESUMING", claimed_at=time.time())
+
+    recovered = turn_checkpoint_store.recover_stale_resuming(older_than_seconds=300.0)
+    assert recovered == 1
+
+    stale_after = turn_checkpoint_store.get_checkpoint(stale.checkpoint_id)
+    fresh_after = turn_checkpoint_store.get_checkpoint(fresh.checkpoint_id)
+    assert stale_after is not None and stale_after.status == "ACTIVE"
+    assert fresh_after is not None and fresh_after.status == "RESUMING"
+
+    # The recovered checkpoint is claimable again
+    assert turn_checkpoint_store.claim_for_resume(stale.checkpoint_id) is True
+    claimed = turn_checkpoint_store.get_checkpoint(stale.checkpoint_id)
+    assert claimed is not None and claimed.status == "RESUMING"
+    # ... and a fresh claim sets claimed_at so a later recovery pass can judge staleness
+    with get_db_transaction(immediate=True) as conn:
+        row = conn.execute(
+            "SELECT claimed_at FROM turn_checkpoints WHERE checkpoint_id = ?;",
+            (stale.checkpoint_id,),
+        ).fetchone()
+    assert row is not None and row[0] is not None
+
+    # release_claim clears the claim timestamp
+    assert turn_checkpoint_store.release_claim(stale.checkpoint_id) is True
+    with get_db_transaction(immediate=True) as conn:
+        row = conn.execute(
+            "SELECT status, claimed_at FROM turn_checkpoints WHERE checkpoint_id = ?;",
+            (stale.checkpoint_id,),
+        ).fetchone()
+    assert row is not None and row[0] == "ACTIVE" and row[1] is None
+
+
+def test_abandon_thread_checkpoints_preserves_retry_state():
+    """Superseding a thread abandons its checkpoints but must not wipe durable retry state."""
+    store = TurnRetryStateStore()
+    store.add_to_retry_queue(CHANNEL, THREAD, "agent-10011")
+    store.increment_generation(CHANNEL, THREAD)
+    chk = _make_checkpoint(status="PENDING")
+
+    abandoned = turn_checkpoint_store.abandon_thread_checkpoints(CHANNEL, THREAD)
+    assert abandoned == 1
+    after = turn_checkpoint_store.get_checkpoint(chk.checkpoint_id)
+    assert after is not None and after.status == "ABANDONED"
+
+    # Retry queue and generation survive in the DB (same file, would survive restart too)
+    fresh = TurnRetryStateStore()
+    assert fresh.get_retry_queue(CHANNEL, THREAD) == ["agent-10011"]
+    assert fresh.get_generation(CHANNEL, THREAD) == 1
+
+
+@pytest.mark.anyio
+async def test_concurrent_generation_increments_are_serialized():
+    """Parallel increments in one immediate-transaction window never lose an update."""
+    import asyncio
+
+    store = TurnRetryStateStore()
+
+    def _bump():
+        return store.increment_generation(CHANNEL, THREAD)
+
+    loop = asyncio.get_running_loop()
+    results = await asyncio.gather(*[loop.run_in_executor(None, _bump) for _ in range(10)])
+    assert sorted(results) == list(range(1, 11))
+    assert store.get_generation(CHANNEL, THREAD) == 10

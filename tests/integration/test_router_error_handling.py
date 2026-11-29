@@ -266,8 +266,7 @@ async def test_process_and_respond_rate_limits_and_retry_flow():
         "RATE LIMITS CROSSED, will retry at the end of discussion" in posted[0]["text"]
     )
     assert "/[agent-10002]" in posted[0]["text"]
-    assert thread_key in thread_state_manager.retry.rate_limit_retry_queue
-    assert "agent-10011" in thread_state_manager.retry.rate_limit_retry_queue[thread_key]
+    assert "agent-10011" in thread_state_manager.retry.get_retry_queue(*thread_key)
 
     # 2. Innovator runs normally, remaining is empty -> nominates retry for LegalAdvisor!
     mock_choice = MagicMock()
@@ -291,7 +290,7 @@ async def test_process_and_respond_rate_limits_and_retry_flow():
     assert posted[1]["username"] == "Innovator"
     assert "/[agent-10011]" in posted[1]["text"]
     # Verify LegalAdvisor is now marked as already retried once
-    assert "agent-10011" in thread_state_manager.retry.rate_limit_already_retried[thread_key]
+    assert thread_state_manager.retry.is_already_retried(thread_key[0], thread_key[1], "agent-10011")
 
     # 3. LegalAdvisor retries at the end of discussion, fails again with RateLimit:
     # Must post 'RATE LIMITS CROSSED' and NOT be retried again.
@@ -310,7 +309,7 @@ async def test_process_and_respond_rate_limits_and_retry_flow():
     assert "RATE LIMITS CROSSED" in posted[2]["text"]
     assert "will retry" not in posted[2]["text"]
     # Should NOT be added back to RATE_LIMIT_RETRY_QUEUE
-    assert "agent-10011" not in thread_state_manager.retry.rate_limit_retry_queue.get(thread_key, [])
+    assert "agent-10011" not in thread_state_manager.retry.get_retry_queue(*thread_key)
     # Clean termination without forced closing nomination tag
     assert "/[agent-10008]" not in posted[2]["text"]
 
@@ -355,8 +354,7 @@ async def test_process_and_respond_503_high_demand_first_skip_and_random_handoff
         in posted[0]["text"]
     )
     # Verify LegalAdvisor is recorded as 503-errored for this thread
-    assert thread_key in thread_state_manager.retry.high_demand_errored_agents
-    assert "agent-10011" in thread_state_manager.retry.high_demand_errored_agents[thread_key]
+    assert thread_state_manager.retry.has_agent_503_errored(thread_key[0], thread_key[1], "agent-10011")
 
     # Verify LegalAdvisor is kept in remaining agents
     rem_agents = thread_state_manager.discussion.get_remaining_agents(thread_key[0], thread_key[1])
@@ -379,7 +377,7 @@ async def test_process_and_respond_503_high_demand_second_query_retries_and_term
 
     thread_key = ("C_503", "12345.5032")
     # LegalAdvisor already encountered 503 once
-    thread_state_manager.retry.high_demand_errored_agents[thread_key] = {"agent-10011"}
+    thread_state_manager.retry.mark_agent_503_errored(thread_key[0], thread_key[1], "agent-10011")
     thread_state_manager.discussion.set_remaining_agents(thread_key[0], thread_key[1], [])  # No other agents left
 
     posted = []

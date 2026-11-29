@@ -258,6 +258,14 @@ async def lifespan(app: FastAPI):
         )
         raise
 
+    # Reclaim checkpoints left stuck in RESUMING by a previous crashed/killed process
+    try:
+        from services.turn_checkpoint_store import turn_checkpoint_store
+
+        turn_checkpoint_store.recover_stale_resuming(older_than_seconds=300.0)
+    except Exception as recovery_err:  # noqa: BLE001
+        logger.warning(f"[STARTUP] Stale RESUMING checkpoint recovery failed: {recovery_err}")
+
     # Enforce non-repudiable audit HMAC secret configuration fail-fast
     from services.audit_logger import validate_audit_configuration
 

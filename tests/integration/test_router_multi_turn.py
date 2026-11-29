@@ -450,7 +450,7 @@ def test_settings_persistence(tmp_path):
 def test_is_discussion_active_behavior():
     thread_key = ("C_ACTIVE_TEST", "12345.1001")
     thread_state_manager.discussion.clear_remaining_agents(thread_key[0], thread_key[1])
-    thread_state_manager.retry.rate_limit_retry_queue.pop(thread_key, None)
+    thread_state_manager.retry.clear_retry_queue(*thread_key)
     thread_state_manager.discussion.active_thread_tasks.pop(thread_key, None)
 
     # 1. Fresh / idle thread is not active
@@ -462,11 +462,12 @@ def test_is_discussion_active_behavior():
 
     # 3. Active when retry queue has entries
     thread_state_manager.discussion.clear_remaining_agents(thread_key[0], thread_key[1])
-    thread_state_manager.retry.rate_limit_retry_queue[thread_key] = ["agent-10002"]
+    thread_state_manager.retry.clear_retry_queue(*thread_key)
+    thread_state_manager.retry.add_to_retry_queue(thread_key[0], thread_key[1], "agent-10002")
     assert thread_state_manager.is_discussion_active("C_ACTIVE_TEST", "12345.1001") is True
 
     # Clean up
-    thread_state_manager.retry.rate_limit_retry_queue.pop(thread_key, None)
+    thread_state_manager.retry.clear_retry_queue(*thread_key)
     assert thread_state_manager.is_discussion_active("C_ACTIVE_TEST", "12345.1001") is False
 
 
@@ -477,8 +478,8 @@ async def test_interrupt_thread_discussion_clears_state_and_cancels_task():
     thread_key = ("C_INTERRUPT_TEST", "12345.1002")
 
     thread_state_manager.discussion.set_remaining_agents(thread_key[0], thread_key[1], ["agent-10011", "agent-10002"])
-    thread_state_manager.retry.rate_limit_retry_queue[thread_key] = ["agent-10001"]
-    thread_state_manager.retry.rate_limit_already_retried[thread_key] = {"agent-10011"}
+    thread_state_manager.retry.add_to_retry_queue(thread_key[0], thread_key[1], "agent-10001")
+    thread_state_manager.retry.mark_already_retried(thread_key[0], thread_key[1], "agent-10011")
     thread_state_manager.discussion.set_custom_flow(thread_key[0], thread_key[1], True)
     thread_state_manager.discussion.request_stop(thread_key[0], thread_key[1])
 
@@ -502,8 +503,8 @@ async def test_interrupt_thread_discussion_clears_state_and_cancels_task():
     assert task.cancelled() is True
     assert thread_state_manager.get_generation(thread_key[0], thread_key[1]) == initial_gen + 1
     assert not thread_state_manager.discussion.has_remaining_agents_key(thread_key[0], thread_key[1])
-    assert thread_key not in thread_state_manager.retry.rate_limit_retry_queue
-    assert thread_key not in thread_state_manager.retry.rate_limit_already_retried
+    assert not thread_state_manager.retry.has_pending_retries(*thread_key)
+    assert not thread_state_manager.retry.get_already_retried(*thread_key)
     assert not thread_state_manager.discussion.is_custom_flow(thread_key[0], thread_key[1])
     assert not thread_state_manager.discussion.is_stopped(thread_key[0], thread_key[1])
     assert thread_state_manager.is_discussion_active("C_INTERRUPT_TEST", "12345.1002") is False
