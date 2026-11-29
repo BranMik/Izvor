@@ -187,9 +187,14 @@ class ContextPrepStage:
                 thread_ts=ctx.input.thread_ts,
             )
 
-        ctx.remaining = thread_state_manager.get_remaining_agents(
-            ctx.input.channel_id, ctx.input.thread_ts, default=get_initial_agents(ctx.input.channel_id, ctx.input.thread_ts)
-        )
+        branch_remaining = getattr(ctx, "branch_remaining", None)
+        if ctx.input.isolated_branch and branch_remaining is not None:
+            # Scatter branch: use the branch-local pre-scatter snapshot instead of the shared row (DA-204)
+            ctx.remaining = list(branch_remaining)
+        else:
+            ctx.remaining = thread_state_manager.get_remaining_agents(
+                ctx.input.channel_id, ctx.input.thread_ts, default=get_initial_agents(ctx.input.channel_id, ctx.input.thread_ts)
+            )
         ctx.is_custom_flow = thread_state_manager.is_custom_flow(
             ctx.input.channel_id, ctx.input.thread_ts
         )

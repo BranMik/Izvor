@@ -377,7 +377,7 @@ class TurnCheckpointStore:
                 cur = conn.execute(
                     """
                     UPDATE turn_checkpoints
-                    SET status = 'ABANDONED', messages_json = '[]', accumulated_history_json = '[]',
+                    SET status = 'ABANDONED', claimed_at = NULL, messages_json = '[]', accumulated_history_json = '[]',
                         pending_tool_call_json = '{}', token_mapping_json = '{}', prompt = ''
                     WHERE checkpoint_id = ?;
                     """,
@@ -415,7 +415,7 @@ class TurnCheckpointStore:
                 cur = conn.execute(
                     """
                     UPDATE turn_checkpoints
-                    SET status = 'ABANDONED', messages_json = '[]', accumulated_history_json = '[]',
+                    SET status = 'ABANDONED', claimed_at = NULL, messages_json = '[]', accumulated_history_json = '[]',
                         pending_tool_call_json = '{}', token_mapping_json = '{}', prompt = ''
                     WHERE channel_id = ? AND thread_ts = ? AND status IN ('PENDING', 'ACTIVE');
                     """,

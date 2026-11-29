@@ -450,6 +450,9 @@ async def test_hitl_approval_skips_continue_when_checkpoint_already_claimed():
         pause_reason="hitl",
         status="ACTIVE",
     )
+    from services.turn_checkpoint_store import turn_checkpoint_store
+
+    turn_checkpoint_store.save_checkpoint(chk)
     dispatched = []
     thread_state_manager.configure_task_dispatcher(lambda cid, ts, coro: dispatched.append(coro))
     try:
@@ -462,12 +465,15 @@ async def test_hitl_approval_skips_continue_when_checkpoint_already_claimed():
             patch(
                 "orchestration.turn_pipeline.TurnPipeline.resume_from_checkpoint",
                 AsyncMock(return_value={"ok": False, "halted": True, "reason": "checkpoint_already_claimed"}),
-            ),
+            ) as resume_mock,
             patch("orchestration.agent_router.continue_discussion_from_turn_result", AsyncMock()) as mock_cont,
         ):
             await _execute_and_resume_hitl_approval(req, user_id="U_ADMIN")
             assert len(dispatched) == 1
             await dispatched[0]
+            # DA-201: the approval flow claims the checkpoint itself and tells resume it is held
+            resume_mock.assert_awaited_once()
+            assert resume_mock.call_args.kwargs.get("claim_held") is True
             mock_cont.assert_not_awaited()
     finally:
         thread_state_manager.reset_task_dispatcher()
@@ -514,6 +520,9 @@ async def test_hitl_approval_with_real_dispatcher_cancels_prior_task_and_resumes
         status="ACTIVE",
         my_generation=0,
     )
+    from services.turn_checkpoint_store import turn_checkpoint_store
+
+    turn_checkpoint_store.save_checkpoint(chk)
     try:
         old_task = thread_state_manager.dispatch_discussion_task(ch, ts, _prior_task())
         await asyncio.sleep(0)

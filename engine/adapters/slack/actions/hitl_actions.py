@@ -54,6 +54,17 @@ async def _execute_and_resume_hitl_approval(req: Any, user_id: str) -> None:
     from orchestration.agent_router import continue_discussion_from_turn_result
 
     chk = turn_checkpoint_store.get_checkpoint_by_hitl_request(req.request_id)
+    claim_held = False
+    if chk is not None and chk.status in ("ACTIVE", "PENDING"):
+        # DA-201: claim the checkpoint BEFORE consuming the approval or executing the tool,
+        # so a concurrent stop/supersede cannot strand an executed tool with an abandoned checkpoint.
+        if not turn_checkpoint_store.claim_for_resume(chk.checkpoint_id):
+            logger.info(
+                f"[HITL] Checkpoint '{chk.checkpoint_id}' already claimed by another handler; "
+                f"skipping approved tool '{fn_name}' execution."
+            )
+            return
+        claim_held = True
     if thread_state_manager.is_stopped(channel_id, thread_ts):
         logger.info(
             f"[HITL] Thread {channel_id}:{thread_ts} was stopped; skipping approved tool '{fn_name}' execution."
@@ -155,28 +166,9 @@ async def _execute_and_resume_hitl_approval(req: Any, user_id: str) -> None:
         )
 
     pipeline = TurnPipeline()
-    if chk and chk.status in ("ACTIVE", "PENDING"):
 
-        async def _run_resumption():
-            turn_res = await pipeline.resume_from_checkpoint(
-                checkpoint=chk,
-                tool_result=tool_result,
-                user_id=user_id,
-            )
-            if not isinstance(turn_res, dict) or turn_res.get("reason") == "checkpoint_already_claimed":
-                return
-            if turn_res.get("is_completed") or turn_res.get("halted") or turn_res.get("cancelled"):
-                return
-            await continue_discussion_from_turn_result(
-                channel_id=channel_id,
-                thread_ts=thread_ts,
-                turn_res=turn_res,
-                user_id=user_id,
-                accumulated_history=chk.accumulated_history,
-            )
-
-        thread_state_manager.dispatch_discussion_task(channel_id, thread_ts, _run_resumption())
-    else:
+    async def _run_fallback() -> None:
+        """Injects the executed tool result via a fresh turn (no checkpoint involved)."""
         from services.security.guardrail import guardrail_service
 
         raw_tool_str = str(tool_result)
@@ -199,16 +191,74 @@ async def _execute_and_resume_hitl_approval(req: Any, user_id: str) -> None:
             is_bot_trigger=True,
             was_explicit_target=True,
         )
+        turn_res = await pipeline.run(ctx)
+        await continue_discussion_from_turn_result(
+            channel_id=channel_id,
+            thread_ts=thread_ts,
+            turn_res=turn_res,
+            user_id=user_id,
+        )
 
-        async def _run_fallback():
-            turn_res = await pipeline.run(ctx)
+    if chk and claim_held:
+
+        async def _run_resumption():
+            turn_res = await pipeline.resume_from_checkpoint(
+                checkpoint=chk,
+                tool_result=tool_result,
+                user_id=user_id,
+                claim_held=True,
+            )
+            if not isinstance(turn_res, dict) or turn_res.get("reason") == "checkpoint_already_claimed":
+                return
+            if turn_res.get("cancelled") and turn_res.get("reason") in ("superseded", "stopped"):
+                # DA-201 compensation: approval was consumed and the tool executed, but a concurrent
+                # interrupt/supersede abandoned the checkpoint during resume. Surface loudly and
+                # re-inject the tool result via a fallback turn so the side effect is not lost.
+                await log_audit_event_async(
+                    event_type="HITL_TOOL_EXECUTED_CHECKPOINT_ABANDONED",
+                    actor={"type": "slack_user", "id": user_id or "unknown"},
+                    action="execute_approved_tool",
+                    target=f"{channel_id}:{thread_ts}:{fn_name}",
+                    details={
+                        "request_id": getattr(req, "request_id", None),
+                        "agent": agent_name,
+                        "checkpoint_id": chk.checkpoint_id,
+                        "reason": turn_res.get("reason"),
+                    },
+                    severity="CRITICAL",
+                    status="DEGRADED",
+                )
+                try:
+                    await post_message_to_slack(
+                        channel_id=channel_id,
+                        thread_ts=thread_ts,
+                        text=(
+                            f"⚠️ Tool `{fn_name}` was executed following approval, but the thread was "
+                            f"interrupted/superseded before the turn could resume ({turn_res.get('reason')}). "
+                            "Re-injecting the tool result in a fresh turn."
+                        ),
+                    )
+                except Exception as post_err:  # noqa: BLE001
+                    logger.error(f"[HITL] Failed posting superseded-resume compensation notice: {post_err}")
+                await _run_fallback()
+                return
+            if turn_res.get("is_completed") or turn_res.get("halted") or turn_res.get("cancelled"):
+                return
             await continue_discussion_from_turn_result(
                 channel_id=channel_id,
                 thread_ts=thread_ts,
                 turn_res=turn_res,
                 user_id=user_id,
+                accumulated_history=chk.accumulated_history,
             )
 
+        thread_state_manager.dispatch_discussion_task(channel_id, thread_ts, _run_resumption())
+    else:
+        if not chk:
+            logger.warning(
+                f"[HITL] No checkpoint found matching request_id '{req.request_id}' in {(channel_id, thread_ts)}. "
+                f"Falling back to fresh continuation turn."
+            )
         thread_state_manager.dispatch_discussion_task(channel_id, thread_ts, _run_fallback())
 
 

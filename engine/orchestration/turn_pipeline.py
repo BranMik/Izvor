@@ -157,6 +157,7 @@ class TurnContext:
     was_explicit_target: bool
     agent_cfg: dict[str, Any]
     remaining: list[str]
+    branch_remaining: list[str] | None  # pre-scatter snapshot for isolated scatter branches (DA-204)
     is_custom_flow: bool
     is_open_debate: bool
     force_termination: bool
@@ -279,6 +280,9 @@ class TurnContext:
         self.was_explicit_target: bool = kwargs.get("was_explicit_target", False)
         self.agent_cfg: dict[str, Any] = dict(kwargs.get("agent_cfg") or {})
         self.remaining: list[str] = list(kwargs.get("remaining", []))
+        self.branch_remaining: list[str] | None = (
+            list(kwargs["branch_remaining"]) if kwargs.get("branch_remaining") is not None else None
+        )
         self.is_custom_flow: bool = kwargs.get("is_custom_flow", False)
         self.is_open_debate: bool = kwargs.get("is_open_debate", False)
         self.force_termination: bool = bool(
@@ -595,12 +599,17 @@ class TurnPipeline:
         checkpoint: Any,
         tool_result: Any | None = None,
         user_id: str | None = None,
+        claim_held: bool = False,
     ) -> dict[str, Any]:
         """
         Resumes an in-flight agent turn from a durable TurnCheckpoint (TKT-810 / TKT-1201).
         Atomically claims the checkpoint, resets per-turn web budget, restores TurnContext
         (language, prompt, nomination state), injects the tool result, and delegates
         execution to ExecutionStage.execute_tool_loop() before Stage 5 post & record.
+
+        When `claim_held` is True the caller (HITL approval flow, DA-201) already claimed the
+        checkpoint via claim_for_resume; the stop/generation re-checks below still run so a
+        concurrent interrupt after tool execution is detected and can be compensated.
         """
         from core.config import AGENTS_CONFIG, is_slack_admin
         from config_store.agent_settings import get_arbitrator_agent, get_challenger_agent, settings_manager
@@ -618,7 +627,7 @@ class TurnPipeline:
         else:
             chk = checkpoint
 
-        if not turn_checkpoint_store.claim_for_resume(chk.checkpoint_id):
+        if not claim_held and not turn_checkpoint_store.claim_for_resume(chk.checkpoint_id):
             logger.warning(
                 f"[CHECKPOINT] Checkpoint '{chk.checkpoint_id}' already claimed or expired; skipping duplicate resume."
             )
@@ -640,6 +649,47 @@ class TurnPipeline:
             )
             turn_checkpoint_store.mark_abandoned(chk.checkpoint_id)
             return {"ok": False, "cancelled": True, "reason": "superseded"}
+
+        # DA-209: re-run the same budget gate as resolution stage before resuming; if still
+        # tripped, release the claim (checkpoint stays ACTIVE = paused) and halt without posting.
+        from agents.usage_agent import calculate_thread_costs
+        from config_store.app_settings import (
+            get_circuit_breaker_threshold,
+            get_daily_budget_usd,
+            is_circuit_breaker_enabled,
+        )
+        from pipeline.spend_governance import spend_governance
+        from services.audit_logger import log_audit_event_async
+
+        _session_id = chk.session_id or f"{chk.channel_id}:{chk.thread_ts}"
+        _cost_info = calculate_thread_costs(chk.channel_id, chk.thread_ts)
+        _tripped, _cur_cost, _thr = spend_governance.is_budget_exceeded(
+            session_id=_session_id,
+            threshold_usd=get_circuit_breaker_threshold(),
+            enabled=is_circuit_breaker_enabled(),
+            current_cost_usd=_cost_info.get("grand_total_cost_usd", 0.0),
+            daily_budget_usd=get_daily_budget_usd(),
+        )
+        if _tripped:
+            logger.warning(
+                f"[CHECKPOINT] Resume of '{chk.checkpoint_id}' re-paused: budget still exceeded "
+                f"(${_cur_cost:.5f} >= ${_thr:.5f}). Releasing claim; nothing posted."
+            )
+            turn_checkpoint_store.release_claim(chk.checkpoint_id)
+            await log_audit_event_async(
+                event_type="CIRCUIT_BREAKER_TRIGGERED",
+                actor={"type": "system", "id": "spend_governance"},
+                action="resume_repaused_budget_exceeded",
+                target=f"{chk.channel_id}:{chk.thread_ts}",
+                details={
+                    "checkpoint_id": chk.checkpoint_id,
+                    "current_cost_usd": _cur_cost,
+                    "threshold_usd": _thr,
+                },
+                severity="CRITICAL",
+                status="SUCCESS",
+            )
+            return {"ok": False, "halted": True, "reason": "budget_exceeded", "circuit_breaker_triggered": True}
 
         reset_turn_web_budget()
 
@@ -837,9 +887,21 @@ class TurnPipeline:
                 turn_checkpoint_store.release_claim(chk.checkpoint_id)
             raise
         except Exception as exc:  # noqa: BLE001
-            turn_checkpoint_store.mark_failed_resume(chk.checkpoint_id)
             if ctx is not None:
-                return await self.post_record_stage.handle_error(ctx, exc)
+                result = await self.post_record_stage.handle_error(ctx, exc)
+                # DA-209: if handle_error scheduled a retry (rate-limit queue or 503 skip),
+                # release the claim instead of destroying the checkpoint so the retry can resume it.
+                retry_scheduled = thread_state_manager.has_pending_retries(
+                    chk.channel_id, chk.thread_ts
+                ) or thread_state_manager.has_agent_503_errored(
+                    chk.channel_id, chk.thread_ts, getattr(ctx, "agent_key", "") or ""
+                )
+                if retry_scheduled:
+                    turn_checkpoint_store.release_claim(chk.checkpoint_id)
+                else:
+                    turn_checkpoint_store.mark_failed_resume(chk.checkpoint_id)
+                return result
+            turn_checkpoint_store.mark_failed_resume(chk.checkpoint_id)
             raise
 
     async def _execute_revisor_barrier(self, ctx: TurnContext, slack_res: Any) -> None:

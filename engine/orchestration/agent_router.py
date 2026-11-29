@@ -270,6 +270,7 @@ async def process_and_respond(
     user_id: str | None = None,
     target_agent_override: str | None = None,
     isolated_branch: bool = False,
+    branch_remaining: list[str] | None = None,
     deps: PipelineDeps | None = None,
     guardrail_checked: bool = False,
     defer_round_decrement: bool = False,
@@ -377,6 +378,7 @@ async def process_and_respond(
         isolated_branch=isolated_branch,
         defer_round_decrement=defer_round_decrement,
         force_termination_override=force_termination_override,
+        branch_remaining=branch_remaining,
     )
     pipeline = TurnPipeline(deps=active_deps)
     return await pipeline.run(ctx)

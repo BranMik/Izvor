@@ -315,12 +315,17 @@ class ValidationStage:
                         "reason": "all_tagged_agents_excluded",
                     }
             else:
-                thread_state_manager.clear_custom_flow(ctx.input.channel_id, ctx.input.thread_ts)
-                thread_state_manager.set_open_debate(ctx.input.channel_id, ctx.input.thread_ts, False)
+                if not ctx.input.isolated_branch:
+                    thread_state_manager.clear_custom_flow(ctx.input.channel_id, ctx.input.thread_ts)
+                    thread_state_manager.set_open_debate(ctx.input.channel_id, ctx.input.thread_ts, False)
                 ctx.is_open_debate = False
-                curr_remaining = thread_state_manager.get_remaining_agents(
-                    ctx.input.channel_id, ctx.input.thread_ts, default=get_initial_agents(ctx.input.channel_id, ctx.input.thread_ts)
-                )
+                if ctx.input.isolated_branch and getattr(ctx, "branch_remaining", None) is not None:
+                    # Scatter branch: compute from the branch-local pre-scatter snapshot, never write back (DA-204)
+                    curr_remaining = list(ctx.branch_remaining)
+                else:
+                    curr_remaining = thread_state_manager.get_remaining_agents(
+                        ctx.input.channel_id, ctx.input.thread_ts, default=get_initial_agents(ctx.input.channel_id, ctx.input.thread_ts)
+                    )
                 if getattr(ctx, "target_agent_override", None) and curr_remaining:
                     if ctx.agent_key in curr_remaining:
                         curr_remaining.remove(ctx.agent_key)
@@ -330,11 +335,17 @@ class ValidationStage:
                     if inc not in curr_remaining and inc != ctx.agent_key:
                         curr_remaining.append(inc)
 
-                thread_state_manager.set_remaining_agents(ctx.input.channel_id, ctx.input.thread_ts, curr_remaining)
+                if ctx.input.isolated_branch:
+                    ctx.remaining = curr_remaining
+                else:
+                    thread_state_manager.set_remaining_agents(ctx.input.channel_id, ctx.input.thread_ts, curr_remaining)
                 if ctx.agent_key in effective_excluded:
                     if curr_remaining:
                         ctx.agent_key = curr_remaining.pop(0)
-                        thread_state_manager.set_remaining_agents(ctx.input.channel_id, ctx.input.thread_ts, curr_remaining)
+                        if ctx.input.isolated_branch:
+                            ctx.remaining = curr_remaining
+                        else:
+                            thread_state_manager.set_remaining_agents(ctx.input.channel_id, ctx.input.thread_ts, curr_remaining)
                     else:
                         logger.warning(
                             f"[ROUTER] Agent '{ctx.agent_key}' and all remaining agents in thread {ctx.thread_key} are excluded. Halting turn."

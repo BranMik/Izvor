@@ -263,10 +263,16 @@ class DiscussionLoop:
                                     "target_agent_override": agent_k,
                                 }
                                 executor_sig = inspect.signature(self.turn_executor)
-                                if "isolated_branch" in executor_sig.parameters or any(
-                                    p.kind == inspect.Parameter.VAR_KEYWORD for p in executor_sig.parameters.values()
-                                ):
+                                sig_params = executor_sig.parameters
+                                has_var_keyword = any(
+                                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                                )
+                                if "isolated_branch" in sig_params or has_var_keyword:
                                     branch_kwargs["isolated_branch"] = True
+                                if "branch_remaining" in sig_params or has_var_keyword:
+                                    # DA-204: branch-local remaining view from the pre-scatter snapshot;
+                                    # only the post-scatter authoritative write mutates the shared row.
+                                    branch_kwargs["branch_remaining"] = list(remaining)
 
                                 res = await self.turn_executor(**branch_kwargs)
                                 return ScatterBranchResult(agent_key=agent_k, response=res, error=None)
