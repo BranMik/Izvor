@@ -340,6 +340,58 @@ def test_zero_monkeypatch_usage_in_test_suite():
     )
 
 
+def test_no_direct_private_module_attribute_assignment_in_tests():
+    """
+    DA-404: flags `alias._private = ...` and `alias._private[...] = ...` in test files, where alias
+    is a module/manager name (not `self`). Tests must use the module's configure_*/reset_* DI APIs
+    instead of assigning module privates directly (the bypass form of the monkeypatch rule).
+    """
+    import ast
+
+    root_dir = Path(__file__).resolve().parents[2]
+
+    # Third-party library classes patched in tests (restored in finally); not Izvor module state.
+    third_party_patch_attrs = {"_izvor_dual_xpath"}  # ddgs ENGINES yahoo-class patch flag used by web_tools
+
+    violations = []
+
+    for py_file in _get_test_py_files():
+        if py_file.name == "test_code_hygiene.py":
+            continue
+
+        tree = _parse_ast_cached(py_file)
+        if tree is None:
+            continue
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                targets = list(node.targets)
+            elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+                targets = [node.target]
+            else:
+                continue
+
+            for target in targets:
+                inner = target.value if isinstance(target, ast.Subscript) else target
+                if (
+                    isinstance(inner, ast.Attribute)
+                    and inner.attr.startswith("_")
+                    and inner.attr not in third_party_patch_attrs
+                    and isinstance(inner.value, ast.Name)
+                    and inner.value.id != "self"
+                ):
+                    violations.append(
+                        f"{py_file.relative_to(root_dir)}:{node.lineno} directly assigns private attribute "
+                        f"'{inner.value.id}.{inner.attr}'"
+                    )
+
+    assert not violations, (
+        f"Found {len(violations)} direct private-attribute assignments in the test suite:\n"
+        + "\n".join(violations)
+        + "\nUse the module's configure_*/reset_* test APIs (dependency injection) instead of mutating privates."
+    )
+
+
 def test_no_duplicate_module_constants_in_models():
     """
     Enforces that module-level constants in engine/core/models.py are never defined

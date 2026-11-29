@@ -72,6 +72,16 @@ _global_burst_window_start: float = 0.0
 _global_burst_count: int = 0
 
 
+def seed_auth_failure_tracker_for_tests(entries: dict[str, dict[str, Any]]) -> None:
+    """Test-only seeding of the auth-failure tracker (DI instead of mutating module privates)."""
+    global _global_burst_window_start, _global_burst_count
+    with _auth_failure_lock:
+        _auth_failure_tracker.clear()
+        _auth_failure_tracker.update(entries)
+        _global_burst_window_start = 0.0
+        _global_burst_count = 0
+
+
 def reset_auth_failure_tracker() -> None:
     """Resets the in-memory auth failure rate tracker for clean test isolation."""
     global _global_burst_window_start, _global_burst_count

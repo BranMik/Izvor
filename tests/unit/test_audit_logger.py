@@ -671,16 +671,7 @@ def test_cross_process_month_rollover_preserves_chain(temp_audit_dir):
     # Simulate an independent second process writing seq 2 to October BEFORE November rollover
     # Create an isolated non-singleton instance state without mutating logger_inst's cache
     other_proc_logger = object.__new__(AuditLogger)
-    import threading
-
-    other_proc_logger._write_lock = threading.RLock()
-    other_proc_logger._cached_last_state = None
-    other_proc_logger._cached_file_size = 0
-    other_proc_logger._cached_file_path = None
-    other_proc_logger._audit_dir = test_dir
-    other_proc_logger.backup_dir = test_dir / "backups"
-    other_proc_logger.manifest_file = test_dir / "manifest.sha256"
-    other_proc_logger._initialized = True
+    other_proc_logger.init_fresh_instance_state_for_tests(test_dir)
 
     rec2 = other_proc_logger.log_event(
         event_type="SYSTEM_EVENT",

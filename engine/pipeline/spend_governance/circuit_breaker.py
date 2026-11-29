@@ -32,6 +32,11 @@ class SpendGovernance:
         self._active_reservations: dict[str, dict[str, float]] = {}
         self._daily_reset_offset_ts: float | None = None
 
+    def seed_active_reservations_for_tests(self, session_id: str, reservations: dict[str, float]) -> None:
+        """Test-only seeding of active budget reservations (DI instead of mutating _active_reservations)."""
+        with self._lock:
+            self._active_reservations[session_id] = dict(reservations)
+
     def record_usage(
         self,
         session_id: str,

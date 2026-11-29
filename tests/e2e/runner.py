@@ -257,7 +257,23 @@ def _standalone_cli_isolation() -> Iterator[None]:
             shutil.copy2(PRESIDIO_SKILL_EXCLUSIONS_FILE, temp_excl)
 
         async def _dummy_embeddings(texts: list[str]) -> list[list[float]]:
-            return [[0.0] * EMBEDDING_DIM for _ in texts] if texts else []
+            # DA-401: deterministic non-zero unit-norm vectors so cosine similarity is well-defined
+            import hashlib
+            import math
+
+            if not texts:
+                return []
+            out = []
+            for t in texts:
+                block = hashlib.sha256(t.encode("utf-8")).digest()
+                vals: list[float] = []
+                while len(vals) < EMBEDDING_DIM:
+                    block = hashlib.sha256(block).digest()
+                    vals.extend((b / 255.0) * 2.0 - 1.0 for b in block)
+                vals = vals[:EMBEDDING_DIM]
+                norm = math.sqrt(sum(v * v for v in vals)) or 1.0
+                out.append([v / norm for v in vals])
+            return out
 
         temp_lancedb = iso / "lancedb"
         temp_lancedb.mkdir(parents=True, exist_ok=True)

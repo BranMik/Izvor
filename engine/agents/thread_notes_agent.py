@@ -382,6 +382,11 @@ def clear_thread_note(channel_id: str, thread_ts: str) -> None:
         logger.debug(f"[THREAD NOTES] Failed deleting notes state from SQLite: {e}")
 
 
+def set_pending_update_for_tests(thread_key: tuple[str, str], value: bool = True) -> None:
+    """Test-only setter for _PENDING_UPDATES (DI instead of mutating the module private)."""
+    _PENDING_UPDATES[thread_key] = value
+
+
 def reset_thread_notes() -> None:
     """Clears all in-memory thread notes runtime state and cancels any pending tasks across all threads."""
     for task in list(_RUNNING_TASKS.values()):

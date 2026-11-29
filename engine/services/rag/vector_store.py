@@ -66,6 +66,14 @@ class VectorStore:
         self._table: Any = None
         self._lock = threading.RLock()
 
+    def configure_ensure_fts_index_for_tests(self, fn: Any) -> None:
+        """Test-only override of the FTS-index ensure step (instance attr shadows the method)."""
+        self._ensure_fts_index = fn
+
+    def reset_ensure_fts_index_for_tests(self) -> None:
+        """Restores the real _ensure_fts_index method."""
+        self.__dict__.pop("_ensure_fts_index", None)
+
     def _get_db(self) -> Any:
         if self._db is None:
             import lancedb

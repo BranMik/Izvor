@@ -65,6 +65,7 @@ norecursedirs = [
 ]
 markers = [
     "presidio: tests exercising real Presidio/spaCy NER model loading",
+    "slow: tests with real (non-compressed) timing and real background tasks (DA-402)",
 ]
 
 [tool.ruff]

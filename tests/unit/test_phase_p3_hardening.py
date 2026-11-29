@@ -173,7 +173,7 @@ def test_tkt_726_skill_registry_execute_tool_async():
             }],
             tool_handlers={"test_async_tool": sample_async_tool},
         )
-        registry._skills["test_async_skill"] = skill
+        registry.register_skill_definition_for_tests(skill)
 
         # Test authorized async dispatch
         res = await registry.execute_tool_async(

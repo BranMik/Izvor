@@ -442,13 +442,28 @@ def isolate_mcp_client_for_tests():
 
 @pytest.fixture(autouse=True)
 def mock_embedding_service_for_tests():
+    import hashlib
+    import math
+
     from services.rag.config import EMBEDDING_DIM
     from services.rag.embeddings import EmbeddingService
+
+    def _unit_vector(text: str) -> list[float]:
+        # DA-401: deterministic non-zero unit-norm vector so cosine similarity is well-defined
+        # (all-zero vectors made the guardrail's cosine comparison degenerate in every test).
+        block = hashlib.sha256(text.encode("utf-8")).digest()
+        vals: list[float] = []
+        while len(vals) < EMBEDDING_DIM:
+            block = hashlib.sha256(block).digest()
+            vals.extend((b / 255.0) * 2.0 - 1.0 for b in block)
+        vals = vals[:EMBEDDING_DIM]
+        norm = math.sqrt(sum(v * v for v in vals)) or 1.0
+        return [v / norm for v in vals]
 
     async def dummy_get_embeddings(texts):
         if not texts:
             return []
-        return [[0.0] * EMBEDDING_DIM for _ in texts]
+        return [_unit_vector(t) for t in texts]
 
     EmbeddingService.configure_embeddings_fn(dummy_get_embeddings)
     try:
@@ -769,6 +784,7 @@ def reset_router_and_llm_di_for_tests():
         tsm = sys.modules["orchestration.thread_state"].thread_state_manager
         tsm.reset_capacity()
         tsm.reset_task_dispatcher()
+        tsm.reset_all()  # DA-403: also clears retry queue/generations/tasks + runs reset hooks (spend_governance.clear_all_sessions)
     if "services.slack.messages" in sys.modules:
         msg_mod = sys.modules["services.slack.messages"]
         msg_mod.reset_post_agent_response()

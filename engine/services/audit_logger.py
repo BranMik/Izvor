@@ -398,6 +398,23 @@ class AuditLogger:
             self.audit_dir = Path(audit_dir)
         else:
             self.audit_dir = DEFAULT_AUDIT_DIR
+
+    def invalidate_cached_state_for_tests(self) -> None:
+        """Test-only: drops the cached last-state/file-size so the next read re-scans audit files."""
+        self._cached_last_state = None
+        self._cached_file_size = 0
+        self._cached_file_path = None
+
+    def init_fresh_instance_state_for_tests(self, audit_dir: Path) -> None:
+        """Test-only: initializes a bare (object.__new__) instance's runtime state, simulating a second process."""
+        self._write_lock = threading.RLock()
+        self._cached_last_state = None
+        self._cached_file_size = 0
+        self._cached_file_path = None
+        self._audit_dir = Path(audit_dir)
+        self.backup_dir = self._audit_dir / "backups"
+        self.manifest_file = self._audit_dir / "manifest.sha256"
+        self._initialized = True
         self.invalidate_cache()
 
     def reset_paths(self) -> None:

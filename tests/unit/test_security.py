@@ -228,19 +228,19 @@ def test_verify_slack_signature_eviction_storm_bounded_by_global_burst_limit():
     )
     ss.set_audit_logger_hook(_capture_audit)
     try:
-        with ss._auth_failure_lock:
-            ss._auth_failure_tracker.clear()
-            ss._global_burst_window_start = 0.0
-            ss._global_burst_count = 0
+        ss.reset_auth_failure_tracker()
 
         # Pre-seed tracker at max capacity with suppressed counts so incoming unique IPs evict them
-        with ss._auth_failure_lock:
-            for i in range(max_entries):
-                ss._auth_failure_tracker[f"spoof_old_{i}"] = {
+        ss.seed_auth_failure_tracker_for_tests(
+            {
+                f"spoof_old_{i}": {
                     "window_start": 100.0 + i,
                     "logged_count": 2,
                     "suppressed_count": 3,
                 }
+                for i in range(max_entries)
+            }
+        )
 
         for i in range(max_entries + 50):
             ss._record_auth_failure_audit(f"attacker_ip_{i}")
@@ -248,10 +248,7 @@ def test_verify_slack_signature_eviction_storm_bounded_by_global_burst_limit():
         assert len(emitted_events) <= global_burst_limit
         assert all(ev["event_type"] == "AUTH_FAILURE" for ev in emitted_events)
     finally:
-        with ss._auth_failure_lock:
-            ss._auth_failure_tracker.clear()
-            ss._global_burst_window_start = 0.0
-            ss._global_burst_count = 0
+        ss.reset_auth_failure_tracker()
         ss.set_audit_logger_hook(log_audit_event)
         ss.set_burst_limits_provider(lambda: system_settings_manager.get_security_burst_limits())
 

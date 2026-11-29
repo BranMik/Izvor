@@ -171,7 +171,7 @@ async def test_global_skill_declarative_frontmatter():
     )
 
     # Register temporarily in skill_registry
-    skill_registry._skills["universal_tool"] = mock_global_skill
+    skill_registry.register_skill_definition_for_tests(mock_global_skill)
     try:
         # 1. Listed in get_global_skills
         assert "universal_tool" in skill_registry.get_global_skills()
@@ -369,8 +369,8 @@ def test_filter_skills_for_caller():
         requires_admin=False,
     )
 
-    skill_registry._skills["admin_only_skill"] = mock_admin_skill
-    skill_registry._skills["public_skill"] = mock_public_skill
+    skill_registry.register_skill_definition_for_tests(mock_admin_skill)
+    skill_registry.register_skill_definition_for_tests(mock_public_skill)
     try:
         candidate_skills = ["admin_only_skill", "public_skill"]
 

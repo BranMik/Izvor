@@ -143,6 +143,23 @@ class SkillRegistry:
         self.ensure_loaded()
         return self._skills.get(name)
 
+    def register_skill_definition_for_tests(self, skill_def: SkillDefinition) -> None:
+        """Test-only registration into the in-memory skill map (DI instead of assigning _skills directly)."""
+        self.ensure_loaded()
+        with self._lock:
+            self._skills[skill_def.name] = skill_def
+
+    def remove_skill_definition_for_tests(self, name: str) -> None:
+        """Test-only removal of an in-memory skill definition."""
+        with self._lock:
+            self._skills.pop(name, None)
+
+    def set_skill_definitions_for_tests(self, mapping: dict[str, SkillDefinition]) -> None:
+        """Test-only wholesale replacement of the in-memory skill map."""
+        self.ensure_loaded()
+        with self._lock:
+            self._skills = dict(mapping)
+
     def resolve_skill(self, name_or_alias: str) -> SkillDefinition | None:
         """Resolves a skill by its canonical name or slash command alias (e.g. 'grant_for_all' or '/grant_for_all')."""
         if not name_or_alias:

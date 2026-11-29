@@ -501,7 +501,7 @@ async def test_custom_skill_requires_admin_blocked_for_non_admin():
         requires_admin=True,
         triggers={"slash": ["/custom_admin_op"]},
     )
-    skill_registry._skills["custom_admin_op"] = custom_admin_skill
+    skill_registry.register_skill_definition_for_tests(custom_admin_skill)
     try:
         ctx = TurnContext(
             channel_id="C_TEST",

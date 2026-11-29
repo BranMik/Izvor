@@ -252,11 +252,13 @@ def test_skill_registry_auto_detect_defaults_to_false(tmp_path):
         triggers={"auto_detect": False},
     )
 
-    registry._skills = {
-        "omitted_autodetect": skill_with_default,
-        "explicit_true": skill_with_true,
-        "explicit_false": skill_with_false,
-    }
+    registry.set_skill_definitions_for_tests(
+        {
+            "omitted_autodetect": skill_with_default,
+            "explicit_true": skill_with_true,
+            "explicit_false": skill_with_false,
+        }
+    )
 
     auto_skills = registry.get_auto_detect_skills()
     auto_names = [s.name for s in auto_skills]
@@ -737,7 +739,7 @@ async def test_layer2_caller_delegated_agent_skill_rbac():
         scope="agent",
         requires_admin=True,
     )
-    skill_registry._skills["admin_crawler"] = mock_admin_agent_skill
+    skill_registry.register_skill_definition_for_tests(mock_admin_agent_skill)
 
     pipeline = TurnPipeline()
     context_prep = pipeline.context_prep_stage

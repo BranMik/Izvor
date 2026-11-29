@@ -223,8 +223,8 @@ def test_spend_governance_daily_budget_and_session_clearing():
         assert limit == 0.10
 
         # Test session reservation eviction
-        gov._active_reservations[session_1] = {"res1": 0.01}
-        gov._active_reservations[session_2] = {"res2": 0.02}
+        gov.seed_active_reservations_for_tests(session_1, {"res1": 0.01})
+        gov.seed_active_reservations_for_tests(session_2, {"res2": 0.02})
         assert session_1 in gov._active_reservations
         assert session_2 in gov._active_reservations
         gov.clear_session(session_1)

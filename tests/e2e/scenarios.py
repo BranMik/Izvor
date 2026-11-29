@@ -1441,7 +1441,7 @@ async def tc_35_external_mcp_bridge_and_hitl(
             save=False,
         )
         mgr.configure_transport_factory(_mock_transport)
-        reg._skills["mcp_mock_db"] = temp_skill
+        reg.register_skill_definition_for_tests(temp_skill)
         settings_manager.set_agent_skills(
             target_agent_key,
             list(dict.fromkeys(orig_agent_skills + ["mcp_mock_db"])),

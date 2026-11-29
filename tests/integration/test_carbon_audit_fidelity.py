@@ -230,7 +230,7 @@ async def test_tf05_real_pipeline_in_discussion_loop_scatter_gather_and_partial_
         ],
         tool_handlers={"tf05_guarded_op": _guarded_exec},
     )
-    skill_registry._skills[skill_inst.name] = skill_inst
+    skill_registry.register_skill_definition_for_tests(skill_inst)
 
     try:
         set_orchestration_mode("scatter_gather", save=False)
@@ -416,7 +416,7 @@ async def test_tf07_real_hitl_mask_unmask_and_inbound_pii_token_mapping_roundtri
         ],
         tool_handlers={"tf07_lookup_user": _lookup_user_handler},
     )
-    skill_registry._skills[skill_inst.name] = skill_inst
+    skill_registry.register_skill_definition_for_tests(skill_inst)
 
     try:
         thread_skills_manager.grant_skills(ch, ts, [skill_inst.name])

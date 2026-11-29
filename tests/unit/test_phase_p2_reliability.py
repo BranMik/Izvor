@@ -229,7 +229,7 @@ def test_rag_batch_fts_reindexing():
     store = VectorStore()
     mock_table = MagicMock()
     store.get_or_create_table = MagicMock(return_value=mock_table)
-    store._ensure_fts_index = MagicMock()
+    store.configure_ensure_fts_index_for_tests(MagicMock())
 
     chunk = DocumentChunk(
         chunk_id="c1",

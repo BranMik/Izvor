@@ -749,7 +749,7 @@ async def test_notes_worker_resets_sticky_is_completed_on_subsequent_live_turn()
         worker = asyncio.create_task(tna._notes_worker(ch, ts, is_completed=True))
         await first_entered.wait()
         # Simulate new live human turn arriving mid-flight with is_completed=False
-        tna._PENDING_UPDATES[key] = True
+        tna.set_pending_update_for_tests(key, True)
         release_first.set()
         await worker
 

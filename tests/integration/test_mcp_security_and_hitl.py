@@ -125,11 +125,13 @@ async def test_r04_outbound_secret_masking(secure_mcp_environment):
     # Authorized principal with database skill
     principal = ToolPrincipal(kind="agent", id="db_admin")
     registry = SkillRegistry()
-    registry._skills["db_skill"] = SkillDefinition(
-        name="db_skill",
-        display_name="DB",
-        description="desc",
-        tools=["mcp__internal_db__insert_record"],
+    registry.register_skill_definition_for_tests(
+        SkillDefinition(
+            name="db_skill",
+            display_name="DB",
+            description="desc",
+            tools=["mcp__internal_db__insert_record"],
+        )
     )
 
     # Argument contains a private key and a Slack token
@@ -165,11 +167,13 @@ async def test_r04_inbound_secret_leak_blocked(secure_mcp_environment):
 
     principal = ToolPrincipal(kind="agent", id="db_admin")
     registry = SkillRegistry()
-    registry._skills["db_skill"] = SkillDefinition(
-        name="db_skill",
-        display_name="DB",
-        description="desc",
-        tools=["mcp__internal_db__leak_test"],
+    registry.register_skill_definition_for_tests(
+        SkillDefinition(
+            name="db_skill",
+            display_name="DB",
+            description="desc",
+            tools=["mcp__internal_db__leak_test"],
+        )
     )
 
     res = await execute_external_mcp_tool(
@@ -247,15 +251,17 @@ async def test_r04_mcp_post_execution_audit_statuses():
 
     principal = ToolPrincipal(kind="agent", id="audit_agent")
     registry = SkillRegistry()
-    registry._skills["audit_skill"] = SkillDefinition(
-        name="audit_skill",
-        display_name="Audit",
-        description="desc",
-        tools=[
-            "mcp__audit_srv__ok_tool",
-            "mcp__audit_srv__fail_tool",
-            "mcp__audit_srv__leak_tool",
-        ],
+    registry.register_skill_definition_for_tests(
+        SkillDefinition(
+            name="audit_skill",
+            display_name="Audit",
+            description="desc",
+            tools=[
+                "mcp__audit_srv__ok_tool",
+                "mcp__audit_srv__fail_tool",
+                "mcp__audit_srv__leak_tool",
+            ],
+        )
     )
 
     try:
@@ -356,7 +362,7 @@ async def test_hitl_strict_privacy_threads_token_mapping_and_masks_stored_args(s
         tools=["mcp__internal_db__insert_record"],
         requires_human_ITL=True,
     )
-    global_skill_registry._skills["db_skill_pii_e2e"] = test_skill
+    global_skill_registry.register_skill_definition_for_tests(test_skill)
 
     mock_session = MagicMock()
     mock_session.initialize = AsyncMock()

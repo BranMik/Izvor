@@ -329,12 +329,18 @@ def test_manifest_manager_atomic_save(tmp_path):
 
 
 def test_rag_citation_instructions_cached():
-    """A-15: Verify RAGService citation instructions are cached."""
-    from services.rag.service import _load_citation_instructions
-    import services.rag.service as rag_mod
-    rag_mod._CACHED_CITATION_INSTRUCTIONS = "MOCK_CITATION_HEADER"
-    assert _load_citation_instructions() == "MOCK_CITATION_HEADER"
-    rag_mod._CACHED_CITATION_INSTRUCTIONS = None
+    """A-15: Verify RAGService citation instructions are cached (via DI override, restored in finally)."""
+    from services.rag.service import (
+        _load_citation_instructions,
+        configure_citation_instructions_cache_for_tests,
+        reset_citation_instructions_cache,
+    )
+
+    configure_citation_instructions_cache_for_tests("MOCK_CITATION_HEADER")
+    try:
+        assert _load_citation_instructions() == "MOCK_CITATION_HEADER"
+    finally:
+        reset_citation_instructions_cache()
 
 
 @pytest.mark.anyio

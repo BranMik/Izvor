@@ -11,6 +11,17 @@ logger = logging.getLogger(__name__)
 _CACHED_CITATION_INSTRUCTIONS: str | None = None
 
 
+def configure_citation_instructions_cache_for_tests(value: str | None) -> None:
+    """Test-only override of the cached citation instructions (DI instead of assigning the module private)."""
+    global _CACHED_CITATION_INSTRUCTIONS
+    _CACHED_CITATION_INSTRUCTIONS = value
+
+
+def reset_citation_instructions_cache() -> None:
+    """Resets the citation-instructions cache to the unloaded state."""
+    configure_citation_instructions_cache_for_tests(None)
+
+
 def _load_citation_instructions() -> str:
     """Loads citation and fidelity instructions from external markdown file with caching."""
     global _CACHED_CITATION_INSTRUCTIONS

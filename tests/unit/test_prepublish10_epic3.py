@@ -134,7 +134,7 @@ def test_audit_logger_corrupted_latest_file_raises(tmp_path):
     new_file.write_text("{\"seq\": 11, \"entry_hash\": corrupted json ...\n", encoding="utf-8")
 
     logger = AuditLogger(audit_dir=audit_dir)
-    logger._cached_last_state = None
+    logger.invalidate_cached_state_for_tests()
 
     with pytest.raises(RuntimeError, match="Audit log corruption detected in latest file"):
         logger.get_last_state()

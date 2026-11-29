@@ -22,15 +22,26 @@ def test_conftest_isolation_seed_mutations() -> None:
     app_settings_manager.convergence_fast_forward_enabled = not orig_ff
     app_settings_manager.filter_unauthorized_skill_agents_enabled = not orig_fu
 
-    slack_security._auth_failure_tracker["10.0.0.99"] = {
-        "window_start": 9999999999.0,
-        "logged_count": 3,
-        "suppressed_count": 2,
-    }
+    slack_security.seed_auth_failure_tracker_for_tests(
+        {
+            "10.0.0.99": {
+                "window_start": 9999999999.0,
+                "logged_count": 3,
+                "suppressed_count": 2,
+            }
+        }
+    )
     slack_events._get_skills_slash_regex()
     readiness_registry.mark_component("pricing_cache", "failed", detail="injected", critical=False)
     readiness_registry.mark_startup_complete(True)
     record_turn_trace("C:1", "C", "1", "agent-1", "validation", 12.5)
+
+    # DA-403: in-memory thread-state and spend reservations must also be reset between tests
+    from orchestration.thread_state import thread_state_manager
+    from pipeline.spend_governance import spend_governance
+
+    thread_state_manager.retry.add_to_retry_queue("C_LEAK", "1", "agent-10001")
+    spend_governance.reserve_budget("C_LEAK:1", "res_leak", 1.5, threshold_usd=1000.0, daily_budget_usd=1000.0)
 
 
 def test_conftest_isolation_verifies_clean_slate() -> None:
@@ -49,6 +60,13 @@ def test_conftest_isolation_verifies_clean_slate() -> None:
     assert summary["startup_complete"] is False
     assert summary["components"] == {}
     assert get_telemetry_stats()["buffer_depth"] == 0
+
+    # DA-403: leaked retry queue / spend reservation from the previous test must be gone
+    from orchestration.thread_state import thread_state_manager
+    from pipeline.spend_governance import spend_governance
+
+    assert thread_state_manager.retry.get_retry_queue("C_LEAK", "1") == []
+    assert spend_governance.get_active_reservations_usd() == 0.0
 
 
 async def _run_unmocked_llm_call():

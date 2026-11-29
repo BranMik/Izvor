@@ -162,11 +162,13 @@ async def test_mcp_execute_external_tool_authorized(mock_mcp_server):
 
     principal = ToolPrincipal(kind="agent", id="dev_agent")
     registry = SkillRegistry()
-    registry._skills["github_management"] = SkillDefinition(
-        name="github_management",
-        display_name="GitHub",
-        description="desc",
-        tools=["mcp__github__search_repos"],
+    registry.register_skill_definition_for_tests(
+        SkillDefinition(
+            name="github_management",
+            display_name="GitHub",
+            description="desc",
+            tools=["mcp__github__search_repos"],
+        )
     )
 
     result = await execute_external_mcp_tool(
