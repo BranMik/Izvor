@@ -1,8 +1,6 @@
-from collections import OrderedDict
 import json
 import logging
 import re
-import threading
 import time
 from typing import Any
 
@@ -36,16 +34,6 @@ class EventDeduplicationCache:
         self.maxsize = maxsize
         self.db_evict_interval = db_evict_interval
         self._last_db_evict: float = 0.0
-        self._fallback_lock = threading.RLock()
-        self._fallback_cache: OrderedDict[str, float] = OrderedDict()
-
-    def _fallback_evict_locked(self, now: float) -> None:
-        cutoff = now - self.ttl_seconds
-        stale = [k for k, ts in self._fallback_cache.items() if ts < cutoff]
-        for k in stale:
-            self._fallback_cache.pop(k, None)
-        while len(self._fallback_cache) > self.maxsize:
-            self._fallback_cache.popitem(last=False)
 
     def _format_key(self, key: Any) -> str:
         if isinstance(key, (tuple, list)):
@@ -79,10 +67,14 @@ class EventDeduplicationCache:
                 (num_to_evict,),
             )
 
-    def claim_event(self, key: Any) -> bool:
+    def claim_event(self, key: Any) -> bool | None:
         """
         Atomically claims an event in SQLite event_dedup table via INSERT OR IGNORE.
-        Returns True if the event is new (claim acquired), False if duplicate (already claimed).
+
+        DA-309: SQLite is the single source of truth — there is no in-memory fallback.
+        Returns True if the event is new (claim acquired), False if duplicate (already
+        claimed), and None when the claim is unavailable (DB error) so the caller can
+        answer HTTP 503 and let Slack retry later instead of risking a duplicate turn.
         """
         now = time.time()
         self._evict_expired()
@@ -104,17 +96,25 @@ class EventDeduplicationCache:
                     return True
                 return False
         except Exception as e:  # noqa: BLE001
-            logger.warning("Event dedup DB error, falling back to in-memory LRU dedup: %s", e)
-            with self._fallback_lock:
-                self._fallback_evict_locked(now)
-                if event_id in self._fallback_cache:
-                    self._fallback_cache.move_to_end(event_id)
-                    return False
-                self._fallback_cache[event_id] = float(now)
-                self._fallback_evict_locked(now)
-                return True
+            logger.error("Event dedup DB error; claim unavailable (fail-closed, caller should 503): %s", e)
+            try:
+                from services.audit_logger import log_audit_event
+
+                log_audit_event(
+                    event_type="EVENT_DEDUP_DB_ERROR",
+                    actor={"type": "system", "id": "event_dedup"},
+                    action="claim_event",
+                    target=event_id,
+                    details={"error": str(e)[:200]},
+                    severity="CRITICAL",
+                    status="DEGRADED",
+                )
+            except Exception as ae:  # noqa: BLE001
+                logger.debug("Event dedup DB-error audit emission failed: %s", ae)
+            return None
 
     def __contains__(self, key: Any) -> bool:
+        """DB-only membership check (DA-309: no in-memory fallback; errors read as not-present)."""
         self._evict_expired()
         event_id = self._format_key(key)
         now = time.time()
@@ -125,13 +125,10 @@ class EventDeduplicationCache:
                     "SELECT 1 FROM event_dedup WHERE event_id = ? AND received_at >= ?",
                     (event_id, cutoff),
                 )
-                if cursor.fetchone() is not None:
-                    return True
+                return cursor.fetchone() is not None
         except Exception as e:  # noqa: BLE001
             logger.debug("Event dedup lookup error: %s", e)
-        with self._fallback_lock:
-            self._fallback_evict_locked(now)
-            return event_id in self._fallback_cache
+            return False
 
     def __getitem__(self, key: Any) -> float:
         self._evict_expired()
@@ -149,10 +146,6 @@ class EventDeduplicationCache:
                     return float(row["received_at"])
         except Exception as e:  # noqa: BLE001
             logger.debug("Event dedup getitem error: %s", e)
-        with self._fallback_lock:
-            self._fallback_evict_locked(now)
-            if event_id in self._fallback_cache:
-                return float(self._fallback_cache[event_id])
         raise KeyError(key)
 
     def get(self, key: Any, default: Any = None) -> Any:
@@ -195,13 +188,9 @@ class EventDeduplicationCache:
                 conn.execute("DELETE FROM event_dedup")
         except Exception as e:  # noqa: BLE001
             logger.debug("Event dedup clear error: %s", e)
-        with self._fallback_lock:
-            self._fallback_cache.clear()
 
     def pop(self, key: Any, default: Any = None) -> Any:
         event_id = self._format_key(key)
-        with self._fallback_lock:
-            fallback_val = self._fallback_cache.pop(event_id, None)
         try:
             with get_db_transaction(immediate=True) as conn:
                 cursor = conn.execute("SELECT received_at FROM event_dedup WHERE event_id = ?", (event_id,))
@@ -211,7 +200,7 @@ class EventDeduplicationCache:
                     return float(row["received_at"])
         except Exception as e:  # noqa: BLE001
             logger.debug("Event dedup pop error: %s", e)
-        return fallback_val if fallback_val is not None else default
+        return default
 
 
 _ALLOWED_MESSAGE_SUBTYPES: frozenset[str | None] = frozenset({None, "file_share", "thread_broadcast"})
@@ -360,13 +349,10 @@ async def handle_slack_events(request: Request, background_tasks: BackgroundTask
                 return Response(status_code=200)
 
             if channel_id and ts and (raw_text or has_files):
-                # 6b. Deduplicate Slack duplicate events (fast check)
+                # 6b. DA-309: the `in PROCESSED_EVENTS` pre-check is removed — claim_event's
+                # INSERT OR IGNORE inside BEGIN IMMEDIATE is the only gate. On DB error the
+                # claim returns None and we answer 503 so Slack retries later (no duplicate turns).
                 event_key = (channel_id, ts)
-                if event_key in PROCESSED_EVENTS:
-                    logger.info(
-                        f"[WEBHOOK] Deduplicated event {event_type} for channel {channel_id}, ts {ts} (ALREADY PROCESSED)"
-                    )
-                    return Response(status_code=200)
 
                 # 6d. Extract nominations and tags (/[Agent_Key]) matching EntityResolver SSOT grammar
                 from pipeline.entity_resolver.resolver import NOMINATION_TAG_REGEX
@@ -387,7 +373,13 @@ async def handle_slack_events(request: Request, background_tasks: BackgroundTask
 
                 # Check if the user message is a stop command directed at the bot
                 if is_stop_command(raw_text, is_mention_or_dm=is_mention_or_dm):
-                    if not PROCESSED_EVENTS.claim_event(event_key):
+                    claimed = PROCESSED_EVENTS.claim_event(event_key)
+                    if claimed is None:
+                        logger.error(
+                            f"[WEBHOOK] Dedup claim unavailable (DB error) for stop command in {channel_id}, ts {ts}; answering 503"
+                        )
+                        return Response(status_code=503)
+                    if not claimed:
                         logger.info(
                             f"[WEBHOOK] Deduplicated stop command for channel {channel_id}, ts {ts} (ALREADY PROCESSED)"
                         )
@@ -409,7 +401,13 @@ async def handle_slack_events(request: Request, background_tasks: BackgroundTask
 
                 if should_process:
                     # Atomically claim event in processed events list to prevent double execution
-                    if not PROCESSED_EVENTS.claim_event(event_key):
+                    claimed = PROCESSED_EVENTS.claim_event(event_key)
+                    if claimed is None:
+                        logger.error(
+                            f"[WEBHOOK] Dedup claim unavailable (DB error) for {event_type} in {channel_id}, ts {ts}; answering 503"
+                        )
+                        return Response(status_code=503)
+                    if not claimed:
                         logger.info(
                             f"[WEBHOOK] Deduplicated event {event_type} for channel {channel_id}, ts {ts} (ALREADY PROCESSED)"
                         )

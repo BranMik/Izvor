@@ -103,10 +103,14 @@ def test_format_and_parse_mcp_tool_name():
     assert is_mcp_namespaced_tool("read_document") is False
     assert parse_mcp_tool_name("mcp_single_underscore") is None
 
-    # Sanitization of invalid characters
+    # Sanitization of invalid characters: any character change now appends a hash suffix (DA-305)
+    import hashlib
+
     sanitized = format_mcp_tool_name("my server!", "do-action.now")
-    assert sanitized == "mcp__my_server___do-action_now"
+    digest = hashlib.sha256("my server!:do-action.now".encode("utf-8")).hexdigest()[:6]
+    assert sanitized == f"mcp__my_server___do-action_now_{digest}"
     assert is_mcp_namespaced_tool(sanitized) is True
+    assert parse_mcp_tool_name(sanitized) == ("my server!", "do-action.now")
 
 
 def test_translate_mcp_tool_to_litellm_schema():

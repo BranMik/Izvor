@@ -152,6 +152,36 @@ class McpClientManager:
 
         transport_type = (server_cfg.transport or "stdio").lower()
 
+        # DA-306: MCP server URLs are untrusted config — SSRF-validate them and pin the
+        # resolved IP for the HTTP transports so DNS rebinding cannot redirect the
+        # connection to a private address after validation.
+        target_url = server_cfg.url
+        pinned_ip: str | None = None
+        if transport_type in ("sse", "streamable_http"):
+            from services.web_tools import validate_url_security
+
+            is_safe, cleaned_url, reason, resolved_ip = validate_url_security(server_cfg.url or "")
+            if not is_safe:
+                logger.error(f"[MCP_CLIENT] Rejecting MCP server '{server_name}' URL: {reason}")
+                raise ValueError(f"MCP server '{server_name}' URL failed SSRF validation: {reason}")
+            target_url = cleaned_url
+            pinned_ip = resolved_ip
+
+        def _pinned_httpx_client(headers=None, timeout=None, auth=None) -> Any:
+            """Builds an httpx client pinned to the validated IP (no redirect following)."""
+            import httpx
+
+            from services.web_tools import PinnedIPTransport
+
+            transport = PinnedIPTransport(pinned_ip) if pinned_ip else None
+            return httpx.AsyncClient(
+                transport=transport,
+                headers=headers,
+                timeout=timeout,
+                auth=auth,
+                follow_redirects=False,
+            )
+
         if transport_type == "stdio":
             safe_env = build_safe_stdio_env(server_cfg.env)
             server_params = StdioServerParameters(
@@ -177,9 +207,10 @@ class McpClientManager:
             if not server_cfg.url:
                 raise ValueError(f"MCP server '{server_name}' has transport 'sse' but no 'url' configured")
             async with sse_client(
-                url=server_cfg.url,
+                url=target_url,
                 headers=dict(server_cfg.headers) if server_cfg.headers else None,
                 timeout=server_cfg.timeout_seconds,
+                httpx_client_factory=_pinned_httpx_client,
             ) as (read_stream, write_stream):
                 async with ClientSession(read_stream, write_stream) as session:
                     yield session
@@ -190,12 +221,12 @@ class McpClientManager:
                     f"MCP server '{server_name}' has transport 'streamable_http' but no 'url' configured"
                 )
             import httpx
-            from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
+            from mcp.client.streamable_http import streamable_http_client
 
             http_headers = dict(server_cfg.headers) if server_cfg.headers else None
             http_timeout = httpx.Timeout(server_cfg.timeout_seconds or 30.0)
-            async with create_mcp_http_client(headers=http_headers, timeout=http_timeout) as http_client:
-                async with streamable_http_client(server_cfg.url, http_client=http_client) as (
+            async with _pinned_httpx_client(headers=http_headers, timeout=http_timeout) as http_client:
+                async with streamable_http_client(target_url, http_client=http_client) as (
                     read_stream,
                     write_stream,
                     _get_session_id,

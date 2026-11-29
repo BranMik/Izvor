@@ -152,14 +152,21 @@ async def test_agent_router_guardrail_exception_fail_open():
                 deps=PipelineDeps(
                     llm_executor=AsyncMock(return_value=MagicMock(choices=[MagicMock(message=MagicMock(content="Hi"))], usage={"prompt_tokens": 1, "completion_tokens": 1})),
                     slack_poster=AsyncMock(return_value={"ok": True}),
+                    post_system_message_fn=AsyncMock(return_value={"ok": True}),
                     notes_updater=lambda *a, **k: None,
                     usage_updater=lambda *a, **k: None,
                     token_recorder=lambda *a, **k: None,
                 ),
             )
 
+            # DA-302: fail-open still allows the turn, but the degradation is loud:
+            # CRITICAL GUARDRAIL_DEGRADED_OPEN audit + Slack notice are emitted.
             assert res.get("status") != "blocked_by_guardrail"
-            mock_audit.assert_not_called()
+            assert any(
+                c.kwargs.get("event_type") == "GUARDRAIL_DEGRADED_OPEN"
+                and c.kwargs.get("severity") == "CRITICAL"
+                for c in mock_audit.call_args_list
+            )
     finally:
         reset_guardrail_checker()
 

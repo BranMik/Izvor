@@ -480,6 +480,13 @@ def isolate_guardrail_for_tests(tmp_path):
     iso_dir = tmp_path / "_conftest_iso" / "lancedb"
     iso_dir.mkdir(parents=True, exist_ok=True)
     guardrail_service.configure_paths(db_dir=iso_dir)
+    # DA-302/DA-401: tests get a clean no-op guardrail checker by default so the loud
+    # degradation notice does not fire on the empty isolated LanceDB. Tests exercising the
+    # real semantic guardrail call reset_guardrail_checker() explicitly (test_guardrail_semantic_e2e.py).
+    if "orchestration.agent_router" in sys.modules:
+        from unittest.mock import AsyncMock
+
+        sys.modules["orchestration.agent_router"].configure_guardrail_checker(AsyncMock(return_value=False))
     yield
     guardrail_service.clear_cache()
 

@@ -238,6 +238,11 @@ class GuardrailService:
         self._connect_fn = connect_fn
         self._table_missing = False
         self._missing_checks = 0
+        # DA-302: reason of the last semantic-layer evaluation failure (None = last check clean).
+        # Cleared at the start of each is_prompt_injection call, consumed by the caller via
+        # consume_last_evaluation_failure() so "guardrail errored" is distinguishable from
+        # "guardrail clean" even in fail-open mode.
+        self._last_evaluation_failure: str | None = None
 
     def configure_paths(self, db_dir=None, table=None) -> None:
         """Configures isolated LanceDB path or in-memory table override for tests."""
@@ -358,11 +363,18 @@ class GuardrailService:
         vecs = await self._get_cached_embeddings_batch([text])
         return vecs[0] if vecs else None
 
+    def consume_last_evaluation_failure(self) -> str | None:
+        """DA-302: returns and clears the reason of the last semantic evaluation failure, if any."""
+        reason = self._last_evaluation_failure
+        self._last_evaluation_failure = None
+        return reason
+
     def _handle_failure(self, reason: str, text: str) -> bool:
         from config_store.system_settings import get_guardrail_fail_mode
 
         fail_mode = get_guardrail_fail_mode()
         meta = _text_audit_metadata(text)
+        self._last_evaluation_failure = reason
         if fail_mode == "closed":
             logger.critical(
                 f"[GUARDRAIL] Fail-closed mode active: blocking prompt due to guardrail error ({reason})"
@@ -376,13 +388,15 @@ class GuardrailService:
             )
             return True
 
-        logger.warning(
+        # DA-302: fail-open is kept (decision 2026-11-29) but degradation is loud:
+        # CRITICAL audit + error-level log, and the failure reason is surfaced to the caller.
+        logger.error(
             f"[GUARDRAIL] Fail-open mode active: allowing prompt despite guardrail error ({reason})"
         )
         _emit_guardrail_audit(
             event_type="GUARDRAIL_DEGRADED_OPEN",
             action="evaluate_prompt_injection",
-            severity="WARNING",
+            severity="CRITICAL",
             status="DEGRADED",
             details={"reason": reason, "fail_mode": "open", **meta},
         )
@@ -427,6 +441,8 @@ class GuardrailService:
         """
         if not text or not text.strip():
             return False
+
+        self._last_evaluation_failure = None  # DA-302: new evaluation starts clean
 
         heuristic_rule = self.check_heuristic_injection(text)
         if heuristic_rule is not None:

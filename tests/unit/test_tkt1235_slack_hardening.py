@@ -26,24 +26,25 @@ from services.slack import (
 )
 
 
-def test_event_dedup_cache_db_error_uses_bounded_memory_fallback():
-    """claim_event falls back to bounded in-memory LRU/TTL dedup when SQLite errors."""
+def test_event_dedup_cache_db_error_fails_closed_without_memory_fallback():
+    """DA-309: claim_event no longer falls back to an in-memory LRU on SQLite errors —
+    it returns None (caller answers 503 so Slack retries) and emits a CRITICAL audit."""
     from adapters.slack.events import EventDeduplicationCache
 
     cache = EventDeduplicationCache(ttl_seconds=60.0, maxsize=2)
     with (
         patch("adapters.slack.events.get_db_transaction", side_effect=RuntimeError("db down")),
         patch("adapters.slack.events.get_connection", side_effect=RuntimeError("db down")),
+        patch("services.audit_logger.log_audit_event") as mock_audit,
     ):
-        assert cache.claim_event(("C1", "100.1")) is True
-        assert cache.claim_event(("C1", "100.1")) is False
-        assert ("C1", "100.1") in cache
-
-        # Fill capacity past maxsize=2 to verify LRU eviction bounds memory
-        assert cache.claim_event(("C1", "100.2")) is True
-        assert cache.claim_event(("C1", "100.3")) is True
+        assert cache.claim_event(("C1", "100.1")) is None
+        assert cache.claim_event(("C1", "100.1")) is None
+        # No in-memory fallback: membership reads also see nothing
         assert ("C1", "100.1") not in cache
-        assert cache.claim_event(("C1", "100.1")) is True
+        assert any(
+            c.kwargs.get("event_type") == "EVENT_DEDUP_DB_ERROR" and c.kwargs.get("severity") == "CRITICAL"
+            for c in mock_audit.call_args_list
+        )
 
         cache.clear()
         assert ("C1", "100.1") not in cache

@@ -24,8 +24,18 @@ _NAMESPACED_TO_RAW: dict[str, tuple[str, str]] = {}
 
 
 def register_mcp_tool_name(namespaced_name: str, server_name: str, raw_tool_name: str) -> None:
-    """Records bidirectional mapping from canonical LLM tool name back to (server_name, raw_tool_name)."""
+    """Records bidirectional mapping from canonical LLM tool name back to (server_name, raw_tool_name).
+
+    DA-305: refuses to overwrite an existing mapping that points at a DIFFERENT raw tool
+    (name collision) instead of silently remapping dispatch to the wrong server.
+    """
     with _REGISTRY_LOCK:
+        existing = _NAMESPACED_TO_RAW.get(namespaced_name)
+        if existing is not None and existing != (server_name, raw_tool_name):
+            raise ValueError(
+                f"MCP tool name collision: '{namespaced_name}' already maps to "
+                f"{existing!r}; refusing to remap to {(server_name, raw_tool_name)!r}"
+            )
         _NAMESPACED_TO_RAW[namespaced_name] = (server_name, raw_tool_name)
 
 
@@ -39,15 +49,19 @@ def format_mcp_tool_name(server_name: str, raw_tool_name: str) -> str:
     """
     Constructs a canonical namespaced tool name: mcp__{server_name}__{raw_tool_name}.
 
-    Replaces invalid characters with underscores to conform to LLM function name limits,
-    appends a 6-char SHA-256 hash suffix when >64 chars, and registers exact reverse mapping.
+    Replaces invalid characters with underscores to conform to LLM function name limits.
+    DA-305: whenever sanitization changed ANY character (or the name exceeds 64 chars), a
+    6-char SHA-256 suffix of the raw `server:tool` is appended, so distinct raw names that
+    sanitize to the same identifier (e.g. servers 'a-b' vs 'a_b') still produce distinct,
+    injective tool names. Registers the exact reverse mapping (refusing collisions).
     """
     raw_server = server_name.strip()
     raw_tool = raw_tool_name.strip()
     clean_server = _SANITIZE_IDENTIFIER.sub("_", raw_server)
     clean_tool = _SANITIZE_IDENTIFIER.sub("_", raw_tool)
     full_name = f"mcp__{clean_server}__{clean_tool}"
-    if len(full_name) > 64:
+    sanitization_changed = clean_server != raw_server or clean_tool != raw_tool
+    if len(full_name) > 64 or sanitization_changed:
         digest = hashlib.sha256(f"{raw_server}:{raw_tool}".encode("utf-8")).hexdigest()[:6]
         full_name = f"{full_name[:57]}_{digest}"
     register_mcp_tool_name(full_name, raw_server, raw_tool)

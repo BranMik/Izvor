@@ -315,6 +315,47 @@ async def process_and_respond(
                 )
                 thread_state_manager.request_stop(channel_id, thread_ts)
                 return {"status": "blocked_by_guardrail"}
+
+            # DA-302: fail-open is preserved, but a semantic-layer failure during this
+            # evaluation must be loud — Slack notice + CRITICAL audit — so "guardrail
+            # errored" is distinguishable from "guardrail clean".
+            if _guardrail_checker_override is None:
+                from services.security.guardrail import guardrail_service
+
+                failure_reason = guardrail_service.consume_last_evaluation_failure()
+            else:
+                failure_reason = None
+            if failure_reason:
+                logger.error(
+                    f"[GUARDRAIL] Semantic screening degraded for {channel_id}:{thread_ts}: {failure_reason}"
+                )
+                post_sys_fn = getattr(active_deps, "post_system_message_fn", None) or post_system_message
+                await post_sys_fn(
+                    channel_id=channel_id,
+                    thread_ts=thread_ts,
+                    text=(
+                        "⚠️ *Guardrail degraded* — semantic injection screening is unavailable right now; "
+                        "heuristic-only screening is active for this message."
+                    ),
+                )
+                try:
+                    from services.audit_logger import log_audit_event_async
+
+                    await log_audit_event_async(
+                        event_type="GUARDRAIL_DEGRADED_OPEN",
+                        actor={"type": "user", "id": user_id or "unknown"},
+                        action="notify_guardrail_degraded",
+                        target=f"{channel_id}:{thread_ts}",
+                        severity="CRITICAL",
+                        status="DEGRADED",
+                        details={
+                            "reason": failure_reason,
+                            "channel_id": channel_id,
+                            "thread_ts": thread_ts,
+                        },
+                    )
+                except Exception as ae:  # noqa: BLE001
+                    logger.error(f"[GUARDRAIL] Failed to emit degraded-notice audit event: {ae}")
         except Exception as e:  # noqa: BLE001
             from config_store.system_settings import get_guardrail_fail_mode
             fail_mode = get_guardrail_fail_mode()
@@ -350,6 +391,36 @@ async def process_and_respond(
                 thread_state_manager.request_stop(channel_id, thread_ts)
                 return {"status": "blocked_by_guardrail"}
             logger.error(f"[GUARDRAIL] Check failed, allowing request: {e}")
+            # DA-302: the open-mode outer-exception path is also loud — Slack notice +
+            # CRITICAL audit — before allowing the turn through.
+            try:
+                from services.audit_logger import log_audit_event_async
+
+                await log_audit_event_async(
+                    event_type="GUARDRAIL_DEGRADED_OPEN",
+                    actor={"type": "user", "id": user_id or "unknown"},
+                    action="evaluate_prompt_injection",
+                    target=f"{channel_id}:{thread_ts}",
+                    severity="CRITICAL",
+                    status="DEGRADED",
+                    details={
+                        "channel_id": channel_id,
+                        "thread_ts": thread_ts,
+                        "error": str(e)[:200],
+                        "fail_mode": "open",
+                    },
+                )
+                post_sys_fn = getattr(active_deps, "post_system_message_fn", None) or post_system_message
+                await post_sys_fn(
+                    channel_id=channel_id,
+                    thread_ts=thread_ts,
+                    text=(
+                        "⚠️ *Guardrail degraded* — the guardrail check errored; "
+                        "heuristic-only screening is active for this message."
+                    ),
+                )
+            except Exception as ne:  # noqa: BLE001
+                logger.error(f"[GUARDRAIL] Failed to emit degraded notice in open mode: {ne}")
 
     if run_internal_loop:
         kwargs_to_pass: dict[str, Any] = {
