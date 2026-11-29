@@ -191,12 +191,28 @@ async def handle_slash_directives(
             return admin_check
 
         caller_task = getattr(ctx, "current_task", None) or asyncio.current_task()
-        summary = await asyncio.to_thread(
-            forget_thread,
-            ctx.input.channel_id,
-            ctx.input.thread_ts,
-            caller_task=caller_task,
-        )
+        try:
+            summary = await asyncio.to_thread(
+                forget_thread,
+                ctx.input.channel_id,
+                ctx.input.thread_ts,
+                caller_task=caller_task,
+            )
+        except Exception as e:  # noqa: BLE001
+            # DA-308: a failed GDPR purge must leave an explicit FAILED audit trail before re-raising
+            try:
+                await log_audit_event_async(
+                    event_type="GDPR_THREAD_FORGOTTEN",
+                    actor={"type": "user", "id": getattr(ctx.input, "user_id", None) or "unknown"},
+                    action="forget_thread",
+                    target=f"{ctx.input.channel_id}:{ctx.input.thread_ts}",
+                    details={"error": f"{type(e).__name__}: {str(e)[:200]}"},
+                    severity="CRITICAL",
+                    status="FAILED",
+                )
+            except Exception as ae:  # noqa: BLE001
+                logger.warning(f"[VALIDATION] Failed logging GDPR failure audit event: {ae}")
+            raise
         try:
             await log_audit_event_async(
                 event_type="GDPR_THREAD_FORGOTTEN",

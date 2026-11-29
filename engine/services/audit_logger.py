@@ -291,15 +291,17 @@ def validate_audit_configuration() -> None:
         )
 
 
-def _persist_audit_anchor(month: str, seq: int, entry_hash: str, timestamp: str) -> None:
-    """Persists a head-hash anchor to SQLite to detect subsequent tail truncations."""
+def _persist_audit_anchor(
+    month: str, seq: int, entry_hash: str, timestamp: str, file_size: int | None = None
+) -> None:
+    """Persists a head-hash anchor (with optional predicted file size) to SQLite to detect subsequent tail truncations."""
     try:
         from core.database import db_manager
 
         with db_manager.transaction(immediate=True) as conn:
             conn.execute(
-                "INSERT OR REPLACE INTO audit_anchors (month, seq, entry_hash, anchored_at) VALUES (?, ?, ?, ?)",
-                (month, seq, entry_hash, timestamp),
+                "INSERT OR REPLACE INTO audit_anchors (month, seq, entry_hash, anchored_at, file_size) VALUES (?, ?, ?, ?, ?)",
+                (month, seq, entry_hash, timestamp, file_size),
             )
     except Exception as e:  # noqa: BLE001
         logger.error(f"[AUDIT] Failed to persist audit anchor (seq={seq}, month={month}): {e}")
@@ -496,6 +498,76 @@ class AuditLogger:
 
                 chunk_size *= 2
 
+    def _quarantine_corrupt_tail(self, file_path: Path) -> tuple[int, str] | None:
+        """
+        DA-303: scans the file from the end for the last valid JSON record. Any trailing
+        corrupt bytes are quarantined to '<file>.corrupt' and the file is truncated back to
+        the valid prefix, so the hash chain can resume from the last valid record instead of
+        refusing to fork sequence IDs. Returns (seq, entry_hash) of the last valid record,
+        or None when the file contains no valid record. Emits a CRITICAL alert. Never raises.
+        """
+        try:
+            data = file_path.read_bytes()
+        except OSError as e:
+            logger.error(f"[AUDIT] Failed reading {file_path.name} for corrupt-tail quarantine: {e}")
+            return None
+
+        lines = data.splitlines(keepends=True)
+        last_valid_idx = -1
+        last_valid: tuple[int, str] | None = None
+        for i in range(len(lines) - 1, -1, -1):
+            text = lines[i].decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            try:
+                record = json.loads(text)
+                last_valid = (int(record["seq"]), str(record["entry_hash"]))
+                last_valid_idx = i
+                break
+            except (json.JSONDecodeError, ValueError, KeyError, TypeError):
+                continue
+
+        corrupt_path = file_path.with_name(file_path.name + ".corrupt")
+        try:
+            if last_valid is None:
+                if lines:
+                    with open(corrupt_path, "ab") as cf:
+                        cf.write(data)
+                    file_path.write_bytes(b"")
+                    logger.critical(
+                        f"[AUDIT] Entire audit file {file_path.name} is corrupt; quarantined to "
+                        f"{corrupt_path.name} and reset to empty."
+                    )
+                return None
+            if last_valid_idx < len(lines) - 1:
+                corrupt_tail = b"".join(lines[last_valid_idx + 1 :])
+                with open(corrupt_path, "ab") as cf:
+                    cf.write(corrupt_tail)
+                file_path.write_bytes(b"".join(lines[: last_valid_idx + 1]))
+                logger.critical(
+                    f"[AUDIT] Corrupt tail ({len(corrupt_tail)} bytes) in {file_path.name} quarantined to "
+                    f"{corrupt_path.name}; chain resumes from seq {last_valid[0]}."
+                )
+                _dispatch_security_alert(
+                    {
+                        "event_type": "AUDIT_LOG_CORRUPT_TAIL_QUARANTINED",
+                        "severity": "CRITICAL",
+                        "status": "DEGRADED",
+                        "action": "quarantine_corrupt_tail",
+                        "target": file_path.name,
+                        "actor": {"type": "system", "id": "audit_logger"},
+                        "details": {
+                            "file": file_path.name,
+                            "corrupt_bytes": len(corrupt_tail),
+                            "resume_seq": last_valid[0],
+                        },
+                    }
+                )
+        except OSError as e:
+            logger.error(f"[AUDIT] Failed quarantining corrupt tail of {file_path.name}: {e}")
+            return None
+        return last_valid
+
     def get_last_state(self) -> tuple[int, str]:
         """
         Determines the highest sequence ID and last entry_hash.
@@ -525,10 +597,18 @@ class AuditLogger:
                     self._cached_last_state = (int(record["seq"]), str(record["entry_hash"]))
                     return self._cached_last_state
                 except (json.JSONDecodeError, ValueError, KeyError) as e:
+                    # DA-303: self-heal instead of refusing — quarantine the corrupt tail and
+                    # resume chaining from the last valid record.
                     logger.critical(
                         f"[AUDIT] Corruption detected in latest audit file {newest_file.name}: {e}. "
-                        "Refusing to silently fork sequence IDs from previous partition."
+                        "Quarantining corrupt tail and resuming chain from last valid record."
                     )
+                    recovered = self._quarantine_corrupt_tail(newest_file)
+                    if recovered is not None:
+                        self._cached_file_size = newest_file.stat().st_size
+                        self._cached_file_path = newest_file
+                        self._cached_last_state = recovered
+                        return self._cached_last_state
                     raise RuntimeError(
                         f"Audit log corruption detected in latest file '{newest_file.name}': {e}. Cannot recover sequence safely."
                     ) from e
@@ -544,6 +624,12 @@ class AuditLogger:
                         self._cached_last_state = (int(record["seq"]), str(record["entry_hash"]))
                         return self._cached_last_state
                 except (json.JSONDecodeError, ValueError, KeyError) as e:
+                    recovered = self._quarantine_corrupt_tail(file_path)
+                    if recovered is not None:
+                        self._cached_file_size = newest_file.stat().st_size
+                        self._cached_file_path = newest_file
+                        self._cached_last_state = recovered
+                        return self._cached_last_state
                     logger.error(f"[AUDIT] Failed to read last state from {file_path.name}: {e}")
                     continue
 
@@ -610,6 +696,15 @@ class AuditLogger:
 
             # Append atomic line to monthly audit file
             line_str = json.dumps(asdict(record), ensure_ascii=False) + "\n"
+            line_bytes = len(line_str.encode("utf-8"))
+            current_size = target_file.stat().st_size if target_file.exists() else 0
+            # DA-303: persist the head anchor for EVERY record BEFORE the append, with the
+            # predicted post-append file size, so tail truncation of even the last INFO
+            # records is detectable by verify_audit_log_integrity via the file_size anchor.
+            month_str = now.strftime("%Y_%m")
+            _persist_audit_anchor(
+                month_str, record.seq, record.entry_hash, record.timestamp, file_size=current_size + line_bytes
+            )
             with open(target_file, "a", encoding="utf-8") as f:
                 f.write(line_str)
                 f.flush()
@@ -618,10 +713,6 @@ class AuditLogger:
             self._cached_file_size = target_file.stat().st_size
             self._cached_file_path = target_file
             self._cached_last_state = (record.seq, record.entry_hash)
-
-            if record.severity in ("CRITICAL", "WARNING") or record.seq % 10 == 0:
-                month_str = now.strftime("%Y_%m")
-                _persist_audit_anchor(month_str, record.seq, record.entry_hash, record.timestamp)
 
             if record.severity == "CRITICAL" or (
                 record.severity == "WARNING"
@@ -1086,11 +1177,13 @@ def verify_audit_log_integrity(
                 if month:
                     clean_m = month.replace("-", "_")
                     rows = conn.execute(
-                        "SELECT seq, entry_hash FROM audit_anchors WHERE month = ? ORDER BY seq ASC",
+                        "SELECT month, seq, entry_hash, file_size FROM audit_anchors WHERE month = ? ORDER BY seq ASC",
                         (clean_m,),
                     ).fetchall()
                 else:
-                    rows = conn.execute("SELECT seq, entry_hash FROM audit_anchors ORDER BY seq ASC").fetchall()
+                    rows = conn.execute(
+                        "SELECT month, seq, entry_hash, file_size FROM audit_anchors ORDER BY seq ASC"
+                    ).fetchall()
                 last_verified_seq = expected_seq - 1
                 for row in rows:
                     anchor_seq = int(row["seq"])
@@ -1111,6 +1204,24 @@ def verify_audit_log_integrity(
                             f"Anchor sequence missing in logs: SQLite anchor at seq {anchor_seq} "
                             f"was not found in verified JSONL records."
                         )
+                # DA-303: file-size anchors detect tail truncation of even the last INFO records
+                # (anchors are persisted for every record, not only every 10th).
+                anchored_sizes: dict[str, int] = {}
+                for row in rows:
+                    row_keys = row.keys() if hasattr(row, "keys") else ()
+                    fs = row["file_size"] if "file_size" in row_keys else None
+                    if fs is not None:
+                        m = str(row["month"])
+                        anchored_sizes[m] = max(anchored_sizes.get(m, 0), int(fs))
+                for m, expected_size in anchored_sizes.items():
+                    f = base_dir / f"audit_{m}.jsonl"
+                    if f.exists():
+                        actual_size = f.stat().st_size
+                        if actual_size < expected_size:
+                            errors.append(
+                                f"Tail truncation detected: file '{f.name}' is {actual_size} bytes "
+                                f"but the anchored head expects >= {expected_size} bytes."
+                            )
         except Exception as e:  # noqa: BLE001
             logger.warning(f"[AUDIT] Could not verify audit anchors from database: {e}")
             errors.append(f"Audit anchor verification failed (database unavailable): {e}")

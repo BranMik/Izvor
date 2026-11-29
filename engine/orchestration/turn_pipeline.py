@@ -362,7 +362,33 @@ class TurnContext:
                     self.output.persisted_prompt_tokens += prompt_tokens
                     self.output.persisted_completion_tokens += completion_tokens
                 except Exception as ex:  # noqa: BLE001
-                    logger.debug(f"[TURN CONTEXT] Failed to record usage delta: {ex}")
+                    # DA-301: escalate and count the real cost in the fail-closed in-memory
+                    # fallback so budget enforcement still sees this billed usage.
+                    logger.warning(f"[TURN CONTEXT] Failed to record usage delta; counting in fallback: {ex}")
+                    try:
+                        from pipeline.spend_governance import spend_governance
+                        from services.audit_logger import log_audit_event
+
+                        spend_governance.record_fallback_usage(
+                            self.session_id,
+                            cost_usd=spend_governance.estimate_cost_usd(model_name, prompt_tokens, completion_tokens),
+                        )
+                        log_audit_event(
+                            event_type="SPEND_LEDGER_WRITE_FAILED",
+                            actor={"type": "system", "id": "turn_context"},
+                            action="record_usage_delta",
+                            target=self.session_id,
+                            details={
+                                "model": model_name,
+                                "prompt_tokens": prompt_tokens,
+                                "completion_tokens": completion_tokens,
+                                "error": str(ex)[:200],
+                            },
+                            severity="WARNING",
+                            status="DEGRADED",
+                        )
+                    except Exception as fb_err:  # noqa: BLE001
+                        logger.debug(f"[TURN CONTEXT] Fallback usage accounting failed: {fb_err}")
 
 
 class TurnPipeline:

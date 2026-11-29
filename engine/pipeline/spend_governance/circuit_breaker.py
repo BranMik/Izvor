@@ -31,21 +31,24 @@ class SpendGovernance:
         self._lock = threading.Lock()
         self._active_reservations: dict[str, dict[str, float]] = {}
         self._daily_reset_offset_ts: float | None = None
+        # DA-301: in-memory fail-closed fallback accounting. When a spend_ledger write fails
+        # (or a call is cancelled/failed before usage is known), the cost/attempt is counted
+        # here so is_budget_exceeded stays symmetric with its fail-closed read side.
+        self._fallback_cost_usd: dict[str, float] = {}
+        self._fallback_attempts: dict[str, int] = {}
 
     def seed_active_reservations_for_tests(self, session_id: str, reservations: dict[str, float]) -> None:
         """Test-only seeding of active budget reservations (DI instead of mutating _active_reservations)."""
         with self._lock:
             self._active_reservations[session_id] = dict(reservations)
 
-    def record_usage(
-        self,
-        session_id: str,
-        model_name: str,
-        prompt_tokens: int = 0,
-        completion_tokens: int = 0,
-    ) -> None:
-        """Records token usage for a model within a session and writes directly to SQLite spend_ledger."""
-        model_name = (model_name or "unknown").strip().lower() or "unknown"
+    def reset_fallback_counters_for_tests(self) -> None:
+        """Test-only reset of the in-memory fallback counters (DI instead of mutating privates)."""
+        with self._lock:
+            self._fallback_cost_usd.clear()
+            self._fallback_attempts.clear()
+
+    def estimate_cost_usd(self, model_name: str, prompt_tokens: int, completion_tokens: int) -> float:
         pricing = get_model_pricing(model_name)
         p_rate = (
             pricing.input_price_per_1m
@@ -57,7 +60,75 @@ class SpendGovernance:
             if hasattr(pricing, "output_price_per_1m")
             else pricing.get("output_price_per_1m", 0.0)
         )
-        delta_cost = (prompt_tokens * p_rate + completion_tokens * c_rate) / 1_000_000.0
+        return (prompt_tokens * p_rate + completion_tokens * c_rate) / 1_000_000.0
+
+    def _emit_persistence_failure_audit(self, session_id: str, model_name: str, error: Exception) -> None:
+        """Escalates a spend-ledger persistence failure: warning log + audit event (never raises)."""
+        logger.warning(
+            f"[SPEND GOVERNANCE] spend_ledger write failed for session {session_id} "
+            f"(model={model_name}); counting in in-memory fallback: {error}"
+        )
+        try:
+            from services.audit_logger import log_audit_event
+
+            log_audit_event(
+                event_type="SPEND_LEDGER_WRITE_FAILED",
+                actor={"type": "system", "id": "spend_governance"},
+                action="persist_usage",
+                target=session_id,
+                details={"model": model_name, "error": str(error)[:200]},
+                severity="WARNING",
+                status="DEGRADED",
+            )
+        except Exception as audit_err:  # noqa: BLE001
+            logger.debug(f"[SPEND GOVERNANCE] Failed emitting persistence-failure audit: {audit_err}")
+
+    def record_fallback_usage(self, session_id: str, cost_usd: float = 0.0, attempts: int = 0) -> None:
+        """Counts usage/attempts in the in-memory fallback so budget enforcement still sees them."""
+        with self._lock:
+            if cost_usd:
+                self._fallback_cost_usd[session_id] = self._fallback_cost_usd.get(session_id, 0.0) + cost_usd
+            if attempts:
+                self._fallback_attempts[session_id] = self._fallback_attempts.get(session_id, 0) + attempts
+
+    def get_fallback_cost_usd(self, session_id: str | None = None) -> float:
+        """Returns in-memory fallback cost (all sessions, or one session when given)."""
+        with self._lock:
+            if session_id is not None:
+                return self._fallback_cost_usd.get(session_id, 0.0)
+            return sum(self._fallback_cost_usd.values())
+
+    def record_attempted_call(self, session_id: str, model_name: str) -> None:
+        """
+        DA-301: records a zero-usage attempted-call marker row for cancelled/failed LLM calls
+        so billed-but-unmeasured calls are at least visible in spend_ledger. On DB failure the
+        attempt is counted in the in-memory fallback instead (fail-closed).
+        """
+        model_name = (model_name or "unknown").strip().lower() or "unknown"
+        channel_id, thread_ts = _parse_session_id(session_id)
+        try:
+            with get_db_transaction(immediate=True) as conn:
+                conn.execute(
+                    """
+                    INSERT INTO spend_ledger (channel_id, thread_ts, model_name, prompt_tokens, completion_tokens, cost_usd, timestamp)
+                    VALUES (?, ?, ?, 0, 0, 0.0, ?);
+                    """,
+                    (channel_id, thread_ts, model_name, time.time()),
+                )
+        except Exception as e:  # noqa: BLE001
+            self._emit_persistence_failure_audit(session_id, model_name, e)
+            self.record_fallback_usage(session_id, attempts=1)
+
+    def record_usage(
+        self,
+        session_id: str,
+        model_name: str,
+        prompt_tokens: int = 0,
+        completion_tokens: int = 0,
+    ) -> None:
+        """Records token usage for a model within a session and writes directly to SQLite spend_ledger."""
+        model_name = (model_name or "unknown").strip().lower() or "unknown"
+        delta_cost = self.estimate_cost_usd(model_name, prompt_tokens, completion_tokens)
 
         # Persist to SQLite spend_ledger
         channel_id, thread_ts = _parse_session_id(session_id)
@@ -72,7 +143,9 @@ class SpendGovernance:
                     (channel_id, thread_ts, model_name, prompt_tokens, completion_tokens, delta_cost, now_ts),
                 )
         except Exception as e:  # noqa: BLE001
-            logger.error(f"[SPEND GOVERNANCE] Failed persisting spend ledger entry: {e}")
+            # DA-301: fail-open write became loud + fail-closed via in-memory fallback counter
+            self._emit_persistence_failure_audit(session_id, model_name, e)
+            self.record_fallback_usage(session_id, cost_usd=delta_cost)
 
     def get_daily_spend(self) -> float:
         """Returns the current accumulated spend for today in USD from SQLite spend_ledger."""
@@ -263,8 +336,10 @@ class SpendGovernance:
 
         try:
             # 1. Check daily budget threshold (always enforced, independent of per-thread breaker)
-            daily_spend = self.get_daily_spend() + self.get_active_reservations_usd(
-                exclude_reservation_id=exclude_reservation_id
+            daily_spend = (
+                self.get_daily_spend()
+                + self.get_active_reservations_usd(exclude_reservation_id=exclude_reservation_id)
+                + self.get_fallback_cost_usd()  # DA-301: in-memory fallback counts toward daily budget
             )
             if daily_limit > 0 and daily_spend >= daily_limit:
                 logger.warning(
@@ -281,10 +356,10 @@ class SpendGovernance:
                 exclude_reservation_id=exclude_reservation_id,
             )
             if current_cost_usd is not None:
-                cost = current_cost_usd + active_session_res
+                cost = current_cost_usd + active_session_res + self.get_fallback_cost_usd(session_id)
             else:
                 metrics = self.calculate_spend(session_id)
-                cost = metrics.total_cost_usd + active_session_res
+                cost = metrics.total_cost_usd + active_session_res + self.get_fallback_cost_usd(session_id)
             is_tripped = limit > 0 and cost >= limit
             return is_tripped, cost, limit
         except sqlite3.Error as db_err:
@@ -300,11 +375,15 @@ class SpendGovernance:
         """Clears active budget reservations for a completed session."""
         with self._lock:
             self._active_reservations.pop(session_id, None)
+            self._fallback_cost_usd.pop(session_id, None)
+            self._fallback_attempts.pop(session_id, None)
 
     def clear_all_sessions(self) -> None:
         """Clears all active budget reservations across all sessions."""
         with self._lock:
             self._active_reservations.clear()
+            self._fallback_cost_usd.clear()
+            self._fallback_attempts.clear()
 
 
 # Global default instance

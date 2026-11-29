@@ -6,6 +6,7 @@ from fastapi import BackgroundTasks, Response
 from core.config import is_slack_admin
 from core.security_utils import wrap_untrusted_content
 from services.audit_logger import log_audit_event_async
+from services.hitl import compute_args_hash
 from services.slack import (
     post_ephemeral_to_slack,
     post_message_to_slack,
@@ -377,7 +378,9 @@ async def _handle_hitl_approve_tool(
                 details={
                     "agent": approved_req.agent_name,
                     "skill": approved_req.skill_name,
-                    "args": approved_req.fn_args,
+                    # DA-308: never log raw tool args in audit records — hash + keys only
+                    "args_keys": list((approved_req.fn_args or {}).keys()),
+                    "args_sha256": compute_args_hash(approved_req.fn_args),
                 },
                 severity="WARNING",
             )
@@ -455,7 +458,13 @@ async def _handle_hitl_deny_tool(
                 actor={"type": "slack_user", "id": user_id or "unknown"},
                 action="hitl_deny_tool",
                 target=f"{denied_req.channel_id}:{denied_req.thread_ts}:{denied_req.fn_name}",
-                details={"agent": denied_req.agent_name, "skill": denied_req.skill_name, "args": denied_req.fn_args},
+                details={
+                    "agent": denied_req.agent_name,
+                    "skill": denied_req.skill_name,
+                    # DA-308: never log raw tool args in audit records — hash + keys only
+                    "args_keys": list((denied_req.fn_args or {}).keys()),
+                    "args_sha256": compute_args_hash(denied_req.fn_args),
+                },
                 severity="WARNING",
             )
             msg = payload.get("message", {})

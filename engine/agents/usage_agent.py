@@ -212,7 +212,23 @@ class ThreadUsageTracker:
                 completion_tokens=int(completion_tokens),
             )
         except Exception as e:  # noqa: BLE001
-            logger.debug(f"[USAGE AGENT] Spend governance recording failed: {e}")
+            # DA-301: escalate instead of debug-swallowing; spend_governance already counts
+            # the cost in its in-memory fallback, here we make the failure visible + audited.
+            logger.warning(f"[USAGE AGENT] Spend governance recording failed; counted in fallback: {e}")
+            try:
+                from services.audit_logger import log_audit_event
+
+                log_audit_event(
+                    event_type="SPEND_LEDGER_WRITE_FAILED",
+                    actor={"type": "system", "id": "usage_agent"},
+                    action="record_usage",
+                    target=f"{channel_id}:{thread_ts}",
+                    details={"model": model_name, "error": str(e)[:200]},
+                    severity="WARNING",
+                    status="DEGRADED",
+                )
+            except Exception as audit_err:  # noqa: BLE001
+                logger.debug(f"[USAGE AGENT] Failed emitting persistence-failure audit: {audit_err}")
 
         updates: dict[str, Any] = {}
         if channel_name:

@@ -200,7 +200,23 @@ async def delete_thread_data(
     from services.audit_logger import log_audit_event_async
     from services.retention_service import forget_thread
 
-    deleted = await asyncio.to_thread(forget_thread, channel_id, thread_ts)
+    try:
+        deleted = await asyncio.to_thread(forget_thread, channel_id, thread_ts)
+    except Exception as e:  # noqa: BLE001
+        # DA-308: a failed GDPR purge must leave an explicit FAILED audit trail before re-raising
+        try:
+            await log_audit_event_async(
+                event_type="GDPR_THREAD_FORGOTTEN",
+                actor={"type": "admin_user", "id": admin_user},
+                action="forget_thread",
+                target=f"{channel_id}:{thread_ts}",
+                details={"error": f"{type(e).__name__}: {str(e)[:200]}"},
+                severity="CRITICAL",
+                status="FAILED",
+            )
+        except Exception as audit_err:  # noqa: BLE001
+            logger.warning(f"[API] Failed emitting GDPR failure audit for {channel_id}:{thread_ts}: {audit_err}")
+        raise
     await log_audit_event_async(
         event_type="GDPR_THREAD_FORGOTTEN",
         actor={"type": "admin_user", "id": admin_user},

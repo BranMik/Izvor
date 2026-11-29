@@ -585,7 +585,9 @@ def test_audit_logger_dispatch_severity_filtering(temp_audit_dir):
     with patch("services.audit_logger._dispatch_security_alert") as mock_dispatch, \
          patch("services.audit_logger._persist_audit_anchor") as mock_anchor:
 
-        # 1. Log INFO: should NOT trigger alert dispatch, should NOT anchor (seq=1)
+        # 1. Log INFO: should NOT trigger alert dispatch, but MUST still persist a file-size
+        #    anchor (DA-303: anchors are written for every record so tail truncation of the
+        #    last INFO records is detectable)
         rec_info = logger_inst.log_event(
             event_type="ADMIN_CONFIG_CHANGE",
             actor={"type": "slack_admin", "id": "U_ADMIN"},
@@ -595,7 +597,8 @@ def test_audit_logger_dispatch_severity_filtering(temp_audit_dir):
         )
         assert rec_info["severity"] == "INFO"
         mock_dispatch.assert_not_called()
-        mock_anchor.assert_not_called()
+        assert mock_anchor.call_count == 1
+        assert mock_anchor.call_args.kwargs.get("file_size") is not None
 
         # 2. Log WARNING: MUST trigger alert dispatch and MUST persist anchor
         rec_warn = logger_inst.log_event(
@@ -607,7 +610,7 @@ def test_audit_logger_dispatch_severity_filtering(temp_audit_dir):
         )
         assert rec_warn["severity"] == "WARNING"
         assert mock_dispatch.call_count == 1
-        assert mock_anchor.call_count == 1
+        assert mock_anchor.call_count == 2
 
         # 3. Log CRITICAL: MUST trigger alert dispatch and MUST persist anchor
         mock_dispatch.reset_mock()

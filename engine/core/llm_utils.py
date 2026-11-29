@@ -14,6 +14,23 @@ from core.paths import SYSTEM_SETTINGS_FILE
 
 logger = logging.getLogger(__name__)
 
+
+def _record_llm_attempted_call(thread_key: tuple[str, str], agent_key: str, call_kwargs: dict[str, Any]) -> None:
+    """DA-301: persists a zero-usage attempted-call marker for cancelled/failed LLM calls.
+
+    A cancelled or finally-failed call may still have been processed and billed server-side;
+    recording the attempt keeps the spend ledger honest. Never raises (accounting must not
+    break the error path it is attached to).
+    """
+    try:
+        from pipeline.spend_governance import spend_governance
+
+        session_id = f"{thread_key[0]}:{thread_key[1]}"
+        model_name = str(call_kwargs.get("model") or agent_key or "unknown")
+        spend_governance.record_attempted_call(session_id, model_name)
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"[LLM] Failed recording attempted-call marker for {agent_key}: {e}")
+
 MaskedTextCache = dict[str, tuple[str, dict[str, str]]]
 _LITERAL_PLACEHOLDER_RE = re.compile(r"<[A-Z][A-Z0-9_]*_\d+>")
 
@@ -523,6 +540,7 @@ async def execute_llm_with_retry(
             return res
 
         except asyncio.CancelledError:
+            _record_llm_attempted_call(thread_key, agent_key, call_kwargs)
             raise
         except (TimeoutError, asyncio.TimeoutError) as exc:
             last_error = exc
@@ -533,11 +551,13 @@ async def execute_llm_with_retry(
                 logger.info(
                     f"[LLM] Timeout detected on first encounter for {agent_key}. Skipping immediate retry."
                 )
+                _record_llm_attempted_call(thread_key, agent_key, call_kwargs)
                 raise
             sleep_call = _llm_sleep_fn or asyncio.sleep
             if attempt < effective_max_attempts:
                 await sleep_call(_calculate_backoff_delay(attempt))
             else:
+                _record_llm_attempted_call(thread_key, agent_key, call_kwargs)
                 raise last_error
         except Exception as exc:
             last_error = exc
@@ -549,17 +569,20 @@ async def execute_llm_with_retry(
                 logger.info(
                     f"[LLM] Non-retryable error ({err_class}) detected for {agent_key}. Skipping retries."
                 )
+                _record_llm_attempted_call(thread_key, agent_key, call_kwargs)
                 raise
             if not allow_503_immediate_retry and err_class == "service_unavailable":
                 logger.info(
                     f"[LLM] 503 / High demand spike detected on first encounter for {agent_key}. Skipping immediate retry."
                 )
+                _record_llm_attempted_call(thread_key, agent_key, call_kwargs)
                 raise
 
             sleep_call = _llm_sleep_fn or asyncio.sleep
             if attempt < effective_max_attempts:
                 await sleep_call(_calculate_backoff_delay(attempt))
             else:
+                _record_llm_attempted_call(thread_key, agent_key, call_kwargs)
                 raise last_error
 
 

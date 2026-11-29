@@ -209,6 +209,23 @@ AUDIT_ANCHORS_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_audit_anchors_month_seq ON audit_anchors(month, seq);",
 ]
 
+AUDIT_ANCHORS_FILE_SIZE_STATEMENTS = [
+    # DA-303: file-size anchors so tail truncation of the last <=9 INFO records is detectable.
+    # CREATE IF NOT EXISTS first so synthetic/legacy DBs lacking audit_anchors don't break the
+    # subsequent ALTER (duplicate-column errors are tolerated by the migration runner).
+    """
+    CREATE TABLE IF NOT EXISTS audit_anchors (
+        month TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        entry_hash TEXT NOT NULL,
+        anchored_at TEXT NOT NULL,
+        file_size INTEGER DEFAULT NULL,
+        PRIMARY KEY (month, seq)
+    );
+    """,
+    "ALTER TABLE audit_anchors ADD COLUMN file_size INTEGER DEFAULT NULL;",
+]
+
 SESSION_DURABILITY_STATEMENTS = [
     # 12. Thread Session Durability (Workflow snapshot, open debate, consensus reached)
     "ALTER TABLE thread_sessions ADD COLUMN workflow_snapshot TEXT DEFAULT NULL;",
@@ -351,6 +368,7 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (8, "turn_checkpoints_generation_column", TURN_CHECKPOINTS_GENERATION_STATEMENTS),
     (9, "thread_retry_state_and_generations", THREAD_RETRY_STATE_STATEMENTS),
     (10, "turn_checkpoints_claimed_at_column", TURN_CHECKPOINTS_CLAIMED_AT_STATEMENTS),
+    (11, "audit_anchors_file_size_column", AUDIT_ANCHORS_FILE_SIZE_STATEMENTS),
 ]
 
 
