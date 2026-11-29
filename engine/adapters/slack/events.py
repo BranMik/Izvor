@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import BackgroundTasks, HTTPException, Request, Response
 from starlette.requests import ClientDisconnect
 
-from core.database import get_connection, get_db_transaction
+from core.database import get_connection, get_db_transaction, run_db_write
 from core.slack_security import verify_slack_signature
 from orchestration.agent_router import process_and_respond
 from orchestration.thread_state import thread_state_manager
@@ -112,6 +112,15 @@ class EventDeduplicationCache:
             except Exception as ae:  # noqa: BLE001
                 logger.debug("Event dedup DB-error audit emission failed: %s", ae)
             return None
+
+    async def claim_event_async(self, key: Any) -> bool | None:
+        """
+        DA-206: async claim — runs the whole claim (including the periodic evict write) on
+        the serialized off-loop DB writer thread, so the event loop is never head-of-line
+        blocked by BEGIN IMMEDIATE contention. Returns True/False like claim_event, or None
+        when the claim is unavailable (DB error -> caller answers 503).
+        """
+        return await run_db_write(lambda conn: self.claim_event(key))
 
     def __contains__(self, key: Any) -> bool:
         """DB-only membership check (DA-309: no in-memory fallback; errors read as not-present)."""
@@ -373,7 +382,7 @@ async def handle_slack_events(request: Request, background_tasks: BackgroundTask
 
                 # Check if the user message is a stop command directed at the bot
                 if is_stop_command(raw_text, is_mention_or_dm=is_mention_or_dm):
-                    claimed = PROCESSED_EVENTS.claim_event(event_key)
+                    claimed = await PROCESSED_EVENTS.claim_event_async(event_key)
                     if claimed is None:
                         logger.error(
                             f"[WEBHOOK] Dedup claim unavailable (DB error) for stop command in {channel_id}, ts {ts}; answering 503"
@@ -401,7 +410,7 @@ async def handle_slack_events(request: Request, background_tasks: BackgroundTask
 
                 if should_process:
                     # Atomically claim event in processed events list to prevent double execution
-                    claimed = PROCESSED_EVENTS.claim_event(event_key)
+                    claimed = await PROCESSED_EVENTS.claim_event_async(event_key)
                     if claimed is None:
                         logger.error(
                             f"[WEBHOOK] Dedup claim unavailable (DB error) for {event_type} in {channel_id}, ts {ts}; answering 503"

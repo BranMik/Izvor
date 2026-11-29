@@ -5,10 +5,14 @@ Provides zero-infrastructure ACID state storage using standard library sqlite3 i
 
 from collections.abc import Callable, Generator
 from contextlib import AbstractContextManager, contextmanager
+import asyncio
+import concurrent.futures
 import logging
 from pathlib import Path
+import queue
 import sqlite3
 import threading
+from typing import Any
 
 from core.paths import DB_PATH
 
@@ -408,6 +412,11 @@ class DatabaseManager:
         self._local = threading.local()
         self._conns_lock = threading.Lock()
         self._thread_conns: dict[int, dict[Path, sqlite3.Connection]] = {}
+        # DA-206: dedicated serialized off-loop writer (single thread + queue) so write
+        # transactions never run on the event-loop thread.
+        self._writer_lock = threading.Lock()
+        self._writer_queue: queue.Queue | None = None
+        self._writer_thread: threading.Thread | None = None
 
     @property
     def db_path(self) -> Path:
@@ -516,6 +525,17 @@ class DatabaseManager:
         if conn is not None:
             try:
                 conn.execute("SELECT 1;")
+                # DA-208: a cached connection left inside a transaction that THIS thread did
+                # not open via transaction() (e.g. a BaseException escaped a block and the
+                # rollback failed) must never be reused — roll it back defensively instead of
+                # leaking an open write transaction. When this thread IS inside transaction()
+                # (in_transaction flag set), the open transaction is legitimate — leave it alone.
+                if conn.in_transaction and not getattr(self._local, "in_transaction", False):
+                    logger.warning("[DATABASE] Cached connection found in open transaction; rolling back defensively.")
+                    try:
+                        conn.execute("ROLLBACK;")
+                    except Exception as rb_err:  # noqa: BLE001
+                        logger.debug(f"[DATABASE] Defensive rollback of cached connection failed: {rb_err}")
                 return conn
             except Exception:  # noqa: BLE001
                 with self._conns_lock:
@@ -548,6 +568,66 @@ class DatabaseManager:
         with self._init_lock:
             self._initialized_paths.clear()
 
+    # --- DA-206: serialized off-loop writer -------------------------------------
+
+    def _writer_loop(self) -> None:
+        """Writer thread body: executes queued write functions one at a time, each inside
+        its own BEGIN IMMEDIATE transaction on this thread's cached connection."""
+        q = self._writer_queue
+        while q is not None:
+            item = q.get()
+            try:
+                if item is None:
+                    return
+                fn, cfut = item
+                try:
+                    with self.transaction(immediate=True) as conn:
+                        result = fn(conn)
+                    cfut.set_result(result)
+                except BaseException as e:  # noqa: BLE001 - propagate everything to the awaiter
+                    cfut.set_exception(e)
+            finally:
+                q.task_done()
+
+    def start_writer(self) -> None:
+        """Starts the dedicated DB writer thread (idempotent)."""
+        with self._writer_lock:
+            if self._writer_thread is not None and self._writer_thread.is_alive():
+                return
+            self._writer_queue = queue.Queue()
+            self._writer_thread = threading.Thread(
+                target=self._writer_loop, name="izvor-db-writer", daemon=True
+            )
+            self._writer_thread.start()
+            logger.info("[DATABASE] Dedicated off-loop SQLite writer thread started.")
+
+    def stop_writer(self) -> None:
+        """Stops the dedicated DB writer thread (idempotent)."""
+        with self._writer_lock:
+            q = self._writer_queue
+            thread = self._writer_thread
+            self._writer_queue = None
+            self._writer_thread = None
+        if q is not None:
+            q.put(None)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5.0)
+
+    async def run_write(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
+        """
+        DA-206: runs fn(conn) inside a serialized BEGIN IMMEDIATE transaction on the
+        dedicated writer thread, keeping blocking SQLite writes off the event loop.
+        Nested get_db_transaction()/get_connection() calls inside fn run on the same
+        writer thread and nest as savepoints on the same connection.
+        """
+        if self._writer_thread is None or not self._writer_thread.is_alive():
+            self.start_writer()
+        q = self._writer_queue
+        assert q is not None
+        cfut: concurrent.futures.Future = concurrent.futures.Future()
+        q.put((fn, cfut))
+        return await asyncio.wrap_future(cfut)
+
     @contextmanager
     def get_connection(self) -> Generator[sqlite3.Connection, None, None]:
         """Context manager yielding a thread-safe cached connection."""
@@ -572,7 +652,9 @@ class DatabaseManager:
                     conn.execute("BEGIN;")
                 yield conn
                 conn.execute("COMMIT;")
-            except Exception:
+            except BaseException:
+                # DA-208: roll back on BaseException too (CancelledError, KeyboardInterrupt,
+                # SystemExit) so an open write transaction never leaks from a cancelled block.
                 try:
                     conn.execute("ROLLBACK;")
                 except Exception as rollback_err:  # noqa: BLE001
@@ -588,7 +670,8 @@ class DatabaseManager:
             try:
                 yield conn
                 conn.execute(f"RELEASE SAVEPOINT {sp_name};")
-            except Exception:
+            except BaseException:
+                # DA-208: BaseException (e.g. CancelledError) must also roll back the savepoint.
                 try:
                     conn.execute(f"ROLLBACK TO SAVEPOINT {sp_name};")
                     conn.execute(f"RELEASE SAVEPOINT {sp_name};")
@@ -642,6 +725,12 @@ def get_connection() -> AbstractContextManager[sqlite3.Connection]:
 
 def get_db_transaction(immediate: bool = True) -> AbstractContextManager[sqlite3.Connection]:
     return db_manager.transaction(immediate=immediate)
+
+
+async def run_db_write(fn: Callable[[sqlite3.Connection], Any]) -> Any:
+    """DA-206: async entry point — runs fn(conn) in a serialized BEGIN IMMEDIATE transaction
+    on the dedicated off-loop writer thread, so the event loop never blocks on SQLite writes."""
+    return await db_manager.run_write(fn)
 
 
 def init_db(db_path: Path | None = None) -> None:

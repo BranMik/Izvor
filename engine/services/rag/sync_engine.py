@@ -56,6 +56,46 @@ class SyncReconciliationEngine:
             min_chunk_chars=self.parser.min_chunk_chars,
         )
 
+    async def verify_manifest_consistency(self) -> dict[str, int]:
+        """
+        DA-205: startup consistency check — for every manifest entry, verify its chunk_ids
+        still exist in the vector store. Entries with missing chunks are invalidated
+        (removed from the manifest) so the next reconcile re-indexes those docs as "new".
+        Returns {'checked': N, 'invalidated': M}.
+        """
+        stats = {"checked": 0, "invalidated": 0}
+        try:
+            records = self.manifest_manager.get_all_records()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[RAG Sync] Manifest consistency check skipped (manifest unreadable): {e}")
+            return stats
+        for rel_doc_id, rec in records.items():
+            chunk_ids = list(rec.get("chunk_ids") or [])
+            if not chunk_ids:
+                continue
+            stats["checked"] += 1
+            try:
+                existing = await asyncio.to_thread(self.vector_store.count_existing_chunk_ids, chunk_ids)
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[RAG Sync] Could not verify chunks for '{rel_doc_id}': {e}")
+                continue
+            if existing < len(chunk_ids):
+                logger.warning(
+                    f"[RAG Sync] Manifest/vector-store mismatch for '{rel_doc_id}': "
+                    f"{existing}/{len(chunk_ids)} chunk(s) present; invalidating manifest entry for re-index."
+                )
+                try:
+                    self.manifest_manager.remove_document(rel_doc_id)
+                    stats["invalidated"] += 1
+                except Exception as e:  # noqa: BLE001
+                    logger.error(f"[RAG Sync] Failed invalidating manifest entry for '{rel_doc_id}': {e}")
+        if stats["invalidated"]:
+            try:
+                self.manifest_manager.save()
+            except Exception as e:  # noqa: BLE001
+                logger.error(f"[RAG Sync] Failed saving manifest after consistency invalidation: {e}")
+        return stats
+
     async def reconcile(self) -> dict[str, int]:
         """
         Executes non-blocking reconciliation pass.
@@ -63,6 +103,16 @@ class SyncReconciliationEngine:
         """
         async with self.lock:
             logger.info(f"[RAG Sync] Starting knowledge reconciliation for {self.knowledge_dir}...")
+            # DA-205: startup consistency check before diffing — heal manifest entries whose
+            # chunks vanished (e.g. crash mid-swap) so those docs re-index as "new".
+            try:
+                consistency = await self.verify_manifest_consistency()
+                if consistency.get("invalidated"):
+                    logger.warning(
+                        f"[RAG Sync] Startup consistency check invalidated {consistency['invalidated']} manifest entr(ies)."
+                    )
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[RAG Sync] Startup manifest consistency check failed (continuing): {e}")
             stats = {"new": 0, "modified": 0, "deleted": 0, "unchanged": 0}
             current_config_hash = self._current_config_hash()
             had_errors = False
@@ -95,6 +145,7 @@ class SyncReconciliationEngine:
 
             # 2. Process modified files (atomic swap: parse & embed before purging old chunks)
             for rel_doc_id, path, agent_id, sha256, mtime, old_chunk_ids in diff["modified"]:
+                old_chunks_deleted = False
                 try:
                     chunks = await asyncio.to_thread(self.parser.parse_file, path, rel_doc_id, agent_id)
                     if chunks:
@@ -114,6 +165,7 @@ class SyncReconciliationEngine:
                         await asyncio.to_thread(self.vector_store.delete_by_chunk_ids, old_chunk_ids)
                     else:
                         await asyncio.to_thread(self.vector_store.delete_by_doc_id, rel_doc_id)
+                    old_chunks_deleted = True
 
                     if chunks:
                         await asyncio.to_thread(
@@ -133,6 +185,20 @@ class SyncReconciliationEngine:
                     had_errors = True
                     stats["errors"].append({"doc_id": rel_doc_id, "operation": "modify", "error": str(e)})
                     logger.error(f"[RAG Sync] Error updating {rel_doc_id}: {e}")
+                    # DA-205: if the swap failed AFTER old chunks were deleted, the manifest
+                    # entry now points at missing chunks — invalidate it so the next reconcile
+                    # classifies the doc as "new" and re-indexes fully. Failures before the
+                    # delete (parse/embed) leave the old index intact and keep the entry.
+                    if old_chunks_deleted:
+                        try:
+                            removed_ids = self.manifest_manager.remove_document(rel_doc_id)
+                            if removed_ids:
+                                logger.warning(
+                                    f"[RAG Sync] Invalidated manifest entry for '{rel_doc_id}' "
+                                    f"({len(removed_ids)} stale chunk id(s)) after mid-swap failure; will re-index."
+                                )
+                        except Exception as me:  # noqa: BLE001
+                            logger.error(f"[RAG Sync] Failed invalidating manifest entry for {rel_doc_id}: {me}")
 
             # 3. Process new files
             for rel_doc_id, path, agent_id, sha256, mtime in diff["new"]:

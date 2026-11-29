@@ -1,0 +1,233 @@
+"""Phase 4 regression tests: DA-205 (RAG manifest consistency), DA-206 (off-loop serialized
+writer), DA-207 (tombstone, no orphaned thread_context), DA-208 (BaseException rollback)."""
+
+import asyncio
+import os
+import time
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from core.database import db_manager, get_connection, get_db_transaction, run_db_write
+from orchestration.thread_state import thread_state_manager
+
+
+# ---------- DA-208 ----------
+
+
+def test_da208_base_exception_rolls_back_and_connection_stays_usable():
+    class Boom(BaseException):
+        pass
+
+    with pytest.raises(Boom):
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute("INSERT INTO event_dedup (event_id, received_at) VALUES ('da208_a', 1.0)")
+            raise Boom()
+
+    # The outer connection must not be stuck in an open transaction; next write works
+    with get_db_transaction(immediate=True) as conn:
+        assert conn.in_transaction is True  # we are inside the new transaction
+        conn.execute("INSERT INTO event_dedup (event_id, received_at) VALUES ('da208_b', 1.0)")
+    with get_connection() as conn:
+        assert conn.in_transaction is False
+        rows = conn.execute(
+            "SELECT event_id FROM event_dedup WHERE event_id LIKE 'da208%' ORDER BY event_id"
+        ).fetchall()
+    assert [r[0] for r in rows] == ["da208_b"]  # the Boom write was rolled back
+
+
+def test_da208_nested_savepoint_base_exception_rolls_back_to_savepoint():
+    class Boom(BaseException):
+        pass
+
+    with get_db_transaction(immediate=True) as conn:
+        conn.execute("INSERT INTO event_dedup (event_id, received_at) VALUES ('da208_outer', 1.0)")
+        with pytest.raises(Boom):
+            with get_db_transaction(immediate=True) as inner:
+                inner.execute("INSERT INTO event_dedup (event_id, received_at) VALUES ('da208_inner', 1.0)")
+                raise Boom()
+        # outer transaction still usable after inner BaseException
+        conn.execute("INSERT INTO event_dedup (event_id, received_at) VALUES ('da208_after', 1.0)")
+
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT event_id FROM event_dedup WHERE event_id LIKE 'da208_%' ORDER BY event_id"
+        ).fetchall()
+    assert [r[0] for r in rows] == ["da208_after", "da208_outer"]
+
+
+# ---------- DA-207 ----------
+
+
+def test_da207_empty_session_becomes_tombstone_and_pruner_removes_context_too():
+    from orchestration.state.context_store import ThreadContextStore
+    from orchestration.state.discussion_store import DiscussionStateStore
+
+    ch, ts = "C_DA207", "1700006000.0001"
+    ds = DiscussionStateStore()
+    cs = ThreadContextStore()
+    ds.set_remaining_agents(ch, ts, ["agent-10001"])
+    cs.set_language(ch, ts, "hr")
+
+    # Round completion clears all discussion fields -> must tombstone, not DELETE
+    ds.clear_remaining_agents(ch, ts)
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT status FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?", (ch, ts)
+        ).fetchone()
+    assert row is not None and row[0] == "completed"
+
+    # The TTL pruner discovers the thread via the tombstone and removes thread_context too
+    thread_state_manager.cleanup_expired_threads(ttl_seconds=0)
+    with get_connection() as conn:
+        assert (
+            conn.execute(
+                "SELECT 1 FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?", (ch, ts)
+            ).fetchone()
+            is None
+        )
+        assert (
+            conn.execute(
+                "SELECT 1 FROM thread_context WHERE channel_id = ? AND thread_ts = ?", (ch, ts)
+            ).fetchone()
+            is None
+        )
+
+
+# ---------- DA-206 ----------
+
+
+@pytest.mark.anyio
+async def test_da206_run_db_write_serializes_off_loop_and_event_loop_stays_responsive():
+    db_manager.start_writer()
+    try:
+        def slow_write(conn):
+            time.sleep(0.4)  # hold the writer thread's write transaction
+            conn.execute("INSERT OR IGNORE INTO event_dedup (event_id, received_at) VALUES ('da206_slow', 1.0)")
+            return True
+
+        write_task = asyncio.create_task(run_db_write(slow_write))
+        await asyncio.sleep(0)  # let the writer pick up the slow write
+
+        # While the writer is busy, the event loop must remain responsive (not blocked on SQLite)
+        t0 = time.monotonic()
+        await asyncio.sleep(0.05)
+        loop_stall_ms = (time.monotonic() - t0) * 1000.0
+        assert loop_stall_ms < 200.0
+
+        # An async dedup claim goes through the same serialized writer and succeeds exactly once
+        from adapters.slack.events import PROCESSED_EVENTS
+
+        assert await PROCESSED_EVENTS.claim_event_async(("C_DA206", "1700007000.0001")) is True
+        assert await PROCESSED_EVENTS.claim_event_async(("C_DA206", "1700007000.0001")) is False
+
+        assert await write_task is True
+    finally:
+        db_manager.stop_writer()
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM event_dedup WHERE event_id = ?", ("C_DA206:1700007000.0001",)
+        ).fetchone()
+    assert row is not None
+
+
+# ---------- DA-205 ----------
+
+
+@pytest.mark.anyio
+async def test_da205_manifest_consistency_check_invalidates_missing_chunks(tmp_path):
+    from services.rag.manifest_manager import ManifestManager
+    from services.rag.sync_engine import SyncReconciliationEngine
+    from services.rag.vector_store import VectorStore
+
+    manifest_mgr = ManifestManager(manifest_path=tmp_path / "manifest.json")
+    manifest_mgr._manifest["shared/overview.md"] = {
+        "agent_id": "",
+        "sha256": "abc",
+        "mtime": 1.0,
+        "chunk_ids": ["overview_c001", "overview_c002"],
+        "indexed_at": "now",
+    }
+    manifest_mgr.save()
+    store = VectorStore(db_dir=tmp_path / "lancedb")  # empty: no chunks exist
+
+    engine = SyncReconciliationEngine(
+        knowledge_dir=tmp_path / "knowledge",
+        manifest_manager=manifest_mgr,
+        store=store,
+    )
+    stats = await engine.verify_manifest_consistency()
+    assert stats["checked"] == 1
+    assert stats["invalidated"] == 1
+    assert manifest_mgr.get_record("shared/overview.md") is None  # invalidated for re-index
+
+
+@pytest.mark.anyio
+async def test_da205_mid_swap_failure_invalidates_manifest_and_reindexes(tmp_path):
+    """DA-205: if the modified-doc swap fails AFTER old chunks were deleted, the manifest
+    entry is invalidated so the next reconcile re-indexes the doc as new."""
+    from services.rag.config import EMBEDDING_DIM
+    from services.rag.document_parser import DocumentParser
+    from services.rag.manifest_manager import ManifestManager
+    from services.rag.sync_engine import SyncReconciliationEngine
+    from services.rag.vector_store import VectorStore
+
+    knowledge_dir = tmp_path / "knowledge" / "shared"
+    knowledge_dir.mkdir(parents=True)
+    doc = knowledge_dir / "overview.md"
+    v1_text = (
+        "# Overview\n\n"
+        "Original content for indexing. " * 8
+    )
+    doc.write_text(v1_text, encoding="utf-8")
+
+    manifest_mgr = ManifestManager(manifest_path=tmp_path / "manifest.json")
+    store = VectorStore(db_dir=tmp_path / "lancedb")
+
+    class _FakeEmbedder:
+        async def get_embeddings(self, texts):
+            return [[0.02] * EMBEDDING_DIM for _ in texts]
+
+    embedder = _FakeEmbedder()
+
+    class _FlakyStore(VectorStore):
+        """Fails insert_chunks once, after old chunks were already deleted."""
+
+        def __init__(self, *a, **k):
+            super().__init__(*a, **k)
+            self.fail_insert = False
+
+        def insert_chunks(self, chunks, vectors, rebuild_index=True):
+            if self.fail_insert:
+                raise RuntimeError("vector store write failed mid-swap")
+            return super().insert_chunks(chunks, vectors, rebuild_index=rebuild_index)
+
+    flaky_store = _FlakyStore(db_dir=tmp_path / "lancedb2")
+    engine = SyncReconciliationEngine(
+        knowledge_dir=tmp_path / "knowledge",
+        manifest_manager=manifest_mgr,
+        store=flaky_store,
+        parser=DocumentParser(),
+        embedder=embedder,
+    )
+
+    stats1 = await engine.reconcile()
+    assert stats1["new"] == 1
+    assert manifest_mgr.get_record("shared/overview.md") is not None
+
+    # Modify the doc; make the post-delete insert fail
+    doc.write_text("# Overview v2\n\n" + "Completely new replacement content. " * 8, encoding="utf-8")
+    os.utime(doc, (time.time() + 5, time.time() + 5))  # ensure mtime fastpath notices the change
+    flaky_store.fail_insert = True
+    stats2 = await engine.reconcile()
+    assert stats2["modified"] == 0  # swap failed
+    assert stats2["errors"], "expected a recorded modify error"
+    # Mid-swap failure after old-chunk deletion -> manifest invalidated
+    assert manifest_mgr.get_record("shared/overview.md") is None
+
+    # Next reconcile treats the doc as new and re-indexes it
+    flaky_store.fail_insert = False
+    stats3 = await engine.reconcile()
+    assert stats3["new"] == 1
+    rec = manifest_mgr.get_record("shared/overview.md")
+    assert rec is not None and rec["sha256"] != "abc"

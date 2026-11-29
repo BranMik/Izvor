@@ -93,9 +93,21 @@ class DiscussionStateStore:
 
                 if not has_data:
                     if row_existed:
+                        # DA-207: tombstone instead of DELETE. The thread_context row
+                        # (language lock, exclusions, file context) intentionally survives,
+                        # and both pruners discover stale keys via thread_sessions — deleting
+                        # the session row here would orphan thread_context forever.
                         conn.execute(
-                            "DELETE FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?",
-                            (channel_id, thread_ts),
+                            """
+                            UPDATE thread_sessions
+                            SET status = 'completed', remaining_agents = NULL, custom_flow = 0,
+                                stop_requested = 0, rounds = 0, round_sequence = '[]',
+                                initial_prompt = NULL, active_prompt = NULL, is_pure_skill_task = 0,
+                                workflow_snapshot = NULL, open_debate = 0, consensus_reached = 0,
+                                convergence_speakers = '[]', last_activity = ?
+                            WHERE channel_id = ? AND thread_ts = ?
+                            """,
+                            (now, channel_id, thread_ts),
                         )
                 else:
                     rounds_count = data["rounds"]

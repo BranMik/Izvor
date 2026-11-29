@@ -208,6 +208,12 @@ async def _drain_active_tasks_and_close_db(timeout: float = 5.0) -> None:
         db_manager.close_all_connections()
     except OSError as db_err:
         logger.warning(f"[MAIN] Error closing database connections during shutdown: {db_err}")
+    try:
+        from core.database import db_manager as _dbm
+
+        _dbm.stop_writer()
+    except Exception as writer_err:  # noqa: BLE001
+        logger.debug(f"[MAIN] Error stopping DB writer thread: {writer_err}")
 
 
 @asynccontextmanager
@@ -265,6 +271,13 @@ async def lifespan(app: FastAPI):
         turn_checkpoint_store.recover_stale_resuming(older_than_seconds=300.0)
     except Exception as recovery_err:  # noqa: BLE001
         logger.warning(f"[STARTUP] Stale RESUMING checkpoint recovery failed: {recovery_err}")
+
+    # Start the dedicated off-loop SQLite writer (DA-206) so event-loop write paths
+    # never block on BEGIN IMMEDIATE contention
+    try:
+        db_manager.start_writer()
+    except Exception as writer_err:  # noqa: BLE001
+        logger.warning(f"[STARTUP] Failed to start DB writer thread: {writer_err}")
 
     # Enforce non-repudiable audit HMAC secret configuration fail-fast
     from services.audit_logger import validate_audit_configuration

@@ -176,6 +176,15 @@ class VectorStore:
                 logger.error(f"[RAG VectorStore] Failed to delete chunks by IDs: {e}")
                 raise
 
+    def count_existing_chunk_ids(self, chunk_ids: list[str]) -> int:
+        """Returns how many of the given chunk_ids currently exist in the vector table."""
+        with self._lock:
+            if not chunk_ids:
+                return 0
+            table = self.get_or_create_table()
+            id_list_str = ", ".join(_sql_literal(cid) for cid in chunk_ids)
+            return int(table.count_rows(f"chunk_id IN ({id_list_str})"))
+
     def search(
         self,
         query_text: str,

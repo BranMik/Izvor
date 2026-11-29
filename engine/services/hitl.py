@@ -63,8 +63,18 @@ def _row_to_request(row: Any) -> PendingHITLRequest:
     )
 
 
+_PRUNE_INTERVAL_SECONDS = 30.0
+_last_prune_ts: float = 0.0
+
+
 def _prune_expired() -> None:
+    """Deletes expired PENDING hitl_approvals. DA-206: throttled to at most one DELETE
+    write per _PRUNE_INTERVAL_SECONDS instead of on every read."""
+    global _last_prune_ts
     now = time.time()
+    if now - _last_prune_ts < _PRUNE_INTERVAL_SECONDS:
+        return
+    _last_prune_ts = now
     try:
         with get_db_transaction(immediate=True) as conn:
             conn.execute("DELETE FROM hitl_approvals WHERE status = 'PENDING' AND expires_at < ?;", (now,))
