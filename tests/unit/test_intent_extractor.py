@@ -1,8 +1,10 @@
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import litellm
 import pytest
 
+from core.llm_utils import configure_llm_sleep_fn
 from nlp.intent_extractor import intent_extractor
 
 
@@ -105,9 +107,27 @@ async def test_extract_user_intent_empty_text():
     assert intent.modifiers == {}
 
 
+async def _noop_sleep(_seconds: float) -> None:
+    return None
+
+
+# DA-407: exercise the real litellm error shapes, not a generic Exception.
+# intent_extractor calls execute_llm_with_retry(..., max_attempts=2):
+# RateLimitError is retryable -> acompletion awaited exactly 2 times before fallback;
+# AuthenticationError is non-retryable -> fail-fast after exactly 1 call.
 @pytest.mark.anyio
-async def test_extract_user_intent_failure_fallback():
-    with patch("nlp.intent_extractor.litellm.acompletion", side_effect=Exception("API Down")):
+@pytest.mark.parametrize(
+    "error,expected_calls",
+    [
+        (litellm.RateLimitError("slow down", llm_provider="test", model="test-model"), 2),
+        (litellm.AuthenticationError("bad key", llm_provider="test", model="test-model"), 1),
+    ],
+    ids=["rate_limit_retried", "auth_fail_fast"],
+)
+async def test_extract_user_intent_failure_fallback(error, expected_calls):
+    configure_llm_sleep_fn(_noop_sleep)  # no real backoff sleeps in tests
+    mock_acompletion = AsyncMock(side_effect=error)
+    with patch("nlp.intent_extractor.litellm.acompletion", mock_acompletion):
         intent = await intent_extractor.extract_intent("some message")
         assert intent.modifiers.get("max_words") is None
         assert intent.modifiers.get("min_words") is None
@@ -116,6 +136,7 @@ async def test_extract_user_intent_failure_fallback():
         assert not intent.has_action("exclude_agents")
         assert intent.actions == []
         assert intent.modifiers == {}
+    assert mock_acompletion.await_count == expected_calls
 
 
 @pytest.mark.anyio

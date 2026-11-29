@@ -19,8 +19,12 @@ from config_store.agent_settings import (
 )
 from core.llm_utils import (
     configure_default_llm_guard,
+    configure_llm_settings_file,
+    llm_providers_are_set,
+    llm_settings_file_is_overridden,
     reset_default_llm_guard,
     reset_llm_completion_fn,
+    reset_llm_settings_file,
     reset_llm_sleep_fn,
     set_pii_masker_instance,
 )
@@ -172,6 +176,7 @@ def _session_config_templates():
     settings_manager.reset_paths()
     app_settings_manager.reset_paths()
     system_settings_manager.reset_paths()
+    reset_llm_settings_file()  # DA-406: restore llm_utils fallback to the canonical settings file
     pii_masker.reset_paths()
     if "services.security.guardrail" in sys.modules:
         from services.security.guardrail import guardrail_service
@@ -475,18 +480,22 @@ def mock_embedding_service_for_tests():
 @pytest.fixture(autouse=True)
 def isolate_guardrail_for_tests(tmp_path):
     """Isolates guardrail LanceDB path per test so tests never touch production RAG cache."""
+    from unittest.mock import AsyncMock
+
     from services.security.guardrail import guardrail_service
 
     iso_dir = tmp_path / "_conftest_iso" / "lancedb"
     iso_dir.mkdir(parents=True, exist_ok=True)
     guardrail_service.configure_paths(db_dir=iso_dir)
     # DA-302/DA-401: tests get a clean no-op guardrail checker by default so the loud
-    # degradation notice does not fire on the empty isolated LanceDB. Tests exercising the
-    # real semantic guardrail call reset_guardrail_checker() explicitly (test_guardrail_semantic_e2e.py).
-    if "orchestration.agent_router" in sys.modules:
-        from unittest.mock import AsyncMock
+    # degradation notice does not fire on the empty isolated LanceDB. Import the router
+    # module unconditionally — tests may import it lazily inside the test body, and a
+    # sys.modules check here would miss that and let the real guardrail run. Tests
+    # exercising the real semantic guardrail call reset_guardrail_checker() explicitly
+    # (test_guardrail_semantic_e2e.py).
+    from orchestration import agent_router as _router_mod
 
-        sys.modules["orchestration.agent_router"].configure_guardrail_checker(AsyncMock(return_value=False))
+    _router_mod.configure_guardrail_checker(AsyncMock(return_value=False))
     yield
     guardrail_service.clear_cache()
 
@@ -511,8 +520,29 @@ def isolate_system_settings_for_tests(tmp_path, _session_config_templates):
         settings_file=temp_sys_settings,
         backup_file=temp_sys_backup,
     )
+    # DA-406: llm_utils fallback file reads must point at the isolated settings file too,
+    # so tests never read the tracked production config/settings/system_settings.json.
+    configure_llm_settings_file(temp_sys_settings)
 
     yield
+
+
+@pytest.fixture(autouse=True)
+def assert_llm_settings_reads_stay_isolated():
+    """DA-406 guard: while system_settings_manager runs on custom (test) paths, llm_utils must
+    either have its DI providers registered or an overridden settings file — otherwise its
+    fallback reads would silently hit the tracked production system_settings.json."""
+    yield
+    from config_store.system_settings import SYSTEM_SETTINGS_FILE as REAL_SYS_SETTINGS_FILE
+    from config_store.system_settings import system_settings_manager
+
+    if system_settings_manager.active_settings_file != REAL_SYS_SETTINGS_FILE:
+        assert llm_providers_are_set() or llm_settings_file_is_overridden(), (
+            "DA-406 guard tripped: system_settings_manager is isolated to a temp file but "
+            "core.llm_utils fallback reads would use the tracked production "
+            "config/settings/system_settings.json. Register the DI providers or call "
+            "configure_llm_settings_file() in the test/fixture that unsets them."
+        )
 
 
 @pytest.fixture(autouse=True)

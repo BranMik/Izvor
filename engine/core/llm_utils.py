@@ -5,6 +5,7 @@ import hashlib
 import inspect
 import json
 import logging
+from pathlib import Path
 import random
 import re
 import sys
@@ -37,6 +38,46 @@ _LITERAL_PLACEHOLDER_RE = re.compile(r"<[A-Z][A-Z0-9_]*_\d+>")
 # Pacing and retry configuration
 _llm_retry_config_provider: Callable[[], tuple[int, float]] | None = None
 
+# DA-406: fallback settings-file reads must never hit the tracked production
+# config/settings/system_settings.json from tests — tests override the path via
+# configure_llm_settings_file() (wired in conftest next to system_settings_manager).
+_llm_settings_file_override: Path | None = None
+
+
+def configure_llm_settings_file(path: Path | str | None) -> None:
+    """Overrides the settings file used by fallback reads when DI providers are unset."""
+    global _llm_settings_file_override
+    _llm_settings_file_override = Path(path) if path is not None else None
+
+
+def reset_llm_settings_file() -> None:
+    """Resets the fallback settings file back to the canonical SYSTEM_SETTINGS_FILE."""
+    global _llm_settings_file_override
+    _llm_settings_file_override = None
+
+
+def llm_providers_are_set() -> bool:
+    """True when both DI providers (retry config + privacy mode) are registered."""
+    return _llm_retry_config_provider is not None and _privacy_mode_provider is not None
+
+
+def llm_settings_file_is_overridden() -> bool:
+    return _llm_settings_file_override is not None
+
+
+def _read_llm_settings_json() -> dict[str, Any] | None:
+    """Reads the active LLM settings JSON file (override path when configured). None if unreadable."""
+    path = _llm_settings_file_override if _llm_settings_file_override is not None else SYSTEM_SETTINGS_FILE
+    try:
+        if path.exists():
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError, TypeError) as exc:
+        logger.debug(f"[LLM] Failed reading LLM settings from {path}: {exc}")
+    return None
+
 
 def set_llm_retry_config_provider(provider: Callable[[], tuple[int, float]] | None) -> None:
     """Injectable provider for LLM retries and backoff base, decoupling core from orchestration."""
@@ -50,13 +91,9 @@ def get_llm_max_retries() -> int:
             return int(_llm_retry_config_provider()[0])
         except (AttributeError, IndexError, RuntimeError, TypeError, ValueError) as exc:
             logger.debug(f"[LLM] Retry config provider fallback: {exc}")
-    try:
-        if SYSTEM_SETTINGS_FILE.exists():
-            with open(SYSTEM_SETTINGS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return int(data.get("llm_max_retries", 3))
-    except (OSError, ValueError, TypeError) as exc:
-        logger.debug(f"[LLM] Failed reading llm_max_retries: {exc}")
+    data = _read_llm_settings_json()
+    if data is not None:
+        return int(data.get("llm_max_retries", 3))
     return 3
 
 
@@ -66,13 +103,9 @@ def get_llm_retry_backoff_base() -> float:
             return float(_llm_retry_config_provider()[1])
         except (AttributeError, IndexError, RuntimeError, TypeError, ValueError) as exc:
             logger.debug(f"[LLM] Retry backoff provider fallback: {exc}")
-    try:
-        if SYSTEM_SETTINGS_FILE.exists():
-            with open(SYSTEM_SETTINGS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            return float(data.get("llm_retry_backoff_base", 1.5))
-    except (OSError, ValueError, TypeError) as exc:
-        logger.debug(f"[LLM] Failed reading llm_retry_backoff_base: {exc}")
+    data = _read_llm_settings_json()
+    if data is not None:
+        return float(data.get("llm_retry_backoff_base", 1.5))
     return 1.5
 
 
@@ -420,16 +453,10 @@ async def execute_llm_with_retry(
             logger.warning(f"[LLM] Failed to read privacy mode provider, failing closed (strict=True): {e}")
             is_strict = True
     else:
-        try:
-            if SYSTEM_SETTINGS_FILE.exists():
-                with open(SYSTEM_SETTINGS_FILE, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                is_strict = bool(data.get("strict_privacy_mode_enabled", True))
-            else:
-                is_strict = True
-        except (OSError, ValueError, TypeError) as exc:
-            logger.debug(f"[LLM] Failed reading strict_privacy_mode_enabled; failing closed: {exc}")
-            is_strict = True
+        # DA-406: fallback reads go through the (possibly overridden) settings file,
+        # never the tracked production file when tests configure an override.
+        data = _read_llm_settings_json()
+        is_strict = bool(data.get("strict_privacy_mode_enabled", True)) if data is not None else True
 
     masker = _pii_masker_instance
     active_mapping: dict[str, str] = turn_token_mapping if turn_token_mapping is not None else {}

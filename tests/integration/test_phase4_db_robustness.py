@@ -141,13 +141,13 @@ async def test_da205_manifest_consistency_check_invalidates_missing_chunks(tmp_p
     from services.rag.vector_store import VectorStore
 
     manifest_mgr = ManifestManager(manifest_path=tmp_path / "manifest.json")
-    manifest_mgr._manifest["shared/overview.md"] = {
-        "agent_id": "",
-        "sha256": "abc",
-        "mtime": 1.0,
-        "chunk_ids": ["overview_c001", "overview_c002"],
-        "indexed_at": "now",
-    }
+    manifest_mgr.record_document(
+        rel_doc_id="shared/overview.md",
+        agent_id="",
+        sha256="abc",
+        mtime=1.0,
+        chunk_ids=["overview_c001", "overview_c002"],
+    )
     manifest_mgr.save()
     store = VectorStore(db_dir=tmp_path / "lancedb")  # empty: no chunks exist
 

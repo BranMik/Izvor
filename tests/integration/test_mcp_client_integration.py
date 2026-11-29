@@ -287,3 +287,106 @@ async def test_mcp_persistent_session_reuse_auto_reconnect_and_shutdown():
     finally:
         await mgr.shutdown()
         assert len(mgr._sessions) == 0
+
+
+def _da405_server_config():
+    set_mcp_servers({
+        "github": {
+            "enabled": True,
+            "transport": "stdio",
+            "command": "npx",
+            "timeout_seconds": 5.0,
+        }
+    }, save=False)
+
+
+@pytest.mark.anyio
+async def test_da405_runtime_error_is_not_transient_no_reeexecution():
+    """DA-405: a RuntimeError from call_tool/result-processing must NOT trigger reconnect+retry
+    (non-idempotent tools would run twice). One attempt, one session, error JSON returned."""
+    from mcp import MCPError  # noqa: F401  (ensure import path used below stays valid)
+
+    _da405_server_config()
+    session = MagicMock()
+    session.initialize = AsyncMock()
+    session.call_tool = AsyncMock(side_effect=RuntimeError("result processing exploded"))
+
+    created = []
+
+    @asynccontextmanager
+    async def factory(server_name, server_cfg):
+        created.append(session)
+        yield session
+
+    mgr = McpClientManager()
+    mgr.configure_transport_factory(factory)
+    try:
+        res = await mgr.call_mcp_tool("github", "create_issue", {"title": "t"})
+        data = json.loads(res)
+        assert data["isError"] is True
+        assert "result processing exploded" in data["error"]
+        assert session.call_tool.await_count == 1  # tool NOT re-executed
+        assert len(created) == 1  # no reconnect happened
+    finally:
+        await mgr.shutdown()
+
+
+@pytest.mark.anyio
+async def test_da405_mcp_protocol_error_not_retried():
+    """DA-405: MCPError means the call reached the server and was answered with a protocol
+    error — retrying could duplicate side effects. One attempt, error JSON."""
+    from mcp import MCPError
+
+    _da405_server_config()
+    session = MagicMock()
+    session.initialize = AsyncMock()
+    session.call_tool = AsyncMock(side_effect=MCPError(code=-32602, message="Invalid params"))
+
+    created = []
+
+    @asynccontextmanager
+    async def factory(server_name, server_cfg):
+        created.append(session)
+        yield session
+
+    mgr = McpClientManager()
+    mgr.configure_transport_factory(factory)
+    try:
+        res = await mgr.call_mcp_tool("github", "search_repos", {"query": "x"})
+        data = json.loads(res)
+        assert data["isError"] is True
+        assert session.call_tool.await_count == 1
+        assert len(created) == 1
+    finally:
+        await mgr.shutdown()
+
+
+@pytest.mark.anyio
+async def test_da405_connection_error_still_reconnects_once():
+    """DA-405: genuine transport errors (ConnectionError/OSError) keep the reconnect-once behavior."""
+    _da405_server_config()
+    session1 = MagicMock()
+    session1.initialize = AsyncMock()
+    session1.call_tool = AsyncMock(side_effect=ConnectionError("broken pipe"))
+    session2 = MagicMock()
+    session2.initialize = AsyncMock()
+    session2.call_tool = AsyncMock(return_value=DummyCallToolResult("ok_after_reconnect"))
+
+    created = []
+
+    @asynccontextmanager
+    async def pool_factory(server_name, server_cfg):
+        sess = session1 if len(created) == 0 else session2
+        created.append(sess)
+        yield sess
+
+    mgr = McpClientManager()
+    mgr.configure_transport_factory(pool_factory)
+    try:
+        res = await mgr.call_mcp_tool("github", "search_repos", {"query": "x"})
+        assert res == "ok_after_reconnect"
+        assert session1.call_tool.await_count == 1
+        assert session2.call_tool.await_count == 1
+        assert len(created) == 2  # reconnected exactly once
+    finally:
+        await mgr.shutdown()

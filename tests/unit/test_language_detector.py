@@ -1,7 +1,9 @@
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import litellm
 import pytest
 
+from core.llm_utils import configure_llm_sleep_fn
 from nlp.language_detector import (
     detect_language,
     detect_language_llm,
@@ -96,13 +98,31 @@ async def test_detect_language_reasoning_content_fallback():
         assert res == "Croatian"
 
 
+async def _noop_sleep(_seconds: float) -> None:
+    return None
+
+
+# DA-407: real litellm error shapes instead of generic Exception. detect_language_llm calls
+# execute_llm_with_retry(..., max_attempts=2): RateLimitError -> 2 calls then fallback;
+# AuthenticationError -> fail-fast after 1 call. Either way the heuristic/default applies.
 @pytest.mark.anyio
-async def test_detect_language_llm_fallback_on_error():
+@pytest.mark.parametrize(
+    "error,expected_calls",
+    [
+        (litellm.RateLimitError("slow down", llm_provider="test", model="test-model"), 2),
+        (litellm.AuthenticationError("bad key", llm_provider="test", model="test-model"), 1),
+    ],
+    ids=["rate_limit_retried", "auth_fail_fast"],
+)
+async def test_detect_language_llm_fallback_on_error(error, expected_calls):
     """When LLM call fails, falls back to the deterministic heuristic (then default) instead of blindly defaulting."""
     text = "wie geht es dir heute mein freund"
-    with patch("nlp.language_detector.litellm.acompletion", side_effect=Exception("API connection timeout")):
+    configure_llm_sleep_fn(_noop_sleep)  # no real backoff sleeps in tests
+    mock_acompletion = AsyncMock(side_effect=error)
+    with patch("nlp.language_detector.litellm.acompletion", mock_acompletion):
         res = await detect_language_llm(text)
         assert res == "English"  # heuristic finds <2 German keywords here, so default applies
+    assert mock_acompletion.await_count == expected_calls
 
 
 def test_thread_state_language_management():

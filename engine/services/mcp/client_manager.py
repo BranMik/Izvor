@@ -13,7 +13,7 @@ import logging
 from typing import Any, AsyncGenerator, Callable
 
 import anyio
-from mcp import ClientSession, StdioServerParameters
+from mcp import ClientSession, MCPError, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.sse import sse_client
 
@@ -33,10 +33,12 @@ from services.mcp.windows_process import (
 
 logger = logging.getLogger(__name__)
 
+# DA-405: only genuine transport failures are transient. RuntimeError is deliberately
+# excluded — it is the usual shape of tool-result-processing errors, and retrying those
+# would re-execute non-idempotent tools (double issue creation, double posting, ...).
 _TRANSIENT_MCP_ERRORS = (
     OSError,
     ConnectionError,
-    RuntimeError,
     anyio.BrokenResourceError,
     anyio.ClosedResourceError,
 )
@@ -315,9 +317,22 @@ class McpClientManager:
             entry = await self._get_or_connect_session(server_name, server_cfg)
             try:
                 async with entry.call_lock:
+                    # DA-405: op_fn both performs the RPC and processes the result. Only
+                    # transport-layer errors (_TRANSIENT_MCP_ERRORS) may trigger a reconnect
+                    # + re-execution; anything else raised here (protocol MCPError, or
+                    # result-processing RuntimeError/ValueError/...) propagates immediately
+                    # so call_mcp_tool can return it as error JSON — the tool is never
+                    # re-executed.
                     return await asyncio.wait_for(op_fn(entry.session), timeout=timeout_sec)
             except asyncio.TimeoutError:
                 await self._close_server_session(server_name)
+                raise
+            except MCPError as exc:
+                # DA-405: server-reported protocol error — the call DID reach the server,
+                # so retrying could duplicate a side effect. No reconnect, no retry.
+                logger.warning(
+                    f"[MCP_CLIENT] MCP protocol error on '{server_name}' (no retry, tool not re-executed): {exc}"
+                )
                 raise
             except _TRANSIENT_MCP_ERRORS as exc:
                 logger.warning(

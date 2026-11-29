@@ -255,7 +255,10 @@ class ExecutionStage:
                     if isinstance(res, dict) and res.get("ts"):
                         ctx.intermediate_msg_ts = res["ts"]
             except asyncio.CancelledError:
-                pass
+                # DA-307: never swallow cancellation inside the delay task — re-raise so the
+                # task ends in a true cancelled state (structured concurrency). The single
+                # await of delay_task in the finally below still suppresses CancelledError.
+                raise
             except (SlackApiError, OSError, RuntimeError, ValueError, TypeError) as e:
                 logger.warning(f"[ROUTER] Failed to post intermediate tool status: {e}")
 
