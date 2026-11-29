@@ -751,13 +751,19 @@ def reset_router_and_llm_di_for_tests():
         set_internal_revisor_enabled_override,
     )
     from core.model_catalog import configure_env_provider, reset_env_provider
+    from core.registry import register_llm_attempted_call_recorder
     from core.slack_security import reset_auth_failure_tracker
+    from pipeline.spend_governance import spend_governance
     from services.pricing_feeds import (
         clear_feed_cache,
         configure_feed_fetcher,
         reset_feed_fetcher,
     )
     from services.rate_limiter import ip_rate_limiter
+
+    # DA-301: register the real attempted-call recorder so spend-ledger marker tests behave
+    # like production (main.py registers the same recorder at startup).
+    register_llm_attempted_call_recorder(spend_governance.record_attempted_call)
     from services.readiness import reset_readiness_state
     from services.slack.client_core import (
         configure_slack_async_client,
@@ -801,6 +807,7 @@ def reset_router_and_llm_di_for_tests():
     reset_telemetry_state()
     reset_llm_completion_fn()
     reset_llm_sleep_fn()
+    register_llm_attempted_call_recorder(None)
     reset_env_provider()
     reset_feed_fetcher()
     clear_feed_cache()

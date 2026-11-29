@@ -472,8 +472,8 @@ async def test_tf07_real_hitl_mask_unmask_and_inbound_pii_token_mapping_roundtri
 
         resumed_calls: list[dict] = []
 
-        async def _capture_resume(self_pipe, *, checkpoint, tool_result, user_id=None, is_denied=False):
-            resumed_calls.append({"checkpoint": checkpoint, "tool_result": tool_result})
+        async def _capture_resume(self_pipe, *, checkpoint, tool_result, user_id=None, is_denied=False, claim_held=False):
+            resumed_calls.append({"checkpoint": checkpoint, "tool_result": tool_result, "claim_held": claim_held})
             return {"ok": True, "agent_key": checkpoint.agent_key, "final_text": "Done"}
 
         dispatched = []
@@ -490,6 +490,7 @@ async def test_tf07_real_hitl_mask_unmask_and_inbound_pii_token_mapping_roundtri
 
         assert seen_ram_args == [{"email": "alice@secret.corp"}]
         assert len(resumed_calls) == 1
+        assert resumed_calls[0]["claim_held"] is True  # DA-201: resume runs under the held claim
         tool_out = str(resumed_calls[0]["tool_result"])
         assert "bob@external.org" not in tool_out
         assert "<EMAIL_0>" in tool_out

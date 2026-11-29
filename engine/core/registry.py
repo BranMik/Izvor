@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import logging
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 _skill_registry_provider: Callable[[], Any] | None = None
 _workspace_adapter_factory: Callable[..., Any] | None = None
 _token_recorder_hook: Callable[..., dict[str, Any]] | None = None
 _initial_agents_provider: Callable[[str | None, str | None], list[str]] | None = None
 _thread_state_provider: Callable[[], Any] | None = None
+_llm_attempted_call_recorder: Callable[[str, str], Any] | None = None
 
 
 def set_skill_registry_provider(provider: Callable[[], Any] | None) -> None:
@@ -41,6 +45,25 @@ def register_token_recorder(recorder: Callable[..., dict[str, Any]] | None) -> N
     """Registers token usage recorder callback (decouples L2 nlp/skills from L3 agents)."""
     global _token_recorder_hook
     _token_recorder_hook = recorder
+
+
+def register_llm_attempted_call_recorder(recorder: Callable[[str, str], Any] | None) -> None:
+    """Registers the attempted-LLM-call recorder (decouples core.llm_utils from pipeline.spend_governance)."""
+    global _llm_attempted_call_recorder
+    _llm_attempted_call_recorder = recorder
+
+
+def record_llm_attempted_call(session_id: str, model_name: str) -> None:
+    """Records a zero-usage attempted LLM call via the registered recorder.
+
+    No-op when unregistered; never raises (accounting must not break the error path
+    it is attached to)."""
+    if _llm_attempted_call_recorder is None:
+        return
+    try:
+        _llm_attempted_call_recorder(session_id, model_name)
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"[REGISTRY] LLM attempted-call recorder failed for {session_id}: {e}")
 
 
 def record_token_usage(

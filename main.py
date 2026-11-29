@@ -30,6 +30,7 @@ from config_store.system_settings import system_settings_manager
 from core.database import db_manager
 from core.llm_utils import set_pii_masker_instance
 from core.registry import (
+    register_llm_attempted_call_recorder,
     register_token_recorder,
     set_default_workspace_adapter_factory,
     set_initial_agents_provider,
@@ -39,6 +40,7 @@ from core.slack_security import set_audit_logger_hook, set_secret_scanner_hook
 from core.task_utils import _ACTIVE_TASKS
 from orchestration.nomination import get_initial_agents
 from orchestration.thread_state import thread_state_manager
+from pipeline.spend_governance import spend_governance
 from prompts.builder import build_agent_prompt
 from services.audit_logger import log_audit_event
 from services.pricing_service import pricing_service
@@ -55,6 +57,7 @@ set_prompt_builder_hook(build_agent_prompt)
 register_on_agents_changed(pii_masker.refresh_allowlist)
 set_default_workspace_adapter_factory(SlackWorkspaceAdapter)
 register_token_recorder(record_thread_tokens)
+register_llm_attempted_call_recorder(spend_governance.record_attempted_call)
 set_initial_agents_provider(get_initial_agents)
 set_thread_state_provider(lambda: thread_state_manager)
 register_thread_purge_hook("usage_tracker", cleanup_thread_usage)

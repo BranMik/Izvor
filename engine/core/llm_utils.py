@@ -24,11 +24,13 @@ def _record_llm_attempted_call(thread_key: tuple[str, str], agent_key: str, call
     break the error path it is attached to).
     """
     try:
-        from pipeline.spend_governance import spend_governance
+        # DA-301: record via the core.registry hook — core must not import pipeline directly
+        # (architecture layer rule); main.py registers spend_governance.record_attempted_call.
+        from core.registry import record_llm_attempted_call
 
         session_id = f"{thread_key[0]}:{thread_key[1]}"
         model_name = str(call_kwargs.get("model") or agent_key or "unknown")
-        spend_governance.record_attempted_call(session_id, model_name)
+        record_llm_attempted_call(session_id, model_name)
     except Exception as e:  # noqa: BLE001
         logger.debug(f"[LLM] Failed recording attempted-call marker for {agent_key}: {e}")
 
