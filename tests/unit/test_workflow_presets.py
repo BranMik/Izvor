@@ -486,7 +486,7 @@ def test_chain_mutation_persists_to_workflow_file(tmp_path: Path):
     assert "fixed_config" not in settings_data
 
 def test_default_review_flow_contains_5_adversarial_agents():
-    """Verify default_review_flow is configured with 5 agents: Visionary, Innovator, Sceptic, Tactician, ProductStrategist."""
+    """Verify default_review_flow is configured with 5 agents: Visionary, Innovator, Sceptic, EngineeringLead, ProductStrategist."""
     from config_store.workflow_manager import get_workflow
     from core.models import build_dynamic_default_workflows
 
@@ -497,7 +497,7 @@ def test_default_review_flow_contains_5_adversarial_agents():
         "agent-10001",
         "agent-10002",
         "agent-10003",
-        "agent-10014",
+        "agent-10017",
         "agent-10012",
     ]
 

@@ -203,7 +203,7 @@ def test_reset_enabled_agents_preserves_default_review_flow():
     reset_enabled_agents()
     assert settings_manager.get_active_workflow_id() == "default_review_flow"
     assert settings_manager.get_orchestration_mode() == "fixed"
-    assert get_initial_agents() == ["agent-10001", "agent-10002", "agent-10003", "agent-10014", "agent-10012"]
+    assert get_initial_agents() == ["agent-10001", "agent-10002", "agent-10003", "agent-10017", "agent-10012"]
 
 
 def test_scatter_gather_selects_start_chain_deterministically():

@@ -302,7 +302,7 @@ def test_nomination_and_entity_resolver():
     # Initial agents with default workflow preset (default_review_flow: 5-agent fixed flow)
     initial = get_initial_agents()
     assert isinstance(initial, list)
-    assert initial == ["agent-10001", "agent-10002", "agent-10003", "agent-10014", "agent-10012"]
+    assert initial == ["agent-10001", "agent-10002", "agent-10003", "agent-10017", "agent-10012"]
 
     # Tag extraction with exact and partial tags
     tags = entity_resolver.extract_tagged_agents("Hello /[agent-10002] and /[agent-10011]")
