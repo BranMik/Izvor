@@ -503,7 +503,7 @@ def test_single_challenger_and_arbitrator_system_agent_ssot():
     assert get_arbitrator_agent() == "Arbitrator"
 
     # Debate panel agents are strictly 16
-    assert len(settings_manager.agents_config) == 16
+    assert len(settings_manager.agents_config) == 17
     for agent_key, cfg in settings_manager.agents_config.items():
         assert "special_role" not in cfg
         assert "challenger_priority" not in cfg
@@ -521,7 +521,7 @@ def test_single_challenger_and_arbitrator_system_agent_ssot():
     ]
     assert "agent_toggle_Challenger" not in agent_toggle_block_ids
     assert "agent_toggle_Arbitrator" not in agent_toggle_block_ids
-    assert len(agent_toggle_block_ids) == 16
+    assert len(agent_toggle_block_ids) == 17
 
 
 

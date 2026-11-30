@@ -12,7 +12,7 @@ AGENTS_CONFIG = get_agents_config()
 
 
 def test_all_agents_configured():
-    assert len(AGENTS_CONFIG) == 16
+    assert len(AGENTS_CONFIG) == 17
 
 
 def test_visionary_prompt_structure():
@@ -109,6 +109,7 @@ def test_cluster4_product_ux_execution_revisor_creative_xml_structure():
         "agent-10014": "The Tactician",
         "agent-10015": "The Revisor",
         "agent-10016": "Creative Advisor",
+        "agent-10017": "Engineering Lead",
     }
     for agent_key, expected_role in cluster4_roles.items():
         prompt = build_agent_prompt(agent_key)
@@ -121,8 +122,8 @@ def test_cluster4_product_ux_execution_revisor_creative_xml_structure():
         assert "You are" not in prompt
 
 
-def test_all_16_personas_enforce_2026_xml_and_zero_you_are():
-    assert len(AGENTS_CONFIG) == 16
+def test_all_17_personas_enforce_2026_xml_and_zero_you_are():
+    assert len(AGENTS_CONFIG) == 17
     for key in AGENTS_CONFIG:
         persona_path = PERSONAS_DIR / f"{key}.md"
         assert persona_path.exists(), f"Missing persona file: {persona_path}"
@@ -207,7 +208,7 @@ def test_system_agents_critical_runtime_contracts():
 
 
 def test_all_agents_contain_shared_skills():
-    assert len(AGENTS_CONFIG) == 16
+    assert len(AGENTS_CONFIG) == 17
     assert len(get_short_output_agents()) == 4
     default_max = get_output_max_words(is_short=False)
     short_max = get_output_max_words(is_short=True)

@@ -16,7 +16,8 @@
     "agent-10013",
     "agent-10014",
     "agent-10015",
-    "agent-10016"
+    "agent-10016",
+    "agent-10017"
   ],
   "agents": {
     "agent-10001": {
@@ -166,6 +167,19 @@
       "model": "gemini/gemini-4-hydrogen",
       "displayname": "Creative Advisor",
       "icon_url": "avatars/image_12.png",
+      "is_short_output": false,
+      "skills": [
+        "document_authoring",
+        "document_reader",
+        "knowledge_base_rag",
+        "web_research"
+      ]
+    },
+    "agent-10017": {
+      "username": "EngineeringLead",
+      "model": "gemini/gemini-4-hydrogen",
+      "displayname": "Engineering Lead",
+      "icon_url": "avatars/image_46.png",
       "is_short_output": false,
       "skills": [
         "document_authoring",
