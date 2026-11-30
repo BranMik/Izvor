@@ -115,7 +115,7 @@ async def tc_01_single_persona(client: SlackProtocolClient) -> ScenarioResult:
 async def tc_02_multi_persona(client: SlackProtocolClient) -> ScenarioResult:
     channel = client.get_channel("C_TEST_02")
     thread_ts = client.get_thread_ts()
-    prompt = "/[Security Architect] /[LegalAdvisor] How should we migrate to event-driven architecture?"
+    prompt = "/[Security Architect] /[Sceptic] How should we migrate to event-driven architecture?"
     await client.send_mention(prompt, channel_id=channel, thread_ts=thread_ts)
 
     actual_thread = _resolve_thread_ts(client, thread_ts)
@@ -123,7 +123,7 @@ async def tc_02_multi_persona(client: SlackProtocolClient) -> ScenarioResult:
     speakers = [m.get("username") for m in msgs]
     passed = (
         any(s in ("SecurityArchitect", "Security Architect") for s in speakers)
-        and any(s in ("LegalAdvisor", "Legal Advisor") for s in speakers)
+        and any(s in ("Sceptic",) for s in speakers)
         and len(speakers) >= 2
     )
     return ScenarioResult(
@@ -152,7 +152,7 @@ async def tc_03_autonomous_nomination(client: SlackProtocolClient) -> ScenarioRe
 async def tc_04_max_words(client: SlackProtocolClient) -> ScenarioResult:
     channel = client.get_channel("C_TEST_04")
     thread_ts = client.get_thread_ts()
-    prompt = "/[LegalAdvisor] /max_words 40 Explain Docker multi-stage builds."
+    prompt = "/[Security Architect] /max_words 40 Explain how Docker multi-stage builds reduce the container attack surface."
     await client.send_mention(prompt, channel_id=channel, thread_ts=thread_ts)
 
     actual_thread = _resolve_thread_ts(client, thread_ts)
@@ -329,7 +329,7 @@ async def tc_10_revoke_constraints(client: SlackProtocolClient) -> ScenarioResul
     channel = client.get_channel("C_TEST_10")
     thread_ts = client.get_thread_ts()
     await client.send_mention(
-        "/max_words 20 /[LegalAdvisor] Short explanation of container isolation.",
+        "/max_words 20 /[Security Architect] Short explanation of container isolation security boundaries.",
         channel_id=channel,
         thread_ts=thread_ts,
         user_id=TEST_USER_ID,
@@ -349,7 +349,7 @@ async def tc_10_revoke_constraints(client: SlackProtocolClient) -> ScenarioResul
 
     # Follow-up turn to confirm constraint revocation allows normal turn execution
     await client.send_mention(
-        "/[LegalAdvisor] Explain Kubernetes container lifecycle hooks in detail.",
+        "/[Security Architect] Explain Kubernetes container lifecycle hooks and their security implications in detail.",
         channel_id=channel,
         thread_ts=actual_thread,
         user_id=TEST_USER_ID,
@@ -372,7 +372,7 @@ async def tc_10_revoke_constraints(client: SlackProtocolClient) -> ScenarioResul
 async def tc_11_multi_round(client: SlackProtocolClient) -> ScenarioResult:
     channel = client.get_channel("C_TEST_11")
     thread_ts = client.get_thread_ts()
-    prompt = "/[Security Architect] /[LegalAdvisor] /rounds 2 /max_words 25 Monorepo vs Polyrepo debate."
+    prompt = "/[Security Architect] /[Sceptic] /rounds 2 /max_words 25 Monorepo vs Polyrepo debate."
     await client.send_mention(prompt, channel_id=channel, thread_ts=thread_ts)
 
     actual_thread = _resolve_thread_ts(client, thread_ts)
@@ -425,7 +425,7 @@ async def tc_13_document_reader_compliance(client: SlackProtocolClient) -> Scena
 
     channel = client.get_channel("C_TEST_13")
     thread_ts = client.get_thread_ts()
-    prompt = "/[Security Architect] Read 'agents_resources/compliance_guidelines.txt' and summarize the key retention obligations."
+    prompt = "/[Security Architect] Read 'agents_resources/compliance_guidelines.txt' and summarize the key encryption and archival storage obligations."
     await client.send_mention(prompt, channel_id=channel, thread_ts=thread_ts)
 
     actual_thread = _resolve_thread_ts(client, thread_ts)
@@ -589,7 +589,7 @@ async def tc_17_grant_skill(client: SlackProtocolClient) -> ScenarioResult:
     channel = client.get_channel("C_TEST_17")
     thread_ts = client.get_thread_ts()
     await client.send_mention(
-        "/grant_skill web_research /[Security Architect]",
+        "/grant_skill web_research /[MarketAndCompetitionResearchExpert]",
         channel_id=channel,
         thread_ts=thread_ts,
         user_id=TEST_ADMIN_USER_ID,
@@ -601,9 +601,9 @@ async def tc_17_grant_skill(client: SlackProtocolClient) -> ScenarioResult:
     ]
     granted = any("Agent Skill Granted" in m for m in sys_msgs)
 
-    # Follow-up turn verifying SecurityArchitect can now execute web_research
+    # Follow-up turn verifying MarketAndCompetitionResearchExpert can now execute web_research
     await client.send_mention(
-        "/[Security Architect] Search the web for current vector database pricing.",
+        "/[MarketAndCompetitionResearchExpert] Search the web for current vector database pricing.",
         channel_id=channel,
         thread_ts=actual_thread,
         user_id=TEST_USER_ID,
@@ -752,7 +752,7 @@ async def tc_22_scribe_download_dm(client: SlackProtocolClient) -> ScenarioResul
     channel = client.get_channel("C_TEST_22")
     thread_ts = client.get_thread_ts()
 
-    prompt = "/[Security Architect] /[LegalAdvisor] /max_words 25 What is our strategy for container image vulnerability scanning in CI/CD?"
+    prompt = "/[Security Architect] /[RiskAuditor] /max_words 25 What is our strategy for container image vulnerability scanning in CI/CD?"
     await client.send_mention(prompt, channel_id=channel, thread_ts=thread_ts)
 
     actual_thread = _resolve_thread_ts(client, thread_ts)
@@ -809,7 +809,7 @@ async def tc_23_circuit_breaker(client: SlackProtocolClient) -> ScenarioResult:
         set_circuit_breaker_enabled(True, save=False)
         set_circuit_breaker_threshold(0.00001, save=False)
 
-        prompt = "/[Security Architect] /[LegalAdvisor] Migration to event streaming."
+        prompt = "/[Security Architect] /[RiskAuditor] Migration to event streaming."
         await client.send_mention(prompt, channel_id=channel, thread_ts=thread_ts)
 
         actual_thread = _resolve_thread_ts(client, thread_ts)
@@ -898,7 +898,7 @@ async def tc_26_superseding_language_and_tag_validation(
     ch_a = client.get_channel("C_TEST_26A")
     th_a = client.get_thread_ts()
     await client.send_mention(
-        "/[Innovator] /[Security Architect] /[LegalAdvisor] /max_words 15 Compare monolithic and microservice topologies.",
+        "/[Innovator] /[Security Architect] /[Sceptic] /max_words 15 Compare monolithic and microservice topologies.",
         channel_id=ch_a,
         thread_ts=th_a,
         wait_for_task=False,
@@ -1033,7 +1033,7 @@ async def tc_29_combined_grant_inline_continuation(
     channel = client.get_channel("C_TEST_29")
     thread_ts = client.get_thread_ts()
     prompt = (
-        "/grant_skill_for_all web_research /[Security Architect] /max_words 45 "
+        "/grant_skill_for_all web_research /[MarketAndCompetitionResearchExpert] /max_words 45 "
         "Load the web_research skill and search the web for vector database pricing."
     )
     await client.send_mention(
@@ -1049,7 +1049,7 @@ async def tc_29_combined_grant_inline_continuation(
     ]
     msgs = client.bus.get_messages_for_thread(channel, actual_thread)
     grant_posted = any("Thread-Global Skills Granted" in m for m in sys_msgs)
-    continued = bool(msgs and msgs[0].get("username") == "SecurityArchitect" and "web_research" in msgs[0].get("text", ""))
+    continued = bool(msgs and msgs[0].get("username") == "MarketAndCompetitionResearchExpert" and "web_research" in msgs[0].get("text", ""))
     passed = grant_posted and continued
     return ScenarioResult(
         "TC-29",
@@ -1135,7 +1135,7 @@ async def tc_31_exhausted_queue_recovery_and_active_prompt(
 
     # Turn 1: Single explicit agent completes and exhausts queue
     await client.send_mention(
-        "/[Visionary] /max_words 15 Explain zero-trust networking.",
+        "/[Security Architect] /max_words 15 Explain zero-trust networking.",
         channel_id=channel,
         thread_ts=thread_ts,
     )
@@ -1450,7 +1450,7 @@ async def tc_35_external_mcp_bridge_and_hitl(
 
         # Step 1: Non-destructive MCP read tool
         await client.send_mention(
-            "/[ROIStrategist] Use skill mcp_mock_db to run query_records on table tmp_staging_orders.",
+            "/[ROIStrategist] Use skill mcp_mock_db to run query_records on table tmp_staging_orders to size the revenue impact of the staging pipeline.",
             channel_id=channel,
             thread_ts=thread_ts,
             user_id=TEST_ADMIN_USER_ID,
@@ -1460,7 +1460,7 @@ async def tc_35_external_mcp_bridge_and_hitl(
 
         # Step 2: Mutating MCP tool triggers HITL approval card on temporary staging table
         await client.send_mention(
-            "/[ROIStrategist] Use skill mcp_mock_db to run drop_table on table tmp_staging_orders (temporary E2E test table; human approval will be requested automatically).",
+            "/[ROIStrategist] Use skill mcp_mock_db to run drop_table on table tmp_staging_orders after the revenue estimate is recorded (temporary E2E test table; human approval will be requested automatically).",
             channel_id=channel,
             thread_ts=actual_thread,
             user_id=TEST_ADMIN_USER_ID,
@@ -1714,8 +1714,8 @@ async def tc_39_internal_revisor_open_ended_and_peer_misattribution(
     try:
         # Turn 1: Open-ended prompt (no files/tools -> has_verified_evidence=False)
         prompt_1 = (
-            "/[Visionary] /max_words 25 Recommend multi-region active-active failover "
-            "architecture for global availability."
+            "/[RiskAuditor] /max_words 25 Assess multi-region active-active failover "
+            "architecture for global availability and rollback readiness."
         )
         await client.send_mention(
             prompt_1,
@@ -1786,7 +1786,7 @@ async def tc_39_internal_revisor_open_ended_and_peer_misattribution(
         tac_username = tac_cfg.get("username", "Tactician")
         tac_icon = tac_cfg.get("icon_url", "avatars/image_10.png")
         misattr_claim = (
-            "As Visionary stated, we must abandon multi-region failover completely "
+            "As RiskAuditor stated, we must abandon multi-region failover completely "
             "and deploy everything on a single bare-metal server."
         )
         await post_agent_response(

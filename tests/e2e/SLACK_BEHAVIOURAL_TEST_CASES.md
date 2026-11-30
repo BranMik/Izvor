@@ -29,7 +29,7 @@ cmd /c .venv\Scripts\python.exe -u -m tests.e2e.runner --live-slack --channel C0
 | # | Category | Test Case Title | Primary Persona / Feature |
 |---|---|---|---|
 | **TC-01** | Core Routing | Direct Single Persona Invocation | `/[Visionary]` |
-| **TC-02** | Core Routing | Multi-Persona Sequential Chain | `/[Security Architect]` `/[LegalAdvisor]` |
+| **TC-02** | Core Routing | Multi-Persona Sequential Chain | `/[Security Architect]` `/[Sceptic]` |
 | **TC-03** | Topology | Autonomous Peer Nomination | `/first [Innovator]` |
 | **TC-04** | Directives | Maximum Word Count Limit | `/max_words 40` |
 | **TC-05** | Directives | Minimum Word Count Floor | `/min_words 60` |
@@ -40,11 +40,11 @@ cmd /c .venv\Scripts\python.exe -u -m tests.e2e.runner --live-slack --channel C0
 | **TC-10** | Directives | Constraint Revocation | `/revoke_constraint max_words` (Admin) |
 | **TC-11** | Topology | Multi-Round Debate Cycling | `/rounds 2` |
 | **TC-12** | Skills | Live Web Research Skill | `web_research` (`MarketAndCompetitionResearchExpert`) |
-| **TC-13** | Skills | Document Reading in `agents_resources/` | `document_reader` (`compliance_guidelines.txt`) |
+| **TC-13** | Skills | Document Reading in `agents_resources/` | `document_reader` (`compliance_guidelines.txt`, encryption/archival obligations, `SecurityArchitect`) |
 | **TC-14** | Skills | Document Authoring in `agents_resources/` | `document_authoring` (`ROIStrategist`) |
 | **TC-15** | Skills | Document Reader (`sys_spec.txt`) | `document_reader` (`SecurityArchitect`) |
 | **TC-16** | Security | Unauthorized Skill Access Rejection | `SecurityArchitect` requesting `document_authoring` |
-| **TC-17** | Permissions | Granular Agent Skill Grant | `/grant_skill web_research /[Security Architect]` |
+| **TC-17** | Permissions | Granular Agent Skill Grant | `/grant_skill web_research /[MarketAndCompetitionResearchExpert]` |
 | **TC-18** | Permissions | Thread-Global Skill Grant | `/grant_skill_for_all web_research` |
 | **TC-19** | Permissions | Thread-Global Skill Revocation | `/revoke_skill_for_all web_research` |
 | **TC-20** | Discovery | Skills Directory Query | `/list_skills` |

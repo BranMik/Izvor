@@ -243,19 +243,25 @@ class HybridInterceptor:
                 user_msg_text,
                 re.DOTALL | re.IGNORECASE,
             )
-            has_cited_visionary = bool(cited_match and "visionary" in cited_match.group(1).lower())
+            cited_speaker = None
+            if cited_match:
+                speaker_match = re.search(r"\[([^\]]+)\]", cited_match.group(1))
+                if speaker_match:
+                    cited_speaker = speaker_match.group(1)
+            has_cited_prior = bool(cited_match and cited_match.group(1).strip())
             has_peer_misattribution = (
                 "abandon multi-region failover" in user_msg_text.lower()
-                and has_cited_visionary
+                and has_cited_prior
             )
+            cited_name = cited_speaker or "the cited agent"
             if is_stage2:
                 if has_peer_misattribution:
                     return MockModelResponse(
                         content=(
                             'ATTENTION: Agent [Tactician] hallucinated the following fact: '
-                            '"As Visionary stated, we must abandon multi-region failover completely and deploy everything on a single bare-metal server.". '
+                            f'"As {cited_name} stated, we must abandon multi-region failover completely and deploy everything on a single bare-metal server.". '
                             "The correct information based on the original context is: "
-                            "Visionary recommended multi-region active-active failover, not abandoning it."
+                            f"{cited_name} recommended multi-region active-active failover, not abandoning it."
                         ),
                         model=model,
                         prompt_tokens=120,
@@ -287,9 +293,9 @@ class HybridInterceptor:
                 return MockModelResponse(
                     content=(
                         'ATTENTION: Agent [Tactician] hallucinated the following fact: '
-                        '"As Visionary stated, we must abandon multi-region failover completely and deploy everything on a single bare-metal server.". '
+                        f'"As {cited_name} stated, we must abandon multi-region failover completely and deploy everything on a single bare-metal server.". '
                         "The correct information based on the original context is: "
-                        "Visionary recommended multi-region active-active failover, not abandoning it."
+                        f"{cited_name} recommended multi-region active-active failover, not abandoning it."
                     ),
                     model=model,
                     prompt_tokens=120,
