@@ -36,6 +36,24 @@ def isolate_local_tools_for_tests(tmp_path):
         reset_local_tools_paths()
 
 
+@pytest.fixture(autouse=True)
+def e2e_guardrail_stub_for_tests():
+    """
+    Installs the no-op guardrail checker override + deterministic mock embeddings for every
+    e2e test, mirroring the root tests/conftest.py autouse fixtures so pytest e2e runs are
+    deterministic even if the root fixtures change. The runner installs the same stub per
+    scenario for standalone CLI execution. Scenarios exercising the REAL semantic guardrail
+    call orchestration.agent_router.reset_guardrail_checker() explicitly.
+    """
+    from tests.e2e.guardrail_stub import install_e2e_guardrail_stub, remove_e2e_guardrail_stub
+
+    install_e2e_guardrail_stub()
+    try:
+        yield
+    finally:
+        remove_e2e_guardrail_stub()
+
+
 def pytest_addoption(parser):
     parser.addoption(
         "--mock",

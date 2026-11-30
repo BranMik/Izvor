@@ -81,6 +81,11 @@ from services.web_tools import (  # noqa: E402
     reset_web_fetch_fn,
     reset_web_search_fn,
 )
+from tests.e2e.guardrail_stub import (  # noqa: E402
+    deterministic_embeddings_fn,
+    install_e2e_guardrail_stub,
+    remove_e2e_guardrail_stub,
+)
 from tests.e2e.hybrid_interceptor import HybridInterceptor  # noqa: E402
 from tests.e2e.protocol_client import (  # noqa: E402
     TEST_ADMIN_USER_ID,
@@ -191,7 +196,6 @@ def _standalone_cli_isolation() -> Iterator[None]:
         PRICING_CACHE_FILE as REAL_PRICING_CACHE_FILE,
         pricing_service,
     )
-    from services.rag.config import EMBEDDING_DIM
     from services.rag.embeddings import EmbeddingService
     from services.security.guardrail import guardrail_service
     from services.security.pii_masker import pii_masker
@@ -256,25 +260,6 @@ def _standalone_cli_isolation() -> Iterator[None]:
         if PRESIDIO_SKILL_EXCLUSIONS_FILE.exists():
             shutil.copy2(PRESIDIO_SKILL_EXCLUSIONS_FILE, temp_excl)
 
-        async def _dummy_embeddings(texts: list[str]) -> list[list[float]]:
-            # DA-401: deterministic non-zero unit-norm vectors so cosine similarity is well-defined
-            import hashlib
-            import math
-
-            if not texts:
-                return []
-            out = []
-            for t in texts:
-                block = hashlib.sha256(t.encode("utf-8")).digest()
-                vals: list[float] = []
-                while len(vals) < EMBEDDING_DIM:
-                    block = hashlib.sha256(block).digest()
-                    vals.extend((b / 255.0) * 2.0 - 1.0 for b in block)
-                vals = vals[:EMBEDDING_DIM]
-                norm = math.sqrt(sum(v * v for v in vals)) or 1.0
-                out.append([v / norm for v in vals])
-            return out
-
         temp_lancedb = iso / "lancedb"
         temp_lancedb.mkdir(parents=True, exist_ok=True)
 
@@ -295,7 +280,7 @@ def _standalone_cli_isolation() -> Iterator[None]:
         configure_note_paths(temp_notes)
         configure_local_tools_paths(workspace_dir=PROJECT_ROOT, agents_resources_dir=temp_res)
         guardrail_service.configure_paths(db_dir=temp_lancedb)
-        EmbeddingService.configure_embeddings_fn(_dummy_embeddings)
+        EmbeddingService.configure_embeddings_fn(deterministic_embeddings_fn())
         try:
             yield
         finally:
@@ -405,6 +390,10 @@ class E2ETestRunner:
         usage_tracker.clear_all()
         mcp_client_manager.reset_transport_factory()
         reset_router_deps()
+        # DA-302/DA-401: same stub as the root conftest autouse fixtures — no-op guardrail
+        # checker + deterministic embeddings — so the loud fail-open degradation notice
+        # does not fire on the intentionally empty isolated LanceDB during e2e.
+        install_e2e_guardrail_stub()
 
         start = time.time()
         scenario_tag = f"{self.run_prefix}-[{scenario.id}]"
@@ -495,6 +484,7 @@ class E2ETestRunner:
             reset_llm_sleep_fn()
             reset_router_sleep_fn()
             reset_router_deps()
+            remove_e2e_guardrail_stub()
             reset_web_search_fn()
             reset_web_fetch_fn()
             mcp_client_manager.reset_transport_factory()
