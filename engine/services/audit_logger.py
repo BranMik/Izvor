@@ -240,22 +240,26 @@ def get_active_audit_hmac_key() -> tuple[str, bytes]:
 
 
 def get_hmac_key_for_id(key_id: str | None) -> bytes:
-    """Resolves verification HMAC secret for a recorded key_id across rotated keyrings."""
+    """Resolves verification HMAC secret for a recorded key_id across rotated keyrings.
+
+    Records without a key_id predate HMAC signing and were sealed with plain SHA-256, so they
+    must verify against an empty key (b""), never against the active secret.
+    """
     clean_id = str(key_id).strip() if key_id is not None else ""
+    if not clean_id:
+        return b""
     if _audit_hmac_keyring_override is not None:
         keys_map, _ = _audit_hmac_keyring_override
-        if clean_id and clean_id in keys_map:
+        if clean_id in keys_map:
             return keys_map[clean_id]
-        if not clean_id:
-            return get_audit_hmac_secret()
         return b""
 
     env_keyring = _parse_keyring_env()
     if env_keyring is not None:
         keys_map, _ = env_keyring
-        if clean_id and clean_id in keys_map:
+        if clean_id in keys_map:
             return keys_map[clean_id]
-        if not clean_id or clean_id == "default":
+        if clean_id == "default":
             # Fall back to single static key if pre-rotation legacy entry lacked keyring entry
             val = globals().get("AUDIT_HMAC_SECRET") or os.getenv("AUDIT_HMAC_SECRET", "").strip().encode("utf-8")
             if val:
@@ -688,14 +692,20 @@ class AuditLogger:
                 details=clean_details,
                 status=status,
                 prev_hash=prev_hash,
-                key_id=active_key_id,
+                # Seal-time rule: only tag a key_id when a secret is actually used, so a
+                # missing key_id unambiguously means "sealed with plain SHA-256" (legacy).
+                key_id=active_key_id if active_secret else None,
             )
 
             canonical = canonical_serialize(record.to_canonical_dict())
             record.entry_hash = compute_entry_hash(prev_hash, canonical, secret_key=active_secret)
 
             # Append atomic line to monthly audit file
-            line_str = json.dumps(asdict(record), ensure_ascii=False) + "\n"
+            record_dict = asdict(record)
+            if record_dict.get("key_id") is None:
+                # Keep plain-sealed lines byte-identical in shape to legacy records (no key_id key)
+                record_dict.pop("key_id", None)
+            line_str = json.dumps(record_dict, ensure_ascii=False) + "\n"
             line_bytes = len(line_str.encode("utf-8"))
             current_size = target_file.stat().st_size if target_file.exists() else 0
             # DA-303: persist the head anchor for EVERY record BEFORE the append, with the
@@ -723,7 +733,7 @@ class AuditLogger:
             logger.info(
                 f"[AUDIT] Seq {record.seq} ({record.event_type}) recorded by {actor_dict.get('id')} -> {target_file.name}"
             )
-            return asdict(record)
+            return record_dict
 
     def create_snapshot(self) -> Path | None:
         """
@@ -1151,14 +1161,34 @@ def verify_audit_log_integrity(
                         key_id=recorded_key_id,
                     )
                     canonical = canonical_serialize(record_obj.to_canonical_dict())
-                    verify_key = get_hmac_key_for_id(recorded_key_id)
-                    computed_hash = compute_entry_hash(prev_hash, canonical, secret_key=verify_key)
+                    # Records sealed before HMAC existed carry no key_id and were sealed with plain
+                    # SHA-256: verify them against an empty key, never the active secret. Records
+                    # with key_id="default" sealed plain (transition window before the seal-time
+                    # rule) also accept the plain hash; keyring-specific key_ids are strict HMAC.
+                    computed_plain = compute_entry_hash(prev_hash, canonical, secret_key=b"")
+                    computed_keyed = (
+                        compute_entry_hash(prev_hash, canonical, secret_key=get_hmac_key_for_id(recorded_key_id))
+                        if recorded_key_id
+                        else None
+                    )
+                    keyed_ok = computed_keyed is not None and hmac.compare_digest(computed_keyed, recorded_entry_hash)
+                    plain_ok = hmac.compare_digest(computed_plain, recorded_entry_hash)
+                    matched = keyed_ok or (plain_ok and (not recorded_key_id or recorded_key_id == "default"))
 
-                    if not hmac.compare_digest(computed_hash, recorded_entry_hash):
+                    if not matched:
+                        computed_hash = computed_keyed if computed_keyed is not None else computed_plain
                         errors.append(
                             f"File '{file_path.name}', line {line_num}: Content tampered. "
                             f"Recorded entry_hash '{recorded_entry_hash}' does not match "
                             f"computed hash '{computed_hash}'."
+                        )
+                    else:
+                        algo = "hmac" if keyed_ok else "plain"
+                        logger.debug(
+                            "[AUDIT] Verified %s seq %s with %s hash",
+                            file_path.name,
+                            seq,
+                            algo,
                         )
 
                     if isinstance(seq, int):

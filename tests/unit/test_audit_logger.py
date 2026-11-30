@@ -778,5 +778,170 @@ def test_audit_logger_keyring_rotation_verifies_historical_entries(temp_audit_di
         reset_audit_hmac_keyring_override()
 
 
+def test_seal_time_rule_no_key_id_without_secret(temp_audit_dir):
+    """Seal-time rule: records sealed without a secret carry no key_id and a plain SHA-256 hash."""
+    from services.audit_logger import compute_entry_hash, set_audit_hmac_secret_override
+
+    test_dir, logger_inst = temp_audit_dir
+    set_audit_hmac_secret_override(b"")
+    try:
+        rec = logger_inst.log_event(
+            event_type="ADMIN_CONFIG_CHANGE",
+            actor={"type": "slack_admin", "id": "U_ADMIN"},
+            action="plain_seal",
+            target="sys",
+        )
+        assert "key_id" not in rec
+        canonical = json.dumps(
+            {k: v for k, v in rec.items() if k not in ("entry_hash", "key_id")},
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        assert rec["entry_hash"] == compute_entry_hash(rec["prev_hash"], canonical, secret_key=b"")
+    finally:
+        set_audit_hmac_secret_override(None)
+
+    set_audit_hmac_secret_override(b"some-secret")
+    try:
+        rec = logger_inst.log_event(
+            event_type="ADMIN_CONFIG_CHANGE",
+            actor={"type": "slack_admin", "id": "U_ADMIN"},
+            action="hmac_seal",
+            target="sys",
+        )
+        assert rec["key_id"] == "default"
+    finally:
+        set_audit_hmac_secret_override(None)
+
+
+def test_get_hmac_key_for_id_empty_means_plain(temp_audit_dir):
+    """A missing key_id must resolve to an empty key (plain SHA-256), never the active secret."""
+    from services.audit_logger import get_hmac_key_for_id, set_audit_hmac_secret_override
+
+    set_audit_hmac_secret_override(b"active-secret")
+    try:
+        assert get_hmac_key_for_id(None) == b""
+        assert get_hmac_key_for_id("") == b""
+        assert get_hmac_key_for_id("default") == b"active-secret"
+    finally:
+        set_audit_hmac_secret_override(None)
+
+
+def test_legacy_plain_records_verify_after_secret_added(temp_audit_dir):
+    """Regression: adding AUDIT_HMAC_SECRET must not invalidate pre-existing plain-sealed records."""
+    from services.audit_logger import set_audit_hmac_secret_override
+
+    test_dir, logger_inst = temp_audit_dir
+    set_audit_hmac_secret_override(b"")
+    try:
+        logger_inst.log_event(
+            event_type="ADMIN_CONFIG_CHANGE",
+            actor={"type": "slack_admin", "id": "U_ADMIN"},
+            action="legacy_1",
+            target="sys",
+        )
+        logger_inst.log_event(
+            event_type="ADMIN_CONFIG_CHANGE",
+            actor={"type": "slack_admin", "id": "U_ADMIN"},
+            action="legacy_2",
+            target="sys",
+        )
+    finally:
+        set_audit_hmac_secret_override(None)
+
+    # Secret is introduced after the legacy records were sealed
+    set_audit_hmac_secret_override(b"newly-introduced-secret")
+    try:
+        res = verify_audit_log_integrity(audit_dir=test_dir, check_anchors=False)
+        assert res.valid is True
+        assert res.total_records == 2
+        assert res.errors == []
+
+        continuity = check_hmac_secret_continuity(audit_dir=test_dir)
+        assert continuity["matches"] is False
+        assert continuity["status"] == "SECRET_ADDED"
+
+        # New records are HMAC-sealed with key_id and the whole mixed chain still verifies
+        rec3 = logger_inst.log_event(
+            event_type="ADMIN_CONFIG_CHANGE",
+            actor={"type": "slack_admin", "id": "U_ADMIN"},
+            action="hmac_after_secret",
+            target="sys",
+        )
+        assert rec3["key_id"] == "default"
+        res = verify_audit_log_integrity(audit_dir=test_dir, check_anchors=False)
+        assert res.valid is True
+        assert res.total_records == 3
+    finally:
+        set_audit_hmac_secret_override(None)
+
+
+def test_mixed_chain_tampered_legacy_record_still_detected(temp_audit_dir):
+    """Tampering a legacy plain record in a mixed plain+HMAC chain must still fail verification."""
+    from services.audit_logger import set_audit_hmac_secret_override
+
+    test_dir, logger_inst = temp_audit_dir
+    set_audit_hmac_secret_override(b"")
+    try:
+        logger_inst.log_event(
+            event_type="ADMIN_CONFIG_CHANGE",
+            actor={"type": "slack_admin", "id": "U_ADMIN"},
+            action="legacy",
+            target="sys",
+            details={"threshold": 10.0},
+        )
+    finally:
+        set_audit_hmac_secret_override(None)
+
+    set_audit_hmac_secret_override(b"introduced-secret")
+    try:
+        logger_inst.log_event(
+            event_type="ADMIN_CONFIG_CHANGE",
+            actor={"type": "slack_admin", "id": "U_ADMIN"},
+            action="hmac_record",
+            target="sys",
+        )
+
+        month_file = logger_inst.get_month_file_path()
+        lines = month_file.read_text(encoding="utf-8").splitlines()
+        first_record = json.loads(lines[0])
+        first_record["details"]["threshold"] = 999.0
+        lines[0] = json.dumps(first_record)
+        month_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        res = verify_audit_log_integrity(audit_dir=test_dir, check_anchors=False)
+        assert res.valid is False
+        assert any("Content tampered" in err or "Chain broken" in err for err in res.errors)
+    finally:
+        set_audit_hmac_secret_override(None)
+
+
+def test_hmac_sealed_record_not_downgraded_to_plain(temp_audit_dir):
+    """A record sealed with a keyring key_id must not verify via the plain fallback."""
+    from services.audit_logger import (
+        reset_audit_hmac_keyring_override,
+        set_audit_hmac_keyring_override,
+    )
+
+    test_dir, logger_inst = temp_audit_dir
+    set_audit_hmac_keyring_override({"key_v1": b"secret-key-one-2026"}, active_key_id="key_v1")
+    try:
+        logger_inst.log_event(
+            event_type="ADMIN_CONFIG_CHANGE",
+            actor={"type": "slack_admin", "id": "U_ADMIN"},
+            action="hmac_sealed",
+            target="sys",
+        )
+        # Drop the key from the keyring: keyed verification is impossible and the plain
+        # fallback must NOT rescue the HMAC-sealed record (key_id is keyring-specific).
+        set_audit_hmac_keyring_override({"other": b"x"}, active_key_id="other")
+        res = verify_audit_log_integrity(audit_dir=test_dir, check_anchors=False)
+        assert res.valid is False
+        assert any("Content tampered" in err for err in res.errors)
+    finally:
+        reset_audit_hmac_keyring_override()
+
+
 
 
