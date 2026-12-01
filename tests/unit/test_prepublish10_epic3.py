@@ -114,8 +114,9 @@ async def test_audit_logger_cross_thread_alerting():
         assert alert_dispatched.is_set()
 
 
-def test_audit_logger_corrupted_latest_file_raises(tmp_path):
-    """TKT-1010 / C-13: Verifies get_last_state raises on corrupted newest audit file instead of forking."""
+def test_audit_logger_corrupted_latest_file_quarantines_and_falls_back(tmp_path, caplog):
+    """DAR-10: Verifies get_last_state quarantines an all-corrupt newest partition, logs CRITICAL,
+    and recovers chain continuity from the preceding valid partition."""
     audit_dir = tmp_path / "audit"
     audit_dir.mkdir(parents=True, exist_ok=True)
 
@@ -136,8 +137,14 @@ def test_audit_logger_corrupted_latest_file_raises(tmp_path):
     logger = AuditLogger(audit_dir=audit_dir)
     logger.invalidate_cached_state_for_tests()
 
-    with pytest.raises(RuntimeError, match="Audit log corruption detected in latest file"):
-        logger.get_last_state()
+    with caplog.at_level("CRITICAL", logger="services.audit_logger"):
+        last_seq, last_hash = logger.get_last_state()
+
+    assert last_seq == 10
+    assert last_hash == old_record["entry_hash"]
+    assert new_file.read_text(encoding="utf-8") == ""
+    assert (audit_dir / "audit_2026_10.jsonl.corrupt").exists()
+    assert "Entire audit file audit_2026_10.jsonl is corrupt" in caplog.text
 
 
 def test_local_tools_document_access_control(tmp_path):

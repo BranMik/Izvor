@@ -473,7 +473,14 @@ class AgentSettingsManager:
             return False
 
         self._raw_data = copy.deepcopy(data)
-        data = ConfigIntegrityValidator.run_all_checks(data, personas_dir=PERSONAS_DIR)
+        wf_dir = getattr(getattr(self, "workflow_manager", None), "workflows_dir", None)
+        ewf_dir = getattr(getattr(self, "workflow_manager", None), "engine_workflows_dir", None)
+        data = ConfigIntegrityValidator.run_all_checks(
+            data,
+            personas_dir=PERSONAS_DIR,
+            workflows_dir=wf_dir,
+            engine_workflows_dir=ewf_dir,
+        )
 
         raw_agents = data.get("agents", {})
         if not isinstance(raw_agents, dict):

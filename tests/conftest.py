@@ -259,6 +259,9 @@ def isolate_agent_settings_for_tests(tmp_path, _session_config_templates):
 
     orig_active_wf_id = settings_manager.active_workflow_id
 
+    from config_store.workflow_manager import workflow_manager
+
+    workflow_manager.configure_paths(workflows_dir=temp_workflows_dir)
     settings_manager.configure_paths(
         settings_file=temp_settings,
         backup_file=temp_backup,
