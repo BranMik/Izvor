@@ -196,7 +196,7 @@ async def test_control_plane_rejects_self_nomination_and_enforces_strip():
 
 
 def test_reset_enabled_agents_preserves_default_review_flow():
-    """Plan 193: AgentSettingsManager.reset() restores default_review_flow instead of 16-agent fallback."""
+    """Plan 193: AgentSettingsManager.reset() restores default_review_flow instead of 17-agent fallback."""
     from config_store.agent_settings import reset_enabled_agents, settings_manager
     from orchestration.nomination import get_initial_agents
 

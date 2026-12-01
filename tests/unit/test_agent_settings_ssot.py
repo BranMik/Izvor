@@ -502,7 +502,7 @@ def test_single_challenger_and_arbitrator_system_agent_ssot():
     assert get_challenger_agent() == "Challenger"
     assert get_arbitrator_agent() == "Arbitrator"
 
-    # Debate panel agents are strictly 16
+    # Debate panel agents are strictly 17
     assert len(settings_manager.agents_config) == 17
     for agent_key, cfg in settings_manager.agents_config.items():
         assert "special_role" not in cfg
@@ -566,7 +566,30 @@ def test_all_ssot_icon_urls_resolve_to_served_avatar_files():
             )
             assert resolve_avatar_url(icon_url) == f"{get_base_avatar_url()}{icon_url}"
             checked += 1
-    assert checked >= 21  # 16 panel agents + 5 system agents + orchestrator entries
+    assert checked >= 22  # 17 panel agents + 5 system agents + orchestrator entries
+
+
+def test_agent_settings_backup_contains_all_workflow_referenced_agents():
+    """DAR-16: emergency backup config must stay synchronized with all 17 agents and every
+    agent referenced by shipped engine workflow presets."""
+    from core.paths import AGENT_BACKUP_FILE, AGENT_SETTINGS_FILE, ENGINE_WORKFLOWS_DIR
+
+    active_data = json.loads(Path(AGENT_SETTINGS_FILE).read_text(encoding="utf-8"))
+    backup_data = json.loads(Path(AGENT_BACKUP_FILE).read_text(encoding="utf-8"))
+
+    assert set(backup_data["agents"].keys()) == set(active_data["agents"].keys())
+    assert "agent-10017" in backup_data["agents"]
+    assert "agent-10017" in backup_data.get("enabled_agents", [])
+
+    referenced_ids: set[str] = set()
+    for wf_file in Path(ENGINE_WORKFLOWS_DIR).glob("*.json"):
+        wf_data = json.loads(wf_file.read_text(encoding="utf-8"))
+        referenced_ids.update(wf_data.get("fixed_config", {}).get("chain", []))
+        referenced_ids.update(wf_data.get("sandwich_config", {}).get("start_chain", []))
+        referenced_ids.update(wf_data.get("sandwich_config", {}).get("end_chain", []))
+
+    missing = referenced_ids - set(backup_data["agents"].keys())
+    assert not missing, f"Backup missing workflow-referenced agents: {sorted(missing)}"
 
 
 def test_base_avatar_url_env_override_and_resolve():

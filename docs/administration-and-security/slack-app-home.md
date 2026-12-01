@@ -100,7 +100,7 @@ The App Home dashboard organizes controls into structured blocks (strictly cappe
 
 ### 1. Active Personas Roster (`agents_tab.py`)
 
-- **Enable / Disable Toggles**: Enable or disable any of the **16 debate personas**.
+- **Enable / Disable Toggles**: Enable or disable any of the **17 debate personas**.
 
 - **Model Overrides & Custom Prompts**: Assign custom LLM models and edit system instructions per persona.
 

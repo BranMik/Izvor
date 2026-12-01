@@ -1,6 +1,6 @@
 # Personas Catalog & Roster
 
-This document provides a comprehensive catalog of all **16 pre-configured debate personas**, dialectical system agents, and prompt construction mechanics in **Izvor**.
+This document provides a comprehensive catalog of all **17 pre-configured debate personas**, dialectical system agents, and prompt construction mechanics in **Izvor**.
 
 ---
 
@@ -15,7 +15,7 @@ In Izvor, personas are not simply "chatbots" with different system instructions.
 
 ---
 
-## 📋 The Complete 16-Persona Roster
+## 📋 The Complete 17-Persona Roster
 
 The debate panel roster is managed dynamically in [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json) and configured via [`config_store/agent_settings.py`](file:///engine/config_store/agent_settings.py):
 
@@ -37,12 +37,13 @@ The debate panel roster is managed dynamically in [`config/settings/agent_settin
 | `agent-10014` | **Tactician** | `Tactician` | `gemini/gemini-3.8-flash` | None | Full |
 | `agent-10015` | **Revisor** | `Revisor` | `gemini/gemini-3.8-flash` | `web_research`, `knowledge_base_rag` | Full |
 | `agent-10016` | **Creative Advisor** | `CreativeAdvisor` | `gemini/gemini-3.8-flash` | `document_authoring`, `document_reader`, `knowledge_base_rag`, `web_research` | Full |
+| `agent-10017` | **Engineering Lead** | `EngineeringLead` | `gemini/gemini-4-hydrogen` | `document_authoring`, `document_reader`, `knowledge_base_rag`, `web_research` | Full |
 
 ---
 
 ## 🛠️ System Agents
 
-In addition to the 16-persona debate roster in `config/settings/agent_settings.json`, Izvor runs dedicated engine-level system agents configured in [`engine/settings/system_agent_settings.json`](file:///engine/settings/system_agent_settings.json):
+In addition to the 17-persona debate roster in `config/settings/agent_settings.json`, Izvor runs dedicated engine-level system agents configured in [`engine/settings/system_agent_settings.json`](file:///engine/settings/system_agent_settings.json):
 
 ### 1. The Orchestrator (`Orchestrator`)
 - **Role**: Evaluates inbound user prompts, detects directives and language in a single pre-flight pass ([`nlp/intent_extractor.py`](file:///engine/nlp/intent_extractor.py)), selects the initial speaker chain, and manages debate transitions.

@@ -8,7 +8,7 @@ This guide is the complete implementer reference for customizing **Izvor** — c
   - [Quick-Reference Configuration Matrix](#quick-reference-configuration-matrix)
 - [2. Adding & Modifying Debate Agents](#2-adding--modifying-debate-agents)
   - [2.1 `config/settings/agent_settings.json` Schema & Field Impact](#21-configsettingsagent_settingsjson-schema--field-impact)
-  - [2.2 Example: Adding a New Debate Persona (`agent-10017`)](#22-example-adding-a-new-debate-persona-agent-10017)
+  - [2.2 Example: Adding a New Debate Persona (`agent-10018`)](#22-example-adding-a-new-debate-persona-agent-10018)
 - [3. Adding & Modifying Configurable Skills (`config/skills/`)](#3-adding--modifying-configurable-skills-configskills)
   - [3.1 Complete `SKILL.md` YAML Frontmatter Specification](#31-complete-skillmd-yaml-frontmatter-specification)
   - [3.2 Example A: Custom Python Tool-Backed Skill (`config/skills/jira_lookup/`)](#32-example-a-custom-python-tool-backed-skill-configskillsjira_lookup)
@@ -67,7 +67,7 @@ Debate panel personas are configured in [`config/settings/agent_settings.json`](
 |---|---|---|---|
 | `workflow_config` | `string` | Yes | Active workflow preset ID (matching `<id>.json` in `config/workflows/` or a built-in default like `"default_review_flow"`). If missing on disk, `AppIntegrityValidator` falls back to `"default_review_flow"`. |
 | `enabled_agents` | `list[string]` | Yes | Canonical IDs (e.g., `["agent-10001", "agent-10002"]`) of agents eligible for panel debates, Sandwich/Scatter-Gather middle pools, and `/open_debate`. Agents omitted here remain registered for explicit `/[Agent]` or `/include` calls unless invalid. If the key is omitted entirely, all valid agents in `agents` default to enabled. |
-| `agents` | `object` | Yes | Dictionary mapping canonical agent IDs to their configuration objects. Keys **must** match `^agent-\d+$` (e.g., `agent-10017`) — malformed keys are dropped on load by `AppIntegrityValidator.check_agent_id_format()`. |
+| `agents` | `object` | Yes | Dictionary mapping canonical agent IDs to their configuration objects. Keys **must** match `^agent-\d+$` (e.g., `agent-10018`) — malformed keys are dropped on load by `AppIntegrityValidator.check_agent_id_format()`. |
 
 #### Per-Agent Fields (`agents["agent-XXXXX"]`)
 
@@ -84,11 +84,11 @@ Debate panel personas are configured in [`config/settings/agent_settings.json`](
 > **Mandatory Persona Prompt File (`config/personas/<agent_id>.md`)**:
 > Every key in `agents` **must** have a matching Markdown file at `config/personas/<agent_id>.md` (for example [`config/personas/agent-10001.md`](file:///config/personas/agent-10001.md)). During validation (`AgentSettingsManager._validate_agent_entry()` and `AppIntegrityValidator.check_missing_prompt_files()`), any agent entry without a matching `.md` file — or missing `model`, `username`, `displayname`, or `icon_url` — is **removed from active registration**.
 
-### 2.2 Example: Adding a New Debate Persona (`agent-10017`)
+### 2.2 Example: Adding a New Debate Persona (`agent-10018`)
 
-1. **Create the persona prompt file** at `config/personas/agent-10017.md`:
+1. **Create the persona prompt file** at `config/personas/agent-10018.md`:
    ```markdown
-   <agent_specification id="agent-10017" role="The Data Engineer" cluster="Cluster 2: Architecture & Data">
+   <agent_specification id="agent-10018" role="The Data Engineer" cluster="Cluster 2: Architecture & Data">
      <cognitive_objective>
        Evaluate data pipelines, storage engines, schema evolution, ETL/ELT reliability, and analytics latency tradeoffs.
      </cognitive_objective>
@@ -116,10 +116,10 @@ Debate panel personas are configured in [`config/settings/agent_settings.json`](
      "workflow_config": "default_review_flow",
      "enabled_agents": [
        "agent-10001",
-       "agent-10017"
+       "agent-10018"
      ],
      "agents": {
-       "agent-10017": {
+       "agent-10018": {
          "username": "DataEngineer",
          "model": "gemini/gemini-3.8-flash",
          "displayname": "Data Engineer",

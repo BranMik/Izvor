@@ -172,39 +172,49 @@ class ConfigIntegrityValidator:
 
         known_ids = set(payload["agents"].keys())
 
-        if not workflows_dir.is_dir():
+        candidate_dirs: list[Path] = []
+        seen_dirs: set[Path] = set()
+        for d in (workflows_dir, engine_workflows_dir):
+            if d is not None and d.is_dir():
+                resolved = d.resolve()
+                if resolved not in seen_dirs:
+                    seen_dirs.add(resolved)
+                    candidate_dirs.append(d)
+
+        if not candidate_dirs:
             return payload
 
-        for wf_file in workflows_dir.glob("*.json"):
-            try:
-                with open(wf_file, "r", encoding="utf-8") as f:
-                    wf_data = json.load(f)
-            except (OSError, json.JSONDecodeError, ValueError):
-                logger.warning(
-                    "[INTEGRITY] Could not parse workflow file '%s'. Skipping.",
-                    wf_file.name,
-                )
-                continue
-
-            if not isinstance(wf_data, dict):
-                continue
-
-            refs: list[str] = []
-            sandwich_cfg = wf_data.get("sandwich_config", {})
-            if isinstance(sandwich_cfg, dict):
-                refs.extend(sandwich_cfg.get("start_chain", []))
-                refs.extend(sandwich_cfg.get("end_chain", []))
-            fixed_cfg = wf_data.get("fixed_config", {})
-            if isinstance(fixed_cfg, dict):
-                refs.extend(fixed_cfg.get("chain", []))
-
-            for ref in refs:
-                if isinstance(ref, str) and ref not in known_ids:
+        for wf_dir in candidate_dirs:
+            for wf_file in wf_dir.glob("*.json"):
+                try:
+                    with open(wf_file, "r", encoding="utf-8") as f:
+                        wf_data = json.load(f)
+                except (OSError, json.JSONDecodeError, ValueError):
                     logger.warning(
-                        "[INTEGRITY] Workflow '%s' references agent '%s' which is not present in agent_settings.",
-                        wf_file.stem,
-                        ref,
+                        "[INTEGRITY] Could not parse workflow file '%s'. Skipping.",
+                        wf_file.name,
                     )
+                    continue
+
+                if not isinstance(wf_data, dict):
+                    continue
+
+                refs: list[str] = []
+                sandwich_cfg = wf_data.get("sandwich_config", {})
+                if isinstance(sandwich_cfg, dict):
+                    refs.extend(sandwich_cfg.get("start_chain", []))
+                    refs.extend(sandwich_cfg.get("end_chain", []))
+                fixed_cfg = wf_data.get("fixed_config", {})
+                if isinstance(fixed_cfg, dict):
+                    refs.extend(fixed_cfg.get("chain", []))
+
+                for ref in refs:
+                    if isinstance(ref, str) and ref not in known_ids:
+                        logger.warning(
+                            "[INTEGRITY] Workflow '%s' references agent '%s' which is not present in agent_settings.",
+                            wf_file.stem,
+                            ref,
+                        )
 
         return payload
 

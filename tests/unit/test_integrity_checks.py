@@ -158,6 +158,29 @@ class TestWorkflowReferences:
         result = AppIntegrityValidator.check_workflow_references(payload, tmp_path / "nonexistent")
         assert len(result["agents"]) == 1
 
+    def test_engine_workflows_dir_dangling_reference_warns(self, tmp_path, caplog):
+        wf_dir = tmp_path / "workflows"
+        wf_dir.mkdir()
+        eng_dir = tmp_path / "engine_workflows"
+        eng_dir.mkdir()
+        _write_workflow(eng_dir, "default_review_flow", ["agent-10001", "agent-10017"], mode="fixed")
+        payload = _make_payload("agent-10001")
+        AppIntegrityValidator.check_workflow_references(payload, wf_dir, engine_workflows_dir=eng_dir)
+        assert "agent-10017" in caplog.text
+        assert "not present in agent_settings" in caplog.text
+
+    def test_engine_workflows_dir_scanned_even_when_user_workflows_dir_missing(self, tmp_path, caplog):
+        eng_dir = tmp_path / "engine_workflows"
+        eng_dir.mkdir()
+        _write_workflow(eng_dir, "default_review_flow", ["agent-10001", "agent-10017"], mode="fixed")
+        payload = _make_payload("agent-10001")
+        AppIntegrityValidator.check_workflow_references(
+            payload,
+            tmp_path / "missing_user_workflows",
+            engine_workflows_dir=eng_dir,
+        )
+        assert "agent-10017" in caplog.text
+
 
 # ---------------------------------------------------------------------------
 # 5. check_orphaned_persona_files

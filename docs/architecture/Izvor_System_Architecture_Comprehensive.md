@@ -13,7 +13,7 @@
   - [Diagram 2: Webhook Ingress, FastAPI Lifespan & Background Daemons](#diagram-2-webhook-ingress-fastapi-lifespan--background-daemons)
   - [3.1 Startup Initialization & Lifespan Daemons (main.py)](#31-startup-initialization--lifespan-daemons-mainpy)
 - [4. Agent Roster: Debate Personas & System Agents](#4-agent-roster-debate-personas--system-agents)
-  - [4.1 The 16 Debate Panel Personas (config/settings/agent_settings.json)](#41-the-16-debate-panel-personas-configsettingsagent_settingsjson)
+  - [4.1 The 17 Debate Panel Personas (config/settings/agent_settings.json)](#41-the-17-debate-panel-personas-configsettingsagent_settingsjson)
   - [4.2 The 4 System Agents & Orchestrator (engine/settings/system_agent_settings.json)](#42-the-4-system-agents--orchestrator-enginesettingssystem_agent_settingsjson)
 - [5. Orchestration Engine: `DiscussionLoop` & 5-Stage `TurnPipeline`](#5-orchestration-engine-discussionloop--5-stage-turnpipeline)
   - [5.1 `DiscussionLoop` (engine/orchestration/discussion_loop.py)](#51-discussionloop-engineorchestrationdiscussion_looppy)
@@ -51,7 +51,7 @@ Conventional single-agent chat assistants suffer from three structural limitatio
 3. **Unbounded Operational Risk**: Unmonitored tool loops, unmasked PII/secrets sent to third-party APIs, and runaway token spend create compliance and budget hazards.
 
 ### 1.2 How Izvor Solves It
-Izvor replaces isolated prompt-response pairs with structured **dialectical panels** of **multiple domain-specialized personas** (16 default OOB) and **4 built-in system agents**:
+Izvor replaces isolated prompt-response pairs with structured **dialectical panels** of **multiple domain-specialized personas** (17 default OOB) and **4 built-in system agents**:
 - **Structured Topologies**: Supports *Sandwich*, *Parallel Dialectic (Scatter-Gather)*, *Fixed Chain*, *Open Debate*, and *Ad-Hoc Tagged* workflows.
 - **Adversarial Stress-Testing**: Intercepts premature agreement streaks with a mandatory **Challenger → Arbitrator** gate before allowing a debate to conclude.
 - **Cascading Hallucination Prevention**: Runs a post-turn **Two-Stage `InternalRevisor`** barrier that verifies every agent turn against isolated ground truth (`<initial_user_prompt>` and `<retrieved_evidence>`), preventing inter-agent hallucination contagion.
@@ -69,7 +69,7 @@ Izvor combines a **3-Pillar Physical Separation** on disk ([engine/core/paths.py
 flowchart TD
     subgraph Pillars["3-Pillar Physical Filesystem Layout (engine/core/paths.py)"]
         direction LR
-        P1["Pillar 1: config/\nImplementer Configuration\n• settings/ (agent & system JSON)\n• personas/ (16 Markdown prompts)\n• skills/ (4 tool skill bundles)\n• workflows/ (custom JSON presets)\n• rag_knowledge/ & avatars/"]
+        P1["Pillar 1: config/\nImplementer Configuration\n• settings/ (agent & system JSON)\n• personas/ (17 Markdown prompts)\n• skills/ (4 tool skill bundles)\n• workflows/ (custom JSON presets)\n• rag_knowledge/ & avatars/"]
         P2["Pillar 2: engine/\nImmutable Core Engine (152 .py files, 11 pkgs)\n• core/, config_store/, orchestration/, pipeline/\n• services/, skills/, nlp/, prompts/\n• api/, adapters/, agents/\n• settings/system_agent_settings.json\n• workflows/ (3 golden seed presets)"]
         P3["Pillar 3: data/\nRuntime & Slack UI State\n• izvor.db (SQLite WAL - 11 tables)\n• state/ (app_settings.json, exclusions)\n• audit/ (HMAC-SHA256 JSONL logs)\n• .rag_cache/lancedb/\n• backups/, pricing/, flat-histories/, thread_notes/, downloads/"]
     end
@@ -95,7 +95,7 @@ All filesystem paths are centrally anchored in [engine/core/paths.py](../../engi
 
 | Pillar | Canonical Path Constant | Contents & Responsibility |
 | :--- | :--- | :--- |
-| **`config/`** *(Implementer Tier)* | `CONFIG_DIR` | Declarative domain customization: [agent_settings.json](../../config/settings/agent_settings.json), [system_settings.json](../../config/settings/system_settings.json), 16 persona prompts in [config/personas/](../../config/personas), 4 configurable agent skills in [config/skills/](../../config/skills), custom workflow presets in [config/workflows/](../../config/workflows), RAG documents in [config/rag_knowledge/](../../config/rag_knowledge), and custom avatars in [config/avatars/](../../config/avatars). |
+| **`config/`** *(Implementer Tier)* | `CONFIG_DIR` | Declarative domain customization: [agent_settings.json](../../config/settings/agent_settings.json), [system_settings.json](../../config/settings/system_settings.json), 17 persona prompts in [config/personas/](../../config/personas), 4 configurable agent skills in [config/skills/](../../config/skills), custom workflow presets in [config/workflows/](../../config/workflows), RAG documents in [config/rag_knowledge/](../../config/rag_knowledge), and custom avatars in [config/avatars/](../../config/avatars). |
 | **`engine/`** *(Core Engine Tier)* | `ENGINE_DIR` | Immutable application logic (**152 Python modules** across 11 packages), built-in system agent definitions in [engine/settings/system_agent_settings.json](../../engine/settings/system_agent_settings.json), 3 protected seed workflows in [engine/workflows/](../../engine/workflows), **18 built-in** directive/control-plane skills in [engine/skills/builtin/](../../engine/skills/builtin), system agent prompts in [engine/prompts/system_agents/](../../engine/prompts/system_agents), and fallback avatars in [engine/avatars/](../../engine/avatars). |
 | **`data/`** *(Runtime & UI Tier)* | `DATA_DIR` | Mutable operational state: SQLite WAL database (`data/izvor.db`), Slack App Home settings ([data/state/app_settings.json](../../data/state/app_settings.json)), Presidio skill vocabulary exclusions ([data/state/presidio_skill_exclusions.json](../../data/state/presidio_skill_exclusions.json)), monthly HMAC audit logs (`data/audit/`), rolling backups (`data/backups/`), pricing cache (`data/pricing/`), exported Markdown transcripts (`data/flat-histories/`), Scribe thread notes (`data/thread_notes/`), thread-scoped attachment downloads (`data/downloads/`), and LanceDB vector indices (`data/.rag_cache/lancedb/`). |
 | **`agents_resources/`** *(Sandbox)* | `AGENTS_RESOURCES_DIR` | Strictly sandboxed read/write workspace for agent document tools (`read_document`, `write_document`, `list_documents`). |
@@ -178,8 +178,8 @@ During FastAPI `lifespan` startup and shutdown, Izvor executes fail-fast checks,
 
 ## 4. Agent Roster: Debate Personas & System Agents
 
-### 4.1 The 16 Debate Panel Personas ([config/settings/agent_settings.json](../../config/settings/agent_settings.json))
-Each persona is defined by a Markdown system prompt in [config/personas/](../../config/personas) (`agent-10001.md` through `agent-10016.md`) and configured in `config/settings/agent_settings.json`:
+### 4.1 The 17 Debate Panel Personas ([config/settings/agent_settings.json](../../config/settings/agent_settings.json))
+Each persona is defined by a Markdown system prompt in [config/personas/](../../config/personas) (`agent-10001.md` through `agent-10017.md`) and configured in `config/settings/agent_settings.json`:
 
 | Agent ID | Username | Display Name | Default Model | Short Output (`70w`) | Default Assigned Skills |
 | :--- | :--- | :--- | :--- | :---: | :--- |
@@ -199,6 +199,7 @@ Each persona is defined by a Markdown system prompt in [config/personas/](../../
 | `agent-10014` | `Tactician` | Tactician | `gemini/gemini-3.8-flash` | No | *(None)* |
 | `agent-10015` | `Revisor` | Revisor | `gemini/gemini-3.8-flash` | No | `web_research`, `knowledge_base_rag` |
 | `agent-10016` | `CreativeAdvisor` | Creative Advisor | `gemini/gemini-3.8-flash` | No | `document_authoring`, `document_reader`, `knowledge_base_rag`, `web_research` |
+| `agent-10017` | `EngineeringLead` | Engineering Lead | `gemini/gemini-4-hydrogen` | No | `document_authoring`, `document_reader`, `knowledge_base_rag`, `web_research` |
 
 ### 4.2 The 4 System Agents & Orchestrator ([engine/settings/system_agent_settings.json](../../engine/settings/system_agent_settings.json))
 System agents handle dialectical governance, verification, and synthesis, with prompt templates stored in [engine/prompts/system_agents/](../../engine/prompts/system_agents):
@@ -306,7 +307,7 @@ flowchart TD
 ### 6.1 Two-Tier Workflow Preset Management ([engine/config_store/workflow_manager.py](../../engine/config_store/workflow_manager.py))
 `WorkflowManager` merges two directories of workflow presets while protecting reserved system default IDs (`REQUIRED_DEFAULT_WORKFLOW_IDS`):
 1. **Immutable Engine Seed Workflows ([engine/workflows/](../../engine/workflows))**:
-   - [default_review_flow.json](../../engine/workflows/default_review_flow.json) (`mode: "fixed"`): `Visionary` → `Innovator` → `Sceptic` → `Tactician` → `ProductStrategist`.
+   - [default_review_flow.json](../../engine/workflows/default_review_flow.json) (`mode: "fixed"`): `Visionary` → `Innovator` → `Sceptic` → `EngineeringLead` → `ProductStrategist`.
    - [default_sandwich.json](../../engine/workflows/default_sandwich.json) (`mode: "sandwich"`):
      - `start_chain`: `ScopeOptimizer` (`agent-10005`), `Visionary` (`agent-10001`), `UserAdvocate` (`agent-10007`)
      - `middle_pool`: All remaining enabled debate personas (dynamic peer nomination)
@@ -553,7 +554,7 @@ Workspace administrators (`SLACK_ADMIN_USER_IDS`) manage the platform live insid
 | `/static/*`, `/avatars/*` | `GET` | Public | `MultiDirStaticFiles` | Serves persona avatars from `config/avatars/` with fallback to `engine/avatars/`. |
 | `/slack/events` | `POST` | Slack HMAC | `events.handle_slack_events` | Receives Slack Events API webhooks (`app_mention`, `message`, `app_home_opened`). |
 | `/slack/interactivity`, `/slack/actions` | `POST` | Slack HMAC | `interactivity.handle_slack_interactivity` | Processes Block Kit button clicks, modal submissions, HITL approvals, and App Home actions. |
-| `/api/health` | `GET` | Basic Auth | `api.router.admin_health_check` | Returns service status and list of registered agent keys (`16` personas). |
+| `/api/health` | `GET` | Basic Auth | `api.router.admin_health_check` | Returns service status and list of registered agent keys (`17` personas). |
 | `/api/health/ready` | `GET` | Basic Auth | `api.router.admin_readiness_check` | Detailed subsystem readiness breakdown (`database`, `audit_integrity`, `pricing_cache`, `rag_sync`, `retention_prune`, `pii_masker`, `mcp_discovery`). |
 | `/api/traces` | `GET` | Basic Auth | `api.router.list_turn_traces` | Queries recorded `TurnPipeline` stage execution spans after flushing buffered telemetry. |
 | `/api/metrics` | `GET` | Basic Auth | `api.router.get_prometheus_metrics` | Exposes Prometheus `text/plain; version=0.0.4` runtime, readiness, telemetry, session, spend, and checkpoint metrics. |
