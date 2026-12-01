@@ -187,6 +187,27 @@ async def test_da306_mcp_server_urls_rejected_at_connect(url):
                 pass
 
 
+@pytest.mark.anyio
+async def test_dar02_pinned_mcp_http_client_accepts_httpx2_timeout_and_pins_ip():
+    """DAR-02: _build_pinned_mcp_http_client must return an httpx2.AsyncClient compatible with
+    mcp SDK's httpx2.Timeout and bind httpcore2's network backend to the pinned IP."""
+    import httpx2
+    from services.mcp.client_manager import _build_pinned_mcp_http_client
+
+    client = _build_pinned_mcp_http_client(
+        "93.184.216.34",
+        headers={"Authorization": "Bearer test"},
+        timeout=httpx2.Timeout(5.0, read=300.0),
+    )
+    try:
+        assert isinstance(client, httpx2.AsyncClient)
+        assert "300.0" in repr(client.timeout)
+        assert client._transport._pool._network_backend._pinned_ip == "93.184.216.34"
+        assert client.follow_redirects is False
+    finally:
+        await client.aclose()
+
+
 # ---------- DA-309 ----------
 
 
@@ -240,4 +261,42 @@ def test_da309_webhook_503_on_db_error_then_exactly_once_after_recovery():
         resp_dup = client.post("/slack/events", json=payload)
         assert resp_dup.status_code == 200
         assert mock_pnr.await_count == 1
+    PROCESSED_EVENTS.clear()
+
+
+def test_dar03_webhook_503_when_outer_writer_transaction_fails():
+    """DAR-03: if SQLite fails on the outer BEGIN IMMEDIATE inside the off-loop writer thread,
+    claim_event_async still catches it, emits CRITICAL EVENT_DEDUP_DB_ERROR, and answers 503."""
+    from fastapi.testclient import TestClient
+    from core.database import db_manager
+    from main import app
+
+    client = TestClient(app)
+    PROCESSED_EVENTS.clear()
+    payload = {
+        "type": "event_callback",
+        "event": {
+            "type": "app_mention",
+            "channel": "C_DAR03",
+            "ts": "1700005000.0009",
+            "text": "<@U12345> hello bot",
+        },
+    }
+    logged_events: list[dict] = []
+    try:
+        with (
+            patch("adapters.slack.events.verify_slack_signature", lambda body, headers: True),
+            patch("adapters.slack.events.process_and_respond", AsyncMock(return_value={"ok": True})) as mock_pnr,
+            patch("services.audit_logger.log_audit_event", side_effect=lambda **kw: logged_events.append(kw)),
+            patch("core.database.DatabaseManager.transaction", side_effect=RuntimeError("outer begin immediate failed")),
+        ):
+            resp = client.post("/slack/events", json=payload)
+            assert resp.status_code == 503
+            mock_pnr.assert_not_called()
+        assert any(
+            ev.get("event_type") == "EVENT_DEDUP_DB_ERROR" and ev.get("severity") == "CRITICAL"
+            for ev in logged_events
+        )
+    finally:
+        db_manager.stop_writer()
     PROCESSED_EVENTS.clear()

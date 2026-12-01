@@ -4,7 +4,6 @@ writer), DA-207 (tombstone, no orphaned thread_context), DA-208 (BaseException r
 import asyncio
 import os
 import time
-from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -131,6 +130,41 @@ async def test_da206_run_db_write_serializes_off_loop_and_event_loop_stays_respo
     assert row is not None
 
 
+@pytest.mark.anyio
+async def test_dar03_cancelled_writer_caller_does_not_kill_writer_thread():
+    """DAR-03: cancelling an awaited run_db_write call must not raise InvalidStateError in
+    _writer_loop or kill the writer thread for subsequent queued callers."""
+    db_manager.start_writer()
+    started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    try:
+        def slow_first(conn):
+            loop.call_soon_threadsafe(started.set)
+            time.sleep(0.25)
+            return "first"
+
+        def second_write(conn):
+            conn.execute("INSERT OR IGNORE INTO event_dedup (event_id, received_at) VALUES ('dar03_ok', 1.0)")
+            return "second"
+
+        t1 = asyncio.create_task(run_db_write(slow_first))
+        await started.wait()
+        t2 = asyncio.create_task(run_db_write(second_write))
+        await asyncio.sleep(0)
+        t1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await t1
+
+        # Wait for t2: writer thread must still be alive and complete t2 cleanly
+        assert await asyncio.wait_for(t2, timeout=3.0) == "second"
+        assert db_manager._writer_thread is not None and db_manager._writer_thread.is_alive()
+    finally:
+        db_manager.stop_writer()
+    with get_connection() as conn:
+        row = conn.execute("SELECT 1 FROM event_dedup WHERE event_id = 'dar03_ok'").fetchone()
+    assert row is not None
+
+
 # ---------- DA-205 ----------
 
 
@@ -182,7 +216,7 @@ async def test_da205_mid_swap_failure_invalidates_manifest_and_reindexes(tmp_pat
     doc.write_text(v1_text, encoding="utf-8")
 
     manifest_mgr = ManifestManager(manifest_path=tmp_path / "manifest.json")
-    store = VectorStore(db_dir=tmp_path / "lancedb")
+    VectorStore(db_dir=tmp_path / "lancedb")
 
     class _FakeEmbedder:
         async def get_embeddings(self, texts):

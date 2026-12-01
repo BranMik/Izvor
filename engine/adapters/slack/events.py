@@ -67,6 +67,24 @@ class EventDeduplicationCache:
                 (num_to_evict,),
             )
 
+    def _handle_claim_db_error(self, event_id: str, err: Exception) -> None:
+        """Logs + audits a DB failure during dedup claim so caller can safely answer HTTP 503."""
+        logger.error("Event dedup DB error; claim unavailable (fail-closed, caller should 503): %s", err)
+        try:
+            from services.audit_logger import log_audit_event
+
+            log_audit_event(
+                event_type="EVENT_DEDUP_DB_ERROR",
+                actor={"type": "system", "id": "event_dedup"},
+                action="claim_event",
+                target=event_id,
+                details={"error": str(err)[:200]},
+                severity="CRITICAL",
+                status="DEGRADED",
+            )
+        except Exception as ae:  # noqa: BLE001
+            logger.debug("Event dedup DB-error audit emission failed: %s", ae)
+
     def claim_event(self, key: Any) -> bool | None:
         """
         Atomically claims an event in SQLite event_dedup table via INSERT OR IGNORE.
@@ -96,31 +114,22 @@ class EventDeduplicationCache:
                     return True
                 return False
         except Exception as e:  # noqa: BLE001
-            logger.error("Event dedup DB error; claim unavailable (fail-closed, caller should 503): %s", e)
-            try:
-                from services.audit_logger import log_audit_event
-
-                log_audit_event(
-                    event_type="EVENT_DEDUP_DB_ERROR",
-                    actor={"type": "system", "id": "event_dedup"},
-                    action="claim_event",
-                    target=event_id,
-                    details={"error": str(e)[:200]},
-                    severity="CRITICAL",
-                    status="DEGRADED",
-                )
-            except Exception as ae:  # noqa: BLE001
-                logger.debug("Event dedup DB-error audit emission failed: %s", ae)
+            self._handle_claim_db_error(event_id, e)
             return None
 
     async def claim_event_async(self, key: Any) -> bool | None:
         """
-        DA-206: async claim — runs the whole claim (including the periodic evict write) on
+        DA-206 / DAR-03: async claim — runs the whole claim (including the periodic evict write) on
         the serialized off-loop DB writer thread, so the event loop is never head-of-line
         blocked by BEGIN IMMEDIATE contention. Returns True/False like claim_event, or None
-        when the claim is unavailable (DB error -> caller answers 503).
+        when the claim is unavailable (including outer BEGIN IMMEDIATE failure -> caller answers 503).
         """
-        return await run_db_write(lambda conn: self.claim_event(key))
+        event_id = self._format_key(key)
+        try:
+            return await run_db_write(lambda conn: self.claim_event(key))
+        except Exception as e:  # noqa: BLE001
+            self._handle_claim_db_error(event_id, e)
+            return None
 
     def __contains__(self, key: Any) -> bool:
         """DB-only membership check (DA-309: no in-memory fallback; errors read as not-present)."""

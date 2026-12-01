@@ -1085,6 +1085,7 @@ def verify_audit_log_integrity(
     scanned_file_names: list[str] = []
     errors: list[str] = []
     verified_hashes: dict[int, str] = {}
+    hmac_chain_started = False
 
     # If checking a single month that is not the first, determine starting prev_hash from previous file
     if month and files:
@@ -1099,6 +1100,8 @@ def verify_audit_log_integrity(
                         last_p = json.loads(p_lines[-1])
                         expected_seq = int(last_p["seq"]) + 1
                         expected_prev_hash = str(last_p["entry_hash"])
+                        if last_p.get("key_id") and get_hmac_key_for_id(last_p.get("key_id")):
+                            hmac_chain_started = True
             except (OSError, json.JSONDecodeError, ValueError) as e:
                 errors.append(f"Could not read previous boundary file '{prev_file.name}': {e}")
 
@@ -1162,26 +1165,39 @@ def verify_audit_log_integrity(
                     )
                     canonical = canonical_serialize(record_obj.to_canonical_dict())
                     # Records sealed before HMAC existed carry no key_id and were sealed with plain
-                    # SHA-256: verify them against an empty key, never the active secret. Records
-                    # with key_id="default" sealed plain (transition window before the seal-time
-                    # rule) also accept the plain hash; keyring-specific key_ids are strict HMAC.
+                    # SHA-256. Never fall back to plain SHA-256 for computed_keyed when verify_key
+                    # is empty (unknown/removed key_id), and enforce monotonic HMAC once any HMAC
+                    # record has appeared in the chain so later records cannot downgrade to plain.
+                    verify_key = get_hmac_key_for_id(recorded_key_id) if recorded_key_id else b""
                     computed_plain = compute_entry_hash(prev_hash, canonical, secret_key=b"")
                     computed_keyed = (
-                        compute_entry_hash(prev_hash, canonical, secret_key=get_hmac_key_for_id(recorded_key_id))
-                        if recorded_key_id
+                        compute_entry_hash(prev_hash, canonical, secret_key=verify_key)
+                        if verify_key
                         else None
                     )
                     keyed_ok = computed_keyed is not None and hmac.compare_digest(computed_keyed, recorded_entry_hash)
                     plain_ok = hmac.compare_digest(computed_plain, recorded_entry_hash)
-                    matched = keyed_ok or (plain_ok and (not recorded_key_id or recorded_key_id == "default"))
+                    plain_allowed = (not hmac_chain_started) and (
+                        not recorded_key_id or recorded_key_id == "default"
+                    )
+                    matched = keyed_ok or (plain_ok and plain_allowed)
+
+                    if keyed_ok:
+                        hmac_chain_started = True
 
                     if not matched:
-                        computed_hash = computed_keyed if computed_keyed is not None else computed_plain
-                        errors.append(
-                            f"File '{file_path.name}', line {line_num}: Content tampered. "
-                            f"Recorded entry_hash '{recorded_entry_hash}' does not match "
-                            f"computed hash '{computed_hash}'."
-                        )
+                        if recorded_key_id and not verify_key:
+                            errors.append(
+                                f"File '{file_path.name}', line {line_num}: Content tampered or unknown/unavailable "
+                                f"HMAC key for key_id '{recorded_key_id}'."
+                            )
+                        else:
+                            computed_hash = computed_keyed if computed_keyed is not None else computed_plain
+                            errors.append(
+                                f"File '{file_path.name}', line {line_num}: Content tampered. "
+                                f"Recorded entry_hash '{recorded_entry_hash}' does not match "
+                                f"computed hash '{computed_hash}'."
+                            )
                     else:
                         algo = "hmac" if keyed_ok else "plain"
                         logger.debug(

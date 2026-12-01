@@ -580,12 +580,22 @@ class DatabaseManager:
                 if item is None:
                     return
                 fn, cfut = item
+                if cfut.cancelled():
+                    continue
                 try:
                     with self.transaction(immediate=True) as conn:
                         result = fn(conn)
-                    cfut.set_result(result)
+                    if not cfut.done():
+                        try:
+                            cfut.set_result(result)
+                        except concurrent.futures.InvalidStateError:
+                            pass
                 except BaseException as e:  # noqa: BLE001 - propagate everything to the awaiter
-                    cfut.set_exception(e)
+                    if not cfut.done():
+                        try:
+                            cfut.set_exception(e)
+                        except concurrent.futures.InvalidStateError:
+                            pass
             finally:
                 q.task_done()
 

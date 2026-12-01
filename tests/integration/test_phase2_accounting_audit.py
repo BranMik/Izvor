@@ -99,7 +99,7 @@ def test_da303_corrupt_tail_quarantined_and_chain_resumes(tmp_path):
     chains from the last valid record instead of raising."""
     test_dir = _audit_dir_fixture(tmp_path)
     try:
-        r1 = audit_logger.log_event(
+        audit_logger.log_event(
             event_type="TEST_EVENT", actor={"type": "system", "id": "s"}, action="a", target="t"
         )
         r2 = audit_logger.log_event(
@@ -220,3 +220,17 @@ async def test_da308_delete_thread_failure_emits_failed_gdpr_audit():
         and ev.get("severity") == "CRITICAL"
         for ev in logged_events
     )
+
+
+@pytest.mark.anyio
+async def test_dar04_delete_thread_audit_failure_does_not_raise_name_error():
+    """DAR-04: when both forget_thread and log_audit_event_async raise, router.logger is defined
+    and the original purge exception propagates cleanly (not NameError)."""
+    from api.router import delete_thread_data
+
+    with (
+        patch("services.retention_service.forget_thread", side_effect=RuntimeError("purge failed")),
+        patch("services.audit_logger.log_audit_event", side_effect=OSError("audit disk full")),
+    ):
+        with pytest.raises(RuntimeError, match="purge failed"):
+            await delete_thread_data("C_GDPR2", "1700002000.0002", admin_user="admin")

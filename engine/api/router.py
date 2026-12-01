@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 
 from fastapi import APIRouter, Depends, Query, Request, status
@@ -24,6 +25,8 @@ from api.schemas import (
     TurnTracesResponse,
 )
 from core.config import AGENTS_CONFIG
+
+logger = logging.getLogger(__name__)
 
 public_router = APIRouter(tags=["Public & Docs"])
 api_router = APIRouter(tags=["Admin API"])

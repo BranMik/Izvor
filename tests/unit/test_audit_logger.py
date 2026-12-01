@@ -943,5 +943,104 @@ def test_hmac_sealed_record_not_downgraded_to_plain(temp_audit_dir):
         reset_audit_hmac_keyring_override()
 
 
+def test_forged_plain_record_with_unknown_keyring_key_id_rejected(temp_audit_dir):
+    """DAR-01: forged records with an unknown/removed keyring key_id and plain SHA-256 hash must fail."""
+    from services.audit_logger import (
+        AuditRecord,
+        canonical_serialize,
+        compute_entry_hash,
+        reset_audit_hmac_keyring_override,
+        set_audit_hmac_keyring_override,
+    )
+
+    test_dir, logger_inst = temp_audit_dir
+    set_audit_hmac_keyring_override({"key_v1": b"secret-key-one-2026"}, active_key_id="key_v1")
+    try:
+        r1 = logger_inst.log_event(
+            event_type="ADMIN_CONFIG_CHANGE",
+            actor={"type": "slack_admin", "id": "U_ADMIN"},
+            action="legit_hmac",
+            target="sys",
+        )
+        month_file = logger_inst.get_month_file_path()
+        forged_rec = AuditRecord(
+            seq=2,
+            timestamp="2026-12-01T00:00:00+00:00",
+            event_type="ADMIN_CONFIG_CHANGE",
+            severity="INFO",
+            actor={"type": "slack_admin", "id": "U_ATTACKER"},
+            action="forged_plain",
+            target="sys",
+            details={},
+            status="SUCCESS",
+            prev_hash=r1["entry_hash"],
+            key_id="unknown_key_id",
+        )
+        canonical = canonical_serialize(forged_rec.to_canonical_dict())
+        forged_rec.entry_hash = compute_entry_hash(r1["entry_hash"], canonical, secret_key=b"")
+        from dataclasses import asdict
+
+        with open(month_file, "a", encoding="utf-8", newline="\n") as fh:
+            fh.write(json.dumps(asdict(forged_rec), ensure_ascii=False) + "\n")
+
+        res = verify_audit_log_integrity(audit_dir=test_dir, check_anchors=False)
+        assert res.valid is False
+        assert any("unknown_key_id" in err or "Content tampered" in err for err in res.errors)
+    finally:
+        reset_audit_hmac_keyring_override()
+
+
+def test_plain_downgrade_after_hmac_record_rejected(temp_audit_dir):
+    """DAR-01: once an HMAC record appears in the chain, later plain-sealed records must fail."""
+    from dataclasses import asdict
+
+    from services.audit_logger import (
+        AuditRecord,
+        canonical_serialize,
+        compute_entry_hash,
+        set_audit_hmac_secret_override,
+    )
+
+    test_dir, logger_inst = temp_audit_dir
+    set_audit_hmac_secret_override(b"active-secret-2026")
+    try:
+        r1 = logger_inst.log_event(
+            event_type="ADMIN_CONFIG_CHANGE",
+            actor={"type": "slack_admin", "id": "U_ADMIN"},
+            action="hmac_first",
+            target="sys",
+        )
+        month_file = logger_inst.get_month_file_path()
+        for key_id_val in ("default", None):
+            forged_rec = AuditRecord(
+                seq=2,
+                timestamp="2026-12-01T00:00:01+00:00",
+                event_type="ADMIN_CONFIG_CHANGE",
+                severity="INFO",
+                actor={"type": "slack_admin", "id": "U_ATTACKER"},
+                action="downgrade_plain",
+                target="sys",
+                details={},
+                status="SUCCESS",
+                prev_hash=r1["entry_hash"],
+                key_id=key_id_val,
+            )
+            canonical = canonical_serialize(forged_rec.to_canonical_dict())
+            forged_rec.entry_hash = compute_entry_hash(r1["entry_hash"], canonical, secret_key=b"")
+            d = asdict(forged_rec)
+            if key_id_val is None:
+                d.pop("key_id", None)
+            lines = month_file.read_text(encoding="utf-8").splitlines()[:1]
+            lines.append(json.dumps(d, ensure_ascii=False))
+            month_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+            res = verify_audit_log_integrity(audit_dir=test_dir, check_anchors=False)
+            assert res.valid is False, f"plain downgrade with key_id={key_id_val!r} should be rejected"
+            assert any("Content tampered" in err for err in res.errors)
+    finally:
+        set_audit_hmac_secret_override(None)
+
+
+
 
 

@@ -390,3 +390,79 @@ async def test_da405_connection_error_still_reconnects_once():
         assert len(created) == 2  # reconnected exactly once
     finally:
         await mgr.shutdown()
+
+
+@pytest.mark.anyio
+async def test_dar02_transport_mcp_error_evicts_dead_session_without_retrying():
+    """DAR-02: MCPError with CONNECTION_CLOSED/REQUEST_TIMEOUT must NOT retry the in-flight call,
+    but MUST evict the dead cached session so the next call opens a fresh session."""
+    from mcp import MCPError
+    from mcp.types import CONNECTION_CLOSED
+
+    _da405_server_config()
+    session1 = MagicMock()
+    session1.initialize = AsyncMock()
+    session1.call_tool = AsyncMock(side_effect=MCPError(code=CONNECTION_CLOSED, message="Connection closed"))
+
+    session2 = MagicMock()
+    session2.initialize = AsyncMock()
+    session2.call_tool = AsyncMock(return_value=DummyCallToolResult("fresh_session_ok"))
+
+    created = []
+
+    @asynccontextmanager
+    async def pool_factory(server_name, server_cfg):
+        sess = session1 if len(created) == 0 else session2
+        created.append(sess)
+        yield sess
+
+    mgr = McpClientManager()
+    mgr.configure_transport_factory(pool_factory)
+    try:
+        res1 = await mgr.call_mcp_tool("github", "create_issue", {"title": "t"})
+        data1 = json.loads(res1)
+        assert data1["isError"] is True
+        assert session1.call_tool.await_count == 1  # NOT retried
+        assert "github" not in mgr._sessions  # dead session evicted
+
+        res2 = await mgr.call_mcp_tool("github", "create_issue", {"title": "t"})
+        assert res2 == "fresh_session_ok"
+        assert len(created) == 2
+        assert session2.call_tool.await_count == 1
+    finally:
+        await mgr.shutdown()
+
+
+@pytest.mark.anyio
+async def test_dar02_result_parsing_oserror_does_not_reexecute_tool():
+    """DAR-02: result parsing runs outside _run_on_managed_session, so even an OSError while
+    reading result content never triggers reconnect + tool re-execution."""
+    _da405_server_config()
+
+    class _BadContentItem:
+        @property
+        def text(self):
+            raise OSError("bad stream read during parse")
+
+    session = MagicMock()
+    session.initialize = AsyncMock()
+    session.call_tool = AsyncMock(return_value=MagicMock(isError=False, content=[_BadContentItem()]))
+
+    created = []
+
+    @asynccontextmanager
+    async def factory(server_name, server_cfg):
+        created.append(session)
+        yield session
+
+    mgr = McpClientManager()
+    mgr.configure_transport_factory(factory)
+    try:
+        res = await mgr.call_mcp_tool("github", "create_issue", {"title": "t"})
+        data = json.loads(res)
+        assert data["isError"] is True
+        assert "bad stream read during parse" in data["error"]
+        assert session.call_tool.await_count == 1  # never re-executed
+        assert len(created) == 1
+    finally:
+        await mgr.shutdown()

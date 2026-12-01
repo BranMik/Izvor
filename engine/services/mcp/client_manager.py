@@ -13,9 +13,12 @@ import logging
 from typing import Any, AsyncGenerator, Callable
 
 import anyio
+from httpcore2._backends.auto import AutoBackend as _Httpx2AutoBackend
+import httpx2
 from mcp import ClientSession, MCPError, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.client.sse import sse_client
+from mcp.types import CONNECTION_CLOSED, REQUEST_TIMEOUT
 
 from config_store.system_settings import McpServerConfig, get_mcp_server_config, get_mcp_servers
 from services.mcp.schema_translator import (
@@ -42,6 +45,51 @@ _TRANSIENT_MCP_ERRORS = (
     anyio.BrokenResourceError,
     anyio.ClosedResourceError,
 )
+
+
+class _PinnedIPBackendHttpx2(_Httpx2AutoBackend):
+    """Routes httpcore2 TCP connections directly to a pre-validated IP (anti-DNS-rebinding)."""
+
+    def __init__(self, pinned_ip: str):
+        super().__init__()
+        self._pinned_ip = pinned_ip
+
+    async def connect_tcp(self, host: str, port: int, *args: Any, **kwargs: Any) -> Any:
+        return await super().connect_tcp(self._pinned_ip, port, *args, **kwargs)
+
+
+class _PinnedIPTransportHttpx2(httpx2.AsyncHTTPTransport):
+    """httpx2 AsyncHTTPTransport bound to _PinnedIPBackendHttpx2 (matches mcp SDK's httpx2 contract)."""
+
+    def __init__(self, pinned_ip: str, **kwargs: Any):
+        super().__init__(**kwargs)
+        if not (hasattr(self, "_pool") and hasattr(self._pool, "_network_backend")):
+            raise RuntimeError(
+                "_PinnedIPTransportHttpx2 cannot bind _PinnedIPBackendHttpx2: httpx2 AsyncHTTPTransport "
+                "internal _pool._network_backend attribute is missing. Refusing to proceed without IP pinning."
+            )
+        self._pool._network_backend = _PinnedIPBackendHttpx2(pinned_ip)
+
+
+def _build_pinned_mcp_http_client(
+    pinned_ip: str | None,
+    *,
+    headers: dict[str, Any] | None = None,
+    timeout: Any = None,
+    auth: Any = None,
+) -> httpx2.AsyncClient:
+    """Builds an httpx2.AsyncClient pinned to the validated IP (for mcp sse / streamable_http)."""
+    transport = _PinnedIPTransportHttpx2(pinned_ip) if pinned_ip else None
+    kwargs: dict[str, Any] = {"follow_redirects": False}
+    if transport is not None:
+        kwargs["transport"] = transport
+    if headers is not None:
+        kwargs["headers"] = headers
+    if timeout is not None:
+        kwargs["timeout"] = timeout
+    if auth is not None:
+        kwargs["auth"] = auth
+    return httpx2.AsyncClient(**kwargs)
 
 
 @dataclass
@@ -170,18 +218,12 @@ class McpClientManager:
             pinned_ip = resolved_ip
 
         def _pinned_httpx_client(headers=None, timeout=None, auth=None) -> Any:
-            """Builds an httpx client pinned to the validated IP (no redirect following)."""
-            import httpx
-
-            from services.web_tools import PinnedIPTransport
-
-            transport = PinnedIPTransport(pinned_ip) if pinned_ip else None
-            return httpx.AsyncClient(
-                transport=transport,
+            """Builds an httpx2 client pinned to the validated IP (no redirect following)."""
+            return _build_pinned_mcp_http_client(
+                pinned_ip,
                 headers=headers,
                 timeout=timeout,
                 auth=auth,
-                follow_redirects=False,
             )
 
         if transport_type == "stdio":
@@ -222,11 +264,10 @@ class McpClientManager:
                 raise ValueError(
                     f"MCP server '{server_name}' has transport 'streamable_http' but no 'url' configured"
                 )
-            import httpx
             from mcp.client.streamable_http import streamable_http_client
 
             http_headers = dict(server_cfg.headers) if server_cfg.headers else None
-            http_timeout = httpx.Timeout(server_cfg.timeout_seconds or 30.0)
+            http_timeout = httpx2.Timeout(server_cfg.timeout_seconds or 30.0, read=300.0)
             async with _pinned_httpx_client(headers=http_headers, timeout=http_timeout) as http_client:
                 async with streamable_http_client(target_url, http_client=http_client) as (
                     read_stream,
@@ -328,11 +369,22 @@ class McpClientManager:
                 await self._close_server_session(server_name)
                 raise
             except MCPError as exc:
-                # DA-405: server-reported protocol error — the call DID reach the server,
-                # so retrying could duplicate a side effect. No reconnect, no retry.
-                logger.warning(
-                    f"[MCP_CLIENT] MCP protocol error on '{server_name}' (no retry, tool not re-executed): {exc}"
-                )
+                # DA-405 / DAR-02: never retry an MCPError (call may have reached the server),
+                # but evict the cached persistent session if the SDK signaled a dead transport
+                # (CONNECTION_CLOSED / REQUEST_TIMEOUT) so subsequent calls are not poisoned.
+                err_code = getattr(exc, "code", None)
+                if err_code is None:
+                    err_code = getattr(getattr(exc, "error", None), "code", None)
+                if err_code in (CONNECTION_CLOSED, REQUEST_TIMEOUT):
+                    logger.warning(
+                        f"[MCP_CLIENT] Transport-level MCPError (code={err_code}) on '{server_name}'; "
+                        "evicting dead session (no retry)."
+                    )
+                    await self._close_server_session(server_name)
+                else:
+                    logger.warning(
+                        f"[MCP_CLIENT] MCP protocol error on '{server_name}' (no retry, tool not re-executed): {exc}"
+                    )
                 raise
             except _TRANSIENT_MCP_ERRORS as exc:
                 logger.warning(
@@ -497,8 +549,11 @@ class McpClientManager:
 
         timeout_sec = server_cfg.timeout_seconds or 30.0
 
-        async def _invoke(session: Any) -> str:
-            call_res = await session.call_tool(raw_tool_name, arguments or {})
+        async def _invoke(session: Any) -> Any:
+            return await session.call_tool(raw_tool_name, arguments or {})
+
+        try:
+            call_res = await self._run_on_managed_session(server_name, server_cfg, _invoke, timeout_sec)
 
             is_error = getattr(call_res, "isError", False)
             content_items = getattr(call_res, "content", []) or []
@@ -526,9 +581,6 @@ class McpClientManager:
                 "tool": raw_tool_name,
                 "status": "success",
             })
-
-        try:
-            return await self._run_on_managed_session(server_name, server_cfg, _invoke, timeout_sec)
         except asyncio.TimeoutError:
             logger.error(f"[MCP_CLIENT] Call to {server_name}.{raw_tool_name} timed out after {timeout_sec}s")
             return json.dumps({
