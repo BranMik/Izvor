@@ -413,6 +413,9 @@ def _get_db_busy_timeout() -> float:
         return 5.0
 
 
+_WriterTask = tuple[Callable[[sqlite3.Connection], Any], concurrent.futures.Future[Any]]
+
+
 class DatabaseManager:
     """
     Manages connections and schema for Izvor's embedded SQLite database.
@@ -429,7 +432,7 @@ class DatabaseManager:
         # DA-206: dedicated serialized off-loop writer (single thread + queue) so write
         # transactions never run on the event-loop thread.
         self._writer_lock = threading.Lock()
-        self._writer_queue: queue.Queue | None = None
+        self._writer_queue: queue.Queue[_WriterTask | None] | None = None
         self._writer_thread: threading.Thread | None = None
 
     @property
@@ -648,7 +651,7 @@ class DatabaseManager:
             self.start_writer()
         q = self._writer_queue
         assert q is not None
-        cfut: concurrent.futures.Future = concurrent.futures.Future()
+        cfut: concurrent.futures.Future[Any] = concurrent.futures.Future()
         q.put((fn, cfut))
         return await asyncio.wrap_future(cfut)
 
