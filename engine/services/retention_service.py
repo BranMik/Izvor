@@ -197,7 +197,14 @@ def prune_expired_records(
                 ).fetchall()
                 if stale_sessions:
                     stale_keys = [(row["channel_id"], row["thread_ts"]) for row in stale_sessions]
-                    for tbl in ("thread_context", "thread_usage_meta", "thread_notes_state", "thread_sessions"):
+                    for tbl in (
+                        "thread_context",
+                        "thread_usage_meta",
+                        "thread_notes_state",
+                        "thread_retry_state",
+                        "thread_generations",
+                        "thread_sessions",
+                    ):
                         cur = conn.executemany(
                             f"DELETE FROM {tbl} WHERE channel_id = ? AND thread_ts = ?;",
                             stale_keys,
@@ -292,6 +299,8 @@ def forget_thread(channel_id: str, thread_ts: str, *, caller_task: Any | None = 
     tables = [
         "thread_sessions",
         "thread_context",
+        "thread_retry_state",
+        "thread_generations",
         "spend_ledger",
         "hitl_approvals",
         "thread_skills",

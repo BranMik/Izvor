@@ -231,32 +231,63 @@ class TurnCheckpointStore:
             logger.debug(f"[CHECKPOINT] Failed releasing claim for {checkpoint_id}: {e}")
             return False
 
-    def recover_stale_resuming(self, older_than_seconds: float) -> int:
+    def recover_stale_resuming(
+        self, older_than_seconds: float, *, include_null_claimed_at: bool = False
+    ) -> int:
         """
         Reclaims RESUMING checkpoints whose claim is older than the cutoff back to ACTIVE.
 
-        Runs at startup: a process that crashed mid-resume leaves a checkpoint stuck in RESUMING;
-        once the claim is stale (claimed_at older than now - older_than_seconds) the checkpoint is
-        safe to make resumable again. Returns the number of recovered checkpoints.
+        At startup (older_than_seconds <= 0, include_null_claimed_at=True) this reclaims all
+        orphaned RESUMING rows regardless of how quickly the process restarted; periodically
+        (older_than_seconds=300.0) it reclaims only claims older than the cutoff.
         """
-        cutoff = time.time() - older_than_seconds
         try:
             with get_db_transaction(immediate=True) as conn:
-                cur = conn.execute(
-                    """
-                    UPDATE turn_checkpoints
-                    SET status = 'ACTIVE', claimed_at = NULL
-                    WHERE status = 'RESUMING'
-                      AND claimed_at IS NOT NULL
-                      AND claimed_at < ?;
-                    """,
-                    (cutoff,),
-                )
+                if older_than_seconds <= 0:
+                    if include_null_claimed_at:
+                        cur = conn.execute(
+                            """
+                            UPDATE turn_checkpoints
+                            SET status = 'ACTIVE', claimed_at = NULL
+                            WHERE status = 'RESUMING';
+                            """
+                        )
+                    else:
+                        cur = conn.execute(
+                            """
+                            UPDATE turn_checkpoints
+                            SET status = 'ACTIVE', claimed_at = NULL
+                            WHERE status = 'RESUMING' AND claimed_at IS NOT NULL;
+                            """
+                        )
+                else:
+                    cutoff = time.time() - older_than_seconds
+                    if include_null_claimed_at:
+                        cur = conn.execute(
+                            """
+                            UPDATE turn_checkpoints
+                            SET status = 'ACTIVE', claimed_at = NULL
+                            WHERE status = 'RESUMING'
+                              AND (claimed_at IS NULL OR claimed_at < ?);
+                            """,
+                            (cutoff,),
+                        )
+                    else:
+                        cur = conn.execute(
+                            """
+                            UPDATE turn_checkpoints
+                            SET status = 'ACTIVE', claimed_at = NULL
+                            WHERE status = 'RESUMING'
+                              AND claimed_at IS NOT NULL
+                              AND claimed_at < ?;
+                            """,
+                            (cutoff,),
+                        )
                 recovered = cur.rowcount
                 if recovered:
                     logger.warning(
                         f"[CHECKPOINT] Recovered {recovered} stale RESUMING checkpoint(s) "
-                        f"(claimed more than {older_than_seconds}s ago) back to ACTIVE."
+                        f"(older_than_seconds={older_than_seconds}) back to ACTIVE."
                     )
                 return recovered
         except Exception as e:  # noqa: BLE001

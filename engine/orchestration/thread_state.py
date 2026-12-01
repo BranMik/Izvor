@@ -764,6 +764,14 @@ class ThreadStateManager:
                         "DELETE FROM thread_context WHERE channel_id = ? AND thread_ts = ?",
                         to_delete,
                     )
+                    cursor.executemany(
+                        "DELETE FROM thread_retry_state WHERE channel_id = ? AND thread_ts = ?",
+                        to_delete,
+                    )
+                    cursor.executemany(
+                        "DELETE FROM thread_generations WHERE channel_id = ? AND thread_ts = ?",
+                        to_delete,
+                    )
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[THREAD STATE] SQLite cleanup error: {e}")
 

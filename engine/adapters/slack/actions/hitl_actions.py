@@ -66,201 +66,226 @@ async def _execute_and_resume_hitl_approval(req: Any, user_id: str) -> None:
             )
             return
         claim_held = True
-    if thread_state_manager.is_stopped(channel_id, thread_ts):
-        logger.info(
-            f"[HITL] Thread {channel_id}:{thread_ts} was stopped; skipping approved tool '{fn_name}' execution."
-        )
-        if chk is not None:
-            turn_checkpoint_store.mark_abandoned(chk.checkpoint_id)
-        return
-    if chk is not None:
-        current_gen = thread_state_manager.get_generation(channel_id, thread_ts)
-        chk_gen = getattr(chk, "my_generation", None)
-        if chk_gen is not None and chk_gen != current_gen:
+    claim_handed_off = False
+    try:
+        if thread_state_manager.is_stopped(channel_id, thread_ts):
             logger.info(
-                f"[HITL] Checkpoint '{chk.checkpoint_id}' generation ({chk_gen}) "
-                f"is superseded by thread generation ({current_gen}). Skipping approved tool execution."
+                f"[HITL] Thread {channel_id}:{thread_ts} was stopped; skipping approved tool '{fn_name}' execution."
             )
-            turn_checkpoint_store.mark_abandoned(chk.checkpoint_id)
+            if chk is not None:
+                turn_checkpoint_store.mark_abandoned(chk.checkpoint_id)
+                claim_handed_off = True
             return
-
-    active_token_mapping: dict[str, str] = dict(chk.token_mapping or {}) if chk else {}
-
-    # 3. Mark approval consumed BEFORE execution (fail-closed) & execute tool deterministically
-    try:
-        from core.domain import ToolPrincipal
-        from orchestration.stages.tool_loop_runner import (
-            _should_unmask_tool_args,
-            _unmask_argument_values,
-        )
-        from services.hitl import consume_tool_approval
-
-        principal = ToolPrincipal(kind="agent", id=agent_name)
-        consumed = consume_tool_approval(channel_id, thread_ts, fn_name, fn_args, agent_name=agent_name)
-        if not consumed:
-            logger.warning(
-                f"[HITL] Approval consumption failed or expired for '{fn_name}' in {(channel_id, thread_ts)} "
-                f"(request_id={getattr(req, 'request_id', None)})."
-            )
-            await log_audit_event_async(
-                event_type="HITL_CONSUMPTION_FAILED",
-                actor={"type": "slack_user", "id": user_id or "unknown"},
-                action="execute_approved_tool",
-                target=f"{channel_id}:{thread_ts}:{fn_name}",
-                details={"request_id": getattr(req, "request_id", None), "agent": agent_name},
-                severity="CRITICAL",
-                status="BLOCKED",
-            )
-            try:
-                await post_message_to_slack(
-                    channel_id=channel_id,
-                    thread_ts=thread_ts,
-                    text=(
-                        f"⚠️ Approval for `{fn_name}` could not be consumed (it may have expired or already been used). "
-                        "Tool execution was aborted."
-                    ),
+        if chk is not None:
+            current_gen = thread_state_manager.get_generation(channel_id, thread_ts)
+            chk_gen = getattr(chk, "my_generation", None)
+            if chk_gen is not None and chk_gen != current_gen:
+                logger.info(
+                    f"[HITL] Checkpoint '{chk.checkpoint_id}' generation ({chk_gen}) "
+                    f"is superseded by thread generation ({current_gen}). Skipping approved tool execution."
                 )
-            except Exception as post_err:  # noqa: BLE001
-                logger.error(f"[HITL] Failed posting consumption failure notice: {post_err}")
-            return
-
-        exec_fn_args = (
-            _unmask_argument_values(fn_args, active_token_mapping)
-            if (active_token_mapping and _should_unmask_tool_args(fn_name))
-            else fn_args
-        )
-        tool_result = await skill_registry.execute_tool_async(
-            fn_name,
-            exec_fn_args,
-            authorized_skills=effective_skills,
-            expired_skills=expired_skills,
-            ttl_hours=ttl_hours,
-            agent_name=principal,
-            token_mapping=active_token_mapping,
-        )
-    except Exception as e:  # noqa: BLE001 - Resilient tool execution error capture
-        logger.error(f"[HITL] Error executing tool '{fn_name}': {e}", exc_info=True)
-        tool_result = f"Error executing tool '{fn_name}': {e}"
-
-    if chk is not None and active_token_mapping:
-        chk.token_mapping = dict(active_token_mapping)
-
-    # 4. Post tool execution result to Slack thread so all participants have visibility
-    display_res = str(tool_result)
-    if len(display_res) > 2000:
-        display_res = display_res[:2000] + "\n... [truncated]"
-
-    try:
-        await post_message_to_slack(
-            channel_id=channel_id,
-            thread_ts=thread_ts,
-            text=f"🛠️ *Tool `{fn_name}` executed following approval by <@{user_id}>:*\n```{display_res}```",
-        )
-    except Exception as e:  # noqa: BLE001 - Slack notification delivery boundary
-        logger.error(f"[HITL] Failed to post tool result to Slack: {e}")
-
-    # 5. Resume the calling agent with the result context
-    if not chk:
-        logger.warning(
-            f"[HITL] No checkpoint found matching request_id '{req.request_id}' in {(channel_id, thread_ts)}. "
-            f"Falling back to fresh continuation turn."
-        )
-
-    pipeline = TurnPipeline()
-
-    async def _run_fallback() -> None:
-        """Injects the executed tool result via a fresh turn (no checkpoint involved)."""
-        from services.security.guardrail import guardrail_service
-
-        raw_tool_str = str(tool_result)
-        screened_str = (
-            (await guardrail_service.screen_untrusted_tool_output(fn_name, raw_tool_str)).sanitized_content
-            if raw_tool_str.strip()
-            else raw_tool_str
-        )
-        safe_tool_result = wrap_untrusted_content(screened_str)
-        resume_prompt = (
-            f"/[{agent_name}] Tool '{fn_name}' execution was approved by <@{user_id}>.\n"
-            f"Tool Result:\n{safe_tool_result}\n\n"
-            f"Please analyze this result and provide your response to continue the discussion."
-        )
-        ctx = TurnContext(
-            channel_id=channel_id,
-            thread_ts=thread_ts,
-            raw_text=resume_prompt,
-            user_id=user_id,
-            is_bot_trigger=True,
-            was_explicit_target=True,
-        )
-        turn_res = await pipeline.run(ctx)
-        await continue_discussion_from_turn_result(
-            channel_id=channel_id,
-            thread_ts=thread_ts,
-            turn_res=turn_res,
-            user_id=user_id,
-        )
-
-    if chk and claim_held:
-
-        async def _run_resumption():
-            turn_res = await pipeline.resume_from_checkpoint(
-                checkpoint=chk,
-                tool_result=tool_result,
-                user_id=user_id,
-                claim_held=True,
-            )
-            if not isinstance(turn_res, dict) or turn_res.get("reason") == "checkpoint_already_claimed":
+                turn_checkpoint_store.mark_abandoned(chk.checkpoint_id)
+                claim_handed_off = True
                 return
-            if turn_res.get("cancelled") and turn_res.get("reason") in ("superseded", "stopped"):
-                # DA-201 compensation: approval was consumed and the tool executed, but a concurrent
-                # interrupt/supersede abandoned the checkpoint during resume. Surface loudly and
-                # re-inject the tool result via a fallback turn so the side effect is not lost.
+
+        active_token_mapping: dict[str, str] = dict(chk.token_mapping or {}) if chk else {}
+
+        # 3. Mark approval consumed BEFORE execution (fail-closed) & execute tool deterministically
+        try:
+            from core.domain import ToolPrincipal
+            from orchestration.stages.tool_loop_runner import (
+                _should_unmask_tool_args,
+                _unmask_argument_values,
+            )
+            from services.hitl import consume_tool_approval
+
+            principal = ToolPrincipal(kind="agent", id=agent_name)
+            consumed = consume_tool_approval(channel_id, thread_ts, fn_name, fn_args, agent_name=agent_name)
+            if not consumed:
+                logger.warning(
+                    f"[HITL] Approval consumption failed or expired for '{fn_name}' in {(channel_id, thread_ts)} "
+                    f"(request_id={getattr(req, 'request_id', None)})."
+                )
+                if chk is not None:
+                    # DAR-05: release/abandon the held claim so failed consumption never strands RESUMING
+                    turn_checkpoint_store.mark_abandoned(chk.checkpoint_id)
+                    claim_handed_off = True
                 await log_audit_event_async(
-                    event_type="HITL_TOOL_EXECUTED_CHECKPOINT_ABANDONED",
+                    event_type="HITL_CONSUMPTION_FAILED",
                     actor={"type": "slack_user", "id": user_id or "unknown"},
                     action="execute_approved_tool",
                     target=f"{channel_id}:{thread_ts}:{fn_name}",
-                    details={
-                        "request_id": getattr(req, "request_id", None),
-                        "agent": agent_name,
-                        "checkpoint_id": chk.checkpoint_id,
-                        "reason": turn_res.get("reason"),
-                    },
+                    details={"request_id": getattr(req, "request_id", None), "agent": agent_name},
                     severity="CRITICAL",
-                    status="DEGRADED",
+                    status="BLOCKED",
                 )
                 try:
                     await post_message_to_slack(
                         channel_id=channel_id,
                         thread_ts=thread_ts,
                         text=(
-                            f"⚠️ Tool `{fn_name}` was executed following approval, but the thread was "
-                            f"interrupted/superseded before the turn could resume ({turn_res.get('reason')}). "
-                            "Re-injecting the tool result in a fresh turn."
+                            f"⚠️ Approval for `{fn_name}` could not be consumed (it may have expired or already been used). "
+                            "Tool execution was aborted."
                         ),
                     )
                 except Exception as post_err:  # noqa: BLE001
-                    logger.error(f"[HITL] Failed posting superseded-resume compensation notice: {post_err}")
-                await _run_fallback()
+                    logger.error(f"[HITL] Failed posting consumption failure notice: {post_err}")
                 return
-            if turn_res.get("is_completed") or turn_res.get("halted") or turn_res.get("cancelled"):
-                return
-            await continue_discussion_from_turn_result(
+
+            exec_fn_args = (
+                _unmask_argument_values(fn_args, active_token_mapping)
+                if (active_token_mapping and _should_unmask_tool_args(fn_name))
+                else fn_args
+            )
+            tool_result = await skill_registry.execute_tool_async(
+                fn_name,
+                exec_fn_args,
+                authorized_skills=effective_skills,
+                expired_skills=expired_skills,
+                ttl_hours=ttl_hours,
+                agent_name=principal,
+                token_mapping=active_token_mapping,
+            )
+        except Exception as e:  # noqa: BLE001 - Resilient tool execution error capture
+            logger.error(f"[HITL] Error executing tool '{fn_name}': {e}", exc_info=True)
+            tool_result = f"Error executing tool '{fn_name}': {e}"
+
+        if chk is not None and active_token_mapping:
+            chk.token_mapping = dict(active_token_mapping)
+
+        # 4. Post tool execution result to Slack thread so all participants have visibility
+        display_res = str(tool_result)
+        if len(display_res) > 2000:
+            display_res = display_res[:2000] + "\n... [truncated]"
+
+        try:
+            await post_message_to_slack(
                 channel_id=channel_id,
                 thread_ts=thread_ts,
-                turn_res=turn_res,
-                user_id=user_id,
-                accumulated_history=chk.accumulated_history,
+                text=f"🛠️ *Tool `{fn_name}` executed following approval by <@{user_id}>:*\n```{display_res}```",
             )
+        except Exception as e:  # noqa: BLE001 - Slack notification delivery boundary
+            logger.error(f"[HITL] Failed to post tool result to Slack: {e}")
 
-        thread_state_manager.dispatch_discussion_task(channel_id, thread_ts, _run_resumption())
-    else:
+        # 5. Resume the calling agent with the result context
         if not chk:
             logger.warning(
                 f"[HITL] No checkpoint found matching request_id '{req.request_id}' in {(channel_id, thread_ts)}. "
                 f"Falling back to fresh continuation turn."
             )
-        thread_state_manager.dispatch_discussion_task(channel_id, thread_ts, _run_fallback())
+
+        pipeline = TurnPipeline()
+
+        async def _run_fallback() -> None:
+            """Injects the executed tool result via a fresh turn (no checkpoint involved)."""
+            from services.security.guardrail import guardrail_service
+
+            raw_tool_str = str(tool_result)
+            screened_str = (
+                (await guardrail_service.screen_untrusted_tool_output(fn_name, raw_tool_str)).sanitized_content
+                if raw_tool_str.strip()
+                else raw_tool_str
+            )
+            safe_tool_result = wrap_untrusted_content(screened_str)
+            resume_prompt = (
+                f"/[{agent_name}] Tool '{fn_name}' execution was approved by <@{user_id}>.\n"
+                f"Tool Result:\n{safe_tool_result}\n\n"
+                f"Please analyze this result and provide your response to continue the discussion."
+            )
+            ctx = TurnContext(
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                raw_text=resume_prompt,
+                user_id=user_id,
+                is_bot_trigger=True,
+                was_explicit_target=True,
+            )
+            turn_res = await pipeline.run(ctx)
+            await continue_discussion_from_turn_result(
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                turn_res=turn_res,
+                user_id=user_id,
+            )
+
+        if chk and claim_held:
+
+            async def _run_resumption():
+                turn_res = await pipeline.resume_from_checkpoint(
+                    checkpoint=chk,
+                    tool_result=tool_result,
+                    user_id=user_id,
+                    claim_held=True,
+                )
+                if not isinstance(turn_res, dict) or turn_res.get("reason") == "checkpoint_already_claimed":
+                    return
+                reason = turn_res.get("reason")
+                if turn_res.get("cancelled") and reason in ("superseded", "stopped"):
+                    # DA-201 / DAR-05 compensation: approval was consumed and the tool executed,
+                    # but a concurrent interrupt/supersede abandoned the checkpoint during resume.
+                    await log_audit_event_async(
+                        event_type="HITL_TOOL_EXECUTED_CHECKPOINT_ABANDONED",
+                        actor={"type": "slack_user", "id": user_id or "unknown"},
+                        action="execute_approved_tool",
+                        target=f"{channel_id}:{thread_ts}:{fn_name}",
+                        details={
+                            "request_id": getattr(req, "request_id", None),
+                            "agent": agent_name,
+                            "checkpoint_id": chk.checkpoint_id,
+                            "reason": reason,
+                        },
+                        severity="CRITICAL",
+                        status="DEGRADED",
+                    )
+                    if reason == "stopped":
+                        try:
+                            await post_message_to_slack(
+                                channel_id=channel_id,
+                                thread_ts=thread_ts,
+                                text=(
+                                    f"⚠️ Tool `{fn_name}` was executed following approval, but the thread was "
+                                    "stopped before the turn could resume. No follow-up agent turn will run."
+                                ),
+                            )
+                        except Exception as post_err:  # noqa: BLE001
+                            logger.error(f"[HITL] Failed posting stopped-resume compensation notice: {post_err}")
+                        return
+                    try:
+                        await post_message_to_slack(
+                            channel_id=channel_id,
+                            thread_ts=thread_ts,
+                            text=(
+                                f"⚠️ Tool `{fn_name}` was executed following approval, but the thread was "
+                                f"interrupted/superseded before the turn could resume ({reason}). "
+                                "Re-injecting the tool result in a fresh turn."
+                            ),
+                        )
+                    except Exception as post_err:  # noqa: BLE001
+                        logger.error(f"[HITL] Failed posting superseded-resume compensation notice: {post_err}")
+                    await _run_fallback()
+                    return
+                if turn_res.get("is_completed") or turn_res.get("halted") or turn_res.get("cancelled"):
+                    return
+                await continue_discussion_from_turn_result(
+                    channel_id=channel_id,
+                    thread_ts=thread_ts,
+                    turn_res=turn_res,
+                    user_id=user_id,
+                    accumulated_history=chk.accumulated_history,
+                )
+
+            thread_state_manager.dispatch_discussion_task(channel_id, thread_ts, _run_resumption())
+            claim_handed_off = True
+        else:
+            if not chk:
+                logger.warning(
+                    f"[HITL] No checkpoint found matching request_id '{req.request_id}' in {(channel_id, thread_ts)}. "
+                    f"Falling back to fresh continuation turn."
+                )
+            thread_state_manager.dispatch_discussion_task(channel_id, thread_ts, _run_fallback())
+    finally:
+        if claim_held and not claim_handed_off and chk is not None:
+            turn_checkpoint_store.release_claim(chk.checkpoint_id)
 
 
 async def _resume_hitl_denial(req: Any, user_id: str) -> None:

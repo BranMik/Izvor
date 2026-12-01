@@ -139,3 +139,45 @@ async def test_concurrent_generation_increments_are_serialized():
     results = await asyncio.gather(*[loop.run_in_executor(None, _bump) for _ in range(10)])
     assert sorted(results) == list(range(1, 11))
     assert store.get_generation(CHANNEL, THREAD) == 10
+
+
+def test_dar06_startup_recovery_reclaims_fast_crash_and_null_claimed_at():
+    """DAR-06: older_than_seconds=0.0 + include_null_claimed_at=True recovers both a 5s-old
+    RESUMING claim (fast crash-restart < 300s) and a legacy RESUMING row with claimed_at=NULL."""
+    recent_claim = _make_checkpoint(status="RESUMING", claimed_at=time.time() - 5.0)
+    null_claim = _make_checkpoint(status="RESUMING", claimed_at=None)
+
+    assert turn_checkpoint_store.recover_stale_resuming(older_than_seconds=300.0) == 0
+    recovered = turn_checkpoint_store.recover_stale_resuming(
+        older_than_seconds=0.0, include_null_claimed_at=True
+    )
+    assert recovered == 2
+    assert turn_checkpoint_store.get_checkpoint(recent_claim.checkpoint_id).status == "ACTIVE"
+    assert turn_checkpoint_store.get_checkpoint(null_claim.checkpoint_id).status == "ACTIVE"
+
+
+def test_dar07_migration_12_seeds_thread_generations_from_checkpoints():
+    """DAR-07: upgrading from checkpoints with my_generation seeds thread_generations."""
+    from core.database import SEED_THREAD_GENERATIONS_STATEMENTS
+
+    ch, ts = "C_SEED", "1700000199.0001"
+    chk = TurnCheckpoint(
+        checkpoint_id="",
+        session_id=f"{ch}:{ts}",
+        channel_id=ch,
+        thread_ts=ts,
+        agent_key="agent-10001",
+        pause_reason="hitl",
+        status="ACTIVE",
+        my_generation=4,
+    )
+    turn_checkpoint_store.save_checkpoint(chk)
+
+    with get_db_transaction(immediate=True) as conn:
+        conn.execute("DELETE FROM thread_generations WHERE channel_id = ? AND thread_ts = ?;", (ch, ts))
+        for stmt in SEED_THREAD_GENERATIONS_STATEMENTS:
+            conn.execute(stmt)
+
+    store = TurnRetryStateStore()
+    assert store.get_generation(ch, ts) == 4
+    assert store.increment_generation(ch, ts) == 5

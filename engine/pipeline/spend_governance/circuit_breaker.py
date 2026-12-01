@@ -31,11 +31,11 @@ class SpendGovernance:
         self._lock = threading.Lock()
         self._active_reservations: dict[str, dict[str, float]] = {}
         self._daily_reset_offset_ts: float | None = None
-        # DA-301: in-memory fail-closed fallback accounting. When a spend_ledger write fails
-        # (or a call is cancelled/failed before usage is known), the cost/attempt is counted
-        # here so is_budget_exceeded stays symmetric with its fail-closed read side.
+        # DA-301 / DAR-09: in-memory fail-closed fallback accounting. Per-session totals are
+        # cleared when a session finishes, while timestamped daily entries survive clear_session()
+        # and respect the same UTC-midnight / _daily_reset_offset_ts cutoff as get_daily_spend().
         self._fallback_cost_usd: dict[str, float] = {}
-        self._fallback_attempts: dict[str, int] = {}
+        self._daily_fallback_entries: list[tuple[float, float]] = []
 
     def seed_active_reservations_for_tests(self, session_id: str, reservations: dict[str, float]) -> None:
         """Test-only seeding of active budget reservations (DI instead of mutating _active_reservations)."""
@@ -46,7 +46,7 @@ class SpendGovernance:
         """Test-only reset of the in-memory fallback counters (DI instead of mutating privates)."""
         with self._lock:
             self._fallback_cost_usd.clear()
-            self._fallback_attempts.clear()
+            self._daily_fallback_entries.clear()
 
     def estimate_cost_usd(self, model_name: str, prompt_tokens: int, completion_tokens: int) -> float:
         pricing = get_model_pricing(model_name)
@@ -83,26 +83,38 @@ class SpendGovernance:
         except Exception as audit_err:  # noqa: BLE001
             logger.debug(f"[SPEND GOVERNANCE] Failed emitting persistence-failure audit: {audit_err}")
 
-    def record_fallback_usage(self, session_id: str, cost_usd: float = 0.0, attempts: int = 0) -> None:
-        """Counts usage/attempts in the in-memory fallback so budget enforcement still sees them."""
+    def record_fallback_usage(self, session_id: str, cost_usd: float = 0.0) -> None:
+        """Counts usage in both per-session and timestamped daily in-memory fallbacks."""
+        now_ts = time.time()
         with self._lock:
             if cost_usd:
                 self._fallback_cost_usd[session_id] = self._fallback_cost_usd.get(session_id, 0.0) + cost_usd
-            if attempts:
-                self._fallback_attempts[session_id] = self._fallback_attempts.get(session_id, 0) + attempts
+                self._daily_fallback_entries.append((now_ts, float(cost_usd)))
 
     def get_fallback_cost_usd(self, session_id: str | None = None) -> float:
-        """Returns in-memory fallback cost (all sessions, or one session when given)."""
+        """Returns in-memory per-session fallback cost (or total across active fallback sessions)."""
         with self._lock:
             if session_id is not None:
                 return self._fallback_cost_usd.get(session_id, 0.0)
             return sum(self._fallback_cost_usd.values())
 
+    def get_daily_fallback_cost_usd(self) -> float:
+        """DAR-09: returns in-memory fallback cost for today, surviving clear_session() and
+        honoring UTC midnight + _daily_reset_offset_ts."""
+        now = datetime.now(timezone.utc)
+        today_start = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        with self._lock:
+            cutoff = max(today_start, self._daily_reset_offset_ts or 0.0)
+            self._daily_fallback_entries = [
+                (ts, cost) for ts, cost in self._daily_fallback_entries if ts >= cutoff
+            ]
+            return sum(cost for _, cost in self._daily_fallback_entries)
+
     def record_attempted_call(self, session_id: str, model_name: str) -> None:
         """
         DA-301: records a zero-usage attempted-call marker row for cancelled/failed LLM calls
         so billed-but-unmeasured calls are at least visible in spend_ledger. On DB failure the
-        attempt is counted in the in-memory fallback instead (fail-closed).
+        attempt is escalated via warning log + SPEND_LEDGER_WRITE_FAILED audit.
         """
         model_name = (model_name or "unknown").strip().lower() or "unknown"
         channel_id, thread_ts = _parse_session_id(session_id)
@@ -117,7 +129,6 @@ class SpendGovernance:
                 )
         except Exception as e:  # noqa: BLE001
             self._emit_persistence_failure_audit(session_id, model_name, e)
-            self.record_fallback_usage(session_id, attempts=1)
 
     def record_usage(
         self,
@@ -173,6 +184,7 @@ class SpendGovernance:
         now = datetime.now(timezone.utc)
         with self._lock:
             self._daily_reset_offset_ts = now.timestamp()
+            self._daily_fallback_entries.clear()
 
     def calculate_spend(self, session_id: str) -> SpendMetrics:
         """
@@ -339,7 +351,7 @@ class SpendGovernance:
             daily_spend = (
                 self.get_daily_spend()
                 + self.get_active_reservations_usd(exclude_reservation_id=exclude_reservation_id)
-                + self.get_fallback_cost_usd()  # DA-301: in-memory fallback counts toward daily budget
+                + self.get_daily_fallback_cost_usd()  # DA-301 / DAR-09: daily fallback survives clear_session()
             )
             if daily_limit > 0 and daily_spend >= daily_limit:
                 logger.warning(
@@ -372,18 +384,17 @@ class SpendGovernance:
             return False, 0.0, 0.0
 
     def clear_session(self, session_id: str) -> None:
-        """Clears active budget reservations for a completed session."""
+        """Clears active budget reservations and per-session fallback for a completed session."""
         with self._lock:
             self._active_reservations.pop(session_id, None)
             self._fallback_cost_usd.pop(session_id, None)
-            self._fallback_attempts.pop(session_id, None)
 
     def clear_all_sessions(self) -> None:
-        """Clears all active budget reservations across all sessions."""
+        """Clears all active budget reservations and fallback totals across all sessions."""
         with self._lock:
             self._active_reservations.clear()
             self._fallback_cost_usd.clear()
-            self._fallback_attempts.clear()
+            self._daily_fallback_entries.clear()
 
 
 # Global default instance

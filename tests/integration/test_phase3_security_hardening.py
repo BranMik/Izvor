@@ -104,10 +104,12 @@ async def test_da302_router_posts_notice_on_semantic_degradation_and_outer_excep
             )
             assert res.get("status") != "blocked_by_guardrail"
             assert any("Guardrail degraded" in m for m in system_messages)
-            assert any(
-                ev.get("event_type") == "GUARDRAIL_DEGRADED_OPEN" and ev.get("severity") == "CRITICAL"
+            semantic_audits = [
+                ev
                 for ev in logged_events
-            )
+                if ev.get("event_type") == "GUARDRAIL_DEGRADED_OPEN" and ev.get("severity") == "CRITICAL"
+            ]
+            assert len(semantic_audits) == 1  # DAR-08: single CRITICAL audit (no duplicate)
 
             # (b) outer exception in the check -> allowed + loud notice + audit
             system_messages.clear()
@@ -126,14 +128,60 @@ async def test_da302_router_posts_notice_on_semantic_degradation_and_outer_excep
                 )
             assert res2.get("status") != "blocked_by_guardrail"
             assert any("Guardrail degraded" in m for m in system_messages)
-            assert any(
-                ev.get("event_type") == "GUARDRAIL_DEGRADED_OPEN" and ev.get("severity") == "CRITICAL"
+            outer_audits = [
+                ev
                 for ev in logged_events
-            )
+                if ev.get("event_type") == "GUARDRAIL_DEGRADED_OPEN" and ev.get("severity") == "CRITICAL"
+            ]
+            assert len(outer_audits) == 1
     finally:
         guardrail_service.reset_paths()
         reset_guardrail_checker()
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_dar08_concurrent_guardrail_failure_isolated_per_coroutine():
+    """DAR-08: failure state uses a ContextVar so concurrent evaluations cannot clobber each other."""
+    import asyncio
+    from services.rag.embeddings import EmbeddingService
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def _slow_embeddings(texts):
+        if texts and "fail" in texts[0]:
+            entered.set()
+            await release.wait()
+            raise RuntimeError("embedder down")
+        return [[0.1] * 3072 for _ in texts]
+
+    EmbeddingService.configure_embeddings_fn(_slow_embeddings)
+    try:
+        async def _task_fail():
+            guardrail_service.configure_paths(table=MagicMock())
+            with patch("services.audit_logger.log_audit_event"):
+                await guardrail_service.is_prompt_injection("fail prompt")
+            return guardrail_service.consume_last_evaluation_failure()
+
+        async def _task_clean():
+            await entered.wait()
+            guardrail_service.configure_paths(table=MagicMock())
+            with (
+                patch("services.security.guardrail._search_lance_table_batch", return_value=0.0),
+                patch("services.audit_logger.log_audit_event"),
+            ):
+                await guardrail_service.is_prompt_injection("clean prompt")
+            reason = guardrail_service.consume_last_evaluation_failure()
+            release.set()
+            return reason
+
+        res_fail, res_clean = await asyncio.gather(_task_fail(), _task_clean())
+        assert res_fail == "embedder down"
+        assert res_clean is None
+    finally:
+        guardrail_service.reset_paths()
+        EmbeddingService.reset_embeddings_fn()
 
 
 # ---------- DA-305 ----------

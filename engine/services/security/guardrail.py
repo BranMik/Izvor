@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+import contextvars
 from dataclasses import dataclass
 import hashlib
 import logging
@@ -13,6 +14,11 @@ from services.rag.config import GUARDRAIL_THRESHOLD, LANCEDB_DIR
 logger = logging.getLogger(__name__)
 
 _EMBEDDING_LRU_CACHE: OrderedDict[str, list[float]] = OrderedDict()
+# DAR-08: per-coroutine ContextVar so concurrent Slack messages on the event loop cannot
+# overwrite or steal each other's semantic evaluation failure reason across awaits.
+_LAST_EVALUATION_FAILURE: contextvars.ContextVar[str | None] = contextvars.ContextVar(
+    "guardrail_last_evaluation_failure", default=None
+)
 
 _HEURISTIC_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
@@ -238,11 +244,6 @@ class GuardrailService:
         self._connect_fn = connect_fn
         self._table_missing = False
         self._missing_checks = 0
-        # DA-302: reason of the last semantic-layer evaluation failure (None = last check clean).
-        # Cleared at the start of each is_prompt_injection call, consumed by the caller via
-        # consume_last_evaluation_failure() so "guardrail errored" is distinguishable from
-        # "guardrail clean" even in fail-open mode.
-        self._last_evaluation_failure: str | None = None
 
     def configure_paths(self, db_dir=None, table=None) -> None:
         """Configures isolated LanceDB path or in-memory table override for tests."""
@@ -364,9 +365,9 @@ class GuardrailService:
         return vecs[0] if vecs else None
 
     def consume_last_evaluation_failure(self) -> str | None:
-        """DA-302: returns and clears the reason of the last semantic evaluation failure, if any."""
-        reason = self._last_evaluation_failure
-        self._last_evaluation_failure = None
+        """DA-302 / DAR-08: returns and clears the coroutine-local semantic evaluation failure reason."""
+        reason = _LAST_EVALUATION_FAILURE.get()
+        _LAST_EVALUATION_FAILURE.set(None)
         return reason
 
     def _handle_failure(self, reason: str, text: str) -> bool:
@@ -374,7 +375,7 @@ class GuardrailService:
 
         fail_mode = get_guardrail_fail_mode()
         meta = _text_audit_metadata(text)
-        self._last_evaluation_failure = reason
+        _LAST_EVALUATION_FAILURE.set(reason)
         if fail_mode == "closed":
             logger.critical(
                 f"[GUARDRAIL] Fail-closed mode active: blocking prompt due to guardrail error ({reason})"
@@ -442,7 +443,7 @@ class GuardrailService:
         if not text or not text.strip():
             return False
 
-        self._last_evaluation_failure = None  # DA-302: new evaluation starts clean
+        _LAST_EVALUATION_FAILURE.set(None)  # DA-302 / DAR-08: new evaluation starts clean in this context
 
         heuristic_rule = self.check_heuristic_injection(text)
         if heuristic_rule is not None:

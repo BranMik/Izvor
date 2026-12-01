@@ -361,6 +361,19 @@ THREAD_RETRY_STATE_STATEMENTS = [
     """,
 ]
 
+SEED_THREAD_GENERATIONS_STATEMENTS = [
+    """
+    INSERT INTO thread_generations (channel_id, thread_ts, generation, updated_at)
+    SELECT channel_id, thread_ts, MAX(my_generation), strftime('%s', 'now')
+    FROM turn_checkpoints
+    WHERE my_generation IS NOT NULL
+    GROUP BY channel_id, thread_ts
+    ON CONFLICT(channel_id, thread_ts) DO UPDATE SET
+        generation = MAX(thread_generations.generation, excluded.generation),
+        updated_at = excluded.updated_at;
+    """,
+]
+
 MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (1, "baseline_schema", BASELINE_SCHEMA_STATEMENTS),
     (2, "audit_anchors_and_indices", AUDIT_ANCHORS_STATEMENTS),
@@ -373,6 +386,7 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (9, "thread_retry_state_and_generations", THREAD_RETRY_STATE_STATEMENTS),
     (10, "turn_checkpoints_claimed_at_column", TURN_CHECKPOINTS_CLAIMED_AT_STATEMENTS),
     (11, "audit_anchors_file_size_column", AUDIT_ANCHORS_FILE_SIZE_STATEMENTS),
+    (12, "seed_thread_generations_from_checkpoints", SEED_THREAD_GENERATIONS_STATEMENTS),
 ]
 
 

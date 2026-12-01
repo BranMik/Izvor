@@ -542,6 +542,21 @@ class AuditLogger:
                         f"[AUDIT] Entire audit file {file_path.name} is corrupt; quarantined to "
                         f"{corrupt_path.name} and reset to empty."
                     )
+                    _dispatch_security_alert(
+                        {
+                            "event_type": "AUDIT_LOG_CORRUPT_TAIL_QUARANTINED",
+                            "severity": "CRITICAL",
+                            "status": "DEGRADED",
+                            "action": "quarantine_corrupt_file",
+                            "target": file_path.name,
+                            "actor": {"type": "system", "id": "audit_logger"},
+                            "details": {
+                                "file": file_path.name,
+                                "corrupt_bytes": len(data),
+                                "resume_seq": None,
+                            },
+                        }
+                    )
                 return None
             if last_valid_idx < len(lines) - 1:
                 corrupt_tail = b"".join(lines[last_valid_idx + 1 :])
@@ -613,16 +628,16 @@ class AuditLogger:
                         self._cached_file_path = newest_file
                         self._cached_last_state = recovered
                         return self._cached_last_state
-                    raise RuntimeError(
-                        f"Audit log corruption detected in latest file '{newest_file.name}': {e}. Cannot recover sequence safely."
-                    ) from e
+                    # DAR-10: entire newest_file was corrupt and quarantined to empty — fall through
+                    # to inspect preceding partitions (or resume from GENESIS_HASH if none exist).
 
-            # If newest file is empty (e.g. freshly created partition), inspect preceding partitions
+            # If newest file is empty (freshly created or quarantined above), inspect preceding partitions
             for file_path in reversed(sorted_files[:-1]):
                 try:
                     last_line = self._read_last_nonempty_line(file_path)
                     if last_line:
                         record = json.loads(last_line)
+                        # Cache newest_file path/size (still 0 bytes) because log_event appends to newest_file.
                         self._cached_file_size = newest_file.stat().st_size
                         self._cached_file_path = newest_file
                         self._cached_last_state = (int(record["seq"]), str(record["entry_hash"]))
@@ -715,7 +730,7 @@ class AuditLogger:
             _persist_audit_anchor(
                 month_str, record.seq, record.entry_hash, record.timestamp, file_size=current_size + line_bytes
             )
-            with open(target_file, "a", encoding="utf-8") as f:
+            with open(target_file, "a", encoding="utf-8", newline="\n") as f:
                 f.write(line_str)
                 f.flush()
                 os.fsync(f.fileno())

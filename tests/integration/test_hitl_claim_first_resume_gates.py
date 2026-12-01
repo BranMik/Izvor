@@ -214,3 +214,69 @@ async def test_da204_scatter_branch_uses_branch_local_remaining_and_never_writes
     assert ctx.remaining == ["agent-10003", "agent-10006"]
     # Shared row untouched by the branch
     assert thread_state_manager.get_remaining_agents(channel_id, thread_ts) == snapshot
+
+
+@pytest.mark.anyio
+async def test_dar05_failed_consume_abandons_claim_instead_of_stranding_resuming():
+    """DAR-05: if consume_tool_approval returns False after claim_for_resume succeeded, the
+    checkpoint must NOT stay stuck in RESUMING."""
+    from adapters.slack.actions.hitl_actions import _execute_and_resume_hitl_approval
+
+    channel_id, thread_ts = "C_DAR05A", "1700000810.0001"
+    thread_state_manager.reset_all()
+    gen = thread_state_manager.increment_generation(channel_id, thread_ts)
+    chk = _save_hitl_checkpoint(channel_id, thread_ts, gen=gen, request_id="req_dar05a")
+
+    with (
+        patch("services.hitl.consume_tool_approval", return_value=False),
+        patch("skills.registry.skill_registry.execute_tool_async", new_callable=AsyncMock) as mock_exec,
+        patch("adapters.slack.actions.hitl_actions.post_message_to_slack", AsyncMock(return_value={"ok": True})),
+        patch("services.audit_logger.log_audit_event"),
+        patch("config_store.agent_settings.settings_manager.get_agents_config", return_value={"agent-10001": {"skills": []}}),
+    ):
+        await _execute_and_resume_hitl_approval(_req("req_dar05a", channel_id, thread_ts), user_id="U_ADMIN")
+
+    mock_exec.assert_not_awaited()
+    after = turn_checkpoint_store.get_checkpoint(chk.checkpoint_id)
+    assert after is not None and after.status == "ABANDONED"
+
+
+@pytest.mark.anyio
+async def test_dar05_stopped_resume_does_not_run_fallback_turn():
+    """DAR-05: when resume_from_checkpoint returns cancelled/stopped after tool execution,
+    emit CRITICAL audit + stopped notice, and do NOT invoke _run_fallback()."""
+    from adapters.slack.actions.hitl_actions import _execute_and_resume_hitl_approval
+
+    channel_id, thread_ts = "C_DAR05B", "1700000810.0002"
+    thread_state_manager.reset_all()
+    gen = thread_state_manager.increment_generation(channel_id, thread_ts)
+    _save_hitl_checkpoint(channel_id, thread_ts, gen=gen, request_id="req_dar05b")
+
+    dispatched = []
+    thread_state_manager.configure_task_dispatcher(lambda cid, ts, coro: dispatched.append(coro))
+    logged_events: list[dict] = []
+    try:
+        with (
+            patch("services.hitl.consume_tool_approval", return_value=True),
+            patch("skills.registry.skill_registry.execute_tool_async", AsyncMock(return_value="TOOL DONE")),
+            patch("config_store.agent_settings.settings_manager.get_agents_config", return_value={"agent-10001": {"skills": []}}),
+            patch("adapters.slack.actions.hitl_actions.post_message_to_slack", AsyncMock(return_value={"ok": True})) as mock_post,
+            patch("services.audit_logger.log_audit_event", side_effect=lambda **kw: logged_events.append(kw)),
+            patch(
+                "orchestration.turn_pipeline.TurnPipeline.resume_from_checkpoint",
+                AsyncMock(return_value={"ok": False, "cancelled": True, "reason": "stopped"}),
+            ),
+            patch("orchestration.turn_pipeline.TurnPipeline.run", AsyncMock(return_value={"ok": True})) as mock_run,
+        ):
+            await _execute_and_resume_hitl_approval(_req("req_dar05b", channel_id, thread_ts), user_id="U_ADMIN")
+            assert len(dispatched) == 1
+            await dispatched[0]
+
+        assert any(
+            ev.get("event_type") == "HITL_TOOL_EXECUTED_CHECKPOINT_ABANDONED" and ev.get("severity") == "CRITICAL"
+            for ev in logged_events
+        )
+        assert any("stopped" in (c.kwargs.get("text") or "").lower() for c in mock_post.await_args_list)
+        mock_run.assert_not_awaited()
+    finally:
+        thread_state_manager.reset_task_dispatcher()

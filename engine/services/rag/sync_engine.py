@@ -116,6 +116,7 @@ class SyncReconciliationEngine:
             stats = {"new": 0, "modified": 0, "deleted": 0, "unchanged": 0}
             current_config_hash = self._current_config_hash()
             had_errors = False
+            manifest_invalidated = False
 
             diff = await asyncio.to_thread(
                 self.manifest_manager.diff_filesystem,
@@ -192,6 +193,7 @@ class SyncReconciliationEngine:
                     if old_chunks_deleted:
                         try:
                             removed_ids = self.manifest_manager.remove_document(rel_doc_id)
+                            manifest_invalidated = True
                             if removed_ids:
                                 logger.warning(
                                     f"[RAG Sync] Invalidated manifest entry for '{rel_doc_id}' "
@@ -241,7 +243,7 @@ class SyncReconciliationEngine:
             if not had_errors and (has_mutations or self.manifest_manager.get_config_hash() != current_config_hash):
                 self.manifest_manager.set_config_hash(current_config_hash)
                 await asyncio.to_thread(self.manifest_manager.save)
-            elif has_mutations:
+            elif has_mutations or manifest_invalidated:
                 await asyncio.to_thread(self.manifest_manager.save)
 
             logger.info(

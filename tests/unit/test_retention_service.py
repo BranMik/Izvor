@@ -223,6 +223,14 @@ def test_forget_thread():
             "INSERT INTO turn_traces (trace_id, session_id, channel_id, thread_ts, agent_key, stage_name, duration_ms, status, created_at) VALUES ('tr_f', 's', ?, ?, 'a', 'stg', 5.0, 'OK', ?)",
             (cid, tts, now),
         )
+        conn.execute(
+            "INSERT INTO thread_retry_state (channel_id, thread_ts, retry_queue_json, already_retried_json, errored_503_json, updated_at) VALUES (?, ?, '[\"agent-10001\"]', '[]', '[]', ?)",
+            (cid, tts, now),
+        )
+        conn.execute(
+            "INSERT INTO thread_generations (channel_id, thread_ts, generation, updated_at) VALUES (?, ?, 2, ?)",
+            (cid, tts, now),
+        )
 
     # In-memory thread state setup
     thread_state_manager.set_remaining_agents(cid, tts, ["agent-10001"])
@@ -258,6 +266,8 @@ def test_forget_thread():
         for tbl in [
             "thread_sessions",
             "thread_context",
+            "thread_retry_state",
+            "thread_generations",
             "spend_ledger",
             "hitl_approvals",
             "thread_skills",
@@ -331,6 +341,14 @@ def test_prune_extended_sessions_spend_archives_and_audit_anchors(tmp_path):
         )
         conn.execute(
             "INSERT INTO thread_notes_state (channel_id, thread_ts, live_note_content, updated_at) VALUES ('C_STALE', '10.1', 'old', ?), ('C_ACTIVE', '20.2', 'keep', ?);",
+            (now - 95 * day, now - 95 * day),
+        )
+        conn.execute(
+            "INSERT INTO thread_retry_state (channel_id, thread_ts, retry_queue_json, already_retried_json, errored_503_json, updated_at) VALUES ('C_STALE', '10.1', '[]', '[]', '[]', ?), ('C_ACTIVE', '20.2', '[]', '[]', '[]', ?);",
+            (now - 95 * day, now - 95 * day),
+        )
+        conn.execute(
+            "INSERT INTO thread_generations (channel_id, thread_ts, generation, updated_at) VALUES ('C_STALE', '10.1', 3, ?), ('C_ACTIVE', '20.2', 1, ?);",
             (now - 95 * day, now - 95 * day),
         )
 
@@ -425,6 +443,9 @@ def test_prune_extended_sessions_spend_archives_and_audit_anchors(tmp_path):
             assert conn.execute("SELECT COUNT(*) FROM thread_context WHERE channel_id = 'C_STALE'").fetchone()[0] == 0
             assert conn.execute("SELECT COUNT(*) FROM thread_usage_meta WHERE channel_id = 'C_STALE'").fetchone()[0] == 0
             assert conn.execute("SELECT COUNT(*) FROM thread_notes_state WHERE channel_id = 'C_STALE'").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM thread_retry_state WHERE channel_id = 'C_STALE'").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM thread_generations WHERE channel_id = 'C_STALE'").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM thread_generations WHERE channel_id = 'C_ACTIVE'").fetchone()[0] == 1
             closed_seqs = [r[0] for r in conn.execute("SELECT seq FROM audit_anchors WHERE month = ?", (closed_month,)).fetchall()]
             assert closed_seqs == [20]
             assert conn.execute("SELECT COUNT(*) FROM audit_anchors WHERE month = ?", (orphan_month,)).fetchone()[0] == 0

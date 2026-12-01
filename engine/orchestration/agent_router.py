@@ -338,24 +338,6 @@ async def process_and_respond(
                         "heuristic-only screening is active for this message."
                     ),
                 )
-                try:
-                    from services.audit_logger import log_audit_event_async
-
-                    await log_audit_event_async(
-                        event_type="GUARDRAIL_DEGRADED_OPEN",
-                        actor={"type": "user", "id": user_id or "unknown"},
-                        action="notify_guardrail_degraded",
-                        target=f"{channel_id}:{thread_ts}",
-                        severity="CRITICAL",
-                        status="DEGRADED",
-                        details={
-                            "reason": failure_reason,
-                            "channel_id": channel_id,
-                            "thread_ts": thread_ts,
-                        },
-                    )
-                except Exception as ae:  # noqa: BLE001
-                    logger.error(f"[GUARDRAIL] Failed to emit degraded-notice audit event: {ae}")
         except Exception as e:  # noqa: BLE001
             from config_store.system_settings import get_guardrail_fail_mode
             fail_mode = get_guardrail_fail_mode()

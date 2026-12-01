@@ -256,8 +256,10 @@ async def test_da205_mid_swap_failure_invalidates_manifest_and_reindexes(tmp_pat
     stats2 = await engine.reconcile()
     assert stats2["modified"] == 0  # swap failed
     assert stats2["errors"], "expected a recorded modify error"
-    # Mid-swap failure after old-chunk deletion -> manifest invalidated
+    # Mid-swap failure after old-chunk deletion -> manifest invalidated in memory AND on disk (DAR-11)
     assert manifest_mgr.get_record("shared/overview.md") is None
+    fresh_disk_mgr = ManifestManager(manifest_path=tmp_path / "manifest.json")
+    assert fresh_disk_mgr.get_record("shared/overview.md") is None
 
     # Next reconcile treats the doc as new and re-indexes it
     flaky_store.fail_insert = False

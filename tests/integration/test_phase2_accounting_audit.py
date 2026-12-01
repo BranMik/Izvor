@@ -234,3 +234,59 @@ async def test_dar04_delete_thread_audit_failure_does_not_raise_name_error():
     ):
         with pytest.raises(RuntimeError, match="purge failed"):
             await delete_thread_data("C_GDPR2", "1700002000.0002", admin_user="admin")
+
+
+def test_dar09_daily_fallback_survives_clear_session_and_resets_on_daily_reset():
+    """DAR-09: clear_session() clears per-session fallback but preserves daily fallback spend;
+    reset_daily_spend() clears daily fallback spend."""
+    spend_governance.reset_fallback_counters_for_tests()
+    try:
+        spend_governance.record_fallback_usage("C_D9:1.0", cost_usd=5.0)
+        spend_governance.clear_session("C_D9:1.0")
+        assert spend_governance.get_fallback_cost_usd("C_D9:1.0") == 0.0
+        assert spend_governance.get_daily_fallback_cost_usd() == pytest.approx(5.0)
+
+        tripped, cost, _ = spend_governance.is_budget_exceeded(
+            session_id="C_D9:2.0",
+            threshold_usd=100.0,
+            enabled=True,
+            current_cost_usd=0.0,
+            daily_budget_usd=4.0,
+        )
+        assert tripped is True
+        assert cost >= 5.0
+
+        spend_governance.reset_daily_spend()
+        assert spend_governance.get_daily_fallback_cost_usd() == 0.0
+    finally:
+        spend_governance.reset_fallback_counters_for_tests()
+
+
+def test_dar10_all_corrupt_newest_file_quarantined_and_lf_anchor_size_exact(tmp_path):
+    """DAR-10: an entirely corrupt newest audit file is quarantined without raising RuntimeError,
+    resumes from preceding partition/genesis, and writes LF newlines matching anchored file_size."""
+    test_dir = _audit_dir_fixture(tmp_path)
+    try:
+        r1 = audit_logger.log_event(
+            event_type="TEST_EVENT", actor={"type": "system", "id": "s"}, action="a1", target="t"
+        )
+        f = audit_logger.get_month_file_path()
+        # Check exact LF byte-size parity with anchor
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT file_size FROM audit_anchors WHERE seq = ?", (r1["seq"],)
+            ).fetchone()
+        assert row is not None and row[0] == f.stat().st_size
+
+        # Corrupt the entire file (no valid lines remain)
+        f.write_bytes(b"<<<TOTAL_CORRUPTION>>>\n")
+        audit_logger.invalidate_cached_state_for_tests()
+
+        r2 = audit_logger.log_event(
+            event_type="TEST_EVENT", actor={"type": "system", "id": "s"}, action="a2", target="t"
+        )
+        assert r2["seq"] == 1
+        assert (test_dir / (f.name + ".corrupt")).exists()
+        assert verify_audit_log_integrity(audit_dir=test_dir, check_anchors=False).valid is True
+    finally:
+        audit_logger.reset_paths()

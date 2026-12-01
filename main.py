@@ -84,10 +84,11 @@ async def keep_loop_alive():
 
 async def periodic_thread_state_cleanup():
     """
-    Periodically purges inactive expired thread states to prevent unbounded memory growth
-    and purges expired cached downloaded Slack files.
+    Periodically purges inactive expired thread states to prevent unbounded memory growth,
+    reclaims stale RESUMING checkpoints, and purges expired cached downloaded Slack files.
     """
     from services.slack import cleanup_old_downloads
+    from services.turn_checkpoint_store import turn_checkpoint_store
 
     while True:
         try:
@@ -95,6 +96,7 @@ async def periodic_thread_state_cleanup():
             cleaned = thread_state_manager.cleanup_expired_threads()
             if cleaned > 0:
                 logger.info(f"[CLEANUP] Pruned {cleaned} inactive thread state(s)")
+            await asyncio.to_thread(turn_checkpoint_store.recover_stale_resuming, 300.0)
             downloads_hours = system_settings_manager.get_retention_downloads_hours()
             if downloads_hours > 0:
                 await asyncio.to_thread(cleanup_old_downloads, float(downloads_hours) * 3600.0)
@@ -267,11 +269,12 @@ async def lifespan(app: FastAPI):
         )
         raise
 
-    # Reclaim checkpoints left stuck in RESUMING by a previous crashed/killed process
+    # Reclaim all checkpoints left stuck in RESUMING by a previous crashed/killed process
+    # (single-process WEB_CONCURRENCY=1 guarantees zero live resumptions at startup).
     try:
         from services.turn_checkpoint_store import turn_checkpoint_store
 
-        turn_checkpoint_store.recover_stale_resuming(older_than_seconds=300.0)
+        turn_checkpoint_store.recover_stale_resuming(older_than_seconds=0.0, include_null_claimed_at=True)
     except Exception as recovery_err:  # noqa: BLE001
         logger.warning(f"[STARTUP] Stale RESUMING checkpoint recovery failed: {recovery_err}")
 
