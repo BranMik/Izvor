@@ -97,10 +97,10 @@ async def _execute_and_resume_hitl_approval(req: Any, user_id: str) -> None:
                 _should_unmask_tool_args,
                 _unmask_argument_values,
             )
-            from services.hitl import consume_tool_approval
+            from services.hitl import consume_tool_approval_async
 
             principal = ToolPrincipal(kind="agent", id=agent_name)
-            consumed = consume_tool_approval(channel_id, thread_ts, fn_name, fn_args, agent_name=agent_name)
+            consumed = await consume_tool_approval_async(channel_id, thread_ts, fn_name, fn_args, agent_name=agent_name)
             if not consumed:
                 logger.warning(
                     f"[HITL] Approval consumption failed or expired for '{fn_name}' in {(channel_id, thread_ts)} "
@@ -369,7 +369,7 @@ async def _handle_hitl_approve_tool(
     view_state: dict[str, Any],
 ) -> Response | None:
     val = action.get("value", "")
-    from services.hitl import approve_hitl_request, get_pending_request
+    from services.hitl import approve_hitl_request_async, get_pending_request
 
     req = get_pending_request(val)
     if req:
@@ -393,7 +393,7 @@ async def _handle_hitl_approve_tool(
                 )
             return Response(status_code=403)
 
-        approved_req = approve_hitl_request(val)
+        approved_req = await approve_hitl_request_async(val)
         if approved_req:
             await log_audit_event_async(
                 event_type="HITL_APPROVED",
@@ -452,7 +452,7 @@ async def _handle_hitl_deny_tool(
     view_state: dict[str, Any],
 ) -> Response | None:
     val = action.get("value", "")
-    from services.hitl import deny_hitl_request, get_pending_request
+    from services.hitl import deny_hitl_request_async, get_pending_request
 
     req = get_pending_request(val)
     if req:
@@ -476,7 +476,7 @@ async def _handle_hitl_deny_tool(
                 )
             return Response(status_code=403)
 
-        denied_req = deny_hitl_request(val)
+        denied_req = await deny_hitl_request_async(val)
         if denied_req:
             await log_audit_event_async(
                 event_type="HITL_DENIED",

@@ -90,8 +90,7 @@ def test_auth_failure_burst_suppression(tmp_path: Path):
 
     slack_security.set_audit_logger_hook(mock_log_audit_event)
     try:
-        with slack_security._auth_failure_lock:
-            slack_security._auth_failure_tracker.clear()
+        slack_security.reset_auth_failure_tracker()
 
         client_id = "test_attacker_ip_1"
 
@@ -106,8 +105,7 @@ def test_auth_failure_burst_suppression(tmp_path: Path):
             assert ev["actor"]["id"] == client_id
 
         # Advance time beyond 60s window to trigger aggregated summary
-        with slack_security._auth_failure_lock:
-            slack_security._auth_failure_tracker[client_id]["window_start"] -= 65.0
+        slack_security.age_auth_failure_window_for_tests(client_id, 65.0)
 
         # Next attempt triggers the summary of the 3 suppressed events + 1 new event
         _record_auth_failure_audit(client_id)

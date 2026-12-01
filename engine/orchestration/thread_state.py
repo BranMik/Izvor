@@ -488,16 +488,14 @@ class ThreadStateManager:
         self.discussion.cancel_active_task(channel_id, thread_ts)
         logger.info(f"[THREAD STATE] Thread {(channel_id, thread_ts)} suspended. Routing queue preserved.")
 
-    def interrupt_discussion(self, channel_id: str, thread_ts: str) -> None:
+    def _interrupt_discussion_db(self, channel_id: str, thread_ts: str) -> None:
         from core.database import get_db_transaction
 
-        self._touch(channel_id, thread_ts)
-        with get_db_transaction(immediate=True):
+        with get_db_transaction(immediate=True) as conn:
             new_gen = self.retry.increment_generation(channel_id, thread_ts)
             logger.info(
                 f"[THREAD STATE] Interrupting discussion for thread {(channel_id, thread_ts)}. New generation: {new_gen}"
             )
-            self.discussion.cancel_active_task(channel_id, thread_ts)
             self._invalidate_thread_pauses(channel_id, thread_ts)
             self.discussion._update_fields(
                 channel_id,
@@ -522,14 +520,28 @@ class ThreadStateManager:
             self.retry.clear_already_retried(channel_id, thread_ts)
             self.retry.clear_503_errored_agents(channel_id, thread_ts)
             self.evidence.clear_thread_evidence(channel_id, thread_ts)
+            conn.execute(
+                "UPDATE thread_sessions SET last_activity = ? WHERE channel_id = ? AND thread_ts = ?",
+                (time.time(), channel_id, thread_ts),
+            )
 
-    def request_stop(self, channel_id: str, thread_ts: str) -> None:
+    def interrupt_discussion(self, channel_id: str, thread_ts: str) -> None:
+        self._touch(channel_id, thread_ts, sync_db=False)
+        self.discussion.cancel_active_task(channel_id, thread_ts)
+        self._interrupt_discussion_db(channel_id, thread_ts)
+
+    async def interrupt_discussion_async(self, channel_id: str, thread_ts: str) -> None:
+        """DAR-12: cancels asyncio task on the event loop, then runs DB mutations off-loop."""
+        from core.database import run_db_write
+
+        self._touch(channel_id, thread_ts, sync_db=False)
+        self.discussion.cancel_active_task(channel_id, thread_ts)
+        await run_db_write(lambda _conn: self._interrupt_discussion_db(channel_id, thread_ts))
+
+    def _request_stop_db(self, channel_id: str, thread_ts: str) -> None:
         from core.database import get_db_transaction
 
-        self._touch(channel_id, thread_ts)
-        thread_key = (channel_id, thread_ts)
-        with get_db_transaction(immediate=True):
-            self.discussion.cancel_active_task(channel_id, thread_ts)
+        with get_db_transaction(immediate=True) as conn:
             self._invalidate_thread_pauses(channel_id, thread_ts)
             self.discussion._update_fields(
                 channel_id,
@@ -554,7 +566,13 @@ class ThreadStateManager:
             self.retry.clear_already_retried(channel_id, thread_ts)
             self.retry.clear_503_errored_agents(channel_id, thread_ts)
             self.evidence.clear_thread_evidence(channel_id, thread_ts)
-        logger.info(f"[THREAD STATE] Stop requested for thread {thread_key}. Queues and limits cleared.")
+            conn.execute(
+                "UPDATE thread_sessions SET last_activity = ? WHERE channel_id = ? AND thread_ts = ?",
+                (time.time(), channel_id, thread_ts),
+            )
+
+    def _trigger_stop_notifications(self, channel_id: str, thread_ts: str) -> None:
+        logger.info(f"[THREAD STATE] Stop requested for thread {(channel_id, thread_ts)}. Queues and limits cleared.")
         try:
             from agents import trigger_thread_notes_update, trigger_usage_update
 
@@ -562,6 +580,21 @@ class ThreadStateManager:
             trigger_usage_update(channel_id=channel_id, thread_ts=thread_ts, is_completed=True)
         except Exception as e:  # noqa: BLE001 - Error boundary ensures notification errors do not abort stop request
             logger.debug(f"[THREAD STATE] Could not finalize thread note or usage on stop: {e}")
+
+    def request_stop(self, channel_id: str, thread_ts: str) -> None:
+        self._touch(channel_id, thread_ts, sync_db=False)
+        self.discussion.cancel_active_task(channel_id, thread_ts)
+        self._request_stop_db(channel_id, thread_ts)
+        self._trigger_stop_notifications(channel_id, thread_ts)
+
+    async def request_stop_async(self, channel_id: str, thread_ts: str) -> None:
+        """DAR-12: cancels asyncio task on the event loop, runs DB stop off-loop, then notifies."""
+        from core.database import run_db_write
+
+        self._touch(channel_id, thread_ts, sync_db=False)
+        self.discussion.cancel_active_task(channel_id, thread_ts)
+        await run_db_write(lambda _conn: self._request_stop_db(channel_id, thread_ts))
+        self._trigger_stop_notifications(channel_id, thread_ts)
 
     def register_cleanup_hook(self, hook: Any) -> None:
         """Registers a callback (channel_id: str, thread_ts: str) -> None for satellite state cleanup."""

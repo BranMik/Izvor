@@ -37,10 +37,12 @@ def test_conftest_isolation_seed_mutations() -> None:
     record_turn_trace("C:1", "C", "1", "agent-1", "validation", 12.5)
 
     # DA-403: in-memory thread-state and spend reservations must also be reset between tests
+    from unittest.mock import MagicMock
     from orchestration.thread_state import thread_state_manager
     from pipeline.spend_governance import spend_governance
 
     thread_state_manager.retry.add_to_retry_queue("C_LEAK", "1", "agent-10001")
+    thread_state_manager.set_active_task("C_LEAK", "1", MagicMock())
     spend_governance.reserve_budget("C_LEAK:1", "res_leak", 1.5, threshold_usd=1000.0, daily_budget_usd=1000.0)
 
 
@@ -66,6 +68,7 @@ def test_conftest_isolation_verifies_clean_slate() -> None:
     from pipeline.spend_governance import spend_governance
 
     assert thread_state_manager.retry.get_retry_queue("C_LEAK", "1") == []
+    assert thread_state_manager.discussion.active_thread_tasks == {}
     assert spend_governance.get_active_reservations_usd() == 0.0
 
 

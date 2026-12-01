@@ -67,6 +67,11 @@ def llm_settings_file_is_overridden() -> bool:
     return _llm_settings_file_override is not None
 
 
+def get_llm_settings_file_override() -> Path | None:
+    """Returns the currently configured settings-file override for tests, or None."""
+    return _llm_settings_file_override
+
+
 def _read_llm_settings_json() -> dict[str, Any] | None:
     """Reads the active LLM settings JSON file (override path when configured). None if unreadable."""
     path = _llm_settings_file_override if _llm_settings_file_override is not None else SYSTEM_SETTINGS_FILE
@@ -109,9 +114,6 @@ def get_llm_retry_backoff_base() -> float:
     if data is not None:
         return float(data.get("llm_retry_backoff_base", 1.5))
     return 1.5
-
-
-LLM_MAX_RETRIES = get_llm_max_retries()
 
 
 _privacy_mode_provider: Callable[[], bool] | None = None

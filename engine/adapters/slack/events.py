@@ -405,7 +405,7 @@ async def handle_slack_events(request: Request, background_tasks: BackgroundTask
                     logger.info(
                         f"[WEBHOOK] Stop command received from user in channel {channel_id}, thread {thread_ts}. Stopping thread discussion."
                     )
-                    thread_state_manager.request_stop(channel_id, thread_ts)
+                    await thread_state_manager.request_stop_async(channel_id, thread_ts)
                     return Response(status_code=200)
 
                 # User messages must either have a bracketed tag, be an app_mention/DM, or contain a recognized slash command
@@ -435,7 +435,7 @@ async def handle_slack_events(request: Request, background_tasks: BackgroundTask
                         logger.info(
                             f"[WEBHOOK] Ongoing discussion in thread {thread_ts} detected. Interrupting discussion for new query (len: {len(raw_text)})"
                         )
-                        thread_state_manager.interrupt_discussion(channel_id, thread_ts)
+                        await thread_state_manager.interrupt_discussion_async(channel_id, thread_ts)
 
                     logger.info(
                         f"[WEBHOOK] DISPATCHING BackgroundTask for '{event_type}' - channel: {channel_id}, thread: {thread_ts}"

@@ -165,6 +165,52 @@ async def test_dar03_cancelled_writer_caller_does_not_kill_writer_thread():
     assert row is not None
 
 
+@pytest.mark.anyio
+async def test_dar12_hitl_and_thread_stop_write_paths_stay_off_event_loop():
+    """DAR-12: approve_hitl_request_async and request_stop_async run through the serialized
+    off-loop DB writer so the event loop remains responsive even during write contention."""
+    from services.hitl import approve_hitl_request_async, register_hitl_request
+
+    db_manager.start_writer()
+    started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    try:
+        req = register_hitl_request(
+            channel_id="C_DAR12",
+            thread_ts="1700007100.0001",
+            agent_name="agent-10001",
+            skill_name="mcp_mock_db",
+            fn_name="drop_table",
+            fn_args={"table": "tmp"},
+            initiator_user_id="U_INIT",
+        )
+
+        def hold_writer(conn):
+            loop.call_soon_threadsafe(started.set)
+            time.sleep(0.25)
+            return True
+
+        blocker = asyncio.create_task(run_db_write(hold_writer))
+        await started.wait()
+
+        t0 = time.monotonic()
+        approve_task = asyncio.create_task(approve_hitl_request_async(req.request_id))
+        stop_task = asyncio.create_task(thread_state_manager.request_stop_async("C_DAR12", "1700007100.0001"))
+        # Calling/creating async off-loop writes must return to the event loop immediately (< 50 ms)
+        await asyncio.sleep(0.01)
+        dispatch_elapsed_ms = (time.monotonic() - t0) * 1000.0
+        assert dispatch_elapsed_ms < 50.0
+
+        assert await blocker is True
+        approved = await approve_task
+        assert approved is not None and approved.status == "APPROVED"
+        await stop_task
+        assert thread_state_manager.is_stopped("C_DAR12", "1700007100.0001") is True
+    finally:
+        db_manager.stop_writer()
+        thread_state_manager.cleanup_thread("C_DAR12", "1700007100.0001")
+
+
 # ---------- DA-205 ----------
 
 

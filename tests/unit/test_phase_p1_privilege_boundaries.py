@@ -814,7 +814,7 @@ async def test_layer2_caller_delegated_agent_skill_rbac():
             thread_skills_manager.clear_thread(channel_id, thread_ts)
 
     finally:
-        skill_registry._skills.pop("admin_crawler", None)
+        skill_registry.remove_skill_definition_for_tests("admin_crawler")
 
 
 def test_global_requires_admin_skill_blocked_for_non_admin_caller(tmp_path):

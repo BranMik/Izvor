@@ -43,8 +43,10 @@ from core.config import (  # noqa: E402
 )
 from core.llm_utils import (  # noqa: E402
     configure_llm_completion_fn,
+    configure_llm_settings_file,
     configure_llm_sleep_fn,
     reset_llm_completion_fn,
+    reset_llm_settings_file,
     reset_llm_sleep_fn,
 )
 from orchestration.agent_router import (  # noqa: E402
@@ -83,8 +85,7 @@ from services.web_tools import (  # noqa: E402
 )
 from tests.e2e.guardrail_stub import (  # noqa: E402
     deterministic_embeddings_fn,
-    install_e2e_guardrail_stub,
-    remove_e2e_guardrail_stub,
+    seed_guardrail_lancedb_dir,
 )
 from tests.e2e.hybrid_interceptor import HybridInterceptor  # noqa: E402
 from tests.e2e.protocol_client import (  # noqa: E402
@@ -274,17 +275,21 @@ def _standalone_cli_isolation() -> Iterator[None]:
         )
         app_settings_manager.configure_paths(settings_file=temp_app, backup_file=temp_app_bak)
         system_settings_manager.configure_paths(settings_file=temp_sys, backup_file=temp_sys_bak)
+        configure_llm_settings_file(temp_sys)
         pii_masker.configure_paths(exclusions_file=temp_excl)
         db_manager.configure_paths(db_path=iso / "e2e_cli_izvor.db")
         configure_flat_paths(temp_flat)
         configure_note_paths(temp_notes)
         configure_local_tools_paths(workspace_dir=PROJECT_ROOT, agents_resources_dir=temp_res)
+        seed_guardrail_lancedb_dir(temp_lancedb)
         guardrail_service.configure_paths(db_dir=temp_lancedb)
+        guardrail_service.clear_cache()
         EmbeddingService.configure_embeddings_fn(deterministic_embeddings_fn())
         try:
             yield
         finally:
             EmbeddingService.reset_embeddings_fn()
+            guardrail_service.clear_cache()
             guardrail_service.reset_paths()
             reset_local_tools_paths()
             reset_note_paths()
@@ -292,10 +297,12 @@ def _standalone_cli_isolation() -> Iterator[None]:
             db_manager.reset_paths()
             pii_masker.reset_paths()
             system_settings_manager.reset_paths()
+            reset_llm_settings_file()
             app_settings_manager.reset_paths()
             settings_manager.reset_paths()
             pricing_service.reset_paths()
             audit_logger.reset_paths()
+            db_manager.stop_writer()
             db_manager.close_all_connections()
 
 
@@ -390,10 +397,6 @@ class E2ETestRunner:
         usage_tracker.clear_all()
         mcp_client_manager.reset_transport_factory()
         reset_router_deps()
-        # DA-302/DA-401: same stub as the root conftest autouse fixtures — no-op guardrail
-        # checker + deterministic embeddings — so the loud fail-open degradation notice
-        # does not fire on the intentionally empty isolated LanceDB during e2e.
-        install_e2e_guardrail_stub()
 
         start = time.time()
         scenario_tag = f"{self.run_prefix}-[{scenario.id}]"
@@ -484,7 +487,6 @@ class E2ETestRunner:
             reset_llm_sleep_fn()
             reset_router_sleep_fn()
             reset_router_deps()
-            remove_e2e_guardrail_stub()
             reset_web_search_fn()
             reset_web_fetch_fn()
             mcp_client_manager.reset_transport_factory()

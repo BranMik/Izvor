@@ -342,9 +342,9 @@ def test_zero_monkeypatch_usage_in_test_suite():
 
 def test_no_direct_private_module_attribute_assignment_in_tests():
     """
-    DA-404: flags `alias._private = ...` and `alias._private[...] = ...` in test files, where alias
-    is a module/manager name (not `self`). Tests must use the module's configure_*/reset_* DI APIs
-    instead of assigning module privates directly (the bypass form of the monkeypatch rule).
+    DA-404: flags direct mutations of private attributes (`._*`) on non-`self` targets in test files
+    (including nested subscripts, chained attributes, `del`, and mutating container calls).
+    Tests must use the module's configure_*/reset_* DI APIs instead of mutating privates directly.
     """
     import ast
 
@@ -352,6 +352,47 @@ def test_no_direct_private_module_attribute_assignment_in_tests():
 
     # Third-party library classes patched in tests (restored in finally); not Izvor module state.
     third_party_patch_attrs = {"_izvor_dual_xpath"}  # ddgs ENGINES yahoo-class patch flag used by web_tools
+    mutating_methods = {
+        "clear",
+        "pop",
+        "append",
+        "extend",
+        "update",
+        "setdefault",
+        "remove",
+        "discard",
+        "add",
+    }
+
+    def _root_name(expr: ast.AST) -> str | None:
+        cur = expr
+        while isinstance(cur, (ast.Attribute, ast.Subscript)):
+            cur = cur.value
+        return cur.id if isinstance(cur, ast.Name) else None
+
+    def _find_private_attr(expr: ast.AST) -> ast.Attribute | None:
+        if _root_name(expr) == "self":
+            return None
+        cur: ast.AST | None = expr
+        while cur is not None:
+            if isinstance(cur, ast.Subscript):
+                cur = cur.value
+            elif isinstance(cur, ast.Attribute):
+                is_dunder = cur.attr.startswith("__") and cur.attr.endswith("__")
+                if (
+                    cur.attr.startswith("_")
+                    and not is_dunder
+                    and cur.attr not in third_party_patch_attrs
+                ):
+                    return cur
+                cur = cur.value
+            else:
+                return None
+        return None
+
+    def _format_target(attr_node: ast.Attribute) -> str:
+        root = _root_name(attr_node) or "<expr>"
+        return f"{root}.{attr_node.attr}"
 
     violations = []
 
@@ -368,25 +409,33 @@ def test_no_direct_private_module_attribute_assignment_in_tests():
                 targets = list(node.targets)
             elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
                 targets = [node.target]
+            elif isinstance(node, ast.Delete):
+                targets = list(node.targets)
+            elif isinstance(node, ast.Call):
+                if (
+                    isinstance(node.func, ast.Attribute)
+                    and node.func.attr in mutating_methods
+                ):
+                    priv = _find_private_attr(node.func.value)
+                    if priv is not None:
+                        violations.append(
+                            f"{py_file.relative_to(root_dir)}:{node.lineno} mutates private attribute "
+                            f"'{_format_target(priv)}' via '.{node.func.attr}()'"
+                        )
+                continue
             else:
                 continue
 
             for target in targets:
-                inner = target.value if isinstance(target, ast.Subscript) else target
-                if (
-                    isinstance(inner, ast.Attribute)
-                    and inner.attr.startswith("_")
-                    and inner.attr not in third_party_patch_attrs
-                    and isinstance(inner.value, ast.Name)
-                    and inner.value.id != "self"
-                ):
+                priv = _find_private_attr(target)
+                if priv is not None:
                     violations.append(
-                        f"{py_file.relative_to(root_dir)}:{node.lineno} directly assigns private attribute "
-                        f"'{inner.value.id}.{inner.attr}'"
+                        f"{py_file.relative_to(root_dir)}:{node.lineno} directly assigns/deletes private attribute "
+                        f"'{_format_target(priv)}'"
                     )
 
     assert not violations, (
-        f"Found {len(violations)} direct private-attribute assignments in the test suite:\n"
+        f"Found {len(violations)} direct private-attribute mutations in the test suite:\n"
         + "\n".join(violations)
         + "\nUse the module's configure_*/reset_* test APIs (dependency injection) instead of mutating privates."
     )

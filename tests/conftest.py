@@ -20,6 +20,7 @@ from config_store.agent_settings import (
 from core.llm_utils import (
     configure_default_llm_guard,
     configure_llm_settings_file,
+    get_llm_settings_file_override,
     llm_providers_are_set,
     llm_settings_file_is_overridden,
     reset_default_llm_guard,
@@ -385,6 +386,7 @@ def isolate_database_for_tests(tmp_path, _session_template_db):
 
     yield test_db_path
 
+    db_manager.stop_writer()
     db_manager.close_all_connections()
 
 
@@ -396,21 +398,13 @@ def isolate_thread_state_files_for_tests(isolate_database_for_tests):
     """
     from core.database import db_manager
     from core.paths import DB_PATH as REAL_DB_PATH
-    from core.task_utils import safe_cancel_task
-
     if "agents.usage_agent" in sys.modules:
         sys.modules["agents.usage_agent"].usage_tracker.clear_all()
 
     yield
 
     if "agents.thread_notes_agent" in sys.modules:
-        thread_notes_agent = sys.modules["agents.thread_notes_agent"]
-        for task in list(thread_notes_agent._RUNNING_TASKS.values()):
-            safe_cancel_task(task)
-        thread_notes_agent._RUNNING_TASKS.clear()
-        thread_notes_agent._PENDING_UPDATES.clear()
-        thread_notes_agent._PENDING_COMPLETED.clear()
-        thread_notes_agent.THREAD_LOCKS.clear()
+        sys.modules["agents.thread_notes_agent"].reset_thread_notes()
 
     leaked_prod_db = db_manager.db_path.resolve() == REAL_DB_PATH.resolve()
     if leaked_prod_db:
@@ -447,55 +441,34 @@ def isolate_mcp_client_for_tests():
 
 @pytest.fixture(autouse=True)
 def mock_embedding_service_for_tests():
-    import hashlib
-    import math
-
-    from services.rag.config import EMBEDDING_DIM
     from services.rag.embeddings import EmbeddingService
+    from tests.e2e.guardrail_stub import deterministic_embeddings_fn
 
-    def _unit_vector(text: str) -> list[float]:
-        # DA-401: deterministic non-zero unit-norm vector so cosine similarity is well-defined
-        # (all-zero vectors made the guardrail's cosine comparison degenerate in every test).
-        block = hashlib.sha256(text.encode("utf-8")).digest()
-        vals: list[float] = []
-        while len(vals) < EMBEDDING_DIM:
-            block = hashlib.sha256(block).digest()
-            vals.extend((b / 255.0) * 2.0 - 1.0 for b in block)
-        vals = vals[:EMBEDDING_DIM]
-        norm = math.sqrt(sum(v * v for v in vals)) or 1.0
-        return [v / norm for v in vals]
-
-    async def dummy_get_embeddings(texts):
-        if not texts:
-            return []
-        return [_unit_vector(t) for t in texts]
-
-    EmbeddingService.configure_embeddings_fn(dummy_get_embeddings)
+    EmbeddingService.configure_embeddings_fn(deterministic_embeddings_fn())
     try:
         yield
     finally:
         EmbeddingService.reset_embeddings_fn()
 
 
-@pytest.fixture(autouse=True)
-def isolate_guardrail_for_tests(tmp_path):
-    """Isolates guardrail LanceDB path per test so tests never touch production RAG cache."""
-    from unittest.mock import AsyncMock
+@pytest.fixture(scope="session")
+def _session_guardrail_lancedb_template(tmp_path_factory) -> Path:
+    """Builds one pre-seeded LanceDB guardrail template per test session (<2 ms copy per test)."""
+    from tests.e2e.guardrail_stub import seed_guardrail_lancedb_dir
 
+    tpl_dir = tmp_path_factory.mktemp("guardrail_lancedb_tpl")
+    return seed_guardrail_lancedb_dir(tpl_dir)
+
+
+@pytest.fixture(autouse=True)
+def isolate_guardrail_for_tests(tmp_path, _session_guardrail_lancedb_template: Path):
+    """Isolates guardrail LanceDB path with a pre-seeded table so heuristic and semantic checks stay active."""
     from services.security.guardrail import guardrail_service
 
     iso_dir = tmp_path / "_conftest_iso" / "lancedb"
-    iso_dir.mkdir(parents=True, exist_ok=True)
+    shutil.copytree(_session_guardrail_lancedb_template, iso_dir, dirs_exist_ok=True)
     guardrail_service.configure_paths(db_dir=iso_dir)
-    # DA-302/DA-401: tests get a clean no-op guardrail checker by default so the loud
-    # degradation notice does not fire on the empty isolated LanceDB. Import the router
-    # module unconditionally — tests may import it lazily inside the test body, and a
-    # sys.modules check here would miss that and let the real guardrail run. Tests
-    # exercising the real semantic guardrail call reset_guardrail_checker() explicitly
-    # (test_guardrail_semantic_e2e.py).
-    from orchestration import agent_router as _router_mod
-
-    _router_mod.configure_guardrail_checker(AsyncMock(return_value=False))
+    guardrail_service.clear_cache()
     yield
     guardrail_service.clear_cache()
 
@@ -537,7 +510,12 @@ def assert_llm_settings_reads_stay_isolated():
     from config_store.system_settings import system_settings_manager
 
     if system_settings_manager.active_settings_file != REAL_SYS_SETTINGS_FILE:
-        assert llm_providers_are_set() or llm_settings_file_is_overridden(), (
+        override_path = get_llm_settings_file_override()
+        assert llm_providers_are_set() or (
+            llm_settings_file_is_overridden()
+            and override_path is not None
+            and override_path.resolve() != REAL_SYS_SETTINGS_FILE.resolve()
+        ), (
             "DA-406 guard tripped: system_settings_manager is isolated to a temp file but "
             "core.llm_utils fallback reads would use the tracked production "
             "config/settings/system_settings.json. Register the DI providers or call "
@@ -828,7 +806,9 @@ def reset_router_and_llm_di_for_tests():
         tsm = sys.modules["orchestration.thread_state"].thread_state_manager
         tsm.reset_capacity()
         tsm.reset_task_dispatcher()
-        tsm.reset_all()  # DA-403: also clears retry queue/generations/tasks + runs reset hooks (spend_governance.clear_all_sessions)
+        tsm.reset_all()  # DA-403: also clears retry queue/generations/tasks + runs reset hooks
+    if "pipeline.spend_governance" in sys.modules:
+        sys.modules["pipeline.spend_governance"].spend_governance.clear_all_sessions()
     if "services.slack.messages" in sys.modules:
         msg_mod = sys.modules["services.slack.messages"]
         msg_mod.reset_post_agent_response()

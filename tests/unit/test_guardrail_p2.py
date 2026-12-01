@@ -195,6 +195,9 @@ class _FakeDB:
         self.opened.append(name)
         return MagicMock(name=name)
 
+    def add_table(self, name: str) -> None:
+        self._names.append(name)
+
 
 class _FakeDBLegacyNamesOnly:
     """Mimics old lancedb where only table_names() exists."""
@@ -257,7 +260,7 @@ def test_guardrail_table_missing_negative_cache_and_retry():
     assert connect.call_count == 2  # periodic re-check happened
 
     # Simulate the table being seeded after startup -> next re-check opens it
-    fake_db._names.append("guardrail_signatures")
+    fake_db.add_table("guardrail_signatures")
     for _ in range(MISSING_TABLE_RETRY_INTERVAL + 1):
         if svc.table is not None:
             break

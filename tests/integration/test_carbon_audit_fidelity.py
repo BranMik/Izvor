@@ -298,7 +298,7 @@ async def test_tf05_real_pipeline_in_discussion_loop_scatter_gather_and_partial_
         assert chk is not None
         assert chk.agent_key == "agent-10003"
     finally:
-        skill_registry._skills.pop(skill_inst.name, None)
+        skill_registry.remove_skill_definition_for_tests(skill_inst.name)
         reset_llm_completion_fn()
         reset_post_agent_response()
         reset_post_system_message()
@@ -498,7 +498,7 @@ async def test_tf07_real_hitl_mask_unmask_and_inbound_pii_token_mapping_roundtri
         assert resumed_calls[0]["checkpoint"].token_mapping.get("<EMAIL_1>") == "bob@external.org"
     finally:
         thread_state_manager.reset_task_dispatcher()
-        skill_registry._skills.pop(skill_inst.name, None)
+        skill_registry.remove_skill_definition_for_tests(skill_inst.name)
         expire_thread_requests(ch, ts)
         turn_checkpoint_store.abandon_thread_checkpoints(ch, ts)
         thread_state_manager.cleanup_thread(ch, ts)

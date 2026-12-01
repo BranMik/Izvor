@@ -527,7 +527,7 @@ async def test_custom_skill_requires_admin_blocked_for_non_admin():
                 for c in mock_audit.call_args_list
             )
     finally:
-        skill_registry._skills.pop("custom_admin_op", None)
+        skill_registry.remove_skill_definition_for_tests("custom_admin_op")
 
 
 # ---------------------------------------------------------------------------

@@ -180,7 +180,9 @@ async def _telemetry_flusher_loop(
             await asyncio.gather(flush_task, stop_task, return_exceptions=True)
 
         flush_event.clear()
-        await asyncio.to_thread(flush_turn_traces)
+        from core.database import run_db_write
+
+        await run_db_write(lambda _conn: flush_turn_traces())
 
 
 def start_telemetry_flusher(

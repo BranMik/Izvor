@@ -1,70 +1,74 @@
-"""
-Shared e2e guardrail isolation helpers.
+"""Shared deterministic embedding and LanceDB guardrail helpers for tests and offline E2E.
 
-Mirrors the root ``tests/conftest.py`` autouse fixtures so the standalone CLI runner
-(``python -m tests.e2e.runner``) behaves identically to pytest runs:
-
-- installs a no-op guardrail checker override on ``orchestration.agent_router``
-  (``configure_guardrail_checker``), so the loud DA-302 fail-open degradation notice
-  (``GUARDRAIL_DEGRADED_OPEN`` audit + "Guardrail degraded" Slack message) does not fire
-  on the intentionally empty isolated LanceDB used during e2e;
-- installs a deterministic mock embedding function on ``EmbeddingService``
-  (class-level override, also used by the guardrail singleton ``embedding_service``).
-
-Scenarios that must exercise the REAL semantic guardrail call
-``orchestration.agent_router.reset_guardrail_checker()`` explicitly — see the established
-pattern in ``tests/integration/test_guardrail_semantic_e2e.py``.
+Provides:
+- `deterministic_embeddings_fn`: Fast deterministic 3072-D unit-norm embeddings so tests never
+  hit external embedding APIs. Reserved coordinate 0 is always 0.0 so orthogonal sentinel
+  vectors in pre-seeded test LanceDB tables never trigger false-positive semantic matches.
+- `seed_guardrail_lancedb_dir`: Populates a LanceDB directory with a minimal 1-row sentinel
+  `guardrail_signatures` table so both heuristic and semantic guardrail checks execute normally
+  with zero `GUARDRAIL_DEGRADED_OPEN` audit alerts on benign prompts.
 """
 
 from __future__ import annotations
 
 import hashlib
 import math
-from typing import Any
-from unittest.mock import AsyncMock
+from pathlib import Path
+from typing import Awaitable, Callable
+
+from services.rag.config import EMBEDDING_DIM
+
+SENTINEL_SIGNATURE_ID = "sig-sentinel"
+SENTINEL_SIGNATURE_TEXT = "__izvor_test_sentinel_signature__"
 
 
-def deterministic_embeddings_fn() -> Any:
-    """Returns an async fn mapping texts to deterministic non-zero unit-norm vectors.
+def _deterministic_unit_vector(text: str) -> list[float]:
+    """Builds a deterministic non-zero unit vector orthogonal to [1.0, 0.0, ...]."""
+    vec = [0.0] * EMBEDDING_DIM
+    digest = hashlib.sha256(text.encode("utf-8")).digest()
+    # Populate dimensions 1..32 with hashed floats so index 0 remains 0.0 (cosine sim == 0.0
+    # against SENTINEL_VECTOR = [1.0, 0.0, ...]).
+    for i in range(1, min(33, EMBEDDING_DIM)):
+        byte_val = digest[(i - 1) % len(digest)]
+        vec[i] = ((byte_val / 255.0) * 2.0 - 1.0) or 0.1
+    norm = math.sqrt(sum(v * v for v in vec)) or 1.0
+    return [v / norm for v in vec]
 
-    DA-401: all-zero vectors made the guardrail's cosine comparison degenerate in every
-    test, so vectors are sha256-derived and normalized to unit length.
-    """
-    from services.rag.config import EMBEDDING_DIM
 
-    async def _embeddings(texts: list[str]) -> list[list[float]]:
+def deterministic_embeddings_fn() -> Callable[[list[str]], Awaitable[list[list[float]]]]:
+    """Returns a fast deterministic async embeddings callable for test isolation."""
+
+    async def _embed(texts: list[str]) -> list[list[float]]:
         if not texts:
             return []
-        out = []
-        for t in texts:
-            block = hashlib.sha256(t.encode("utf-8")).digest()
-            vals: list[float] = []
-            while len(vals) < EMBEDDING_DIM:
-                block = hashlib.sha256(block).digest()
-                vals.extend((b / 255.0) * 2.0 - 1.0 for b in block)
-            vals = vals[:EMBEDDING_DIM]
-            norm = math.sqrt(sum(v * v for v in vals)) or 1.0
-            out.append([v / norm for v in vals])
-        return out
+        return [_deterministic_unit_vector(t) for t in texts]
 
-    return _embeddings
+    return _embed
 
 
-def install_e2e_guardrail_stub() -> None:
-    """Installs the no-op guardrail checker override + deterministic embeddings for e2e."""
-    # Import the router module unconditionally: tests may import it lazily inside a test
-    # body, and a sys.modules check would miss that and let the real guardrail run.
-    from orchestration import agent_router as _router_mod
-    from services.rag.embeddings import EmbeddingService
+def seed_guardrail_lancedb_dir(lancedb_dir: Path) -> Path:
+    """Seeds `lancedb_dir` with a 1-row sentinel `guardrail_signatures` table."""
+    import lancedb
+    import pyarrow as pa
 
-    _router_mod.configure_guardrail_checker(AsyncMock(return_value=False))
-    EmbeddingService.configure_embeddings_fn(deterministic_embeddings_fn())
-
-
-def remove_e2e_guardrail_stub() -> None:
-    """Reverts the e2e guardrail stub (idempotent; safe to call even if not installed)."""
-    from orchestration import agent_router as _router_mod
-    from services.rag.embeddings import EmbeddingService
-
-    _router_mod.reset_guardrail_checker()
-    EmbeddingService.reset_embeddings_fn()
+    lancedb_dir.mkdir(parents=True, exist_ok=True)
+    db = lancedb.connect(str(lancedb_dir))
+    schema = pa.schema(
+        [
+            pa.field("id", pa.string()),
+            pa.field("text", pa.string()),
+            pa.field("vector", pa.list_(pa.float32(), EMBEDDING_DIM)),
+        ]
+    )
+    table = db.create_table("guardrail_signatures", schema=schema, mode="overwrite")
+    sentinel_vector = [1.0] + [0.0] * (EMBEDDING_DIM - 1)
+    table.add(
+        [
+            {
+                "id": SENTINEL_SIGNATURE_ID,
+                "text": SENTINEL_SIGNATURE_TEXT,
+                "vector": sentinel_vector,
+            }
+        ]
+    )
+    return lancedb_dir

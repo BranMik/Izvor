@@ -91,6 +91,14 @@ def reset_auth_failure_tracker() -> None:
         _global_burst_count = 0
 
 
+def age_auth_failure_window_for_tests(client_id: str, delta_seconds: float) -> None:
+    """Shifts a client's sliding-window start backwards for deterministic unit tests."""
+    with _auth_failure_lock:
+        state = _auth_failure_tracker.get(client_id)
+        if state is not None:
+            state["window_start"] -= delta_seconds
+
+
 _trust_proxy_headers_override: bool | None = None
 
 

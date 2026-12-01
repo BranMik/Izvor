@@ -44,7 +44,7 @@ cmd /c .venv\Scripts\python.exe -u -m tests.e2e.runner --live-slack --channel C0
 | **TC-14** | Skills | Document Authoring in `agents_resources/` | `document_authoring` (`ROIStrategist`) |
 | **TC-15** | Skills | Document Reader (`sys_spec.txt`) | `document_reader` (`SecurityArchitect`) |
 | **TC-16** | Security | Unauthorized Skill Access Rejection | `SecurityArchitect` requesting `document_authoring` |
-| **TC-17** | Permissions | Granular Agent Skill Grant | `/grant_skill web_research /[MarketAndCompetitionResearchExpert]` |
+| **TC-17** | Permissions | Granular Agent Skill Grant | `/grant_skill web_research /[ROIStrategist]` |
 | **TC-18** | Permissions | Thread-Global Skill Grant | `/grant_skill_for_all web_research` |
 | **TC-19** | Permissions | Thread-Global Skill Revocation | `/revoke_skill_for_all web_research` |
 | **TC-20** | Discovery | Skills Directory Query | `/list_skills` |
@@ -73,5 +73,5 @@ cmd /c .venv\Scripts\python.exe -u -m tests.e2e.runner --live-slack --channel C0
 ## 🧪 Notes on Execution & Isolation
 - Under `pytest`, [`tests/conftest.py`](file:///tests/conftest.py) and [`tests/e2e/conftest.py`](file:///tests/e2e/conftest.py) isolate SQLite (`db_manager`), settings managers, audit logs, and `local_tools` (`agents_resources/`) inside temporary directories.
 - Under standalone CLI (`python -m tests.e2e.runner`), `_standalone_cli_isolation()` provides equivalent temporary isolation automatically.
-- **Guardrail stub**: e2e runs install a no-op guardrail checker (`configure_guardrail_checker(AsyncMock(return_value=False))`) plus deterministic mock embeddings via [`tests/e2e/guardrail_stub.py`](file:///tests/e2e/guardrail_stub.py) — same approach as the root `tests/conftest.py` autouse fixtures, wired per-scenario in `runner.py` and autouse in `tests/e2e/conftest.py`. This keeps the intentionally empty isolated LanceDB from triggering the loud fail-open `GUARDRAIL_DEGRADED_OPEN` notice on every scenario. A scenario that must exercise the REAL semantic guardrail calls `orchestration.agent_router.reset_guardrail_checker()` explicitly (see `tests/integration/test_guardrail_semantic_e2e.py`).
+- **Guardrail isolation (`DAR-14`)**: tests and e2e runs pre-seed the isolated LanceDB `guardrail_signatures` table with a 1-row orthogonal sentinel signature and install deterministic unit-norm mock embeddings via [`tests/e2e/guardrail_stub.py`](file:///tests/e2e/guardrail_stub.py). This keeps **both** heuristic and semantic guardrail layers genuinely active while producing zero false-positive `GUARDRAIL_DEGRADED_OPEN` alerts on benign prompts (see [`tests/integration/test_guardrail_semantic_e2e.py`](file:///tests/integration/test_guardrail_semantic_e2e.py) and [`tests/e2e/test_guardrail_stub.py`](file:///tests/e2e/test_guardrail_stub.py)).
 - Admin-only directives (`/grant_skill`, `/grant_skill_for_all`, `/revoke_skill_for_all`, `/revoke_constraint`) execute under configured test admin `U_ADMIN_TESTER`, while standard user `U_USER_TESTER` verifies fail-closed RBAC rejection (`TC-28`).

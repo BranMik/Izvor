@@ -235,6 +235,35 @@ def consume_tool_approval(
     return False
 
 
+async def approve_hitl_request_async(request_id: str) -> PendingHITLRequest | None:
+    """DAR-12: off-loop serialized wrapper for approve_hitl_request."""
+    from core.database import run_db_write
+
+    return await run_db_write(lambda _conn: approve_hitl_request(request_id))
+
+
+async def deny_hitl_request_async(request_id: str) -> PendingHITLRequest | None:
+    """DAR-12: off-loop serialized wrapper for deny_hitl_request."""
+    from core.database import run_db_write
+
+    return await run_db_write(lambda _conn: deny_hitl_request(request_id))
+
+
+async def consume_tool_approval_async(
+    channel_id: str,
+    thread_ts: str,
+    fn_name: str,
+    fn_args: dict[str, Any] | None = None,
+    agent_name: str | None = None,
+) -> bool:
+    """DAR-12: off-loop serialized wrapper for consume_tool_approval."""
+    from core.database import run_db_write
+
+    return await run_db_write(
+        lambda _conn: consume_tool_approval(channel_id, thread_ts, fn_name, fn_args, agent_name=agent_name)
+    )
+
+
 def register_hitl_request(
     channel_id: str,
     thread_ts: str,

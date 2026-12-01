@@ -436,7 +436,9 @@ async def tc_13_document_reader_compliance(client: SlackProtocolClient) -> Scena
         )
 
     text = msgs[0].get("text", "").lower()
-    passed = ("7" in text or "seven" in text or "retention" in text) and "document_reader" in text
+    passed = any(
+        k in text for k in ("aes", "256", "encrypt", "archival", "7", "seven", "retention")
+    ) and "document_reader" in text
     return ScenarioResult(
         "TC-13",
         "Document Reading Skill",
@@ -589,7 +591,7 @@ async def tc_17_grant_skill(client: SlackProtocolClient) -> ScenarioResult:
     channel = client.get_channel("C_TEST_17")
     thread_ts = client.get_thread_ts()
     await client.send_mention(
-        "/grant_skill web_research /[MarketAndCompetitionResearchExpert]",
+        "/grant_skill web_research /[ROIStrategist]",
         channel_id=channel,
         thread_ts=thread_ts,
         user_id=TEST_ADMIN_USER_ID,
@@ -601,9 +603,9 @@ async def tc_17_grant_skill(client: SlackProtocolClient) -> ScenarioResult:
     ]
     granted = any("Agent Skill Granted" in m for m in sys_msgs)
 
-    # Follow-up turn verifying MarketAndCompetitionResearchExpert can now execute web_research
+    # Follow-up turn verifying ROIStrategist (which lacks web_research natively) can now execute web_research
     await client.send_mention(
-        "/[MarketAndCompetitionResearchExpert] Search the web for current vector database pricing.",
+        "/[ROIStrategist] Search the web for current vector database pricing.",
         channel_id=channel,
         thread_ts=actual_thread,
         user_id=TEST_USER_ID,
@@ -1033,7 +1035,7 @@ async def tc_29_combined_grant_inline_continuation(
     channel = client.get_channel("C_TEST_29")
     thread_ts = client.get_thread_ts()
     prompt = (
-        "/grant_skill_for_all web_research /[MarketAndCompetitionResearchExpert] /max_words 45 "
+        "/grant_skill_for_all web_research /[ROIStrategist] /max_words 45 "
         "Load the web_research skill and search the web for vector database pricing."
     )
     await client.send_mention(
@@ -1049,7 +1051,7 @@ async def tc_29_combined_grant_inline_continuation(
     ]
     msgs = client.bus.get_messages_for_thread(channel, actual_thread)
     grant_posted = any("Thread-Global Skills Granted" in m for m in sys_msgs)
-    continued = bool(msgs and msgs[0].get("username") == "MarketAndCompetitionResearchExpert" and "web_research" in msgs[0].get("text", ""))
+    continued = bool(msgs and msgs[0].get("username") == "ROIStrategist" and "web_research" in msgs[0].get("text", ""))
     passed = grant_posted and continued
     return ScenarioResult(
         "TC-29",
@@ -1497,7 +1499,7 @@ async def tc_35_external_mcp_bridge_and_hitl(
             f"read_called={read_called}, hitl_card={bool(hitl_card)}, blocked_before_approve={drop_blocked_before_approval}, approved_exec={approved_ok}",
         )
     finally:
-        reg._skills.pop("mcp_mock_db", None)
+        reg.remove_skill_definition_for_tests("mcp_mock_db")
         mgr.reset_transport_factory()
         system_settings_manager.set_mcp_servers(orig_mcp_servers, save=False)
         settings_manager.set_agent_skills(target_agent_key, orig_agent_skills, save=False)

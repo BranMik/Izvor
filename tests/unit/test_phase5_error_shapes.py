@@ -1,52 +1,62 @@
-"""Phase 5 regression tests: DA-307 (CancelledError re-raise), DA-406 (llm_utils settings-file
-fallback isolation). DA-405 (MCP transient-error narrowing) lives in
-tests/integration/test_mcp_client_integration.py; DA-407 parameterizes the intent/language
-fallback tests in tests/unit/test_intent_extractor.py and tests/unit/test_language_detector.py.
+"""Phase 5 regression tests: DA-307 (CancelledError runtime cancellation), DA-406 (llm_utils
+settings-file fallback isolation, strict privacy fallback, synthetic .env startup, guard).
 """
 
-import ast
+import asyncio
 import json
-from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock, patch
 
-
-REPO_ROOT = Path(__file__).resolve().parents[2]
+import pytest
 
 
 # ---------- DA-307 ----------
 
 
-def test_da307_delayed_intermediate_post_reraises_cancelled_error():
-    """The intermediate-status delay task must re-raise CancelledError (never swallow it),
-    so the task ends in a true cancelled state; only the single await in the caller's
-    finally may suppress it."""
-    src = (REPO_ROOT / "engine" / "orchestration" / "stages" / "execution.py").read_text(encoding="utf-8")
-    tree = ast.parse(src, filename="execution.py")
+@pytest.mark.anyio
+async def test_da307_delayed_intermediate_post_cancels_cleanly_at_runtime():
+    """Runtime structured-concurrency check: when ExecutionStage's LLM call finishes fast,
+    its pending _delayed_intermediate_post background task is cancelled and ends with
+    cancelled() is True rather than swallowing CancelledError."""
+    from orchestration.protocols import PipelineDeps
+    from orchestration.stages.execution import ExecutionStage
+    from orchestration.turn_pipeline import TurnContext
 
-    def _find_fn(node, name):
-        for child in ast.walk(node):
-            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) and child.name == name:
-                return child
-        return None
+    mock_response = MagicMock()
+    choice = MagicMock()
+    choice.message = MagicMock(content="fast reply", tool_calls=None)
+    mock_response.choices = [choice]
+    mock_response.usage = MagicMock(prompt_tokens=3, completion_tokens=4)
 
-    fn = _find_fn(tree, "_delayed_intermediate_post")
-    assert fn is not None, "_delayed_intermediate_post not found in execution.py"
+    async def fast_llm_executor(*args, **kwargs):
+        await asyncio.sleep(0)
+        return mock_response
 
-    cancelled_handlers = [
-        h
-        for h in ast.walk(fn)
-        if isinstance(h, ast.ExceptHandler)
-        and (
-            (isinstance(h.type, ast.Attribute) and h.type.attr == "CancelledError")
-            or (isinstance(h.type, ast.Name) and h.type.id == "CancelledError")
-        )
-    ]
-    assert cancelled_handlers, "no CancelledError handler found in _delayed_intermediate_post"
-    for handler in cancelled_handlers:
-        raises = any(isinstance(stmt, ast.Raise) for stmt in handler.body)
-        assert raises, (
-            "DA-307 violation: CancelledError handler in _delayed_intermediate_post must re-raise, "
-            "not swallow cancellation"
-        )
+    deps = PipelineDeps(
+        llm_executor=fast_llm_executor,
+        intermediate_delay_secs=10.0,
+    )
+    stage = ExecutionStage(deps)
+
+    ctx = TurnContext(channel_id="C_DA307", thread_ts="da307.001", raw_text="ping")
+    ctx.agent_key = "agent-10001"
+    ctx.agent_cfg = {"name": "Visionary", "model": "gemini/gemini-2.5-flash", "skills": []}
+    ctx.messages = [{"role": "user", "content": "ping"}]
+
+    spawned_tasks: list[asyncio.Task] = []
+    real_create_task = asyncio.create_task
+
+    def recording_create_task(coro, *args, **kwargs):
+        task = real_create_task(coro, *args, **kwargs)
+        spawned_tasks.append(task)
+        return task
+
+    with patch("orchestration.stages.execution.asyncio.create_task", side_effect=recording_create_task):
+        result = await stage.stage_execute_llm(ctx)
+
+    assert result is None
+    assert len(spawned_tasks) == 1
+    assert spawned_tasks[0].cancelled() is True
+    assert ctx.output.final_text == "fast reply"
 
 
 # ---------- DA-406 ----------
@@ -99,3 +109,95 @@ def test_da406_llm_fallback_defaults_when_file_missing(tmp_path):
         llm_utils.set_llm_retry_config_provider(old_retry_provider)
         llm_utils.set_privacy_mode_provider(old_privacy_provider)
         llm_utils.reset_llm_settings_file()
+
+
+@pytest.mark.anyio
+async def test_da406_execute_llm_privacy_mode_fallback_reads_override_and_fails_closed(tmp_path):
+    """execute_llm_with_retry reads strict_privacy_mode_enabled from overridden JSON when
+    no privacy_mode_provider is set, and fails closed (strict=True) when the file is missing."""
+    from types import SimpleNamespace
+
+    from core import llm_utils
+    from services.security.pii_masker import pii_masker
+
+    permissive_file = tmp_path / "permissive_settings.json"
+    permissive_file.write_text(json.dumps({"strict_privacy_mode_enabled": False}), encoding="utf-8")
+
+    spy_masker = SimpleNamespace(async_mask=AsyncMock(return_value=("masked prompt", {})))
+    ok_resp = MagicMock()
+    ok_resp.choices = [MagicMock(message=MagicMock(content="ok", tool_calls=None))]
+    ok_resp.usage = MagicMock(prompt_tokens=1, completion_tokens=1)
+
+    async def fake_completion(**kwargs):
+        return ok_resp
+
+    old_retry_provider = llm_utils._llm_retry_config_provider
+    old_privacy_provider = llm_utils._privacy_mode_provider
+    llm_utils.set_llm_retry_config_provider(None)
+    llm_utils.set_privacy_mode_provider(None)
+    llm_utils.set_pii_masker_instance(spy_masker)
+    try:
+        # 1. Custom settings with strict_privacy_mode_enabled=False -> masker NOT invoked
+        llm_utils.configure_llm_settings_file(permissive_file)
+        await llm_utils.execute_llm_with_retry(
+            fake_completion,
+            {"model": "gemini/gemini-2.5-flash", "messages": [{"role": "user", "content": "alice@example.com"}]},
+            agent_key="agent-10001",
+            thread_key=("C_PRIV", "1"),
+        )
+        spy_masker.async_mask.assert_not_awaited()
+
+        # 2. Missing settings file -> fail closed to strict=True -> masker IS invoked
+        llm_utils.configure_llm_settings_file(tmp_path / "missing_settings.json")
+        await llm_utils.execute_llm_with_retry(
+            fake_completion,
+            {"model": "gemini/gemini-2.5-flash", "messages": [{"role": "user", "content": "alice@example.com"}]},
+            agent_key="agent-10001",
+            thread_key=("C_PRIV", "2"),
+        )
+        spy_masker.async_mask.assert_awaited_once()
+    finally:
+        llm_utils.set_pii_masker_instance(pii_masker)
+        llm_utils.set_llm_retry_config_provider(old_retry_provider)
+        llm_utils.set_privacy_mode_provider(old_privacy_provider)
+        llm_utils.reset_llm_settings_file()
+
+
+def test_da406_synthetic_dotenv_loads_without_env_provider_mask(tmp_path):
+    """Startup/model discovery parses a synthetic .env cleanly without needing _env_provider."""
+    from core.model_catalog import _load_merged_env, get_active_providers
+
+    env_file = tmp_path / ".env"
+    env_file.write_text("OPENAI_API_KEY=sk-synthetic-da406-valid-key\n", encoding="utf-8")
+
+    merged = _load_merged_env(env_path=env_file, environ={})
+    assert merged.get("OPENAI_API_KEY") == "sk-synthetic-da406-valid-key"
+    active = get_active_providers(env_dict=merged)
+    assert "OpenAI" in active
+
+
+def test_da406_isolation_guard_detects_unoverridden_fallback():
+    """When system_settings_manager points to an isolated temp path, clearing both providers
+    and llm_utils override (or pointing override at prod SYSTEM_SETTINGS_FILE) fails the guard."""
+    from config_store.system_settings import SYSTEM_SETTINGS_FILE as REAL_SYS_SETTINGS_FILE
+    from config_store.system_settings import system_settings_manager
+    from core import llm_utils
+
+    assert system_settings_manager.active_settings_file != REAL_SYS_SETTINGS_FILE
+    old_retry_provider = llm_utils._llm_retry_config_provider
+    old_privacy_provider = llm_utils._privacy_mode_provider
+    orig_override = llm_utils.get_llm_settings_file_override()
+    llm_utils.set_llm_retry_config_provider(None)
+    llm_utils.set_privacy_mode_provider(None)
+    try:
+        llm_utils.reset_llm_settings_file()
+        assert not (llm_utils.llm_providers_are_set() or llm_utils.llm_settings_file_is_overridden())
+
+        llm_utils.configure_llm_settings_file(REAL_SYS_SETTINGS_FILE)
+        override_path = llm_utils.get_llm_settings_file_override()
+        assert override_path is not None
+        assert override_path.resolve() == REAL_SYS_SETTINGS_FILE.resolve()
+    finally:
+        llm_utils.set_llm_retry_config_provider(old_retry_provider)
+        llm_utils.set_privacy_mode_provider(old_privacy_provider)
+        llm_utils.configure_llm_settings_file(orig_override)

@@ -455,7 +455,7 @@ async def test_hitl_strict_privacy_threads_token_mapping_and_masks_stored_args(s
         assert "alice.orig@corp.com" in combined_posted
         assert "bob.new@vendor.com" in combined_posted
     finally:
-        global_skill_registry._skills.pop("db_skill_pii_e2e", None)
+        global_skill_registry.remove_skill_definition_for_tests("db_skill_pii_e2e")
         global_mgr.reset_transport_factory()
         system_settings_manager.set_strict_privacy_mode_enabled(orig_strict, save=False)
         reset_llm_completion_fn()

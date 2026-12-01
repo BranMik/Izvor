@@ -204,7 +204,7 @@ async def test_global_skill_declarative_frontmatter():
             )
             assert tool_res == "mock_search_result"
     finally:
-        skill_registry._skills.pop("universal_tool", None)
+        skill_registry.remove_skill_definition_for_tests("universal_tool")
 
 
 @pytest.mark.anyio
@@ -392,7 +392,7 @@ def test_filter_skills_for_caller():
         )
         assert filtered_granted == ["admin_only_skill", "public_skill"]
     finally:
-        skill_registry._skills.pop("admin_only_skill", None)
-        skill_registry._skills.pop("public_skill", None)
+        skill_registry.remove_skill_definition_for_tests("admin_only_skill")
+        skill_registry.remove_skill_definition_for_tests("public_skill")
 
 
