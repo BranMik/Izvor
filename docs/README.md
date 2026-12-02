@@ -36,7 +36,8 @@ docs/
 ├── user-guide/                            # End-User Manual & Slack Interactions
 │   ├── interacting-in-slack.md            # Mentioning Personas, Thread Discussions & Interruption
 │   ├── directives-and-slash-syntax.md     # Bracketed Directives, Word Limits, Rounds & GDPR Purge
-│   └── thread-notes-and-exports.md        # Flat Histories, Scribe Summaries & Exports
+│   ├── thread-notes-and-exports.md        # Flat Histories, Scribe Summaries & Exports
+│   └── demos.md                           # Video Demos (Short Inline Preview & 10-Min YouTube Walkthrough)
 └── development-and-testing/               # Developer Guide & Testing
     ├── e2e-testing-harness.md             # Hybrid Interceptor, Protocol Client & Scenarios
     ├── eval-suite.md                      # Live AI Evaluation & Rating Suite (Debate, Revisor, RAG, Guardrail)
@@ -54,3 +55,4 @@ docs/
 - **Understanding Orchestration?** Read [System Design](architecture/system-design.md) and [Topologies & Routing](architecture/topologies-and-routing.md).
 - **Securing Your Deployment?** Review [Security & Authentication](administration-and-security/security-and-auth.md) and [Audit Logging Integrity](administration-and-security/audit-logging-integrity.md).
 - **Running Tests & Evals?** See the [Test Suite Guide](development-and-testing/test-suite.md), [E2E Testing Harness](development-and-testing/e2e-testing-harness.md), and [Live AI Evaluation & Rating Suite](development-and-testing/eval-suite.md).
+- **Want to see Izvor in action?** Watch the [Video Demos](user-guide/demos.md).

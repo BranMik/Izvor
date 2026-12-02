@@ -19,6 +19,7 @@
    - [6.2 Invoking & Steering Agents](#62-invoking--steering-agents)
    - [6.3 Calling Slash Directives](#63-calling-slash-directives)
    - [6.4 Inferred Skills (`auto_detect: true`)](#64-inferred-skills-auto_detect-true)
+   - [6.5 Video Demos](#65-video-demos)
 7. [Skills](#7-skills)
    - [7.1 Configurable Agent Tool Skills (`config/skills/`)](#71-configurable-agent-tool-skills-configskills)
    - [7.2 Built-in Orchestrator & Prompt-Modifier Skills (`engine/skills/builtin/`)](#72-built-in-orchestrator--prompt-modifier-skills-engineskillsbuiltin)
@@ -72,6 +73,12 @@ Managed by [workflow_manager.py](engine/config_store/workflow_manager.py) and [s
 <p align="center">
 	<img src="slack_debate.png" alt="Multi-Agent Slack Debate" width="1000">
 </p>
+
+**Discussion demo (short preview):**
+
+https://github.com/user-attachments/assets/53767391-790a-4f28-ba39-7cfc34ef92cc
+
+*Looking for the full walkthrough? Watch the 10-minute [Discussion demo](#65-video-demos) or browse [Video Demos](docs/user-guide/demos.md).*
 
 ---
 
@@ -334,6 +341,16 @@ Instead of memorizing slash commands, users can express constraints and tool req
 
 ---
 
+### 6.5 Video Demos
+
+**Discussion demo (10 min walkthrough):**
+
+[![Discussion demo](https://img.youtube.com/vi/3-TLXaqVJU8/hqdefault.jpg)](https://youtu.be/3-TLXaqVJU8)
+
+▶ [Watch on YouTube](https://youtu.be/3-TLXaqVJU8) · See all demos on the [Video Demos page](docs/user-guide/demos.md).
+
+---
+
 ## 7. Skills
 
 Izvor ships with **22 declarative skills** defined via `SKILL.md` manifests: **4 configurable agent tool skills** in [`config/skills/`](config/skills) and **18 built-in orchestrator/prompt-modifier skills** in [`engine/skills/builtin/`](engine/skills/builtin).
@@ -526,7 +543,7 @@ Slack fetches avatar URLs server-side using `BASE_AVATAR_URL` + `avatars/...` ([
 See the [Documentation Hub (`docs/README.md`)](docs/README.md) and the [Comprehensive System Specification](docs/architecture/Izvor_System_Architecture_Comprehensive.md) for deep-dive references:
 
 - **Getting Started**: [Platform Overview](docs/getting-started/overview.md) · [Installation & Cloudflare Tunnel Guide](docs/getting-started/installation.md) · [Configuration & Customization Guide](docs/getting-started/configuration-guide.md) · [Slack App Setup Guide](docs/getting-started/slack-app-setup.md)
-- **User Guide**: [Interacting in Slack](docs/user-guide/interacting-in-slack.md) · [Directives & Slash Syntax](docs/user-guide/directives-and-slash-syntax.md) · [Thread Notes & Exports](docs/user-guide/thread-notes-and-exports.md)
+- **User Guide**: [Interacting in Slack](docs/user-guide/interacting-in-slack.md) · [Directives & Slash Syntax](docs/user-guide/directives-and-slash-syntax.md) · [Thread Notes & Exports](docs/user-guide/thread-notes-and-exports.md) · [Video Demos](docs/user-guide/demos.md)
 - **Architecture & Engine**: [Comprehensive System Specification](docs/architecture/Izvor_System_Architecture_Comprehensive.md) · [System Design](docs/architecture/system-design.md) · [Orchestration Pipeline](docs/architecture/orchestration-pipeline.md) · [Topologies & Routing](docs/architecture/topologies-and-routing.md) · [Thread State & Memory](docs/architecture/thread-state-memory.md) · [Spend Governance](docs/architecture/spend-governance.md)
 - **Agents, Skills & Tools**: [Personas Catalog](docs/agents-and-skills/personas-catalog.md) · [Skills Framework](docs/agents-and-skills/skills-framework.md) · [Built-in Skills Reference](docs/agents-and-skills/built-in-skills-reference.md) · [MCP & Tools](docs/agents-and-skills/mcp-and-tools.md)
 - **Administration & Security**: [Slack App Home](docs/administration-and-security/slack-app-home.md) · [Security & Auth](docs/administration-and-security/security-and-auth.md) · [Audit Logging Integrity](docs/administration-and-security/audit-logging-integrity.md) · [REST API Reference](docs/administration-and-security/rest-api-reference.md)
