@@ -137,10 +137,18 @@ class ExecutionStage:
             file_ctx = getattr(ctx, "file_context", None)
             file_content = str(file_ctx.get("content", "") or "") if isinstance(file_ctx, dict) else ""
             file_failed = file_content.startswith(("[Error reading file:", "[No attached file found"))
+            failed_file_skills: set[str] = set()
             if file_failed:
                 file_name = None
                 unauthorized_file = False
                 file_req_skill = None
+                raw_req_skill = file_ctx.get("required_skill") if isinstance(file_ctx, dict) else None
+                if raw_req_skill:
+                    failed_file_skills.add(str(raw_req_skill))
+                if skill_registry is not None and hasattr(skill_registry, "get_file_handler_skill"):
+                    f_skill = skill_registry.get_file_handler_skill()
+                    if f_skill and getattr(f_skill, "name", None):
+                        failed_file_skills.add(str(f_skill.name))
             else:
                 file_name = file_ctx.get("file_name") if isinstance(file_ctx, dict) else None
                 auth_agents = file_ctx.get("authorized_agents") if isinstance(file_ctx, dict) else None
@@ -148,7 +156,9 @@ class ExecutionStage:
                 file_req_skill = file_ctx.get("required_skill") if isinstance(file_ctx, dict) else None
 
             missing_skills = [
-                s for s in (getattr(ctx, "missing_required_skills", None) or []) if s not in ctx.authorized_skills
+                s
+                for s in (getattr(ctx, "missing_required_skills", None) or [])
+                if s not in ctx.authorized_skills and s not in failed_file_skills
             ]
             if file_req_skill and file_req_skill not in ctx.authorized_skills and file_req_skill not in missing_skills:
                 missing_skills.append(file_req_skill)
@@ -324,7 +334,7 @@ class ExecutionStage:
             current_status_tool_calls = list(tool_calls)
             await _update_intermediate_status_if_active(current_status_tool_calls)
 
-            return await self.execute_tool_loop(
+            tool_loop_res = await self.execute_tool_loop(
                 ctx,
                 active_tools=active_tools,
                 agent_skills=list(agent_skills or []),
@@ -334,6 +344,13 @@ class ExecutionStage:
                 allow_503_immediate=allow_503_immediate,
                 on_status_update=_update_intermediate_status_if_active,
             )
+            if (
+                isinstance(tool_loop_res, dict)
+                and tool_loop_res.get("cancelled")
+                and tool_loop_res.get("reason") == "superseded"
+            ):
+                await _cleanup_intermediate_on_superseded()
+            return tool_loop_res
         finally:
             if not delay_task.done():
                 delay_task.cancel()

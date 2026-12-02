@@ -252,16 +252,26 @@ class ResolutionStage:
                 is_completed=True,
             )
 
-            thread_state_manager.suspend_thread(ctx.input.channel_id, ctx.input.thread_ts)
+            if getattr(ctx.input, "isolated_branch", False):
+                thread_state_manager.discussion.set_paused(
+                    ctx.input.channel_id, ctx.input.thread_ts, True
+                )
+            else:
+                thread_state_manager.suspend_thread(
+                    ctx.input.channel_id, ctx.input.thread_ts
+                )
             if isinstance(slack_res, dict):
                 slack_res["is_completed"] = True
                 slack_res["final_text"] = circuit_breaker_msg
                 slack_res["username"] = ctx.agent_cfg["username"]
                 slack_res["agent_key"] = ctx.agent_key
+                if ctx.output.checkpoint_id:
+                    slack_res["checkpoint_id"] = ctx.output.checkpoint_id
             return {
                 "ok": True,
                 "circuit_breaker_triggered": True,
                 "is_completed": True,
+                "checkpoint_id": ctx.output.checkpoint_id,
                 "slack_res": slack_res,
                 "final_text": circuit_breaker_msg,
                 "username": ctx.agent_cfg["username"],

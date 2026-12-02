@@ -125,6 +125,19 @@ def handle_nominate_next_speaker(
     nominated_raw = str(args.get("agent_name", "")).strip()
     rationale = str(args.get("rationale", "")).strip()
 
+    if not nominated_raw:
+        return json.dumps({
+            "isError": True,
+            "status": "rejected",
+            "error": "agent_name must be non-empty.",
+        })
+    if not rationale:
+        return json.dumps({
+            "isError": True,
+            "status": "rejected",
+            "error": "rationale must be non-empty.",
+        })
+
     caller_key = _resolve_canonical_agent_key(agent_name)
     target_key = _resolve_canonical_agent_key(nominated_raw)
     if caller_key and target_key and caller_key == target_key:

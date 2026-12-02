@@ -111,10 +111,13 @@ BASELINE_SCHEMA_STATEMENTS = [
     """
     CREATE TABLE IF NOT EXISTS event_dedup (
         event_id TEXT PRIMARY KEY,
-        received_at REAL NOT NULL
+        received_at REAL NOT NULL,
+        channel_id TEXT DEFAULT NULL,
+        thread_ts TEXT DEFAULT NULL
     );
     """,
     "CREATE INDEX IF NOT EXISTS idx_event_dedup_time ON event_dedup(received_at);",
+    "CREATE INDEX IF NOT EXISTS idx_event_dedup_thread ON event_dedup(channel_id, thread_ts);",
 
     # 7. Thread Usage Metadata (Replaces per-turn thread_usage_data.json fsync writes)
     """
@@ -374,6 +377,13 @@ SEED_THREAD_GENERATIONS_STATEMENTS = [
     """,
 ]
 
+EVENT_DEDUP_THREAD_SCOPE_STATEMENTS = [
+    "CREATE TABLE IF NOT EXISTS event_dedup (event_id TEXT PRIMARY KEY, received_at REAL NOT NULL);",
+    "ALTER TABLE event_dedup ADD COLUMN channel_id TEXT DEFAULT NULL;",
+    "ALTER TABLE event_dedup ADD COLUMN thread_ts TEXT DEFAULT NULL;",
+    "CREATE INDEX IF NOT EXISTS idx_event_dedup_thread ON event_dedup(channel_id, thread_ts);",
+]
+
 MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (1, "baseline_schema", BASELINE_SCHEMA_STATEMENTS),
     (2, "audit_anchors_and_indices", AUDIT_ANCHORS_STATEMENTS),
@@ -387,6 +397,7 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (10, "turn_checkpoints_claimed_at_column", TURN_CHECKPOINTS_CLAIMED_AT_STATEMENTS),
     (11, "audit_anchors_file_size_column", AUDIT_ANCHORS_FILE_SIZE_STATEMENTS),
     (12, "seed_thread_generations_from_checkpoints", SEED_THREAD_GENERATIONS_STATEMENTS),
+    (13, "event_dedup_thread_scope", EVENT_DEDUP_THREAD_SCOPE_STATEMENTS),
 ]
 
 

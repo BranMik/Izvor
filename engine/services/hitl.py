@@ -102,6 +102,25 @@ def has_pending_request_for_thread(channel_id: str, thread_ts: str) -> bool:
         return False
 
 
+def expire_hitl_request(request_id: str) -> bool:
+    """Immediately invalidates a single PENDING HITL approval request by ID."""
+    now = time.time()
+    try:
+        with get_db_transaction(immediate=True) as conn:
+            cur = conn.execute(
+                """
+                UPDATE hitl_approvals
+                SET status = 'DENIED', expires_at = ?
+                WHERE request_id = ? AND status = 'PENDING';
+                """,
+                (now - 1.0, request_id),
+            )
+            return cur.rowcount > 0
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"[HITL] SQLite expire_hitl_request failed for {request_id}: {e}")
+        return False
+
+
 def expire_thread_requests(channel_id: str, thread_ts: str) -> int:
     """Immediately invalidates all PENDING HITL approval requests for a thread."""
     now = time.time()
@@ -325,31 +344,13 @@ def register_hitl_request(
     return req
 
 
-async def request_human_approval(
-    channel_id: str,
-    thread_ts: str,
-    agent_name: str,
-    skill_name: str,
-    fn_name: str,
+async def post_hitl_approval_card(
+    req: PendingHITLRequest,
     fn_args: dict[str, Any],
-    initiator_user_id: str | None = None,
-) -> str:
-    """
-    Creates a pending HITL request and posts an interactive approval card to Slack.
-    Returns the generated request_id.
-    """
-    req = register_hitl_request(
-        channel_id=channel_id,
-        thread_ts=thread_ts,
-        fn_name=fn_name,
-        fn_args=fn_args,
-        agent_name=agent_name,
-        skill_name=skill_name,
-        initiator_user_id=initiator_user_id,
-    )
-
+) -> None:
+    """Posts an interactive Slack HITL approval card for an already-registered request."""
     args_str = str(fn_args).replace("```", "'''")[:1000]
-    initiator_note = f"\n*Initiator:* <@{initiator_user_id}>" if initiator_user_id else ""
+    initiator_note = f"\n*Initiator:* <@{req.initiator_user_id}>" if req.initiator_user_id else ""
     blocks = [
         {
             "type": "section",
@@ -357,9 +358,9 @@ async def request_human_approval(
                 "type": "mrkdwn",
                 "text": (
                     f"⚠️ *Action Required: Human-in-the-Loop Approval*\n"
-                    f"Agent *{agent_name}* wants to execute a destructive tool.\n"
-                    f"*Skill:* `{skill_name}`\n"
-                    f"*Tool:* `{fn_name}`{initiator_note}\n"
+                    f"Agent *{req.agent_name}* wants to execute a destructive tool.\n"
+                    f"*Skill:* `{req.skill_name}`\n"
+                    f"*Tool:* `{req.fn_name}`{initiator_note}\n"
                     f"*Arguments:* ```{args_str}```"
                 ),
             },
@@ -385,9 +386,34 @@ async def request_human_approval(
         },
     ]
     await post_message_to_slack(
-        channel_id=channel_id,
-        thread_ts=thread_ts,
-        text=f"Approval required for {fn_name}",
+        channel_id=req.channel_id,
+        thread_ts=req.thread_ts,
+        text=f"Approval required for {req.fn_name}",
         blocks=blocks,
     )
+
+
+async def request_human_approval(
+    channel_id: str,
+    thread_ts: str,
+    agent_name: str,
+    skill_name: str,
+    fn_name: str,
+    fn_args: dict[str, Any],
+    initiator_user_id: str | None = None,
+) -> str:
+    """
+    Creates a pending HITL request and posts an interactive approval card to Slack.
+    Returns the generated request_id.
+    """
+    req = register_hitl_request(
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        fn_name=fn_name,
+        fn_args=fn_args,
+        agent_name=agent_name,
+        skill_name=skill_name,
+        initiator_user_id=initiator_user_id,
+    )
+    await post_hitl_approval_card(req, fn_args)
     return req.request_id

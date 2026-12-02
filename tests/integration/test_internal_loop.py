@@ -115,8 +115,8 @@ async def test_internal_loop_multi_agent_custom_flow():
 @pytest.mark.anyio
 async def test_internal_loop_user_stop_interruption():
     """
-    Verify that if a user requests stop (request_thread_stop),
-    the internal loop halts after the current turn and does NOT execute the next agent.
+    Verify that if a user requests stop (request_thread_stop) while Turn 1 is in flight,
+    the in-flight turn is superseded without posting and Turn 2 does NOT execute.
     """
     channel_id = "C_STOP_TEST"
     thread_ts = "2000.0001"
@@ -174,9 +174,9 @@ async def test_internal_loop_user_stop_interruption():
         raw_text="/[agent-10002] /[agent-10011] Discuss caching",
     )
 
-    # Verify only Turn 1 ran, Turn 2 was stopped before execution
+    # Verify only Turn 1 LLM ran (then superseded without posting), Turn 2 did not execute
     assert turn_counter == 1
-    assert len(posted_messages) == 1
+    assert len(posted_messages) == 0
 
 
 @pytest.mark.anyio

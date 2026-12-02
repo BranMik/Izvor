@@ -119,6 +119,12 @@ async def handle_slash_directives(
     Executes administrative slash directives and persistent modifier settings.
     Returns a result dict if the turn should halt, or None to continue validation.
     """
+    async def _safe_post_sys_msg(text: str) -> None:
+        try:
+            await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=text)
+        except Exception as post_err:  # noqa: BLE001
+            logger.error(f"[VALIDATION] Failed posting directive system message: {post_err}")
+
     # Check for stop_discussion or terminal action
     if directives.is_stop or any(a.name == "stop_discussion" for a in ctx.actions):
         logger.info(f"[ROUTER] Stop action triggered for thread {ctx.thread_key}.")
@@ -250,7 +256,7 @@ async def handle_slash_directives(
         requested_skills = grant_act.params.get("skills", [])
         if not requested_skills:
             msg = "⚠️ *Missing Skills*: Please specify at least one skill to grant for all agents.\n_Example: `/grant_skill_for_all web_research rag`_"
-            await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
+            await _safe_post_sys_msg(msg)
             return {"ok": True, "halted": True, "action": "grant_skill_for_all"}
         else:
             known_agent_skills = {s.name for s in skill_registry.get_agent_skills()}
@@ -276,7 +282,7 @@ async def handle_slash_directives(
                 )
 
             if lines:
-                await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text="\n\n".join(lines))
+                await _safe_post_sys_msg("\n\n".join(lines))
 
             if not valid_skills or not has_substantive_prompt(ctx.raw_text_cleaned):
                 return {"ok": True, "halted": True, "action": "grant_skill_for_all"}
@@ -303,7 +309,7 @@ async def handle_slash_directives(
                 "⚠️ *Missing Parameters*: Please specify a skill and at least one agent.\n"
                 f"_Example: `/grant_skill web_research {example_ag}` or `/grant_skill [web_research] [{example_ag}]`_"
             )
-            await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
+            await _safe_post_sys_msg(msg)
             return {"ok": True, "halted": True, "action": "grant_skill"}
 
         if not requested_skill:
@@ -311,7 +317,7 @@ async def handle_slash_directives(
                 "⚠️ *Missing Skill*: Please specify a skill to grant.\n"
                 f"_Example: `/grant_skill web_research {example_ag}`_"
             )
-            await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
+            await _safe_post_sys_msg(msg)
             return {"ok": True, "halted": True, "action": "grant_skill"}
 
         if not requested_agents:
@@ -319,7 +325,7 @@ async def handle_slash_directives(
                 f"⚠️ *Missing Agent*: Please specify at least one agent to grant `{requested_skill}` to.\n"
                 f"_Example: `/grant_skill {requested_skill} {example_ag}`_"
             )
-            await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
+            await _safe_post_sys_msg(msg)
             return {"ok": True, "halted": True, "action": "grant_skill"}
 
         known_agent_skills = {s.name for s in skill_registry.get_agent_skills()}
@@ -357,7 +363,7 @@ async def handle_slash_directives(
             )
 
         if lines:
-            await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text="\n\n".join(lines))
+            await _safe_post_sys_msg("\n\n".join(lines))
 
         if not (is_valid_skill and resolved_agents) or not has_substantive_prompt(ctx.raw_text_cleaned):
             return {"ok": True, "halted": True, "action": "grant_skill"}
@@ -370,7 +376,7 @@ async def handle_slash_directives(
         skills_to_revoke = revoke_act.params.get("skills", [])
         if not skills_to_revoke:
             msg = "⚠️ *Missing Parameters*: Please specify skills to revoke or `all`.\n_Example: `/revoke_skill_for_all web_research` or `/revoke_skill_for_all all`_"
-            await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
+            await _safe_post_sys_msg(msg)
             return {"ok": True, "halted": True, "action": "revoke_skill_for_all"}
         else:
             remaining = thread_skills_manager.revoke_skills(ctx.input.channel_id, ctx.input.thread_ts, skills_to_revoke)
@@ -379,7 +385,7 @@ async def handle_slash_directives(
             else:
                 rem_str = ", ".join(f"`{s}`" for s in remaining)
                 msg = f"🗑️ *Revoked specified thread-global skills*. Remaining active in thread: {rem_str}"
-            await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
+            await _safe_post_sys_msg(msg)
             if not has_substantive_prompt(ctx.raw_text_cleaned):
                 return {"ok": True, "halted": True, "action": "revoke_skill_for_all"}
 
@@ -399,7 +405,7 @@ async def handle_slash_directives(
                 f"⚠️ *Expired Global Skill*: The thread-global skill {exp_str} has expired.\n"
                 f"Run `/grant_skill_for_all {mentioned_expired[0]}` in this thread to re-enable access for all agents."
             )
-            await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=exp_msg)
+            await _safe_post_sys_msg(exp_msg)
 
     # Execute any registered orchestrator action handlers (isolate failures per action)
     from core.registry import get_skill_registry
@@ -435,6 +441,11 @@ async def handle_slash_directives(
             logger.error(f"[VALIDATION] Error executing skill action handler '{act.name}': {e}")
             if sk and getattr(sk, "requires_admin", False):
                 _log_admin_directive_audit(ctx, sk.name, details=act.params or {}, status="FAILURE")
+            if not has_substantive_prompt(ctx.raw_text_cleaned):
+                await _safe_post_sys_msg(
+                    f"⚠️ Error executing `/{act.name}`: command failed. Check logs for details."
+                )
+                return {"ok": False, "halted": True, "action": act.name, "error": str(e)}
 
     # Update persistent word limits and off toggles
     from core.config import is_slack_admin
@@ -612,7 +623,7 @@ async def handle_slash_directives(
     )
     if is_pure_toggle:
         msg = "⚙️ *Thread Configuration Updated*: Requested directive constraints have been turned off for this thread."
-        await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
+        await _safe_post_sys_msg(msg)
         return {"ok": True, "halted": True, "action": "directive_toggle"}
 
     return None

@@ -78,6 +78,7 @@ class DiscussionStateStore:
                 rem_agents_val = data["remaining_agents"]
                 has_data = (
                     rem_agents_val is not None
+                    or data.get("status") == "paused"
                     or data["custom_flow"] == 1
                     or data["stop_requested"] == 1
                     or data["rounds"] > 0
@@ -112,7 +113,7 @@ class DiscussionStateStore:
                 else:
                     rounds_count = data["rounds"]
                     is_active = (rounds_count > 0) or (rem_agents_val is not None and rem_agents_val != "[]")
-                    status = "active" if is_active else "completed"
+                    status = "paused" if data.get("status") == "paused" else ("active" if is_active else "completed")
                     conn.execute(
                         """
                         INSERT INTO thread_sessions (
@@ -199,7 +200,10 @@ class DiscussionStateStore:
     ) -> None:
         """Sets the remaining agents scheduled for this thread."""
         agents_list = list(agents)
-        self._update_fields(channel_id, thread_ts, remaining_agents=json.dumps(agents_list))
+        updates: dict[str, Any] = {"remaining_agents": json.dumps(agents_list)}
+        if agents_list:
+            updates["status"] = "active"
+        self._update_fields(channel_id, thread_ts, **updates)
         logger.info(
             f"[DISCUSSION STORE] Set remaining agents for {(channel_id, thread_ts)}: {agents_list}"
         )
@@ -292,8 +296,14 @@ class DiscussionStateStore:
     def set_active_task(
         self, channel_id: str, thread_ts: str, task: asyncio.Task
     ) -> None:
-        """Associates an active asyncio Task with this thread."""
-        self.active_thread_tasks[(channel_id, thread_ts)] = task
+        """Associates an active asyncio Task with this thread, cancelling any prior live task."""
+        from core.task_utils import safe_cancel_task
+
+        thread_key = (channel_id, thread_ts)
+        prev = self.active_thread_tasks.get(thread_key)
+        if prev is not None and prev is not task and not prev.done():
+            safe_cancel_task(prev, skip_task=task)
+        self.active_thread_tasks[thread_key] = task
 
     def pop_active_task(
         self, channel_id: str, thread_ts: str
@@ -474,13 +484,30 @@ class DiscussionStateStore:
         """Resets the pure-skill task flag for this thread."""
         self._update_fields(channel_id, thread_ts, is_pure_skill_task=0)
 
+    def set_paused(self, channel_id: str, thread_ts: str, paused: bool = True) -> None:
+        """Persists explicit paused/resumed status for this thread."""
+        self._update_fields(channel_id, thread_ts, status="paused" if paused else "completed")
+
+    def is_paused(self, channel_id: str, thread_ts: str) -> bool:
+        """Checks if this thread is currently persisted in a paused state."""
+        row = self._get_row(channel_id, thread_ts)
+        return bool(row and row.get("status") == "paused")
+
     def is_active(self, channel_id: str, thread_ts: str) -> bool:
-        """Checks if there is an active running task or pending remaining agents."""
+        """Checks if there is an active running task, paused session, or pending remaining agents."""
         thread_key = (channel_id, thread_ts)
         task = self.active_thread_tasks.get(thread_key)
         if task and not task.done():
             return True
-        return bool(self.get_remaining_agents(channel_id, thread_ts))
+        row = self._get_row(channel_id, thread_ts)
+        if row and row.get("status") == "paused":
+            return True
+        if row and row.get("remaining_agents") is not None:
+            try:
+                return bool(json.loads(row["remaining_agents"]))
+            except (json.JSONDecodeError, TypeError):
+                pass
+        return False
 
     def set_consensus_reached(self, channel_id: str, thread_ts: str, reached: bool = True) -> None:
         self._update_fields(channel_id, thread_ts, consensus_reached=1 if reached else 0)

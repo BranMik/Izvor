@@ -318,6 +318,11 @@ def forget_thread(channel_id: str, thread_ts: str, *, caller_task: Any | None = 
                     (cid, tts),
                 )
                 purged_counts[tbl] = cur.rowcount
+            cur = conn.execute(
+                "DELETE FROM event_dedup WHERE event_id = ? OR (channel_id = ? AND thread_ts = ?);",
+                (thread_identifier, cid, tts),
+            )
+            purged_counts["event_dedup"] = cur.rowcount
     except Exception as e:
         logger.error(f"[RETENTION] Database error during forget_thread for {thread_identifier}: {e}")
         raise

@@ -485,6 +485,7 @@ class ThreadStateManager:
     def suspend_thread(self, channel_id: str, thread_ts: str) -> None:
         """Suspends thread execution (e.g., for circuit breakers), keeping context intact for resumption."""
         self._touch(channel_id, thread_ts)
+        self.discussion.set_paused(channel_id, thread_ts, True)
         self.discussion.cancel_active_task(channel_id, thread_ts)
         logger.info(f"[THREAD STATE] Thread {(channel_id, thread_ts)} suspended. Routing queue preserved.")
 
@@ -500,6 +501,7 @@ class ThreadStateManager:
             self.discussion._update_fields(
                 channel_id,
                 thread_ts,
+                status="completed",
                 remaining_agents=None,
                 custom_flow=0,
                 open_debate=0,
@@ -524,6 +526,9 @@ class ThreadStateManager:
                 "UPDATE thread_sessions SET last_activity = ? WHERE channel_id = ? AND thread_ts = ?",
                 (time.time(), channel_id, thread_ts),
             )
+            logger.info(
+                f"[THREAD STATE] Stop persisted for thread {(channel_id, thread_ts)}. New generation: {new_gen}"
+            )
 
     def interrupt_discussion(self, channel_id: str, thread_ts: str) -> None:
         self._touch(channel_id, thread_ts, sync_db=False)
@@ -542,10 +547,12 @@ class ThreadStateManager:
         from core.database import get_db_transaction
 
         with get_db_transaction(immediate=True) as conn:
+            new_gen = self.retry.increment_generation(channel_id, thread_ts)
             self._invalidate_thread_pauses(channel_id, thread_ts)
             self.discussion._update_fields(
                 channel_id,
                 thread_ts,
+                status="completed",
                 stop_requested=1,
                 remaining_agents=None,
                 custom_flow=0,
@@ -569,6 +576,9 @@ class ThreadStateManager:
             conn.execute(
                 "UPDATE thread_sessions SET last_activity = ? WHERE channel_id = ? AND thread_ts = ?",
                 (time.time(), channel_id, thread_ts),
+            )
+            logger.info(
+                f"[THREAD STATE] Stop persisted for thread {(channel_id, thread_ts)}. New generation: {new_gen}"
             )
 
     def _trigger_stop_notifications(self, channel_id: str, thread_ts: str) -> None:
@@ -621,6 +631,7 @@ class ThreadStateManager:
         self.discussion._update_fields(
             channel_id,
             thread_ts,
+            status="completed",
             remaining_agents=None,
             custom_flow=0,
             open_debate=0,

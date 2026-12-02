@@ -115,6 +115,11 @@ class EntityResolver:
             return list(dict.fromkeys(word_matches))
 
         # 4. Substring/role match against key or username
+        cleaned_tokens = set(re.findall(r"[a-z0-9]+", cleaned.lower()))
+        stripped_cleaned = (
+            cleaned[3:].strip() if cleaned.lower().startswith("the") and len(cleaned) > 3 else None
+        )
+        stripped_tokens = set(re.findall(r"[a-z0-9]+", stripped_cleaned.lower())) if stripped_cleaned else set()
         matches = []
         for key, cfg in agents.items():
             target_strs = [self.normalize(key)]
@@ -124,7 +129,7 @@ class EntityResolver:
                 target_strs.append(self.normalize(cfg["username"]))
             for ts in target_strs:
                 reverse_match = len(ts) >= 4 and (
-                    ts in norm_cleaned or (norm_stripped and ts in norm_stripped)
+                    ts in cleaned_tokens or ts in stripped_tokens
                 )
                 if (
                     norm_cleaned in ts

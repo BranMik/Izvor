@@ -941,10 +941,43 @@ class AgentSettingsManager:
         """Forces an explicit reload of agent settings from the active settings file."""
         return self.load()
 
+    def _snapshot_mutable_state(self) -> dict[str, Any]:
+        return {
+            "enabled_agents": set(self.enabled_agents),
+            "agents_config": copy.deepcopy(self._agents_config),
+            "orchestration_mode": self.orchestration_mode,
+            "sandwich_start_chain": list(self.sandwich_start_chain),
+            "sandwich_end_chain": list(self.sandwich_end_chain),
+            "fixed_chain": list(self.fixed_chain),
+            "workflow_config": self.workflow_config,
+            "active_workflow_id": self.active_workflow_id,
+            "_last_workflow_mtime": self._last_workflow_mtime,
+            "_custom_challenger_agent": self._custom_challenger_agent,
+            "_custom_arbitrator_agent": self._custom_arbitrator_agent,
+            "_rendered_output_constraints": self._rendered_output_constraints,
+        }
+
+    def _restore_mutable_state(self, snap: dict[str, Any]) -> None:
+        self.enabled_agents.clear()
+        self.enabled_agents.update(snap["enabled_agents"])
+        self._agents_config.clear()
+        self._agents_config.update(snap["agents_config"])
+        self.orchestration_mode = snap["orchestration_mode"]
+        self.sandwich_start_chain = list(snap["sandwich_start_chain"])
+        self.sandwich_end_chain = list(snap["sandwich_end_chain"])
+        self.fixed_chain = list(snap["fixed_chain"])
+        self.workflow_config = snap["workflow_config"]
+        self.active_workflow_id = snap["active_workflow_id"]
+        self._last_workflow_mtime = snap["_last_workflow_mtime"]
+        self._custom_challenger_agent = snap["_custom_challenger_agent"]
+        self._custom_arbitrator_agent = snap["_custom_arbitrator_agent"]
+        self._rendered_output_constraints = snap["_rendered_output_constraints"]
+
     def get_orchestration_mode(self) -> str:
         return self.orchestration_mode
 
-    def set_orchestration_mode(self, mode: str | OrchestrationMode, save: bool = True) -> None:
+    def set_orchestration_mode(self, mode: str | OrchestrationMode, save: bool = True) -> bool:
+        snap = self._snapshot_mutable_state() if save else None
         raw_val = mode.value if isinstance(mode, OrchestrationMode) else str(mode)
         clean_val = raw_val.strip().lower()
         valid_modes = {m.value for m in OrchestrationMode}
@@ -955,9 +988,12 @@ class AgentSettingsManager:
             )
             clean_val = OrchestrationMode.SANDWICH.value
         self.orchestration_mode = clean_val
-        if save:
-            self.save()
+        if save and not self.save():
+            if snap is not None:
+                self._restore_mutable_state(snap)
+            return False
         logger.info(f"[SETTINGS] Orchestration mode updated to '{self.orchestration_mode}'")
+        return True
 
     def get_sandwich_config(self) -> dict[str, list[str]]:
         return {
@@ -965,50 +1001,62 @@ class AgentSettingsManager:
             "end_chain": list(self.sandwich_end_chain),
         }
 
-    def set_sandwich_config(self, start_chain: list[str], end_chain: list[str], save: bool = True) -> None:
+    def set_sandwich_config(self, start_chain: list[str], end_chain: list[str], save: bool = True) -> bool:
+        snap = self._snapshot_mutable_state() if save else None
         self.sandwich_start_chain = [
             k for k in start_chain if isinstance(k, str) and (not self.agents_config or k in self.agents_config)
         ]
         self.sandwich_end_chain = [
             k for k in end_chain if isinstance(k, str) and (not self.agents_config or k in self.agents_config)
         ]
-        if save:
-            self.save()
+        if save and not self.save():
+            if snap is not None:
+                self._restore_mutable_state(snap)
+            return False
         logger.info(
             f"[SETTINGS] Updated sandwich config: start={self.sandwich_start_chain}, end={self.sandwich_end_chain}"
         )
+        return True
 
     def get_fixed_config(self) -> dict[str, list[str]]:
         return {
             "chain": list(self.fixed_chain),
         }
 
-    def set_fixed_config(self, chain: list[str], save: bool = True) -> None:
+    def set_fixed_config(self, chain: list[str], save: bool = True) -> bool:
+        snap = self._snapshot_mutable_state() if save else None
         self.fixed_chain = [
             k for k in chain if isinstance(k, str) and (not self.agents_config or k in self.agents_config)
         ]
-        if save:
-            self.save()
+        if save and not self.save():
+            if snap is not None:
+                self._restore_mutable_state(snap)
+            return False
         logger.info(f"[SETTINGS] Updated fixed config: chain={self.fixed_chain}")
+        return True
 
     def get_workflow_config(self) -> str | None:
         return self.workflow_config or self.active_workflow_id
 
-    def set_workflow_config(self, workflow_config: str | None, save: bool = True) -> None:
+    def set_workflow_config(self, workflow_config: str | None, save: bool = True) -> bool:
+        snap = self._snapshot_mutable_state() if save else None
         if workflow_config and workflow_config.endswith(".json"):
             workflow_config = workflow_config[:-5]
         self.workflow_config = workflow_config
         self.active_workflow_id = workflow_config
         self._load_workflow_details(workflow_config)
-        if save:
-            self.save()
+        if save and not self.save():
+            if snap is not None:
+                self._restore_mutable_state(snap)
+            return False
         logger.info(f"[SETTINGS] Workflow config set to: {self.workflow_config}")
+        return True
 
     def get_active_workflow_id(self) -> str | None:
         return self.get_workflow_config()
 
-    def set_active_workflow_id(self, workflow_id: str | None, save: bool = True) -> None:
-        self.set_workflow_config(workflow_id, save=save)
+    def set_active_workflow_id(self, workflow_id: str | None, save: bool = True) -> bool:
+        return self.set_workflow_config(workflow_id, save=save)
 
     def apply_workflow(self, workflow_id: str, save: bool = True) -> bool:
         """
@@ -1020,6 +1068,7 @@ class AgentSettingsManager:
             logger.warning(f"[SETTINGS] Cannot apply unknown workflow preset '{workflow_id}'")
             return False
 
+        snap = self._snapshot_mutable_state() if save else None
         self.orchestration_mode = preset.mode
         mode_normalized = str(preset.mode or "").strip().lower()
         if mode_normalized == OrchestrationMode.FIXED.value:
@@ -1047,8 +1096,10 @@ class AgentSettingsManager:
             except OSError as e:
                 logger.debug(f"[SETTINGS] Error checking workflow file mtime: {e}")
 
-        if save:
-            self.save()
+        if save and not self.save():
+            if snap is not None:
+                self._restore_mutable_state(snap)
+            return False
         logger.info(f"[SETTINGS] Successfully applied workflow preset '{preset.name}' ({preset.id})")
         return True
 
@@ -1061,19 +1112,23 @@ class AgentSettingsManager:
             "fixed_config": self.get_fixed_config(),
         }
 
-    def reset(self, save: bool = True) -> None:
+    def reset(self, save: bool = True) -> bool:
         """Resets all registered agents to enabled state and restores the default workflow preset."""
+        snap = self._snapshot_mutable_state() if save else None
         self.enabled_agents.clear()
         self.enabled_agents.update(self.agents_config.keys())
         self._custom_challenger_agent = None
         self._custom_arbitrator_agent = None
         self._load_workflow_details(DEFAULT_WORKFLOW_ID)
-        if save:
-            self.save()
+        if save and not self.save():
+            if snap is not None:
+                self._restore_mutable_state(snap)
+            return False
         logger.info(
             f"[SETTINGS] Reset all {len(self.enabled_agents)} agents to ENABLED "
             f"and workflow to '{self.active_workflow_id}' ({self.orchestration_mode})."
         )
+        return True
 
     def get_enabled_agents(self) -> set[str]:
         return set(self.enabled_agents)
@@ -1083,13 +1138,31 @@ class AgentSettingsManager:
             logger.warning(f"[SETTINGS] Unknown agent key '{agent_key}'.")
             return False
 
+        snap = self._snapshot_mutable_state() if save else None
         if enabled:
             self.enabled_agents.add(agent_key)
         else:
             self.enabled_agents.discard(agent_key)
-        if save:
-            self.save()
+        if save and not self.save():
+            if snap is not None:
+                self._restore_mutable_state(snap)
+            return False
         logger.info(f"[SETTINGS] Set agent '{agent_key}' enabled={enabled}. Total enabled: {len(self.enabled_agents)}")
+        return True
+
+    def set_all_agents_enabled(self, enabled: bool, save: bool = True) -> bool:
+        """Atomically enables or disables all configured debate agents with rollback on save failure."""
+        snap = self._snapshot_mutable_state() if save else None
+        self.enabled_agents.clear()
+        if enabled:
+            self.enabled_agents.update(self.agents_config.keys())
+        if save and not self.save():
+            if snap is not None:
+                self._restore_mutable_state(snap)
+            return False
+        logger.info(
+            f"[SETTINGS] Bulk set all agents enabled={enabled}. Total enabled: {len(self.enabled_agents)}"
+        )
         return True
 
     def toggle_agent(self, agent_key: str) -> bool:
@@ -1124,6 +1197,7 @@ class AgentSettingsManager:
             logger.warning(f"[SETTINGS] Cannot set skills for unknown agent '{agent_key}'")
             return False
 
+        snap = self._snapshot_mutable_state() if save else None
         sanitized_skills = [
             s.strip() for s in skills if isinstance(s, str) and s.strip()
         ]
@@ -1137,8 +1211,10 @@ class AgentSettingsManager:
             default_max_words=oc["default_max_words"],
             short_max_words=oc["short_max_words"],
         )
-        if save:
-            self.save()
+        if save and not self.save():
+            if snap is not None:
+                self._restore_mutable_state(snap)
+            return False
         logger.info(f"[SETTINGS] Updated skills for '{agent_key}': {sanitized_skills}")
         return True
 
@@ -1186,9 +1262,12 @@ class AgentSettingsManager:
             logger.warning(f"[SETTINGS] Invalid empty model for agent '{agent_key}'")
             return False
 
+        snap = self._snapshot_mutable_state() if save else None
         self.agents_config[agent_key]["model"] = clean_model
-        if save:
-            self.save()
+        if save and not self.save():
+            if snap is not None:
+                self._restore_mutable_state(snap)
+            return False
         logger.info(f"[SETTINGS] Updated model for '{agent_key}': {clean_model}")
         return True
 
@@ -1209,24 +1288,24 @@ def get_orchestration_mode() -> str:
     return settings_manager.get_orchestration_mode()
 
 
-def set_orchestration_mode(mode: str | OrchestrationMode, save: bool = True) -> None:
-    settings_manager.set_orchestration_mode(mode, save=save)
+def set_orchestration_mode(mode: str | OrchestrationMode, save: bool = True) -> bool:
+    return settings_manager.set_orchestration_mode(mode, save=save)
 
 
 def get_sandwich_config() -> dict[str, list[str]]:
     return settings_manager.get_sandwich_config()
 
 
-def set_sandwich_config(start_chain: list[str], end_chain: list[str], save: bool = True) -> None:
-    settings_manager.set_sandwich_config(start_chain, end_chain, save=save)
+def set_sandwich_config(start_chain: list[str], end_chain: list[str], save: bool = True) -> bool:
+    return settings_manager.set_sandwich_config(start_chain, end_chain, save=save)
 
 
 def get_fixed_config() -> dict[str, list[str]]:
     return settings_manager.get_fixed_config()
 
 
-def set_fixed_config(chain: list[str], save: bool = True) -> None:
-    settings_manager.set_fixed_config(chain, save=save)
+def set_fixed_config(chain: list[str], save: bool = True) -> bool:
+    return settings_manager.set_fixed_config(chain, save=save)
 
 
 def is_running_from_backup() -> bool:
@@ -1253,8 +1332,8 @@ def sync_settings_if_modified() -> bool:
     return settings_manager.sync_if_modified()
 
 
-def reset_enabled_agents(save: bool = True) -> None:
-    settings_manager.reset(save=save)
+def reset_enabled_agents(save: bool = True) -> bool:
+    return settings_manager.reset(save=save)
 
 
 def get_enabled_agents() -> set[str]:
@@ -1281,8 +1360,8 @@ def get_active_workflow_id() -> str | None:
     return settings_manager.get_active_workflow_id()
 
 
-def set_active_workflow_id(workflow_id: str | None, save: bool = True) -> None:
-    settings_manager.set_active_workflow_id(workflow_id, save=save)
+def set_active_workflow_id(workflow_id: str | None, save: bool = True) -> bool:
+    return settings_manager.set_active_workflow_id(workflow_id, save=save)
 
 
 def apply_workflow(workflow_id: str, save: bool = True) -> bool:

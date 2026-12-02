@@ -4,13 +4,12 @@ from typing import Any
 from fastapi import BackgroundTasks, Response
 
 from config_store.agent_settings import (
-    get_agents_config,
+    get_enabled_agents,
     reset_enabled_agents,
     restore_from_backup,
     set_agent_enabled,
     set_agent_model,
     settings_manager,
-    toggle_agent,
 )
 from services.audit_logger import log_audit_event, log_audit_event_async
 from services.slack import (
@@ -147,14 +146,15 @@ async def _handle_select_agent_model(
     agent_key = action_id.split(":", 1)[1]
     if agent_key and val:
         logger.info(f"[INTERACTIVITY] Changing model for agent '{agent_key}' to '{val}'")
-        set_agent_model(agent_key, val)
+        saved = bool(set_agent_model(agent_key, val))
         await log_audit_event_async(
             event_type="ADMIN_CONFIG_CHANGE",
             actor={"type": "slack_admin", "id": user_id or "unknown"},
             action="set_agent_model",
             target=f"agent:{agent_key}.model",
-            details={"agent": agent_key, "model": val},
-            severity="INFO",
+            details={"agent": agent_key, "model": val, "saved": saved},
+            severity="INFO" if saved else "ERROR",
+            status="SUCCESS" if saved else "FAILURE",
         )
     return None
 
@@ -170,14 +170,15 @@ async def _handle_toggle_agent_radio(
     val = selected_option.get("value", "")
     if ":" in val:
         agent_key, state = val.split(":", 1)
-        set_agent_enabled(agent_key, state == "on")
+        saved = bool(set_agent_enabled(agent_key, state == "on"))
         await log_audit_event_async(
             event_type="ADMIN_CONFIG_CHANGE",
             actor={"type": "slack_admin", "id": user_id or "unknown"},
             action="toggle_agent",
             target=f"agent:{agent_key}.enabled",
-            details={"agent": agent_key, "enabled": state == "on"},
-            severity="INFO",
+            details={"agent": agent_key, "enabled": state == "on", "saved": saved},
+            severity="INFO" if saved else "ERROR",
+            status="SUCCESS" if saved else "FAILURE",
         )
     return None
 
@@ -191,14 +192,16 @@ async def _handle_toggle_agent(
 ) -> Response | None:
     agent_key = action.get("value")
     if agent_key:
-        toggle_agent(agent_key)
+        target_enabled = agent_key not in get_enabled_agents()
+        saved = bool(set_agent_enabled(agent_key, target_enabled))
         await log_audit_event_async(
             event_type="ADMIN_CONFIG_CHANGE",
             actor={"type": "slack_admin", "id": user_id or "unknown"},
             action="toggle_agent",
             target=f"agent:{agent_key}.enabled",
-            details={"agent": agent_key},
-            severity="INFO",
+            details={"agent": agent_key, "enabled": target_enabled, "saved": saved},
+            severity="INFO" if saved else "ERROR",
+            status="SUCCESS" if saved else "FAILURE",
         )
     return None
 
@@ -210,14 +213,15 @@ async def _handle_bulk_enable_all(
     background_tasks: BackgroundTasks,
     view_state: dict[str, Any],
 ) -> Response | None:
-    reset_enabled_agents()
+    saved = bool(reset_enabled_agents())
     await log_audit_event_async(
         event_type="ADMIN_CONFIG_CHANGE",
         actor={"type": "slack_admin", "id": user_id or "unknown"},
         action="bulk_enable_all_agents",
         target="agents.enabled",
-        details={"action": "reset_enabled_agents"},
-        severity="INFO",
+        details={"action": "reset_enabled_agents", "saved": saved},
+        severity="INFO" if saved else "ERROR",
+        status="SUCCESS" if saved else "FAILURE",
     )
     return None
 
@@ -230,16 +234,15 @@ async def _handle_bulk_disable(
     view_state: dict[str, Any],
 ) -> Response | None:
     action_id = action.get("action_id", "")
-    for key in get_agents_config():
-        set_agent_enabled(key, False, save=False)
-    settings_manager.save()
+    saved = bool(settings_manager.set_all_agents_enabled(False))
     await log_audit_event_async(
         event_type="ADMIN_CONFIG_CHANGE",
         actor={"type": "slack_admin", "id": user_id or "unknown"},
         action="bulk_disable_agents",
         target="agents.enabled",
-        details={"mode": action_id},
-        severity="WARNING",
+        details={"mode": action_id, "saved": saved},
+        severity="WARNING" if saved else "ERROR",
+        status="SUCCESS" if saved else "FAILURE",
     )
     return None
 

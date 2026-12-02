@@ -85,7 +85,7 @@ class EventDeduplicationCache:
         except Exception as ae:  # noqa: BLE001
             logger.debug("Event dedup DB-error audit emission failed: %s", ae)
 
-    def claim_event(self, key: Any) -> bool | None:
+    def claim_event(self, key: Any, *, thread_ts: str | None = None) -> bool | None:
         """
         Atomically claims an event in SQLite event_dedup table via INSERT OR IGNORE.
 
@@ -97,6 +97,11 @@ class EventDeduplicationCache:
         now = time.time()
         self._evict_expired()
         event_id = self._format_key(key)
+        channel_id: str | None = None
+        if isinstance(key, (tuple, list)) and len(key) >= 1:
+            channel_id = str(key[0])
+        elif ":" in event_id:
+            channel_id = event_id.split(":", 1)[0]
         cutoff = now - self.ttl_seconds
 
         try:
@@ -106,8 +111,8 @@ class EventDeduplicationCache:
                     (event_id, cutoff),
                 )
                 cursor = conn.execute(
-                    "INSERT OR IGNORE INTO event_dedup (event_id, received_at) VALUES (?, ?)",
-                    (event_id, float(now)),
+                    "INSERT OR IGNORE INTO event_dedup (event_id, received_at, channel_id, thread_ts) VALUES (?, ?, ?, ?)",
+                    (event_id, float(now), channel_id, thread_ts),
                 )
                 if cursor.rowcount > 0:
                     self._enforce_maxsize(conn)
@@ -117,7 +122,7 @@ class EventDeduplicationCache:
             self._handle_claim_db_error(event_id, e)
             return None
 
-    async def claim_event_async(self, key: Any) -> bool | None:
+    async def claim_event_async(self, key: Any, *, thread_ts: str | None = None) -> bool | None:
         """
         DA-206 / DAR-03: async claim — runs the whole claim (including the periodic evict write) on
         the serialized off-loop DB writer thread, so the event loop is never head-of-line
@@ -126,7 +131,7 @@ class EventDeduplicationCache:
         """
         event_id = self._format_key(key)
         try:
-            return await run_db_write(lambda conn: self.claim_event(key))
+            return await run_db_write(lambda conn: self.claim_event(key, thread_ts=thread_ts))
         except Exception as e:  # noqa: BLE001
             self._handle_claim_db_error(event_id, e)
             return None
@@ -391,7 +396,7 @@ async def handle_slack_events(request: Request, background_tasks: BackgroundTask
 
                 # Check if the user message is a stop command directed at the bot
                 if is_stop_command(raw_text, is_mention_or_dm=is_mention_or_dm):
-                    claimed = await PROCESSED_EVENTS.claim_event_async(event_key)
+                    claimed = await PROCESSED_EVENTS.claim_event_async(event_key, thread_ts=thread_ts)
                     if claimed is None:
                         logger.error(
                             f"[WEBHOOK] Dedup claim unavailable (DB error) for stop command in {channel_id}, ts {ts}; answering 503"
@@ -419,7 +424,7 @@ async def handle_slack_events(request: Request, background_tasks: BackgroundTask
 
                 if should_process:
                     # Atomically claim event in processed events list to prevent double execution
-                    claimed = await PROCESSED_EVENTS.claim_event_async(event_key)
+                    claimed = await PROCESSED_EVENTS.claim_event_async(event_key, thread_ts=thread_ts)
                     if claimed is None:
                         logger.error(
                             f"[WEBHOOK] Dedup claim unavailable (DB error) for {event_type} in {channel_id}, ts {ts}; answering 503"

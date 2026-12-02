@@ -212,6 +212,7 @@ class ContextPrepStage:
             )
             and active_rounds <= 1
             or thread_state_manager.is_stopped(ctx.input.channel_id, ctx.input.thread_ts)
+            or getattr(ctx.input, "force_termination_override", False)
         )
 
         if ctx.force_termination:
@@ -273,19 +274,32 @@ class ContextPrepStage:
             ctx.session.language = ctx.thread_language
 
         # Determine any required or inferred skills for this turn
+        file_content = str(ctx.file_context.get("content", "") or "") if isinstance(ctx.file_context, dict) else ""
+        file_failed = file_content.startswith(("[Error reading file:", "[No attached file found"))
+        file_skill = skill_registry.get_file_handler_skill()
+        failed_file_skills: set[str] = set()
+        if file_failed:
+            if file_skill and getattr(file_skill, "name", None):
+                failed_file_skills.add(str(file_skill.name))
+            if isinstance(ctx.file_context, dict) and ctx.file_context.get("required_skill"):
+                failed_file_skills.add(str(ctx.file_context["required_skill"]))
+
         required_skills: list[str] = []
         if getattr(ctx, "actions", None):
             known_agent_skills = {s.name for s in skill_registry.get_agent_skills()}
             for act in ctx.actions:
-                if act.name in known_agent_skills and act.name not in required_skills:
+                if (
+                    act.name in known_agent_skills
+                    and act.name not in failed_file_skills
+                    and act.name not in required_skills
+                ):
                     required_skills.append(act.name)
 
-        if getattr(ctx, "is_file_req", False):
-            file_skill = skill_registry.get_file_handler_skill()
+        if getattr(ctx, "is_file_req", False) and not file_failed:
             if file_skill and file_skill.name not in required_skills:
                 required_skills.append(file_skill.name)
 
-        if ctx.file_context:
+        if ctx.file_context and not file_failed:
             req_s = ctx.file_context.get("required_skill")
             if req_s and req_s not in required_skills:
                 required_skills.append(req_s)

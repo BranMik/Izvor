@@ -28,7 +28,7 @@ class SpendGovernance:
     def __init__(self, default_threshold_usd: float = 1.0, default_daily_budget_usd: float = 10.0):
         self.default_threshold_usd = default_threshold_usd
         self.default_daily_budget_usd = default_daily_budget_usd
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
         self._active_reservations: dict[str, dict[str, float]] = {}
         self._daily_reset_offset_ts: float | None = None
         # DA-301 / DAR-09: in-memory fail-closed fallback accounting. Per-session totals are
@@ -136,6 +136,8 @@ class SpendGovernance:
         model_name: str,
         prompt_tokens: int = 0,
         completion_tokens: int = 0,
+        *,
+        raise_on_error: bool = False,
     ) -> None:
         """Records token usage for a model within a session and writes directly to SQLite spend_ledger."""
         model_name = (model_name or "unknown").strip().lower() or "unknown"
@@ -154,6 +156,8 @@ class SpendGovernance:
                     (channel_id, thread_ts, model_name, prompt_tokens, completion_tokens, delta_cost, now_ts),
                 )
         except Exception as e:  # noqa: BLE001
+            if raise_on_error:
+                raise
             # DA-301: fail-open write became loud + fail-closed via in-memory fallback counter
             self._emit_persistence_failure_audit(session_id, model_name, e)
             self.record_fallback_usage(session_id, cost_usd=delta_cost)
@@ -267,7 +271,7 @@ class SpendGovernance:
             )
             limit = threshold_usd if threshold_usd is not None else self.default_threshold_usd
             try:
-                daily_spend = self.get_daily_spend()
+                daily_spend = self.get_daily_spend() + self.get_daily_fallback_cost_usd()
                 all_active_res = sum(
                     sum(res.values()) for res in self._active_reservations.values()
                 )
@@ -279,7 +283,7 @@ class SpendGovernance:
 
                 if enabled:
                     metrics = self.calculate_spend(session_id)
-                    session_cost = metrics.total_cost_usd
+                    session_cost = metrics.total_cost_usd + self.get_fallback_cost_usd(session_id)
                     active_res_for_session = sum(self._active_reservations.get(session_id, {}).values())
                     if limit > 0 and (session_cost + active_res_for_session + estimated_usd) >= limit:
                         logger.warning(

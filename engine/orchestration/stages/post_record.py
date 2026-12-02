@@ -592,6 +592,17 @@ class PostRecordStage:
             logger.info(
                 f"[ROUTER] Exception occurred on superseded turn for thread {ctx.thread_key}. Aborting without posting."
             )
+            if ctx.intermediate_msg_ts:
+                try:
+                    await self.workspace_adapter.update_agent_turn(
+                        channel_id=ctx.input.channel_id,
+                        message_ts=ctx.intermediate_msg_ts,
+                        text="_⏹️ Superseded by a newer message._",
+                    )
+                except Exception as upd_err:  # noqa: BLE001
+                    logger.debug(
+                        f"[ROUTER] Failed cleaning intermediate message on error-handler supersession: {upd_err}"
+                    )
             return {"ok": False, "cancelled": True, "reason": "superseded"}
 
         logger.exception("[ERROR] Exception during agent completion or post")

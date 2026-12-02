@@ -104,20 +104,32 @@ class ControlPlaneHandler:
                     "status": "rejected",
                     "error": "agent_name must be non-empty.",
                 })
+            rationale = str(fn_args.get("rationale", "")).strip()
+            if not rationale:
+                return json.dumps({
+                    "isError": True,
+                    "status": "rejected",
+                    "error": "rationale must be non-empty.",
+                })
             resolved_nom = entity_resolver.resolve_agent_name(nom_str) or nom_str
             if resolved_nom == ctx.agent_key:
                 return None
             eligible = list(getattr(ctx, "eligible_remaining_agents", None) or [])
-            if eligible:
-                eligible_canon = {entity_resolver.resolve_agent_name(a) or a for a in eligible}
-                if resolved_nom not in eligible_canon:
-                    return json.dumps({
-                        "isError": True,
-                        "status": "rejected",
-                        "error": f"Agent '{nom_str}' is not an eligible remaining speaker.",
-                    })
+            if getattr(ctx, "force_termination", False) or not eligible:
+                return json.dumps({
+                    "isError": True,
+                    "status": "rejected",
+                    "error": "No eligible remaining speakers available to nominate.",
+                })
+            eligible_canon = {entity_resolver.resolve_agent_name(a) or a for a in eligible}
+            if resolved_nom not in eligible_canon:
+                return json.dumps({
+                    "isError": True,
+                    "status": "rejected",
+                    "error": f"Agent '{nom_str}' is not an eligible remaining speaker.",
+                })
             ctx.control.nomination = nom_str
-            ctx.control.nomination_rationale = str(fn_args.get("rationale", "")).strip()
+            ctx.control.nomination_rationale = rationale
         elif fn_name == "request_user_clarification":
             question = str(fn_args.get("question", "")).strip()
             if not question:

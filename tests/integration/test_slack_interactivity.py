@@ -128,7 +128,7 @@ async def test_chain_mutation_rejects_unknown_agent_keys():
                 },
             }
 
-            # 1. Reserved default preset must block in-place chain mutation (TKT-1414)
+            # 1. Reserved default preset must block in-place chain mutation (TKT-1414) and input edits (CB-16)
             apply_workflow("default_review_flow")
             req_blocked = MagicMock(spec=Request)
             req_blocked.body = AsyncMock(return_value=json.dumps(payload).encode("utf-8"))
@@ -142,6 +142,21 @@ async def test_chain_mutation_rejects_unknown_agent_keys():
             assert blocked_audit is not None
             assert blocked_audit.get("details", {}).get("reason") == "reserved_default_preset"
             assert mock_dm.await_count == 1
+
+            input_payload = {
+                "type": "block_actions",
+                "user": {"id": "U_ADMIN"},
+                "actions": [{"action_id": "set_fixed_chain_input", "value": "agent-10001"}],
+            }
+            req_input_blocked = MagicMock(spec=Request)
+            req_input_blocked.body = AsyncMock(return_value=json.dumps(input_payload).encode("utf-8"))
+            req_input_blocked.headers = {}
+            resp_input_blocked = await handle_slack_interactivity(req_input_blocked, BackgroundTasks())
+            assert resp_input_blocked.status_code == 200
+            assert any(
+                e.get("action") == "set_fixed_chain_input" and e.get("status") == "BLOCKED"
+                for e in logged_events
+            )
 
             # 2. Custom non-reserved preset allows editing and strips unknown agent IDs
             logged_events.clear()

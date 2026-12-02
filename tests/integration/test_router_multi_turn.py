@@ -266,10 +266,9 @@ async def test_thread_stop_during_llm_execution():
     """
     Scenario: While an agent is in the middle of executing its LLM call,
     the user sends a stop command in that thread.
-    Expected:
-    1. The in-flight LLM call completes its execution.
-    2. Any generated nomination tag is stripped (force_termination).
-    3. State is cleaned up and no subsequent agent is tagged.
+    Expected (CB-01 strict stop supersession):
+    1. request_stop increments generation so the in-flight LLM turn is superseded without posting.
+    2. State is cleaned up and stop_requested=1 remains persisted.
     """
     thread_state_manager.reset_all()
 
@@ -299,24 +298,20 @@ async def test_thread_stop_during_llm_execution():
 
     configure_llm_completion_fn(make_mock_acompletion(handle_with_stop_injected))
 
-    await process_and_respond(
+    res = await process_and_respond(
         channel_id="C123",
         thread_ts="12345.0004",
         raw_text="<@U12345> Give me system designs",
         is_bot_trigger=False,
     )
 
-    # 1. The in-flight message was posted
-    assert len(posted_messages) == 1
-    assert "Here is my architecture analysis." in posted_messages[0]
+    # 1. In-flight turn was superseded by /stop and did not post
+    assert res.get("cancelled") is True and res.get("reason") == "superseded"
+    assert len(posted_messages) == 0
 
-    # 2. Nomination tag and agent name /[agent-10002] completely stripped
-    assert "/[agent-10002]" not in posted_messages[0]
-    assert "agent-10002" not in posted_messages[0]
-
-    # 3. State cleaned up - no remaining agents, not in stop requested set
+    # 2. State cleaned up and stop flag persisted
     assert not thread_state_manager.discussion.has_remaining_agents_key(thread_key[0], thread_key[1])
-    assert not thread_state_manager.discussion.is_stopped(thread_key[0], thread_key[1])
+    assert thread_state_manager.discussion.is_stopped(thread_key[0], thread_key[1])
     assert not thread_state_manager.discussion.is_custom_flow(thread_key[0], thread_key[1])
 
 

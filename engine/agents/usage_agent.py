@@ -99,7 +99,14 @@ class ThreadUsageTracker:
             logger.debug(f"[USAGE AGENT] Failed fetching thread meta from SQLite: {e}")
         return None
 
-    def upsert_thread_meta(self, channel_id: str, thread_ts: str, **updates: Any) -> dict[str, Any]:
+    def upsert_thread_meta(
+        self,
+        channel_id: str,
+        thread_ts: str,
+        *,
+        raise_on_error: bool = False,
+        **updates: Any,
+    ) -> dict[str, Any]:
         """Upserts metadata fields into SQLite thread_usage_meta atomically."""
         now = time.time()
         try:
@@ -165,6 +172,8 @@ class ThreadUsageTracker:
                     "last_updated": current["last_updated"],
                 }
         except Exception as e:  # noqa: BLE001
+            if raise_on_error:
+                raise
             logger.debug(f"[USAGE AGENT] Failed upserting thread meta to SQLite: {e}")
             return {
                 "channel_id": channel_id,
@@ -198,22 +207,37 @@ class ThreadUsageTracker:
     ) -> dict[str, Any]:
         """
         Accumulates input and output tokens for a specific model within a thread.
-        Persists directly to SQLite spend_ledger via spend_governance and SQLite thread_usage_meta.
+        Persists atomically to SQLite spend_ledger and SQLite thread_usage_meta.
         """
-        # Wire into SQLite spend_ledger via spend_governance
-        try:
-            from pipeline.spend_governance import spend_governance
+        from core.database import get_db_transaction
+        from pipeline.spend_governance import spend_governance
 
-            session_id = f"{channel_id}:{thread_ts}"
-            spend_governance.record_usage(
-                session_id=session_id,
-                model_name=model_name or "unknown",
-                prompt_tokens=int(prompt_tokens),
-                completion_tokens=int(completion_tokens),
-            )
+        session_id = f"{channel_id}:{thread_ts}"
+        norm_model = (model_name or "unknown").strip().lower() or "unknown"
+        updates: dict[str, Any] = {}
+        if channel_name:
+            updates["channel_name"] = channel_name
+
+        try:
+            with get_db_transaction(immediate=True):
+                spend_governance.record_usage(
+                    session_id=session_id,
+                    model_name=norm_model,
+                    prompt_tokens=int(prompt_tokens),
+                    completion_tokens=int(completion_tokens),
+                    raise_on_error=True,
+                )
+                meta = self.upsert_thread_meta(
+                    channel_id,
+                    thread_ts,
+                    raise_on_error=True,
+                    **updates,
+                )
         except Exception as e:  # noqa: BLE001
-            # DA-301: escalate instead of debug-swallowing; spend_governance already counts
-            # the cost in its in-memory fallback, here we make the failure visible + audited.
+            delta_cost = spend_governance.estimate_cost_usd(
+                norm_model, int(prompt_tokens), int(completion_tokens)
+            )
+            spend_governance.record_fallback_usage(session_id, cost_usd=delta_cost)
             logger.warning(f"[USAGE AGENT] Spend governance recording failed; counted in fallback: {e}")
             try:
                 from services.audit_logger import log_audit_event
@@ -222,18 +246,22 @@ class ThreadUsageTracker:
                     event_type="SPEND_LEDGER_WRITE_FAILED",
                     actor={"type": "system", "id": "usage_agent"},
                     action="record_usage",
-                    target=f"{channel_id}:{thread_ts}",
+                    target=session_id,
                     details={"model": model_name, "error": str(e)[:200]},
                     severity="WARNING",
                     status="DEGRADED",
                 )
             except Exception as audit_err:  # noqa: BLE001
                 logger.debug(f"[USAGE AGENT] Failed emitting persistence-failure audit: {audit_err}")
-
-        updates: dict[str, Any] = {}
-        if channel_name:
-            updates["channel_name"] = channel_name
-        meta = self.upsert_thread_meta(channel_id, thread_ts, **updates)
+            meta = {
+                "channel_id": channel_id,
+                "thread_ts": thread_ts,
+                "channel_name": str(updates.get("channel_name", f"#{channel_id}")),
+                "created_at_str": parse_thread_creation_time(thread_ts),
+                "usage_msg_ts": None,
+                "is_completed": False,
+                "last_updated": time.time(),
+            }
 
         logger.info(
             f"[USAGE AGENT] Recorded tokens for thread {thread_ts} | Model: {model_name} | "

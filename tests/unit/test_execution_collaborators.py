@@ -37,6 +37,7 @@ def test_control_plane_handler_applies_nomination_and_clarification():
     """TKT-1229: ControlPlaneHandler ignores self-nomination and sets clarification/halted state."""
     ctx = TurnContext(channel_id="C_CP", thread_ts="100.1", raw_text="Discuss")
     ctx.agent_key = "agent-10001"
+    ctx.eligible_remaining_agents = ["agent-10002"]
     handler = ControlPlaneHandler(PipelineDeps())
 
     # Valid peer nomination
@@ -51,6 +52,7 @@ def test_control_plane_handler_applies_nomination_and_clarification():
     # Self-nomination ignored
     ctx2 = TurnContext(channel_id="C_CP", thread_ts="100.2", raw_text="Discuss")
     ctx2.agent_key = "agent-10001"
+    ctx2.eligible_remaining_agents = ["agent-10002"]
     handler.apply_tool_effect(
         fn_name="nominate_next_speaker",
         fn_args={"agent_name": "agent-10001", "rationale": "Me"},
@@ -69,7 +71,7 @@ def test_control_plane_handler_applies_nomination_and_clarification():
     assert ctx2.control.clarification_question == "Which region?"
     assert ctx2.output.halted is True
 
-    # Empty clarification & ineligible speaker are rejected (CB-11)
+    # Empty clarification, empty rationale, empty eligible queue & ineligible speaker are rejected (CB-11)
     ctx3 = TurnContext(channel_id="C_CP", thread_ts="100.3", raw_text="Discuss")
     ctx3.agent_key = "agent-10001"
     ctx3.eligible_remaining_agents = ["agent-10002"]
@@ -89,6 +91,25 @@ def test_control_plane_handler_applies_nomination_and_clarification():
     )
     assert bad_nom is not None and '"isError": true' in bad_nom
     assert ctx3.control.nomination is None
+
+    bad_rationale = handler.apply_tool_effect(
+        fn_name="nominate_next_speaker",
+        fn_args={"agent_name": "agent-10002", "rationale": "   "},
+        ctx=ctx3,
+    )
+    assert bad_rationale is not None and '"isError": true' in bad_rationale
+    assert ctx3.control.nomination is None
+
+    ctx_empty_q = TurnContext(channel_id="C_CP", thread_ts="100.4", raw_text="Discuss")
+    ctx_empty_q.agent_key = "agent-10001"
+    ctx_empty_q.eligible_remaining_agents = []
+    bad_empty_q = handler.apply_tool_effect(
+        fn_name="nominate_next_speaker",
+        fn_args={"agent_name": "agent-10002", "rationale": "Next"},
+        ctx=ctx_empty_q,
+    )
+    assert bad_empty_q is not None and '"isError": true' in bad_empty_q
+    assert ctx_empty_q.control.nomination is None
 
     # _is_tool_error handles 4-key MCP error JSON, indent=2 JSON, >300 char JSON, and RAGService errors
     from orchestration.stages.tool_loop_runner import _is_tool_error

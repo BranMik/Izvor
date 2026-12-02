@@ -247,6 +247,13 @@ def test_migration_v6_to_v7_adds_turn_checkpoints_prompt(tmp_path):
             ).fetchone()
             assert row["prompt"] == ""
             assert row["my_generation"] is None
+
+            dedup_cols = {
+                row["name"]
+                for row in migrated_conn.execute("PRAGMA table_info(event_dedup)").fetchall()
+            }
+            assert "channel_id" in dedup_cols
+            assert "thread_ts" in dedup_cols
     finally:
         db_manager.configure_paths(orig_db_path)
 

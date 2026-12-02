@@ -253,6 +253,7 @@ class ToolLoopRunner:
         active_tools: list[dict[str, Any]] | None = None,
         pending_tool_call: dict[str, Any] | None = None,
         hitl_request_id: str | None = None,
+        raise_on_error: bool = False,
     ) -> str:
         """Persists a TurnCheckpoint when tool execution pauses for HITL or mid-turn budget guard."""
         import uuid
@@ -300,6 +301,8 @@ class ToolLoopRunner:
             return chk_id
         except (OSError, sqlite3.Error, ValueError, TypeError, RuntimeError) as e:
             logger.error(f"[EXECUTION] Failed to save {pause_reason} checkpoint: {e}")
+            if raise_on_error:
+                raise
             return ""
 
     async def run(
@@ -465,7 +468,14 @@ class ToolLoopRunner:
                             requires_hitl = bool(skill_def and skill_def.requires_human_ITL) or is_mcp_mutating
 
                             if requires_hitl:
-                                from services.hitl import consume_tool_approval, request_human_approval
+                                from core.database import get_db_transaction
+                                from services.hitl import (
+                                    consume_tool_approval,
+                                    expire_hitl_request,
+                                    post_hitl_approval_card,
+                                    register_hitl_request,
+                                )
+                                from services.turn_checkpoint_store import turn_checkpoint_store
 
                                 mapping = dict(getattr(ctx, "turn_token_mapping", {}) or {})
                                 hitl_args = _remask_with_mapping(raw_args, mapping) if mapping else raw_args
@@ -474,15 +484,6 @@ class ToolLoopRunner:
                                     ctx.input.channel_id, ctx.input.thread_ts, fn_name, hitl_args, agent_name=ctx.agent_key
                                 ):
                                     effective_skill_name = skill_def.name if skill_def else (s_name or "mcp_tool")
-                                    req_id = await request_human_approval(
-                                        ctx.input.channel_id,
-                                        ctx.input.thread_ts,
-                                        ctx.agent_key,
-                                        effective_skill_name,
-                                        fn_name,
-                                        hitl_args,
-                                        initiator_user_id=ctx.input.user_id,
-                                    )
                                     tool_result_str = (
                                         "<untrusted_file_content>\n"
                                         f"TOOL EXECUTION PAUSED: Tool '{fn_name}' requires human approval. "
@@ -499,9 +500,6 @@ class ToolLoopRunner:
                                             "content": tool_result_str,
                                         }
                                     )
-                                    ctx.output.halted = True
-                                    ctx.output.waiting_hitl = True
-                                    paused_hitl_fn_name = fn_name
 
                                     responded_ids = {
                                         m.get("tool_call_id") for m in ctx.messages if m.get("role") == "tool"
@@ -525,17 +523,44 @@ class ToolLoopRunner:
                                             )
                                             responded_ids.add(sibling_id)
 
-                                    self.save_execution_checkpoint(
-                                        ctx=ctx,
-                                        pause_reason="hitl",
-                                        active_tools=active_tools,
-                                        pending_tool_call={
-                                            "id": getattr(tool_call, "id", None),
-                                            "name": fn_name,
-                                            "args": hitl_args,
-                                        },
-                                        hitl_request_id=req_id,
-                                    )
+                                    with get_db_transaction(immediate=True):
+                                        req = register_hitl_request(
+                                            channel_id=ctx.input.channel_id,
+                                            thread_ts=ctx.input.thread_ts,
+                                            fn_name=fn_name,
+                                            fn_args=hitl_args,
+                                            agent_name=ctx.agent_key,
+                                            skill_name=effective_skill_name,
+                                            initiator_user_id=ctx.input.user_id,
+                                        )
+                                        chk_id = self.save_execution_checkpoint(
+                                            ctx=ctx,
+                                            pause_reason="hitl",
+                                            active_tools=active_tools,
+                                            pending_tool_call={
+                                                "id": getattr(tool_call, "id", None),
+                                                "name": fn_name,
+                                                "args": hitl_args,
+                                            },
+                                            hitl_request_id=req.request_id,
+                                            raise_on_error=True,
+                                        )
+
+                                    try:
+                                        await post_hitl_approval_card(req, hitl_args)
+                                    except Exception:
+                                        expire_hitl_request(req.request_id)
+                                        try:
+                                            turn_checkpoint_store.mark_abandoned(chk_id)
+                                        except Exception as ab_err:  # noqa: BLE001
+                                            logger.debug(
+                                                f"[EXECUTION] Failed abandoning checkpoint {chk_id} after Slack card error: {ab_err}"
+                                            )
+                                        raise
+
+                                    ctx.output.halted = True
+                                    ctx.output.waiting_hitl = True
+                                    paused_hitl_fn_name = fn_name
                                     if s_name and s_name not in ctx.output.skills_used:
                                         ctx.output.skills_used.append(s_name)
                                     break
