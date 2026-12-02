@@ -28,6 +28,7 @@ __all__ = [
     "apply_agent_model_fallback",
 ]
 from core.models import ActionDirective, MediaAttachment
+from core.registry import active_thread_scope
 from orchestration.protocols import (
     PipelineDeps,
 )
@@ -476,6 +477,10 @@ class TurnPipeline:
 
     async def run(self, ctx: TurnContext) -> dict[str, Any]:
         """Runs the entire turn execution lifecycle."""
+        with active_thread_scope(ctx.input.channel_id, ctx.input.thread_ts):
+            return await self._run_in_scope(ctx)
+
+    async def _run_in_scope(self, ctx: TurnContext) -> dict[str, Any]:
         from services.web_tools import reset_turn_web_budget
 
         reset_turn_web_budget()
@@ -637,12 +642,6 @@ class TurnPipeline:
         checkpoint via claim_for_resume; the stop/generation re-checks below still run so a
         concurrent interrupt after tool execution is detected and can be compensated.
         """
-        from core.config import AGENTS_CONFIG, is_slack_admin
-        from config_store.agent_settings import get_arbitrator_agent, get_challenger_agent, settings_manager
-        from config_store.app_settings import app_settings_manager
-        from orchestration.nomination import get_initial_agents
-        from services.thread_skills_store import thread_skills_manager
-        from pipeline.orchestrator.sandwich import SandwichOrchestrator
         from services.turn_checkpoint_store import turn_checkpoint_store
         from services.web_tools import reset_turn_web_budget
 
@@ -718,6 +717,24 @@ class TurnPipeline:
             return {"ok": False, "halted": True, "reason": "budget_exceeded", "circuit_breaker_triggered": True}
 
         reset_turn_web_budget()
+
+        with active_thread_scope(chk.channel_id, chk.thread_ts):
+            return await self._resume_in_scope(chk, tool_result=tool_result, user_id=user_id)
+
+    async def _resume_in_scope(
+        self,
+        chk: Any,
+        *,
+        tool_result: Any | None = None,
+        user_id: str | None = None,
+    ) -> dict[str, Any]:
+        from core.config import AGENTS_CONFIG, is_slack_admin
+        from config_store.agent_settings import get_arbitrator_agent, get_challenger_agent, settings_manager
+        from config_store.app_settings import app_settings_manager
+        from orchestration.nomination import get_initial_agents
+        from pipeline.orchestrator.sandwich import SandwichOrchestrator
+        from services.thread_skills_store import thread_skills_manager
+        from services.turn_checkpoint_store import turn_checkpoint_store
 
         ctx: Any = None
         try:

@@ -384,10 +384,12 @@ class DiscussionScribe:
         messages: list[dict[str, str]],
         model: str | None = None,
         max_tokens: int | None = None,
+        thread_key: tuple[str, str] | None = None,
     ) -> Any:
         completion_fn = self._completion_fn or litellm.acompletion
         from core.llm_utils import execute_llm_with_retry
         from core.model_catalog import resolve_model_with_fallback
+        from core.registry import get_active_thread_key
 
         resolved_model = resolve_model_with_fallback(
             model or self.model, log_context="SCRIBE"
@@ -399,11 +401,12 @@ class DiscussionScribe:
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
 
+        effective_tk = thread_key or get_active_thread_key() or ("system", "discussion_scribe")
         return await execute_llm_with_retry(
             completion_fn,
             kwargs=kwargs,
             agent_key="discussion_scribe",
-            thread_key=("system", "discussion_scribe"),
+            thread_key=effective_tk,
             max_attempts=2,
         )
 
@@ -412,6 +415,7 @@ class DiscussionScribe:
         messages: list[dict[str, str]],
         label: str,
         unavailable_noun: str,
+        thread_key: tuple[str, str] | None = None,
     ) -> tuple[str, dict[str, Any], bool]:
         """Invokes LLM without artificial max_tokens caps and retries once on fallback model if empty."""
         from core.model_catalog import resolve_model_with_fallback
@@ -420,7 +424,7 @@ class DiscussionScribe:
         used_model = primary_model
         total_pt, total_ct = 0, 0
         try:
-            resp = await self._invoke_llm(messages, model=primary_model)
+            resp = await self._invoke_llm(messages, model=primary_model, thread_key=thread_key)
             total_pt, total_ct = _extract_token_counts(resp) if resp else (0, 0)
             choices = getattr(resp, "choices", None) if resp else None
             choice = choices[0] if choices else None
@@ -455,7 +459,7 @@ class DiscussionScribe:
                 f"completion_tokens={total_ct}). Retrying with fallback model '{fallback_model}'."
             )
             try:
-                retry_resp = await self._invoke_llm(messages, model=fallback_model)
+                retry_resp = await self._invoke_llm(messages, model=fallback_model, thread_key=thread_key)
                 retry_pt, retry_ct = _extract_token_counts(retry_resp) if retry_resp else (0, 0)
                 total_pt += retry_pt
                 total_ct += retry_ct
@@ -499,6 +503,7 @@ class DiscussionScribe:
         thread_language: str = "English",
         scribe_max_words: int | None = None,
         scribe_min_words: int | None = None,
+        thread_key: tuple[str, str] | None = None,
     ) -> tuple[DiscussionBrief, dict[str, Any]]:
         """
         Generates or updates a structured DiscussionBrief from conversation history.
@@ -618,6 +623,7 @@ class DiscussionScribe:
                 formatted_messages,
                 label="brief",
                 unavailable_noun="Synthesis",
+                thread_key=thread_key,
             )
             if not is_usable:
                 return DiscussionBrief(
@@ -673,6 +679,7 @@ class DiscussionScribe:
         thread_language: str = "English",
         scribe_max_words: int | None = None,
         scribe_min_words: int | None = None,
+        thread_key: tuple[str, str] | None = None,
     ) -> tuple[DiscussionConclusion, dict[str, Any]]:
         """
         Generates a comprehensive Conclusion Note analyzing consensus, opposing viewpoints,
@@ -739,6 +746,7 @@ class DiscussionScribe:
                 formatted_messages,
                 label="conclusion",
                 unavailable_noun="Conclusion",
+                thread_key=thread_key,
             )
             if not is_usable:
                 return DiscussionConclusion(

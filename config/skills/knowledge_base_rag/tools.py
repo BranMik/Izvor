@@ -1,7 +1,7 @@
 import logging
 from typing import Any
 
-from services.rag.config import DEFAULT_TOP_K
+from services.rag.config import DEFAULT_TOP_K, get_rag_setting
 from services.rag.service import rag_service
 
 logger = logging.getLogger(__name__)
@@ -55,11 +55,12 @@ async def async_execute_search_knowledge_rag(
     """Asynchronously executes search_knowledge_rag directly on active event loop."""
     query = arguments.get("query", "")
     scope = arguments.get("scope", "all")
-    raw_max_results = arguments.get("max_results", DEFAULT_TOP_K)
+    default_top_k = max(1, int(get_rag_setting("default_top_k", DEFAULT_TOP_K)))
+    raw_max_results = arguments.get("max_results", default_top_k)
     try:
         max_results = int(raw_max_results)
     except (ValueError, TypeError):
-        max_results = DEFAULT_TOP_K
+        max_results = default_top_k
     max_results = max(1, min(10, max_results))
 
     try:

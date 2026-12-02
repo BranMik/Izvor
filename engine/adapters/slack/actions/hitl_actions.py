@@ -4,6 +4,7 @@ from typing import Any
 from fastapi import BackgroundTasks, Response
 
 from core.config import is_slack_admin
+from core.registry import active_thread_scope
 from core.security_utils import wrap_untrusted_content
 from services.audit_logger import log_audit_event_async
 from services.hitl import compute_args_hash
@@ -18,6 +19,11 @@ logger = logging.getLogger("IzvorBackend.SlackInteractivity.HITL")
 
 async def _execute_and_resume_hitl_approval(req: Any, user_id: str) -> None:
     """Executes the pre-approved HITL tool deterministically in background and resumes the calling agent."""
+    with active_thread_scope(getattr(req, "channel_id", None), getattr(req, "thread_ts", None)):
+        await _execute_and_resume_hitl_approval_in_scope(req, user_id)
+
+
+async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> None:
     from config_store.agent_settings import settings_manager
     from services.thread_skills_store import thread_skills_manager
     from orchestration.thread_state import thread_state_manager

@@ -161,3 +161,76 @@ async def test_internal_revisor_handles_candidate_exception_without_losing_sibli
         with pytest.raises(asyncio.CancelledError):
             await run_internal_revisor(ctx)
 
+
+@pytest.mark.anyio
+async def test_embedding_and_scribe_attribute_spend_and_thread_key_to_active_thread():
+    """Analysis 13 #12: EmbeddingService and DiscussionScribe attribute active thread_key and spend to the thread."""
+    from agents import configure_record_thread_tokens, reset_record_thread_tokens
+    from agents.thread_notes_agent import generate_thread_notes
+    from core.registry import active_thread_scope
+    from pipeline.discussion_scribe.scribe import DiscussionScribe
+    from pipeline.spend_governance import spend_governance
+    from services.rag.embeddings import EmbeddingService
+
+    recorded_thread_tokens: list[dict] = []
+
+    def _capture_tokens(**kwargs):
+        recorded_thread_tokens.append(kwargs)
+        return kwargs
+
+    async def _fake_embed(**kwargs):
+        return type(
+            "Resp",
+            (),
+            {
+                "data": [{"embedding": [0.1, 0.2]} for _ in kwargs["input"]],
+                "usage": type("Usage", (), {"prompt_tokens": 42, "total_tokens": 42})(),
+            },
+        )()
+
+    embedder = EmbeddingService(model="gemini/gemini-embedding-001", embed_func=_fake_embed)
+    configure_record_thread_tokens(_capture_tokens)
+    spend_governance.clear_session("system:embeddings")
+    try:
+        # 1. Inside active_thread_scope -> routes embedding usage to thread ledger (not system:embeddings)
+        with active_thread_scope("C_THR_12", "1700000123.0001"):
+            await embedder.get_embeddings(["hello world"])
+        assert len(recorded_thread_tokens) == 1
+        assert recorded_thread_tokens[0]["channel_id"] == "C_THR_12"
+        assert recorded_thread_tokens[0]["thread_ts"] == "1700000123.0001"
+        assert recorded_thread_tokens[0]["prompt_tokens"] == 42
+        assert spend_governance.calculate_spend("system:embeddings").total_prompt_tokens == 0
+
+        # 2. Outside any thread scope -> falls back to system:embeddings
+        await embedder.get_embeddings(["background sync"])
+        assert len(recorded_thread_tokens) == 1
+        assert spend_governance.calculate_spend("system:embeddings").total_prompt_tokens == 42
+    finally:
+        reset_record_thread_tokens()
+        spend_governance.clear_session("system:embeddings")
+
+    # 3. DiscussionScribe forwards thread_key into execute_llm_with_retry when scoped/explicit
+    seen_thread_keys: list[tuple[str, str]] = []
+
+    async def _spy_execute(func, kwargs, agent_key, thread_key, **extra):
+        seen_thread_keys.append(thread_key)
+        return MagicMock(
+            choices=[MagicMock(message=MagicMock(content="Summary note"))],
+            usage=MagicMock(prompt_tokens=10, completion_tokens=5),
+        )
+
+    scribe = DiscussionScribe(model="mistral/mistral-small-latest")
+    with patch("core.llm_utils.execute_llm_with_retry", side_effect=_spy_execute):
+        with patch("agents.thread_notes_agent.discussion_scribe", scribe):
+            await generate_thread_notes(
+                [{"role": "user", "content": "Evaluate option A"}],
+                thread_key=("C_SCR_12", "1700000456.0002"),
+            )
+            await scribe.generate_brief([{"role": "user", "content": "Standalone"}])
+
+    assert seen_thread_keys == [
+        ("C_SCR_12", "1700000456.0002"),
+        ("system", "discussion_scribe"),
+    ]
+
+

@@ -5,31 +5,39 @@ import time
 from pathlib import Path
 from typing import Any
 
-from .config import DEFAULT_TOP_K, EMBEDDING_DIM, LANCEDB_DIR, TABLE_NAME
+from .config import DEFAULT_TOP_K, EMBEDDING_DIM, LANCEDB_DIR, TABLE_NAME, get_rag_setting
 from .document_parser import DocumentChunk
 
 logger = logging.getLogger(__name__)
 
-_RAG_SCHEMA: Any = None
+_RAG_SCHEMAS_BY_DIM: dict[int, Any] = {}
 
 
-def _get_rag_schema() -> Any:
+def get_active_embedding_dim() -> int:
+    """Resolves the active RAG embedding vector dimension dynamically from SystemSettingsManager."""
+    try:
+        return max(1, int(get_rag_setting("embedding_dim", EMBEDDING_DIM)))
+    except (TypeError, ValueError):
+        return max(1, int(EMBEDDING_DIM))
+
+
+def _get_rag_schema(embedding_dim: int | None = None) -> Any:
     """Lazily constructs and caches the PyArrow schema for the LanceDB agent_knowledge table."""
-    global _RAG_SCHEMA
-    if _RAG_SCHEMA is None:
+    dim = max(1, int(embedding_dim)) if embedding_dim is not None else get_active_embedding_dim()
+    if dim not in _RAG_SCHEMAS_BY_DIM:
         import pyarrow as pa
 
-        _RAG_SCHEMA = pa.schema([
+        _RAG_SCHEMAS_BY_DIM[dim] = pa.schema([
             pa.field("chunk_id", pa.string()),
             pa.field("agent_id", pa.string()),          # e.g. "agent-10011", "Security Architect", "shared"
             pa.field("doc_id", pa.string()),            # e.g. "LegalAdvisor/runbook.md"
             pa.field("filename", pa.string()),          # e.g. "runbook.md"
             pa.field("section_header", pa.string()),    # e.g. "## Rollback Procedures"
             pa.field("text", pa.string()),              # Raw chunk text
-            pa.field("vector", pa.list_(pa.float32(), EMBEDDING_DIM)),  # Embedding vector
+            pa.field("vector", pa.list_(pa.float32(), dim)),  # Embedding vector
             pa.field("updated_at", pa.float64()),
         ])
-    return _RAG_SCHEMA
+    return _RAG_SCHEMAS_BY_DIM[dim]
 
 _SAFE_ID_RE = re.compile(r"^[\w.:/ '\-(),+&@]{1,256}$", re.UNICODE)
 
@@ -95,6 +103,36 @@ class VectorStore:
                 self._table = db.create_table(TABLE_NAME, schema=_get_rag_schema())
                 self._ensure_fts_index(self._table)
 
+            return self._table
+
+    def get_table_vector_dim(self) -> int | None:
+        """Returns the vector list_size of the existing LanceDB table, or None if not yet created."""
+        with self._lock:
+            table = self._table
+            if table is None:
+                try:
+                    table = self._get_db().open_table(TABLE_NAME)
+                    self._table = table
+                except Exception:  # noqa: BLE001
+                    return None
+            try:
+                vec_field = table.schema.field("vector")
+                dim = getattr(vec_field.type, "list_size", None)
+                return int(dim) if isinstance(dim, int) and dim > 0 else None
+            except Exception:  # noqa: BLE001
+                return None
+
+    def reset_table(self, embedding_dim: int | None = None) -> Any:
+        """Drops any existing LanceDB table and recreates it with the target embedding dimension schema."""
+        with self._lock:
+            db = self._get_db()
+            try:
+                db.drop_table(TABLE_NAME)
+            except Exception as drop_err:  # noqa: BLE001
+                logger.debug(f"[RAG VectorStore] drop_table skipped during reset: {drop_err}")
+            self._table = None
+            self._table = db.create_table(TABLE_NAME, schema=_get_rag_schema(embedding_dim))
+            self._ensure_fts_index(self._table)
             return self._table
 
     def _ensure_fts_index(self, table: Any) -> None:
@@ -191,7 +229,7 @@ class VectorStore:
         query_vector: list[float] | None = None,
         agent_name: str = "",
         scope: str = "all",
-        top_k: int = DEFAULT_TOP_K,
+        top_k: int | None = None,
     ) -> list[dict[str, Any]]:
         """
         Executes hybrid search combining vector cosine similarity with BM25 full-text rank.
@@ -199,6 +237,11 @@ class VectorStore:
         - scope == "self": agent_id == agent_name
         - scope == "all": agent_id IN (agent_name, 'shared')
         """
+        effective_top_k = (
+            max(1, int(top_k))
+            if top_k is not None
+            else max(1, int(get_rag_setting("default_top_k", DEFAULT_TOP_K)))
+        )
         with self._lock:
             table = self.get_or_create_table()
 
@@ -231,7 +274,7 @@ class VectorStore:
                         .vector(query_vector)
                         .text(query_text)
                         .where(where_filter)
-                        .limit(top_k)
+                        .limit(effective_top_k)
                     )
                     raw_results = _execute_query(search_query)
                 except Exception as e:  # noqa: BLE001
@@ -243,7 +286,7 @@ class VectorStore:
                             table.search(query_vector, vector_column_name="vector")
                             .metric("cosine")
                             .where(where_filter)
-                            .limit(top_k)
+                            .limit(effective_top_k)
                         )
                         raw_results = _execute_query(search_query)
                     except Exception as e2:  # noqa: BLE001
@@ -255,7 +298,7 @@ class VectorStore:
                     search_query = (
                         table.search(query_text, query_type="fts")
                         .where(where_filter)
-                        .limit(top_k)
+                        .limit(effective_top_k)
                     )
                     raw_results = _execute_query(search_query)
                 except Exception as e:  # noqa: BLE001

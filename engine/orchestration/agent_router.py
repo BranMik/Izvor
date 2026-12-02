@@ -12,6 +12,7 @@ from agents import (
 )
 from core.llm_utils import execute_llm_with_retry
 from core.models import OrchestrationMode
+from core.registry import active_thread_scope
 from orchestration.thread_state import thread_state_manager
 from services.slack import (
     configure_fetch_thread_files,
@@ -296,145 +297,146 @@ async def process_and_respond(
         sleep_fn=_router_sleep_fn_override or (target_deps.sleep_fn if target_deps else None) or asyncio.sleep,
     )
 
-    # Guardrail Check for user inputs
-    if not is_bot_trigger and not guardrail_checked:
-        try:
-            if _guardrail_checker_override is not None:
-                is_injection = await _guardrail_checker_override(raw_text)
-            else:
-                from services.security.guardrail import guardrail_service
+    with active_thread_scope(channel_id, thread_ts):
+        # Guardrail Check for user inputs
+        if not is_bot_trigger and not guardrail_checked:
+            try:
+                if _guardrail_checker_override is not None:
+                    is_injection = await _guardrail_checker_override(raw_text)
+                else:
+                    from services.security.guardrail import guardrail_service
 
-                is_injection = await guardrail_service.is_prompt_injection(raw_text)
-            if is_injection:
-                logger.warning(f"[GUARDRAIL] Blocked malicious request in {channel_id}")
-                post_sys_fn = getattr(active_deps, "post_system_message_fn", None) or post_system_message
-                await post_sys_fn(
-                    channel_id=channel_id,
-                    thread_ts=thread_ts,
-                    text="⚠️ *Security Guardrail Triggered*\nThis request violates safety policies and has been blocked.",
-                )
-                thread_state_manager.request_stop(channel_id, thread_ts)
-                return {"status": "blocked_by_guardrail"}
+                    is_injection = await guardrail_service.is_prompt_injection(raw_text)
+                if is_injection:
+                    logger.warning(f"[GUARDRAIL] Blocked malicious request in {channel_id}")
+                    post_sys_fn = getattr(active_deps, "post_system_message_fn", None) or post_system_message
+                    await post_sys_fn(
+                        channel_id=channel_id,
+                        thread_ts=thread_ts,
+                        text="⚠️ *Security Guardrail Triggered*\nThis request violates safety policies and has been blocked.",
+                    )
+                    thread_state_manager.request_stop(channel_id, thread_ts)
+                    return {"status": "blocked_by_guardrail"}
 
-            # DA-302: fail-open is preserved, but a semantic-layer failure during this
-            # evaluation must be loud — Slack notice + CRITICAL audit — so "guardrail
-            # errored" is distinguishable from "guardrail clean".
-            if _guardrail_checker_override is None:
-                from services.security.guardrail import guardrail_service
+                # DA-302: fail-open is preserved, but a semantic-layer failure during this
+                # evaluation must be loud — Slack notice + CRITICAL audit — so "guardrail
+                # errored" is distinguishable from "guardrail clean".
+                if _guardrail_checker_override is None:
+                    from services.security.guardrail import guardrail_service
 
-                failure_reason = guardrail_service.consume_last_evaluation_failure()
-            else:
-                failure_reason = None
-            if failure_reason:
-                logger.error(
-                    f"[GUARDRAIL] Semantic screening degraded for {channel_id}:{thread_ts}: {failure_reason}"
-                )
-                post_sys_fn = getattr(active_deps, "post_system_message_fn", None) or post_system_message
-                await post_sys_fn(
-                    channel_id=channel_id,
-                    thread_ts=thread_ts,
-                    text=(
-                        "⚠️ *Guardrail degraded* — semantic injection screening is unavailable right now; "
-                        "heuristic-only screening is active for this message."
-                    ),
-                )
-        except Exception as e:  # noqa: BLE001
-            from config_store.system_settings import get_guardrail_fail_mode
-            fail_mode = get_guardrail_fail_mode()
-            if fail_mode == "closed":
-                logger.critical(
-                    f"[GUARDRAIL] Check threw exception in fail-closed mode, halting turn: {e}"
-                )
+                    failure_reason = guardrail_service.consume_last_evaluation_failure()
+                else:
+                    failure_reason = None
+                if failure_reason:
+                    logger.error(
+                        f"[GUARDRAIL] Semantic screening degraded for {channel_id}:{thread_ts}: {failure_reason}"
+                    )
+                    post_sys_fn = getattr(active_deps, "post_system_message_fn", None) or post_system_message
+                    await post_sys_fn(
+                        channel_id=channel_id,
+                        thread_ts=thread_ts,
+                        text=(
+                            "⚠️ *Guardrail degraded* — semantic injection screening is unavailable right now; "
+                            "heuristic-only screening is active for this message."
+                        ),
+                    )
+            except Exception as e:  # noqa: BLE001
+                from config_store.system_settings import get_guardrail_fail_mode
+                fail_mode = get_guardrail_fail_mode()
+                if fail_mode == "closed":
+                    logger.critical(
+                        f"[GUARDRAIL] Check threw exception in fail-closed mode, halting turn: {e}"
+                    )
+                    try:
+                        from services.audit_logger import log_audit_event_async
+                        await log_audit_event_async(
+                            event_type="GUARDRAIL_FAIL_CLOSED_BLOCKED",
+                            actor={"type": "user", "id": user_id or "unknown"},
+                            action="evaluate_prompt_injection",
+                            target=channel_id,
+                            severity="CRITICAL",
+                            status="BLOCKED",
+                            details={
+                                "channel_id": channel_id,
+                                "thread_ts": thread_ts,
+                                "error": str(e),
+                                "fail_mode": "closed",
+                            },
+                        )
+                    except Exception as ae:  # noqa: BLE001
+                        logger.error(f"[GUARDRAIL] Failed to emit fail-closed audit event: {ae}")
+
+                    post_sys_fn = getattr(active_deps, "post_system_message_fn", None) or post_system_message
+                    await post_sys_fn(
+                        channel_id=channel_id,
+                        thread_ts=thread_ts,
+                        text="⚠️ *Security Guardrail Error*\nGuardrail verification failed in fail-closed mode. This request has been blocked.",
+                    )
+                    thread_state_manager.request_stop(channel_id, thread_ts)
+                    return {"status": "blocked_by_guardrail"}
+                logger.error(f"[GUARDRAIL] Check failed, allowing request: {e}")
+                # DA-302: the open-mode outer-exception path is also loud — Slack notice +
+                # CRITICAL audit — before allowing the turn through.
                 try:
                     from services.audit_logger import log_audit_event_async
+
                     await log_audit_event_async(
-                        event_type="GUARDRAIL_FAIL_CLOSED_BLOCKED",
+                        event_type="GUARDRAIL_DEGRADED_OPEN",
                         actor={"type": "user", "id": user_id or "unknown"},
                         action="evaluate_prompt_injection",
-                        target=channel_id,
+                        target=f"{channel_id}:{thread_ts}",
                         severity="CRITICAL",
-                        status="BLOCKED",
+                        status="DEGRADED",
                         details={
                             "channel_id": channel_id,
                             "thread_ts": thread_ts,
-                            "error": str(e),
-                            "fail_mode": "closed",
+                            "error": str(e)[:200],
+                            "fail_mode": "open",
                         },
                     )
-                except Exception as ae:  # noqa: BLE001
-                    logger.error(f"[GUARDRAIL] Failed to emit fail-closed audit event: {ae}")
+                    post_sys_fn = getattr(active_deps, "post_system_message_fn", None) or post_system_message
+                    await post_sys_fn(
+                        channel_id=channel_id,
+                        thread_ts=thread_ts,
+                        text=(
+                            "⚠️ *Guardrail degraded* — the guardrail check errored; "
+                            "heuristic-only screening is active for this message."
+                        ),
+                    )
+                except Exception as ne:  # noqa: BLE001
+                    logger.error(f"[GUARDRAIL] Failed to emit degraded notice in open mode: {ne}")
 
-                post_sys_fn = getattr(active_deps, "post_system_message_fn", None) or post_system_message
-                await post_sys_fn(
-                    channel_id=channel_id,
-                    thread_ts=thread_ts,
-                    text="⚠️ *Security Guardrail Error*\nGuardrail verification failed in fail-closed mode. This request has been blocked.",
-                )
-                thread_state_manager.request_stop(channel_id, thread_ts)
-                return {"status": "blocked_by_guardrail"}
-            logger.error(f"[GUARDRAIL] Check failed, allowing request: {e}")
-            # DA-302: the open-mode outer-exception path is also loud — Slack notice +
-            # CRITICAL audit — before allowing the turn through.
-            try:
-                from services.audit_logger import log_audit_event_async
+        if run_internal_loop:
+            kwargs_to_pass: dict[str, Any] = {
+                "channel_id": channel_id,
+                "thread_ts": thread_ts,
+                "raw_text": raw_text,
+                "bot_user_id": bot_user_id,
+                "icon_url": icon_url,
+                "user_id": user_id,
+                "guardrail_checked": (not is_bot_trigger) or guardrail_checked,
+            }
+            if target_deps is not None:
+                kwargs_to_pass["deps"] = target_deps
+            return await orchestrate_discussion(**kwargs_to_pass)
 
-                await log_audit_event_async(
-                    event_type="GUARDRAIL_DEGRADED_OPEN",
-                    actor={"type": "user", "id": user_id or "unknown"},
-                    action="evaluate_prompt_injection",
-                    target=f"{channel_id}:{thread_ts}",
-                    severity="CRITICAL",
-                    status="DEGRADED",
-                    details={
-                        "channel_id": channel_id,
-                        "thread_ts": thread_ts,
-                        "error": str(e)[:200],
-                        "fail_mode": "open",
-                    },
-                )
-                post_sys_fn = getattr(active_deps, "post_system_message_fn", None) or post_system_message
-                await post_sys_fn(
-                    channel_id=channel_id,
-                    thread_ts=thread_ts,
-                    text=(
-                        "⚠️ *Guardrail degraded* — the guardrail check errored; "
-                        "heuristic-only screening is active for this message."
-                    ),
-                )
-            except Exception as ne:  # noqa: BLE001
-                logger.error(f"[GUARDRAIL] Failed to emit degraded notice in open mode: {ne}")
-
-    if run_internal_loop:
-        kwargs_to_pass: dict[str, Any] = {
-            "channel_id": channel_id,
-            "thread_ts": thread_ts,
-            "raw_text": raw_text,
-            "bot_user_id": bot_user_id,
-            "icon_url": icon_url,
-            "user_id": user_id,
-            "guardrail_checked": (not is_bot_trigger) or guardrail_checked,
-        }
-        if target_deps is not None:
-            kwargs_to_pass["deps"] = target_deps
-        return await orchestrate_discussion(**kwargs_to_pass)
-
-    ctx = TurnContext(
-        channel_id=channel_id,
-        thread_ts=thread_ts,
-        raw_text=raw_text,
-        user_id=user_id,
-        bot_user_id=bot_user_id,
-        icon_url=icon_url,
-        is_bot_trigger=is_bot_trigger,
-        in_memory_history=in_memory_history,
-        target_agent_override=target_agent_override,
-        isolated_branch=isolated_branch,
-        defer_round_decrement=defer_round_decrement,
-        force_termination_override=force_termination_override,
-        branch_remaining=branch_remaining,
-    )
-    pipeline = TurnPipeline(deps=active_deps)
-    return await pipeline.run(ctx)
+        ctx = TurnContext(
+            channel_id=channel_id,
+            thread_ts=thread_ts,
+            raw_text=raw_text,
+            user_id=user_id,
+            bot_user_id=bot_user_id,
+            icon_url=icon_url,
+            is_bot_trigger=is_bot_trigger,
+            in_memory_history=in_memory_history,
+            target_agent_override=target_agent_override,
+            isolated_branch=isolated_branch,
+            defer_round_decrement=defer_round_decrement,
+            force_termination_override=force_termination_override,
+            branch_remaining=branch_remaining,
+        )
+        pipeline = TurnPipeline(deps=active_deps)
+        return await pipeline.run(ctx)
 
 
 def _build_discussion_loop(sleep_fn: Any = None, deps: PipelineDeps | None = None) -> Any:

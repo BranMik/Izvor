@@ -183,3 +183,101 @@ async def test_rag_retrieval_masking_shares_mapping_and_dynamic_embedding_model(
         system_settings_manager.set_rag_setting("pii_masking", prev_mode, save=False)
         system_settings_manager.set_rag_setting("embedding_model", prev_model, save=False)
 
+
+@pytest.mark.anyio
+async def test_rag_dynamic_dim_batch_size_top_k_chunk_sizes_and_table_reset(tmp_path: Path):
+    """Analysis 13 #11: schema dim, batch_size, default_top_k, parser chunk sizes, and dim-drift table reset are dynamic."""
+    from services.rag.embeddings import EmbeddingService
+    from services.rag.service import RAGService
+    from services.rag.vector_store import _get_rag_schema
+
+    prev_dim = system_settings_manager.get_rag_setting("embedding_dim", 3072)
+    prev_batch = system_settings_manager.get_rag_setting("embedding_batch_size", 32)
+    prev_top_k = system_settings_manager.get_rag_setting("default_top_k", 6)
+    prev_max_chunk = system_settings_manager.get_rag_setting("max_chunk_chars", 3500)
+    prev_overlap = system_settings_manager.get_rag_setting("chunk_overlap_chars", 300)
+    prev_min_chunk = system_settings_manager.get_rag_setting("min_chunk_chars", 80)
+
+    try:
+        # 1. _get_rag_schema() dynamically follows rag.embedding_dim
+        system_settings_manager.set_rag_setting("embedding_dim", 16, save=False)
+        schema_16 = _get_rag_schema()
+        assert schema_16.field("vector").type.list_size == 16
+
+        # 2. DocumentParser dynamically resolves chunk sizes when unpinned
+        parser = DocumentParser()
+        system_settings_manager.set_rag_setting("max_chunk_chars", 900, save=False)
+        system_settings_manager.set_rag_setting("chunk_overlap_chars", 90, save=False)
+        system_settings_manager.set_rag_setting("min_chunk_chars", 40, save=False)
+        assert parser.max_chunk_chars == 900
+        assert parser.chunk_overlap_chars == 90
+        assert parser.min_chunk_chars == 40
+        assert parser.text_splitter.chunk_size == 900
+
+        # 3. EmbeddingService dynamically follows rag.embedding_batch_size
+        batch_sizes_seen: list[int] = []
+
+        async def _fake_embed(**kwargs):
+            batch = kwargs["input"]
+            batch_sizes_seen.append(len(batch))
+            dim = int(system_settings_manager.get_rag_setting("embedding_dim", 16))
+            return type(
+                "Resp",
+                (),
+                {
+                    "data": [{"embedding": [0.1] * dim} for _ in batch],
+                    "usage": type("Usage", (), {"prompt_tokens": len(batch), "total_tokens": len(batch)})(),
+                },
+            )()
+
+        embedder = EmbeddingService(embed_func=_fake_embed)
+        system_settings_manager.set_rag_setting("embedding_batch_size", 2, save=False)
+        vecs = await embedder.get_embeddings(["a", "b", "c", "d", "e"])
+        assert len(vecs) == 5
+        assert batch_sizes_seen == [2, 2, 1]
+
+        # 4. SyncReconciliationEngine resets LanceDB table when embedding_dim drifts (16 -> 8)
+        kb_dir = tmp_path / "kb"
+        shared_dir = kb_dir / "shared"
+        shared_dir.mkdir(parents=True, exist_ok=True)
+        (shared_dir / "guide.md").write_text("# Guide\n\nDynamic vector dimensions test.", encoding="utf-8")
+
+        manifest_mgr = ManifestManager(manifest_path=tmp_path / "manifest.json")
+        store = VectorStore(db_dir=tmp_path / "lancedb")
+        sync_engine = SyncReconciliationEngine(
+            knowledge_dir=kb_dir,
+            manifest_manager=manifest_mgr,
+            store=store,
+            embedder=embedder,
+            parser=parser,
+        )
+
+        stats_16 = await sync_engine.reconcile()
+        assert stats_16["new"] == 1
+        assert stats_16["errors"] == []
+        assert store.get_table_vector_dim() == 16
+
+        system_settings_manager.set_rag_setting("embedding_dim", 8, save=False)
+        stats_8 = await sync_engine.reconcile()
+        assert stats_8["new"] == 1
+        assert stats_8["errors"] == []
+        assert store.get_table_vector_dim() == 8
+
+        # 5. RAGService.search() & VectorStore.search() use dynamic default_top_k when max_results is omitted
+        system_settings_manager.set_rag_setting("default_top_k", 3, save=False)
+        from unittest.mock import MagicMock
+
+        spy_store = MagicMock()
+        spy_store.search.return_value = []
+        rag = RAGService(store=spy_store, embedder=embedder)
+        await rag.search("guide", agent_name="agent-10001")
+        assert spy_store.search.call_args.kwargs["top_k"] == 3
+    finally:
+        system_settings_manager.set_rag_setting("embedding_dim", prev_dim, save=False)
+        system_settings_manager.set_rag_setting("embedding_batch_size", prev_batch, save=False)
+        system_settings_manager.set_rag_setting("default_top_k", prev_top_k, save=False)
+        system_settings_manager.set_rag_setting("max_chunk_chars", prev_max_chunk, save=False)
+        system_settings_manager.set_rag_setting("chunk_overlap_chars", prev_overlap, save=False)
+        system_settings_manager.set_rag_setting("min_chunk_chars", prev_min_chunk, save=False)
+
+

@@ -46,22 +46,42 @@ class DocumentParser:
         chunk_overlap_chars: int | None = None,
         min_chunk_chars: int | None = None,
     ) -> None:
-        self.max_chunk_chars = (
-            max_chunk_chars
-            if max_chunk_chars is not None
-            else int(get_rag_setting("max_chunk_chars", MAX_CHUNK_CHARS))
+        self._custom_max_chunk_chars = int(max_chunk_chars) if max_chunk_chars is not None else None
+        self._custom_chunk_overlap_chars = (
+            int(chunk_overlap_chars) if chunk_overlap_chars is not None else None
         )
-        self.chunk_overlap_chars = (
-            chunk_overlap_chars
-            if chunk_overlap_chars is not None
-            else int(get_rag_setting("chunk_overlap_chars", CHUNK_OVERLAP_CHARS))
-        )
-        self.min_chunk_chars = (
-            min_chunk_chars
-            if min_chunk_chars is not None
-            else int(get_rag_setting("min_chunk_chars", MIN_CHUNK_CHARS))
-        )
+        self._custom_min_chunk_chars = int(min_chunk_chars) if min_chunk_chars is not None else None
         self._text_splitter: RecursiveTextSplitter | None = None
+
+    @property
+    def max_chunk_chars(self) -> int:
+        if self._custom_max_chunk_chars is not None:
+            return self._custom_max_chunk_chars
+        return int(get_rag_setting("max_chunk_chars", MAX_CHUNK_CHARS))
+
+    @max_chunk_chars.setter
+    def max_chunk_chars(self, value: int | None) -> None:
+        self._custom_max_chunk_chars = int(value) if value is not None else None
+
+    @property
+    def chunk_overlap_chars(self) -> int:
+        if self._custom_chunk_overlap_chars is not None:
+            return self._custom_chunk_overlap_chars
+        return int(get_rag_setting("chunk_overlap_chars", CHUNK_OVERLAP_CHARS))
+
+    @chunk_overlap_chars.setter
+    def chunk_overlap_chars(self, value: int | None) -> None:
+        self._custom_chunk_overlap_chars = int(value) if value is not None else None
+
+    @property
+    def min_chunk_chars(self) -> int:
+        if self._custom_min_chunk_chars is not None:
+            return self._custom_min_chunk_chars
+        return int(get_rag_setting("min_chunk_chars", MIN_CHUNK_CHARS))
+
+    @min_chunk_chars.setter
+    def min_chunk_chars(self, value: int | None) -> None:
+        self._custom_min_chunk_chars = int(value) if value is not None else None
 
     @property
     def text_splitter(self) -> RecursiveTextSplitter:

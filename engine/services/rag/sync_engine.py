@@ -2,7 +2,7 @@ import asyncio
 import logging
 from pathlib import Path
 
-from .config import EMBEDDING_MODEL, RAG_KNOWLEDGE_DIR, get_pii_masking_mode, get_rag_setting
+from .config import EMBEDDING_DIM, EMBEDDING_MODEL, RAG_KNOWLEDGE_DIR, get_pii_masking_mode, get_rag_setting
 from .document_parser import DocumentParser
 from .embeddings import EmbeddingService, embedding_service
 from .manifest_manager import ManifestManager, compute_rag_config_hash
@@ -48,8 +48,10 @@ class SyncReconciliationEngine:
         embedding_model = str(
             getattr(self.embedder, "model", None) or get_rag_setting("embedding_model", EMBEDDING_MODEL)
         )
+        embedding_dim = max(1, int(get_rag_setting("embedding_dim", EMBEDDING_DIM)))
         return compute_rag_config_hash(
             embedding_model=embedding_model,
+            embedding_dim=embedding_dim,
             pii_masking=get_pii_masking_mode(),
             max_chunk_chars=self.parser.max_chunk_chars,
             chunk_overlap_chars=self.parser.chunk_overlap_chars,
@@ -103,6 +105,23 @@ class SyncReconciliationEngine:
         """
         async with self.lock:
             logger.info(f"[RAG Sync] Starting knowledge reconciliation for {self.knowledge_dir}...")
+            manifest_invalidated = False
+            active_dim = max(1, int(get_rag_setting("embedding_dim", EMBEDDING_DIM)))
+            try:
+                existing_dim = await asyncio.to_thread(self.vector_store.get_table_vector_dim)
+            except Exception as dim_err:  # noqa: BLE001
+                logger.debug(f"[RAG Sync] Could not inspect existing vector dimension: {dim_err}")
+                existing_dim = None
+            if existing_dim is not None and existing_dim != active_dim:
+                logger.warning(
+                    f"[RAG Sync] Embedding dimension changed ({existing_dim} -> {active_dim}); "
+                    "resetting vector table and forcing full re-index."
+                )
+                await asyncio.to_thread(self.vector_store.reset_table, active_dim)
+                for stale_doc_id in list(self.manifest_manager.get_all_records().keys()):
+                    self.manifest_manager.remove_document(stale_doc_id)
+                manifest_invalidated = True
+
             # DA-205: startup consistency check before diffing — heal manifest entries whose
             # chunks vanished (e.g. crash mid-swap) so those docs re-index as "new".
             try:
@@ -116,7 +135,6 @@ class SyncReconciliationEngine:
             stats = {"new": 0, "modified": 0, "deleted": 0, "unchanged": 0}
             current_config_hash = self._current_config_hash()
             had_errors = False
-            manifest_invalidated = False
 
             diff = await asyncio.to_thread(
                 self.manifest_manager.diff_filesystem,

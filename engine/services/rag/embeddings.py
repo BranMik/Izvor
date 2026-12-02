@@ -38,7 +38,12 @@ class EmbeddingService:
     def model(self, value: str | None) -> None:
         self._custom_model = value
 
-    async def get_embeddings(self, texts: list[str]) -> list[list[float]]:
+    async def get_embeddings(
+        self,
+        texts: list[str],
+        *,
+        thread_key: tuple[str, str] | None = None,
+    ) -> list[list[float]]:
         """
         Embeds a list of texts in batches and returns list of embedding float vectors.
         """
@@ -54,16 +59,40 @@ class EmbeddingService:
         # Clean empty texts
         cleaned_texts = [t if t.strip() else " " for t in texts]
         results: list[list[float]] = []
+        batch_size = max(1, int(get_rag_setting("embedding_batch_size", EMBEDDING_BATCH_SIZE)))
 
-        for i in range(0, len(cleaned_texts), EMBEDDING_BATCH_SIZE):
-            batch = cleaned_texts[i : i + EMBEDDING_BATCH_SIZE]
-            batch_vectors = await self._embed_batch(batch)
+        for i in range(0, len(cleaned_texts), batch_size):
+            batch = cleaned_texts[i : i + batch_size]
+            batch_vectors = await self._embed_batch(batch, thread_key=thread_key)
             results.extend(batch_vectors)
 
         return results
 
-    async def _embed_batch(self, batch: list[str], max_retries: int = 3) -> list[list[float]]:
+    async def _embed_batch(
+        self,
+        batch: list[str],
+        max_retries: int = 3,
+        *,
+        thread_key: tuple[str, str] | None = None,
+    ) -> list[list[float]]:
         from core.llm_utils import _get_litellm, execute_llm_with_retry
+        from core.registry import (
+            get_active_thread_key,
+            is_token_recorder_registered,
+            record_token_usage,
+        )
+
+        effective_tk = thread_key or get_active_thread_key()
+        is_thread_scoped = bool(
+            isinstance(effective_tk, tuple)
+            and len(effective_tk) == 2
+            and effective_tk[0]
+            and effective_tk[1]
+            and effective_tk[0] != "system"
+        )
+        llm_thread_key: tuple[str, str] = (
+            effective_tk if (is_thread_scoped and effective_tk is not None) else ("system", "embeddings")
+        )
 
         embed_fn = self._embed_func or _get_litellm().aembedding
         try:
@@ -74,7 +103,7 @@ class EmbeddingService:
                     "input": batch,
                 },
                 agent_key="rag_embeddings",
-                thread_key=("system", "embeddings"),
+                thread_key=llm_thread_key,
                 max_attempts=max_retries,
             )
         except Exception as e:
@@ -82,17 +111,36 @@ class EmbeddingService:
             raise RuntimeError(f"Embedding generation failed: {e}") from e
 
         try:
-            from pipeline.spend_governance import spend_governance
-
             usage = getattr(response, "usage", None)
             p_toks = getattr(usage, "prompt_tokens", 0) or getattr(usage, "total_tokens", 0) or 0
             if p_toks > 0:
-                spend_governance.record_usage(
-                    session_id="system:embeddings",
-                    model_name=self.model,
-                    prompt_tokens=p_toks,
-                    completion_tokens=0,
-                )
+                if is_thread_scoped and effective_tk is not None:
+                    if is_token_recorder_registered():
+                        record_token_usage(
+                            channel_id=effective_tk[0],
+                            thread_ts=effective_tk[1],
+                            model_name=self.model,
+                            prompt_tokens=p_toks,
+                            completion_tokens=0,
+                        )
+                    else:
+                        from pipeline.spend_governance import spend_governance
+
+                        spend_governance.record_usage(
+                            session_id=f"{effective_tk[0]}:{effective_tk[1]}",
+                            model_name=self.model,
+                            prompt_tokens=p_toks,
+                            completion_tokens=0,
+                        )
+                else:
+                    from pipeline.spend_governance import spend_governance
+
+                    spend_governance.record_usage(
+                        session_id="system:embeddings",
+                        model_name=self.model,
+                        prompt_tokens=p_toks,
+                        completion_tokens=0,
+                    )
         except Exception as rec_err:  # noqa: BLE001
             logger.debug(f"[RAG Embeddings] Failed to record spend ledger: {rec_err}")
 

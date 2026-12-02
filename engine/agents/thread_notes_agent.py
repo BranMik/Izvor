@@ -3,6 +3,7 @@ import logging
 import time
 from typing import Any
 
+from core.registry import active_thread_scope
 from core.task_utils import safe_create_task
 from nlp.message_builder import markdown_to_slack
 from pipeline.discussion_scribe import discussion_scribe
@@ -427,6 +428,7 @@ async def generate_thread_notes(
     thread_language: str = "English",
     scribe_max_words: int | None = None,
     scribe_min_words: int | None = None,
+    thread_key: tuple[str, str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """
     Generates structured strategic synthesis live notes of the conversation history
@@ -439,6 +441,7 @@ async def generate_thread_notes(
         thread_language=thread_language,
         scribe_max_words=scribe_max_words,
         scribe_min_words=scribe_min_words,
+        thread_key=thread_key,
     )
     return _extract_note_payload(brief.raw_markdown or "", tokens)
 
@@ -448,6 +451,7 @@ async def generate_conclusion_notes(
     thread_language: str = "English",
     scribe_max_words: int | None = None,
     scribe_min_words: int | None = None,
+    thread_key: tuple[str, str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
     """
     Generates comprehensive Conclusion Notes analyzing problem statement,
@@ -460,6 +464,7 @@ async def generate_conclusion_notes(
         thread_language=thread_language,
         scribe_max_words=scribe_max_words,
         scribe_min_words=scribe_min_words,
+        thread_key=thread_key,
     )
     return _extract_note_payload(conclusion.raw_markdown or "", tokens)
 
@@ -485,7 +490,8 @@ async def update_notes_for_thread(
         return {"ok": False, "reason": "Scribe is disabled"}
 
     async with lock:
-        start_time = time.time()
+        with active_thread_scope(channel_id, thread_ts):
+            start_time = time.time()
         logger.info(
             f"[THREAD NOTES] Starting live strategic synthesis sync for thread {thread_ts} in channel {channel_id} (completed={is_completed})..."
         )
@@ -523,6 +529,7 @@ async def update_notes_for_thread(
                 thread_language=thread_language,
                 scribe_max_words=scribe_max_words,
                 scribe_min_words=scribe_min_words,
+                thread_key=(channel_id, thread_ts),
             )
             live_prompt_tokens = token_stats.get("prompt_tokens", 0)
             live_completion_tokens = token_stats.get("completion_tokens", 0)
@@ -606,6 +613,7 @@ async def update_notes_for_thread(
                     thread_language=thread_language,
                     scribe_max_words=scribe_max_words,
                     scribe_min_words=scribe_min_words,
+                    thread_key=(channel_id, thread_ts),
                 )
                 conc_prompt_tokens = conc_tokens.get("prompt_tokens", 0)
                 conc_completion_tokens = conc_tokens.get("completion_tokens", 0)

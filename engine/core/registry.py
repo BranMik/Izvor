@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar, Token
 import logging
 from typing import Any
 
@@ -12,6 +14,30 @@ _token_recorder_hook: Callable[..., dict[str, Any]] | None = None
 _initial_agents_provider: Callable[[str | None, str | None], list[str]] | None = None
 _thread_state_provider: Callable[[], Any] | None = None
 _llm_attempted_call_recorder: Callable[[str, str], Any] | None = None
+_active_thread_key: ContextVar[tuple[str, str] | None] = ContextVar("izvor_active_thread_key", default=None)
+
+
+def get_active_thread_key() -> tuple[str, str] | None:
+    """Returns the coroutine-local active `(channel_id, thread_ts)` tuple if inside a thread scope."""
+    return _active_thread_key.get()
+
+
+@contextmanager
+def active_thread_scope(channel_id: str | None, thread_ts: str | None) -> Iterator[None]:
+    """Binds `(channel_id, thread_ts)` into coroutine-local context for downstream spend/logging attribution."""
+    if isinstance(channel_id, str) and channel_id.strip() and isinstance(thread_ts, str) and thread_ts.strip():
+        token: Token[tuple[str, str] | None] = _active_thread_key.set((channel_id, thread_ts))
+        try:
+            yield
+        finally:
+            _active_thread_key.reset(token)
+    else:
+        yield
+
+
+def is_token_recorder_registered() -> bool:
+    """Returns True when a token recorder hook is currently wired via register_token_recorder."""
+    return _token_recorder_hook is not None
 
 
 def set_skill_registry_provider(provider: Callable[[], Any] | None) -> None:

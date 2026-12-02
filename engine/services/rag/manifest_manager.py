@@ -16,6 +16,7 @@ META_KEY = "__meta__"
 
 def compute_rag_config_hash(
     embedding_model: str,
+    embedding_dim: int,
     pii_masking: str,
     max_chunk_chars: int,
     chunk_overlap_chars: int,
@@ -25,6 +26,7 @@ def compute_rag_config_hash(
     payload = json.dumps(
         {
             "embedding_model": str(embedding_model),
+            "embedding_dim": int(embedding_dim),
             "pii_masking": str(pii_masking).upper(),
             "max_chunk_chars": int(max_chunk_chars),
             "chunk_overlap_chars": int(chunk_overlap_chars),

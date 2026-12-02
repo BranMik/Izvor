@@ -2,7 +2,7 @@ import asyncio
 import json
 import logging
 
-from .config import DEFAULT_TOP_K
+from .config import DEFAULT_TOP_K, get_rag_setting
 from .embeddings import EmbeddingService, embedding_service
 from .vector_store import VectorStore, vector_store
 
@@ -56,8 +56,9 @@ class RAGService:
         query: str,
         agent_name: str = "",
         scope: str = "all",
-        max_results: int = DEFAULT_TOP_K,
+        max_results: int | None = None,
         token_mapping: dict[str, str] | None = None,
+        thread_key: tuple[str, str] | None = None,
     ) -> str:
         """
         Executes hybrid search and returns a structured markdown string
@@ -66,6 +67,12 @@ class RAGService:
         cleaned_query = (query or "").strip()
         if not cleaned_query:
             return "Error: Search query cannot be empty."
+
+        effective_max_results = (
+            max(1, int(max_results))
+            if max_results is not None
+            else max(1, int(get_rag_setting("default_top_k", DEFAULT_TOP_K)))
+        )
 
         clean_agent_name = (
             getattr(agent_name, "id", None)
@@ -76,7 +83,10 @@ class RAGService:
         # Generate query vector
         query_vector = None
         try:
-            vectors = await self.embedder.get_embeddings([cleaned_query])
+            if thread_key is not None:
+                vectors = await self.embedder.get_embeddings([cleaned_query], thread_key=thread_key)
+            else:
+                vectors = await self.embedder.get_embeddings([cleaned_query])
             if vectors:
                 query_vector = vectors[0]
         except Exception as e:  # noqa: BLE001
@@ -90,7 +100,7 @@ class RAGService:
                 query_vector=query_vector,
                 agent_name=clean_agent_name,
                 scope=scope,
-                top_k=max_results,
+                top_k=effective_max_results,
             )
         except Exception as e:  # noqa: BLE001
             logger.error(f"[RAG Service] Search execution failed: {e}")

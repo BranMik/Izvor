@@ -92,12 +92,20 @@ async def test_three_round_five_word_croatian_test():
 
     configure_llm_completion_fn(make_mock_acompletion(mock_agent_turn))
 
-    async def mock_generate_thread_notes(history, is_completed=False, thread_language="English", scribe_max_words=None, scribe_min_words=None):
+    async def mock_generate_thread_notes(
+        history,
+        is_completed=False,
+        thread_language="English",
+        scribe_max_words=None,
+        scribe_min_words=None,
+        thread_key=None,
+    ):
         captured_scribe_calls.append({
             "is_completed": is_completed,
             "thread_language": thread_language,
             "scribe_max_words": scribe_max_words,
             "scribe_min_words": scribe_min_words,
+            "thread_key": thread_key,
         })
         return "Scribe strategic notes in Croatian", {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}
 
@@ -239,10 +247,18 @@ async def test_scribe_max_and_min_words_separation():
     """
     captured_scribe_calls = []
 
-    async def mock_generate_thread_notes(history, is_completed=False, thread_language="English", scribe_max_words=None, scribe_min_words=None):
+    async def mock_generate_thread_notes(
+        history,
+        is_completed=False,
+        thread_language="English",
+        scribe_max_words=None,
+        scribe_min_words=None,
+        thread_key=None,
+    ):
         captured_scribe_calls.append({
             "scribe_max_words": scribe_max_words,
             "scribe_min_words": scribe_min_words,
+            "thread_key": thread_key,
         })
         return "Notes", {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}
 
