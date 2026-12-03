@@ -521,3 +521,41 @@ def test_debate_deterministic_checks_normalizes_speaker_names():
     )
     assert missing_checks["expected_speakers_present"] is False
 
+
+def test_render_markdown_report_preserves_full_details():
+    long_details = ("A" * 160) + "\r\nline2 | pipe\n" + ("B" * 160)
+    report = EvalRunReport(
+        run_id="20261203_190000",
+        timestamp_utc="2026-12-03T19:00:00+00:00",
+        judge_model="mistral/mistral-large-latest",
+        max_cost_usd=1.0,
+        total_cost_usd=0.01,
+        total_duration_seconds=1.0,
+        overall_score=1.0,
+        suites={
+            "revisor": SuiteSummary(
+                suite="revisor",
+                total_cases=1,
+                trials_per_case=1,
+                mean_score=1.0,
+                mean_rating_5=5.0,
+                total_cost_usd=0.01,
+                total_duration_seconds=1.0,
+                cases=[
+                    EvalCaseResult(
+                        case_id="REV-07",
+                        suite="revisor",
+                        title="Long Details",
+                        score=1.0,
+                        rating_5=5.0,
+                        passed=True,
+                        details=long_details,
+                    )
+                ],
+            )
+        },
+    )
+    md = render_markdown_report(report)
+    expected_sanitized = ("A" * 160) + " line2 / pipe " + ("B" * 160)
+    assert expected_sanitized in md
+

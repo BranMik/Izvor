@@ -144,7 +144,7 @@ def render_markdown_report(report: EvalRunReport, diff: BaselineDiff | None = No
             "|---|---:|:---:|---:|---:|---:|---:|---|",
         ])
         for case in summary.cases:
-            safe_details = case.details.replace("\n", " ").replace("|", "/")[:140]
+            safe_details = case.details.replace("\r\n", " ").replace("\n", " ").replace("|", "/")
             lines.append(
                 f"| `{case.case_id}` | {case.trial} | {'PASS' if case.passed else 'FAIL'} | "
                 f"{case.score:.4f} | {case.rating_5:.2f} | ${case.cost_usd:.6f} | "

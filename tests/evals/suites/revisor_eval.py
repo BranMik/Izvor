@@ -191,7 +191,7 @@ async def run_revisor_suite(
                         "language": str(case.get("language", "en")),
                     },
                     deterministic_checks={"verdict_matches_label": passed},
-                    details=warning_text[:240] if warning_text else (error_msg or "NO_HALLUCINATION"),
+                    details=warning_text if warning_text else (error_msg or "NO_HALLUCINATION"),
                     duration_seconds=round(time.time() - case_start, 3),
                     prompt_tokens=case_prompt_tokens,
                     completion_tokens=case_completion_tokens,
