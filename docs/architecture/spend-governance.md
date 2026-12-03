@@ -58,9 +58,9 @@ Implemented in [`services/pricing_service.py`](file:///engine/services/pricing_s
 
 ---
 
-## 📊 Transactional Ledger (`spend_ledger`) & Comprehensive Tracking
+## 📊 Transactional Ledgers (`spend_ledger` & `test_spend_ledger`)
 
-All token usage and USD costs are written immediately to the SQLite database (`data/izvor.db`, configurable via `IZVOR_DB_PATH`) in table `spend_ledger`:
+All production token usage and USD costs are written immediately to the SQLite database (`data/izvor.db`, configurable via `IZVOR_DB_PATH`) in table `spend_ledger` (while live-LLM E2E/Eval runs sync into `test_spend_ledger` — see below):
 
 ```sql
 CREATE TABLE IF NOT EXISTS spend_ledger (
@@ -86,13 +86,13 @@ $$\text{Cost} = \frac{\text{Prompt Tokens} \times \text{Rate}_{\text{prompt}} + 
 ## ⚡ Two-Tiered Circuit Breaker & Parallel Reservation Protection
 
 Managed by [`SpendGovernance`](file:///engine/pipeline/spend_governance/circuit_breaker.py) and configured via `data/state/app_settings.json` (or Slack App Home):
-- **`daily_budget_usd`**: Global cap on total workspace spending across all threads within a 24-hour UTC window (e.g., `$10.00`). **Enforced unconditionally on every turn**, even if the per-thread `circuit_breaker_enabled` toggle is set to `false`.
+- **`daily_budget_usd`**: Global cap on total **production** workspace spending across all threads within the current calendar day aligned to `IZVOR_TIMEZONE` (default `Europe/Zagreb`, e.g., `$10.00`). **Enforced unconditionally on every turn**, even if the per-thread `circuit_breaker_enabled` toggle is set to `false`. Live test expenses in `test_spend_ledger` do **not** count toward `daily_budget_usd`.
 - **`circuit_breaker_enabled`**: `true` (Enabled by default; controls per-thread threshold enforcement).
 - **`circuit_breaker_threshold_usd`**: Maximum allowed USD cost per individual thread (e.g., `$1.00`).
 
 ### 1. Pre-Turn Gatekeeping in Stage 2 (`ResolutionStage`)
 Before allocating compute or dispatching to an LLM, [`orchestration/stages/resolution.py`](file:///engine/orchestration/stages/resolution.py) invokes `spend_governance.is_budget_exceeded()`:
-1. Evaluates today's UTC aggregate spend (`timestamp >= midnight_utc`) + active in-flight reservations against `daily_budget_usd` (**unconditional**).
+1. Computes today's `IZVOR_TIMEZONE` calendar-day start via `get_period_bounds("day")` and evaluates `spend_ledger` aggregate spend (`timestamp >= start_ts`) + active in-flight reservations against `daily_budget_usd` (**unconditional**).
 2. If `circuit_breaker_enabled` is `true`, evaluates cumulative thread spend + active thread reservations against `circuit_breaker_threshold_usd`.
 3. If either threshold is breached:
    - Emits a structured audit log event (`CIRCUIT_BREAKER_TRIGGERED`).
@@ -110,3 +110,37 @@ When a deliberation is paused by the circuit breaker, authorized workspace admin
 
 ### 4. Intra-Turn Tool-Loop Governance in Stage 4 (`ToolLoopRunner`)
 To prevent multi-step tool iterations from exceeding budgets mid-turn, [`orchestration/stages/tool_loop_runner.py`](file:///engine/orchestration/stages/tool_loop_runner.py) (`_is_mid_turn_budget_exceeded()`) calculates incremental token spend after each tool iteration. If the circuit breaker threshold or daily budget is breached during execution, `ToolLoopRunner` saves a durable snapshot in `TurnCheckpointStore` and halts gracefully before the next LLM call.
+
+---
+
+## 🧪 Dual-Ledger Spend Isolation (`spend_ledger` vs `test_spend_ledger`)
+
+Added in SQLite Migration 14 ([`core/database.py`](file:///engine/core/database.py)), Izvor separates live test spending from production budgets using a dedicated `test_spend_ledger` table:
+
+```sql
+CREATE TABLE IF NOT EXISTS test_spend_ledger (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,          -- 'e2e' | 'eval'
+    run_id TEXT,                   -- scenario/eval run identifier
+    channel_id TEXT NOT NULL,
+    thread_ts TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    prompt_tokens INTEGER NOT NULL,
+    completion_tokens INTEGER NOT NULL,
+    cost_usd REAL NOT NULL,
+    timestamp REAL NOT NULL
+);
+```
+
+- **Live E2E Teardown Sync ([`tests/e2e/runner.py`](file:///tests/e2e/runner.py))**: When running with full live LLMs (`allow_all_live_llm` without `--mock` or `--hybrid-mocked-llm`), the runner records the initial `spend_ledger` high-water mark (`initial_spend_id`) and, on teardown, calls `sync_spend_ledger_to_test_ledger(..., source="e2e", min_id=initial_spend_id)` to copy new rows into the canonical DB's `test_spend_ledger`.
+- **Live Eval & `RubricJudge` Sync ([`tests/evals/isolation.py`](file:///tests/evals/isolation.py), [`tests/evals/scorers.py`](file:///tests/evals/scorers.py))**: `RubricJudge.evaluate()` records live judge tokens via `spend_governance.record_usage()` when `completion_fn is None`, and `eval_isolation()` syncs all isolated `spend_ledger` rows into `test_spend_ledger` (`source="eval"`) during teardown.
+- **Circuit Breaker Isolation**: `get_daily_spend()` and `is_budget_exceeded()` read only `spend_ledger`, so automated tests never trip production workspace limits. Both `spend_ledger` and `test_spend_ledger` honor opt-in retention cleanup via `retention_spend_ledger_days` ([`services/retention_service.py`](file:///engine/services/retention_service.py)).
+
+---
+
+## 📈 Zero-LLM Usage Reporting (`/usage`) & Slack App Home Integration
+
+- **Deterministic `/usage` Skill ([`engine/skills/builtin/usage_summary/action.py`](file:///engine/skills/builtin/usage_summary/action.py))**: Executes directly via [`SpendGovernance`](file:///engine/pipeline/spend_governance/circuit_breaker.py) (`get_usage_summary()` / `get_multi_period_usage_summary()` using `get_period_bounds()` in `IZVOR_TIMEZONE`) with **zero LLM calls** and halts further agent turns.
+  - Supports `/usage [day | today | week | month | all] [detailed | detail | details]` in any order (bare `/usage` returns Today, This Week, and This Month grand totals).
+  - Queries both `ledger="production"` (`spend_ledger`) and `ledger="testing"` (`test_spend_ledger`), displaying **Production** vs **Testing (E2E & Evals)** (omitting the Testing section when `0`) and a **Combined Total**.
+- **Slack App Home Today's Spend ([`services/slack_home/governance_tab.py`](file:///engine/services/slack_home/governance_tab.py))**: Queries `get_daily_spend()` and `get_daily_test_spend()` in `IZVOR_TIMEZONE` and displays **Production (Prod + Test) / Cap** (when `test_spend > 0`), with the status icon (`🟢` <80%, `🟡` 80–99.9%, `🔴` ≥100%) and utilization percentage computed strictly from **Production** spend against `daily_budget_usd`.

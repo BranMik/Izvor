@@ -21,12 +21,12 @@ docs/
 │   ├── system-design.md                   # Event Lifecycle, FastAPI Lifespan & 5-Tier DAG Layout
 │   ├── orchestration-pipeline.md          # 5-Stage Turn Pipeline, DiscussionLoop & Checkpoints
 │   ├── topologies-and-routing.md          # Sandwich, Fixed, Parallel Dialectic & Arbitrator Gate
-│   ├── thread-state-memory.md             # 11 SQLite Tables, 3-Tier Memory & Data Retention
-│   └── spend-governance.md                # Pricing Service, Token Tracking & Circuit Breakers
+│   ├── thread-state-memory.md             # 14 SQLite Tables, 3-Tier Memory & Data Retention
+│   └── spend-governance.md                # Pricing Service, Dual-Ledger Spend, /usage & Circuit Breakers
 ├── agents-and-skills/                     # Personas, Prompts & Tools
 │   ├── personas-catalog.md                # 16 Persona Roster, System Agents & Prompt Construction
 │   ├── skills-framework.md                # Dynamic Skills Engine, Grant/Revoke & Injection
-│   ├── built-in-skills-reference.md       # Complete Manual of 22 Skills (4 Configurable + 18 Built-in)
+│   ├── built-in-skills-reference.md       # Complete Manual of 23 Skills (4 Configurable + 19 Built-in)
 │   └── mcp-and-tools.md                   # MCP Workspace Isolation, ToolPrincipal & Web Security
 ├── administration-and-security/           # Security, Operations & Governance
 │   ├── slack-app-home.md                  # App Home UI Configuration, Settings SSOT & Backups
@@ -35,7 +35,7 @@ docs/
 │   └── rest-api-reference.md              # REST Endpoints (/health, /health/ready, /api/health/ready, /api/traces, /api/metrics, /api/skills, /api/rag/*, /api/audit/*, /api/threads/*)
 ├── user-guide/                            # End-User Manual & Slack Interactions
 │   ├── interacting-in-slack.md            # Mentioning Personas, Thread Discussions & Interruption
-│   ├── directives-and-slash-syntax.md     # Bracketed Directives, Word Limits, Rounds & GDPR Purge
+│   ├── directives-and-slash-syntax.md     # Bracketed Directives, Word Limits, Rounds, /usage & GDPR Purge
 │   ├── thread-notes-and-exports.md        # Flat Histories, Scribe Summaries & Exports
 │   └── demos.md                           # Video Demos (Short Inline Preview & 10-Min YouTube Walkthrough)
 └── development-and-testing/               # Developer Guide & Testing

@@ -27,7 +27,7 @@ tests/
 │   ├── test_intent_extractor.py               # Unified pre-flight NLP directive & language detection
 │   ├── test_pricing_service.py                # Token cost lookup, price bounds & fail-expensive fallback
 │   ├── test_rate_limiter.py                   # Token bucket / rate limiter tests
-│   └── ...                                    # (71 unit test files total)
+│   └── ...                                    # (74 unit test files total)
 ├── integration/                               # Tier 2: Multi-component & lifecycle integration tests
 │   ├── test_db_migrations.py                  # SQLite PRAGMA user_version numbered MIGRATIONS tests
 │   ├── test_discussion_loop.py                # DiscussionLoop multi-turn routing & continuation tests
@@ -46,7 +46,7 @@ tests/
 │   ├── test_turn_pipeline_di.py               # 5-stage pipeline dependency injection isolation
 │   ├── test_turn_pipeline_hooks.py            # PipelineDeps hooks & telemetry trace recording
 │   ├── test_web_tools_security.py             # PinnedIPTransport DNS rebinding, IPv6/NAT64 & fetch cap
-│   └── ...                                    # (38 integration test files total)
+│   └── ...                                    # (45 integration test files total)
 └── e2e/                                       # Tier 3: Synthetic Slack event & behavioral harness
     ├── conftest.py                            # E2E CLI parser flags (--mock, --hybrid--mocked-llm)
     ├── hybrid_interceptor.py                  # Intercepts outbound WebClient calls & records assertions

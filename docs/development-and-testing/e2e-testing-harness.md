@@ -67,3 +67,6 @@ Or run the standalone scenario runner script:
 ```bash
 python -m tests.e2e.runner --all
 ```
+
+### Live-LLM Spend Isolation (`test_spend_ledger`)
+When running full live-LLM E2E scenarios (`allow_all_live_llm` without `--mock` or `--hybrid-mocked-llm`), [`tests/e2e/runner.py`](file:///tests/e2e/runner.py) snapshots the initial `spend_ledger` high-water mark (`initial_spend_id`) before scenario execution and calls `sync_spend_ledger_to_test_ledger(..., source="e2e", min_id=initial_spend_id)` in teardown. This copies newly incurred live token/USD rows into the canonical DB's `test_spend_ledger` table so E2E spending is visible under **Testing (E2E & Evals)** in `/usage` and inside brackets (`Production (Prod + Test) / Cap`) in Slack App Home without affecting production circuit breakers.

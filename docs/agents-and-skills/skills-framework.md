@@ -1,6 +1,6 @@
 # Skills Framework & Dynamic Registration
 
-This document details the architecture of **Izvor**'s dynamic skills system across all **22 platform skills** (**4 configurable** in `config/skills/` and **18 built-in** in `engine/skills/builtin/`), explaining how capabilities are lazily discovered, registered, granted, revoked, persisted in SQLite, and safely executed by personas.
+This document details the architecture of **Izvor**'s dynamic skills system across all **23 platform skills** (**4 configurable** in `config/skills/` and **19 built-in** in `engine/skills/builtin/`), explaining how capabilities are lazily discovered, registered, granted, revoked, persisted in SQLite, and safely executed by personas.
 
 ## Table of Contents
 
@@ -122,7 +122,9 @@ The `triggers:` dictionary configures how the skill is detected from user input 
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `auto_detect` | `boolean` | **`false`** | **Orchestrator Pre-Inference Toggle.** When `true`, allows the micro-LLM `IntentExtractor` to infer this skill from natural user conversation (`origin="inferred"`). | **Layer 1 only:** `IntentExtractor` prompt & `ValidationStage` privilege checks. | **Layer 2:** Does NOT restrict agents from calling authorized tools via `load_skill`. |
 | `slash` | `list[str]` | `[]` | List of slash command aliases (e.g. `["/web_research", "/webresearch"]`). | Deterministic slash parser in `DirectiveParser` (`origin="slash"`). | Natural language prompts without slash prefixes. |
-| `arg_type` | `string` | `"string"` | Parser strategy for extracting arguments following the slash command. Supported: `terminal_flag`, `int`, `int_or_off`, `agent_list`, `token`, `agent_token`, `grant_skill`, `list`, `file_target`, `none`. | `DirectiveParser` parameter extraction. | Agent LLM internal reasoning. |
+| `arg_type` | `string` | `"string"` | Parser strategy for extracting arguments following the slash command. Supported: `terminal_flag`, `int`, `int_or_off`, `agent_list`, `token`, `token_list`, `agent_token`, `grant_skill`, `list`, `file_target`, `none`. | `DirectiveParser` parameter extraction. | Agent LLM internal reasoning. |
+| `allowed_tokens` | `list[str]` | `[]` | Whitelist of permitted option tokens when `arg_type: token_list` is used (e.g., `["day", "week", "month", "all", "detailed"]` on `/usage`). | `parse_token_list()` validation in `DirectiveParser`. | Non-`token_list` skills. |
+| `max_tokens` | `int` | `None` | Maximum number of option tokens accepted for `arg_type: token_list` (e.g., `2` for `<period> [detailed]`). | `parse_token_list()` bounding in `DirectiveParser`. | Non-`token_list` skills. |
 | `param_name` | `string` | `None` | Parameter key under which parsed argument is stored in `ActionDirective.params`. | Parameter dictionary construction in `DirectiveParser`. | Unparameterized flag skills. |
 | `keywords` | `list[str]` | `[]` | Explicit natural-language trigger terms allowlisted against PII over-redaction and registered for pre-flight intent detection. | Layer 1 `IntentExtractor` & `PIIMasker` automated keyword extraction. | Parameterized slash command extraction. |
 | `terminal` | `boolean` | `false` | If `true`, halts debate immediately upon detection (e.g. `/stop`). | Short-circuit stop check in `DirectiveParser` & Slack event adapter. | Non-terminal conversational skills. |

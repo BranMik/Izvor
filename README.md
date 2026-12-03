@@ -59,13 +59,13 @@ Managed by [workflow_manager.py](engine/config_store/workflow_manager.py) and [s
 ### 2.2 Context Engineering, Epistemic Integrity & Skills
 - **3-Tier Thread Memory**: Combines (1) *Episodic Summaries* maintained by the *Discussion Scribe* ([scribe.py](engine/pipeline/discussion_scribe/scribe.py)), (2) *Shared Round Evidence* deduplicating read-only tool outputs across turns ([evidence_store.py](engine/orchestration/state/evidence_store.py)), and (3) *Sliding-Window History* ([message_builder.py](engine/nlp/message_builder.py)).
 - **Two-Stage Internal Revisor**: After every turn, [revisor_service.py](engine/orchestration/revisor_service.py) screens the agent's claims against authoritative ground truth (`<initial_user_prompt>` and `<retrieved_evidence>`) with a fast model and confirms any flagged hallucination with a stronger reasoning model before posting a warning.
-- **Declarative Skills & Progressive Disclosure**: Loads **22 declarative skills** — **4 configurable agent tool skills** ([config/skills/](config/skills): `web_research`, `document_reader`, `document_authoring`, `knowledge_base_rag`), **18 built-in directive/control-plane skills** ([engine/skills/builtin/](engine/skills/builtin), including admin GDPR erasure `/forget_thread`), and external **MCP servers** ([client_manager.py](engine/services/mcp/client_manager.py)). `SkillRegistry` uses lazy initialization (`auto_load=False` + explicit startup `reload()`); agents start with `load_skill` and unlock authorized tool schemas on demand, enforced by fail-closed `ToolPrincipal` ACLs.
+- **Declarative Skills & Progressive Disclosure**: Loads **23 declarative skills** — **4 configurable agent tool skills** ([config/skills/](config/skills): `web_research`, `document_reader`, `document_authoring`, `knowledge_base_rag`), **19 built-in directive/control-plane skills** ([engine/skills/builtin/](engine/skills/builtin), including deterministic zero-LLM `/usage` reporting and admin GDPR erasure `/forget_thread`), and external **MCP servers** ([client_manager.py](engine/services/mcp/client_manager.py)). `SkillRegistry` uses lazy initialization (`auto_load=False` + explicit startup `reload()`); agents start with `load_skill` and unlock authorized tool schemas on demand, enforced by fail-closed `ToolPrincipal` ACLs.
 - **Hybrid Local RAG**: Combines dense vector embeddings in LanceDB with Tantivy BM25 full-text search using Reciprocal Rank Fusion ([service.py](engine/services/rag/service.py)), kept in sync via incremental SHA-256 manifest scanning, collision-free SHA-256 `sanitize_id`, code-fence-aware Markdown parsing, shared per-document PII `token_mapping`, and `__meta__.config_hash` auto-reindexing over shared and agent-scoped documents in [config/rag_knowledge/](config/rag_knowledge) ([sync_engine.py](engine/services/rag/sync_engine.py)).
 
 ### 2.3 Security, Privacy & Spend Governance
 - **Defense-in-Depth Security**: HMAC-SHA256 Slack webhook verification ([slack_security.py](engine/core/slack_security.py)), hardened prompt-injection & indirect tool-output guardrails ([guardrail.py](engine/services/security/guardrail.py) with zero-cost heuristic pre-filter, capped sliding-window LanceDB embeddings, and `screen_untrusted_tool_output()`), two-way configurable Presidio NER + regex PII masking ([pii_masker.py](engine/services/security/pii_masker.py)), DNS-pinned SSRF/Slowloris-safe web fetching ([web_tools.py](engine/services/web_tools.py)), and non-repudiable HMAC-chained monthly JSONL audit logs with `key_id` keyring rotation (`AUDIT_HMAC_KEYS_JSON`) anchored in SQLite ([audit_logger.py](engine/services/audit_logger.py)), alongside REST GDPR erasure (`DELETE /api/threads/{channel_id}/{thread_ts}`).
-- **Spend Governance & Durable Checkpointing**: Tracks token and USD spend per turn ([pricing_service.py](engine/services/pricing_service.py)), enforces per-thread and daily USD circuit breakers ([circuit_breaker.py](engine/pipeline/spend_governance/circuit_breaker.py)), and serializes mid-turn `TurnCheckpoint` snapshots ([turn_checkpoint_store.py](engine/services/turn_checkpoint_store.py)) for Human-in-the-Loop (HITL) tool approvals and budget pauses.
-- **Slack App Home Control Plane**: Interactive UI ([slack_home/](engine/services/slack_home/__init__.py)) for Slack admins to configure workflows, agent models/skills, system settings, and budgets with rolling JSON backups, Block Kit sanitization, per-user publish locking, and SHA-256 view deduplication.
+- **Spend Governance & Durable Checkpointing**: Tracks token and USD spend per turn ([pricing_service.py](engine/services/pricing_service.py)), enforces per-thread and `IZVOR_TIMEZONE`-aligned daily USD circuit breakers ([circuit_breaker.py](engine/pipeline/spend_governance/circuit_breaker.py)) over `spend_ledger` (keeping live E2E/Eval expenses isolated in `test_spend_ledger`), provides zero-LLM `/usage` expense summaries, and serializes mid-turn `TurnCheckpoint` snapshots ([turn_checkpoint_store.py](engine/services/turn_checkpoint_store.py)) for Human-in-the-Loop (HITL) tool approvals and budget pauses.
+- **Slack App Home Control Plane**: Interactive UI ([slack_home/](engine/services/slack_home/__init__.py)) for Slack admins to monitor Today's Spend (`Production (Prod + Test) / Cap`) and configure workflows, agent models/skills, system settings, and budgets with rolling JSON backups, Block Kit sanitization, per-user publish locking, and SHA-256 view deduplication.
 
 <p align="center">
 	<img src="slack_app_home.png" alt="Slack App Home Control Plane" width="1000">
@@ -84,16 +84,16 @@ https://github.com/user-attachments/assets/53767391-790a-4f28-ba39-7cfc34ef92cc
 
 ## 3. Architecture Overview
 
-Izvor is structured around a **3-Pillar Physical Layout** ([paths.py](engine/core/paths.py)) and a strict **5-Tier Unidirectional DAG Architecture** (`152` Python files across `11` engine packages):
+Izvor is structured around a **3-Pillar Physical Layout** ([paths.py](engine/core/paths.py)) and a strict **5-Tier Unidirectional DAG Architecture** (`155` Python files across `11` engine packages):
 
 1. **`config/` (Implementer Configuration Pillar)**: Customizable settings ([agent_settings.json](config/settings/agent_settings.json), [system_settings.json](config/settings/system_settings.json)), 16 persona Markdown prompts (`config/personas/`), agent tool skills (`config/skills/`, 4 OOB), custom workflows (`config/workflows/`), and RAG documents (`config/rag_knowledge/`).
-2. **`engine/` (Immutable Core Engine Pillar)**: 152 Python modules across 5 DAG tiers enforced by AST checks in [test_architecture_layers.py](tests/unit/test_architecture_layers.py):
+2. **`engine/` (Immutable Core Engine Pillar)**: 155 Python modules across 5 DAG tiers enforced by AST checks in [test_architecture_layers.py](tests/unit/test_architecture_layers.py):
    - **Tier 1 (`engine/core/`)**: Zero-upward-import foundation (`database.py`, `domain.py`, `models.py`, `paths.py`, `llm_utils.py`, `slack_security.py`, `logging_filters.py`).
    - **Tier 1.5 (`engine/config_store/`)**: Single-Source-of-Truth config & preset persistence (`WorkflowManager`, `AgentSettingsManager`, `SystemSettingsManager`, `AppSettingsManager`, `JsonSettingsStore`, `ConfigIntegrityValidator`).
    - **Tier 2 (`engine/services/`, `engine/skills/`, `engine/nlp/`, `engine/prompts/`, `engine/pipeline/`)**: Directive parsing, Sandwich/Scatter-Gather routing, hybrid RAG (`LanceDB` + `Tantivy` BM25), MCP client manager, PII masking, HITL, pricing, audit logging, `ReadinessRegistry` (`readiness.py`), Prometheus metrics (`metrics.py`), loop-aware telemetry batch flusher (`telemetry.py`), and `ThreadSkillsManager`.
    - **Tier 3 (`engine/orchestration/`, `engine/agents/`)**: `DiscussionLoop`, the 5-stage `TurnPipeline` (`ToolLoopRunner`, `ControlPlaneHandler`, `TurnFinalizer`), `ThreadStateManager`, `RevisorService`, and background support agents (`ThreadNotesAgent`, `UsageAgent`).
    - **Tier 4 (`engine/api/`, `engine/adapters/slack/`, [main.py](main.py))**: FastAPI server lifespan (`WEB_CONCURRENCY > 1` fail-fast + graceful task & telemetry drain), Public & Admin REST API (`engine/api/`, incl. `/health/ready`, `/api/health/ready`, `/api/traces`, `/api/metrics`, `DELETE /api/threads/{channel_id}/{thread_ts}`), Slack webhook ingress, and `SlackWorkspaceAdapter`.
-3. **`data/` (Runtime & UI State Pillar)**: Embedded SQLite WAL database (`data/izvor.db` with 11 tables), Slack App Home state (`data/state/app_settings.json`), Presidio exclusions (`data/state/presidio_skill_exclusions.json`), hash-chained audit logs (`data/audit/`), Scribe thread notes (`data/thread_notes/`), thread downloads (`data/downloads/`), exported flat histories (`data/flat-histories/`), LanceDB vector indices (`data/.rag_cache/`), pricing cache (`data/pricing/`), and rolling backups (`data/backups/`).
+3. **`data/` (Runtime & UI State Pillar)**: Embedded SQLite WAL database (`data/izvor.db` with 14 tables), Slack App Home state (`data/state/app_settings.json`), Presidio exclusions (`data/state/presidio_skill_exclusions.json`), hash-chained audit logs (`data/audit/`), Scribe thread notes (`data/thread_notes/`), thread downloads (`data/downloads/`), exported flat histories (`data/flat-histories/`), LanceDB vector indices (`data/.rag_cache/`), pricing cache (`data/pricing/`), and rolling backups (`data/backups/`).
 
 ---
 
@@ -119,7 +119,7 @@ flowchart TD
     Router --> S1
     S4 <-->|"acompletion / aembedding"| LiteLLM["LiteLLM Multi-Provider Gateway\n(Gemini, Claude, OpenAI, Mistral)"]
     S4 <-->|"ToolPrincipal ACLs + Indirect Screening"| Tools["Sandboxed Tools, Hybrid RAG & MCP Servers"]
-    S2 & S4 & S5 <-->|"ACID WAL Transactions"| SQLite[("SQLite State Engine\n(data/izvor.db - 11 Tables)")]
+    S2 & S4 & S5 <-->|"ACID WAL Transactions"| SQLite[("SQLite State Engine\n(data/izvor.db - 14 Tables)")]
     S5 --> Revisor["Two-Stage InternalRevisor Barrier\n(Fast Screen -> Reasoning Confirm)"]
     Revisor -->|"Next Turn / Peer Handoff"| Router
     S5 -->|"In-Place Edit / Thread Post + Scribe & Usage Updates"| Slack
@@ -305,15 +305,18 @@ Slash directives are parsed deterministically by [`DirectiveParser`](engine/pipe
   @Izvor /document_authoring q4_summary.md Draft an executive summary from this thread.
   ```
   *(Uploading a Slack attachment or referencing its filename in the prompt also triggers `document_reader` automatically.)*
-- **Directory Inspection & Slack Admin Directives** *(Admin commands require `SLACK_ADMIN_USER_IDS` membership **and** explicit slash syntax)*:
+- **Directory Inspection, Usage Reporting & Slack Admin Directives** *(Admin commands require `SLACK_ADMIN_USER_IDS` membership **and** explicit slash syntax; `/list_skills` and `/usage` are available to all workspace users via explicit slash syntax with zero LLM cost)*:
   ```text
   @Izvor /list_skills
+  @Izvor /usage
+  @Izvor /usage month detailed
   @Izvor /grant_skill web_research /[Visionary]
   @Izvor /grant_skill_for_all web_research knowledge_base_rag
   @Izvor /revoke_skill_for_all web_research
   @Izvor /revoke_constraint max_words
   @Izvor /forget_thread
   ```
+  - `/usage [day|week|month|all] [detailed]` deterministically summarizes Production vs. Testing (E2E & Evals, shown when non-zero) token usage and USD expenses aligned to `IZVOR_TIMEZONE`.
   - Disabling active constraints via `off` (e.g., `@Izvor /max_words off`, `@Izvor /exclude off`, `@Izvor /include off`) also requires Slack Admin privileges.
 
 ---
@@ -337,7 +340,7 @@ Instead of memorizing slash commands, users can express constraints and tool req
 > **Smart Merge & Security Boundary (`auto_detect: false`)**:
 > - **Slash Priority**: If you combine slash commands with prose (e.g., `/max_words 200` alongside *"keep it brief"*), the explicit slash value always wins.
 > - **Skill Routing Filter**: For `is_pure_skill_task` prompts, Izvor filters out unequipped personas from the active chain and routes to agents authorized for the inferred skill.
-> - **Fail-Closed Privilege Gate**: Loop-control and admin skills (`/rounds`, `/first`, `/open_debate`, `/stop`, `/list_skills`, `/grant_skill`, `/grant_skill_for_all`, `/revoke_skill_for_all`, `/revoke_constraint`, `/forget_thread`) have `auto_detect: false` and **cannot** be triggered via natural language, protecting against prompt-injection escalation.
+> - **Fail-Closed Privilege Gate**: Loop-control, utility, and admin skills (`/rounds`, `/first`, `/open_debate`, `/stop`, `/list_skills`, `/usage`, `/grant_skill`, `/grant_skill_for_all`, `/revoke_skill_for_all`, `/revoke_constraint`, `/forget_thread`) have `auto_detect: false` and **cannot** be triggered via natural language, protecting against prompt-injection escalation.
 
 ---
 
@@ -353,7 +356,7 @@ Instead of memorizing slash commands, users can express constraints and tool req
 
 ## 7. Skills
 
-Izvor ships with **22 declarative skills** defined via `SKILL.md` manifests: **4 configurable agent tool skills** in [`config/skills/`](config/skills) and **18 built-in orchestrator/prompt-modifier skills** in [`engine/skills/builtin/`](engine/skills/builtin).
+Izvor ships with **23 declarative skills** defined via `SKILL.md` manifests: **4 configurable agent tool skills** in [`config/skills/`](config/skills) and **19 built-in orchestrator/prompt-modifier skills** in [`engine/skills/builtin/`](engine/skills/builtin).
 
 ### 7.1 Configurable Agent Tool Skills (`config/skills/`)
 
@@ -381,6 +384,7 @@ Izvor ships with **22 declarative skills** defined via `SKILL.md` manifests: **4
 | [`open_debate`](engine/skills/builtin/open_debate/SKILL.md) | Designates the opening speaker and runs an open debate with dynamic peer nominations. | `/open_debate`, `/open-debate`, `/opendebate` | **No** (`false`) | Slash-only |
 | [`stop_discussion`](engine/skills/builtin/stop_discussion/SKILL.md) | Immediately halts the active thread debate and chained panel responses. | `/stop` | **No** (`false`) | `terminal: true` |
 | [`list_skills`](engine/skills/builtin/list_skills/SKILL.md) | Lists all available platform skills and the agents authorized for each skill. | `/list_skills`, `/list-skills`, `/skills` | **No** (`false`) | Slash-only, deterministic (no LLM) |
+| [`usage_summary`](engine/skills/builtin/usage_summary/SKILL.md) | Summarizes workspace token consumption and estimated USD expenses across day/week/month in `IZVOR_TIMEZONE`, separating Production vs. Testing (`test_spend_ledger`). | `/usage`, `/usage_summary`, `/usage-summary`, `/spend` | **No** (`false`) | Slash-only (all users), deterministic (no LLM) |
 | [`grant_skill`](engine/skills/builtin/grant_skill/SKILL.md) | Grants a specific skill to one or more designated agents for the thread TTL. | `/grant_skill`, `/grant-skill` | **No** (`false`) | **Slack Admin** + Slash-only |
 | [`grant_skill_for_all`](engine/skills/builtin/grant_skill_for_all/SKILL.md) | Grants one or more skills to all agents in the current thread for the thread TTL. | `/grant_skill_for_all`, `/grant-skill-for-all`, `/grant_for_all`, `/grant-for-all` | **No** (`false`) | **Slack Admin** + Slash-only |
 | [`revoke_skill_for_all`](engine/skills/builtin/revoke_skill_for_all/SKILL.md) | Revokes one or more thread-global skills (or `all`) from all agents in the thread. | `/revoke_skill_for_all`, `/revoke-skill-for-all`, `/revoke_for_all` | **No** (`false`) | **Slack Admin** + Slash-only |
@@ -444,7 +448,7 @@ Izvor uses a **4-tier verification pyramid** — fast offline unit/integration t
   cmd /c .venv\Scripts\python.exe -m ruff check .
   cmd /c .venv\Scripts\python.exe -m mypy engine/core engine/orchestration/protocols.py
   ```
-- **Tier 3 — E2E Behavioral Simulation Harness (`tests/e2e/`)**: Exercises Slack HMAC webhook ingress, Block Kit interactivity, HITL checkpoints, and topologies end-to-end (live LLMs by default, `--mock` for zero-cost offline simulation, or `--live-slack` to stream real messages, avatars, and summary threads into a live Slack test channel):
+- **Tier 3 — E2E Behavioral Simulation Harness (`tests/e2e/`)**: Exercises Slack HMAC webhook ingress, Block Kit interactivity, HITL checkpoints, and topologies end-to-end (live LLMs by default, `--mock` for zero-cost offline simulation, or `--live-slack` to stream real messages, avatars, and summary threads into a live Slack test channel; live-LLM runs also sync token/USD costs into `test_spend_ledger`):
   ```bash
   # Offline simulation (all scenarios, zero LLM/Slack cost)
   cmd /c .venv\Scripts\python.exe -u -m tests.e2e.runner --mock
@@ -459,7 +463,7 @@ Izvor uses a **4-tier verification pyramid** — fast offline unit/integration t
   # Via pytest
   cmd /c .venv\Scripts\python.exe -u -m pytest tests/e2e/test_e2e_suite.py -v --mock
   ```
-- **Tier 4 — Live AI Evaluation & Rating Suite (`tests/evals/`)**: Evaluates real LLM & embedding behavior across **4 curated suites** (`debate` 1–5 rubric LLM-as-judge, `revisor` hallucination P/R/F1, `rag` Recall@K/MRR/scope isolation, and `guardrail` holdout P/R/F1) with isolated temp state, a `$1.00` spend cap, and baseline regression diffing:
+- **Tier 4 — Live AI Evaluation & Rating Suite (`tests/evals/`)**: Evaluates real LLM & embedding behavior across **4 curated suites** (`debate` 1–5 rubric LLM-as-judge, `revisor` hallucination P/R/F1, `rag` Recall@K/MRR/scope isolation, and `guardrail` holdout P/R/F1) with isolated temp state, `test_spend_ledger` teardown cost syncing, a `$1.00` spend cap, and baseline regression diffing:
   ```bash
   # Run all 4 live eval suites and save a baseline snapshot
   cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite all --max-cost-usd 1.00 --save-baseline baseline

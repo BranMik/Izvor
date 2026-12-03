@@ -15,11 +15,14 @@ graph TD
     SlackEvent([Slack Message Event]) --> GenCounter["Increment Generation Counter"]
     GenCounter --> ThreadState["ThreadStateManager (In-Memory Runtime)"]
     
-    subgraph Persistent SQLite Engine (data/izvor.db - 11 Tables)
+    subgraph Persistent SQLite Engine (data/izvor.db - 14 Tables)
         DBManager["DatabaseManager (WAL Mode + Numbered MIGRATIONS)"]
         TableSessions["thread_sessions (Turns, Status, Sequencing)"]
         TableContext["thread_context (Constraints, Word Limits, Files)"]
-        TableSpend["spend_ledger (Transactional Token & USD Ledger)"]
+        TableRetry["thread_retry_state (Transient Retry Queue & 503 State)"]
+        TableGen["thread_generations (Durable Generation Counters)"]
+        TableSpend["spend_ledger (Production Token & USD Ledger)"]
+        TableTestSpend["test_spend_ledger (Live E2E & Eval Token & USD Ledger)"]
         TableHITL["hitl_approvals (Atomic Pending/Approved Tool Actions)"]
         TableSkills["thread_skills (Thread-Scoped Dynamic Grants)"]
         TableDedup["event_dedup (Idempotent Slack Event Cache + LRU Fallback)"]
@@ -33,7 +36,10 @@ graph TD
     ThreadState --> DBManager
     DBManager --> TableSessions
     DBManager --> TableContext
+    DBManager --> TableRetry
+    DBManager --> TableGen
     DBManager --> TableSpend
+    DBManager --> TableTestSpend
     DBManager --> TableHITL
     DBManager --> TableSkills
     DBManager --> TableDedup
@@ -59,7 +65,10 @@ The SQLite state engine is initialized on startup in write-ahead logging (`WAL`)
 |---|---|---|
 | `thread_sessions` | Tracks thread lifecycle (`active`, `paused`, `completed`), remaining agent queue, current turn number, custom debate topologies, and round sequences. | [`DiscussionStateStore`](file:///engine/orchestration/state/discussion_store.py) |
 | `thread_context` | Persists word limits (`min_words`, `max_words`), history limits, detected thread language, included/excluded agents, and attached file contexts. | [`ThreadContextStore`](file:///engine/orchestration/state/context_store.py) |
-| `spend_ledger` | Append-only financial ledger recording prompt tokens, completion tokens, and dollar cost per model invocation. | [`SpendGovernance`](file:///engine/pipeline/spend_governance/circuit_breaker.py) |
+| `thread_retry_state` | Persists `retry_queue_json`, `already_retried_json`, and `errored_503_json` so transient 503 retries survive restarts. | [`ThreadRetryStore`](file:///engine/orchestration/state/retry_store.py) |
+| `thread_generations` | Persists per-thread monotonic generation counters (`generation`) so restart recovery preserves cancellation state. | [`ThreadRetryStore`](file:///engine/orchestration/state/retry_store.py) |
+| `spend_ledger` | Append-only production financial ledger recording prompt tokens, completion tokens, and dollar cost per model invocation. | [`SpendGovernance`](file:///engine/pipeline/spend_governance/circuit_breaker.py) |
+| `test_spend_ledger` | Isolated ledger recording live-LLM E2E (`source='e2e'`) and Eval (`source='eval'`) spend synced during test teardown (Migration 14), excluded from production circuit breakers. | [`SpendGovernance`](file:///engine/pipeline/spend_governance/circuit_breaker.py) |
 | `hitl_approvals` | Stores pending, approved, denied, or consumed Human-In-The-Loop approval requests with cryptographic parameter hashing and atomic single-statement transitions. | [`services.hitl`](file:///engine/services/hitl.py) |
 | `thread_skills` | Thread-scoped dynamic skill grants (`skill_name`, `agent_id`, `expires_at`). | [`ThreadSkillsManager`](file:///engine/services/thread_skills_store.py) |
 | `event_dedup` | Persists event IDs and receipt timestamps for idempotent Slack webhook retries. | [`EventDeduplicationCache`](file:///engine/adapters/slack/events.py) |
@@ -135,9 +144,9 @@ Izvor enforces multi-layered memory and disk hygiene:
   - Deletes `event_dedup` entries older than `retention_event_dedup_days` (default: `1` day).
   - Deletes expired `hitl_approvals` and `thread_skills` rows past `retention_expired_grace_days` (default: `7` days past `expires_at`).
   - Cascades inactive (`status != 'active'`) `thread_sessions` older than `retention_thread_sessions_days` (default: `90` days; `0` disables) along with linked `thread_context`, `thread_usage_meta`, and `thread_notes_state` rows.
-  - Supports opt-in `spend_ledger` pruning via `retention_spend_ledger_days` (default: `0` = disabled) and opt-in Markdown archive cleanup in `data/flat-histories/` and `data/thread_notes/` via `retention_flat_histories_days` (default: `0` = disabled).
+  - Supports opt-in `spend_ledger` and `test_spend_ledger` pruning via `retention_spend_ledger_days` (default: `0` = disabled) and opt-in Markdown archive cleanup in `data/flat-histories/` and `data/thread_notes/` via `retention_flat_histories_days` (default: `0` = disabled).
   - Evicts cached Slack attachment downloads in `data/downloads/` older than `retention_downloads_hours` (default: `24` hours; `0` disables).
   - Compacts closed past-month `audit_anchors` rows when `retention_audit_anchors_compact_enabled` is `true` (keeping terminal `MAX(seq)` for on-disk `audit_YYYY_MM.jsonl` files and removing orphaned months).
 - **`forget_thread(channel_id, thread_ts)` (Channel-Scoped Right-to-Forget)**:
   - Invoked via admin slash command `/forget_thread` or REST endpoint `DELETE /api/threads/{channel_id}/{thread_ts}`.
-  - Atomically purges all channel- and thread-scoped records for `(channel_id, thread_ts)` across all SQLite tables (`turn_checkpoints`, `turn_traces`, `thread_notes_state`, `thread_usage_meta`, `thread_context`, `thread_sessions`, `thread_skills`, `hitl_approvals`, `spend_ledger`), deletes channel-scoped flat histories (`data/flat-histories/`), deletes Scribe notes (`data/thread_notes/`), removes thread-scoped attachment folders (`data/downloads/<cid>_<tts>/`), clears `guardrail_service` LRU embeddings (`guardrail_service.clear_cache()`), clears `spend_governance` session budgets, invokes all registered thread purge hooks (`usage_tracker`, `thread_notes`, `thread_state`), and logs non-repudiable `THREAD_DATA_PURGED` / `GDPR_THREAD_FORGOTTEN` audit events.
+  - Atomically purges all channel- and thread-scoped records for `(channel_id, thread_ts)` across all SQLite tables (`turn_checkpoints`, `turn_traces`, `thread_notes_state`, `thread_usage_meta`, `thread_retry_state`, `thread_generations`, `thread_context`, `thread_sessions`, `thread_skills`, `hitl_approvals`, `spend_ledger`, `test_spend_ledger`), deletes channel-scoped flat histories (`data/flat-histories/`), deletes Scribe notes (`data/thread_notes/`), removes thread-scoped attachment folders (`data/downloads/<cid>_<tts>/`), clears `guardrail_service` LRU embeddings (`guardrail_service.clear_cache()`), clears `spend_governance` session budgets, invokes all registered thread purge hooks (`usage_tracker`, `thread_notes`, `thread_state`), and logs non-repudiable `THREAD_DATA_PURGED` / `GDPR_THREAD_FORGOTTEN` audit events.

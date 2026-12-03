@@ -52,7 +52,7 @@ graph TD
 
     subgraph Persistence Layer
         Stages --> DBManager["DatabaseManager (core/database.py - SQLite WAL)"]
-        DBManager --> SQLiteDB[("data/izvor.db (11 Tables)")]
+        DBManager --> SQLiteDB[("data/izvor.db (14 Tables)")]
         Stages --> FlatHistories["flat_history_recorder & thread_notes_writer (data/flat-histories/, data/thread_notes/, data/downloads/)"]
     end
 
@@ -105,18 +105,21 @@ Izvor uses the modern async context manager lifespan pattern in [`main.py`](file
 
 ### 1. Database Schema Initialization & Numbered Migrations
 - **File**: [`core/database.py`](file:///engine/core/database.py)
-- **Behavior**: Initializes `data/izvor.db` (configurable via `IZVOR_DB_PATH`) with WAL journal mode, 5,000ms (5.0s) busy timeout (managed via `db_busy_timeout_seconds` in system settings), dead-thread connection eviction, nested-transaction guards (`RuntimeError` on nested `transaction()` calls), and `PRAGMA user_version` numbered `MIGRATIONS` across **11 schema tables**:
+- **Behavior**: Initializes `data/izvor.db` (configurable via `IZVOR_DB_PATH`) with WAL journal mode, 5,000ms (5.0s) busy timeout (managed via `db_busy_timeout_seconds` in system settings), dead-thread connection eviction, nested-transaction guards (`RuntimeError` on nested `transaction()` calls), and `PRAGMA user_version` numbered `MIGRATIONS` (14 migrations) across **14 schema tables**:
   1. `thread_sessions` (thread state & generation counters)
   2. `thread_context` (key-value dynamic session context)
-  3. `spend_ledger` (token and USD cost ledger)
+  3. `spend_ledger` (production token and USD cost ledger)
   4. `hitl_approvals` (atomic Human-in-the-Loop approval records)
   5. `thread_skills` (ephemeral thread-scoped skill grants)
   6. `event_dedup` (Slack webhook event deduplication)
   7. `thread_usage_meta` (thread cost & message metadata managed by `ThreadUsageTracker`)
   8. `thread_notes_state` (Scribe live & conclusion note state managed by `ThreadNotesAgent`)
-  9. `turn_checkpoints` (durable mid-turn snapshots for HITL and circuit-breaker pauses)
-  10. `turn_traces` (stage-by-stage execution telemetry spans with write-behind flushing)
-  11. `audit_anchors` (cryptographic head-hash anchors for monthly JSONL audit logs)
+  9. `thread_retry_state` (transient retry queues & 503 state)
+  10. `thread_generations` (durable per-thread generation counters)
+  11. `turn_checkpoints` (durable mid-turn snapshots for HITL and circuit-breaker pauses)
+  12. `turn_traces` (stage-by-stage execution telemetry spans with write-behind flushing)
+  13. `audit_anchors` (cryptographic head-hash anchors for monthly JSONL audit logs)
+  14. `test_spend_ledger` (isolated live-LLM E2E & Eval token and USD cost ledger)
 
 ### 2. Windows Event Loop Heartbeat (`keep_loop_alive`)
 - **File**: [`main.py`](file:///main.py)
@@ -135,7 +138,7 @@ Izvor uses the modern async context manager lifespan pattern in [`main.py`](file
 ### 5. Data Retention & Privacy Pruner (`periodic_retention_prune`)
 - **File**: [`services/retention_service.py`](file:///engine/services/retention_service.py)
 - **Schedule**: Runs immediately at startup and periodically at `retention_prune_interval_seconds` (default: `86400.0` seconds / 24 hours).
-- **Behavior**: Executes `prune_expired_records()`, pruning expired `turn_checkpoints` (`retention_checkpoints_days`: 7d), `turn_traces` (`retention_traces_days`: 30d), `event_dedup` (`retention_event_dedup_days`: 1d), `hitl_approvals` and `thread_skills` (`retention_expired_grace_days`: 7d past expiration), inactive `thread_sessions` and linked context/usage/notes rows (`retention_thread_sessions_days`: 90d), opt-in `spend_ledger` (`retention_spend_ledger_days`: 0 = disabled), cached downloads (`retention_downloads_hours`: 24h), opt-in `data/flat-histories/` and `data/thread_notes/` Markdown archives (`retention_flat_histories_days`: 0 = disabled), and safe closed-month `audit_anchors` compaction (`retention_audit_anchors_compact_enabled`: `true`). Also provides channel-scoped GDPR `forget_thread(channel_id, thread_ts)` erasure (purging DB tables, telemetry traces, flat histories, Scribe notes, `data/downloads/<cid>_<tts>/`, guardrail LRU embeddings, and registered purge hooks).
+- **Behavior**: Executes `prune_expired_records()`, pruning expired `turn_checkpoints` (`retention_checkpoints_days`: 7d), `turn_traces` (`retention_traces_days`: 30d), `event_dedup` (`retention_event_dedup_days`: 1d), `hitl_approvals` and `thread_skills` (`retention_expired_grace_days`: 7d past expiration), inactive `thread_sessions` and linked context/usage/notes/retry/generation rows (`retention_thread_sessions_days`: 90d), opt-in `spend_ledger` and `test_spend_ledger` (`retention_spend_ledger_days`: 0 = disabled), cached downloads (`retention_downloads_hours`: 24h), opt-in `data/flat-histories/` and `data/thread_notes/` Markdown archives (`retention_flat_histories_days`: 0 = disabled), and safe closed-month `audit_anchors` compaction (`retention_audit_anchors_compact_enabled`: `true`). Also provides channel-scoped GDPR `forget_thread(channel_id, thread_ts)` erasure (purging DB tables, telemetry traces, flat histories, Scribe notes, `data/downloads/<cid>_<tts>/`, guardrail LRU embeddings, and registered purge hooks).
 
 ### 6. Model Pricing Cache Warmup (`warm_up_pricing_cache`)
 - **File**: [`services/pricing_service.py`](file:///engine/services/pricing_service.py)
@@ -165,16 +168,16 @@ Izvor enforces a strict 3-tier architectural separation to isolate **implementer
      - `config/avatars/` — Custom persona avatar images served at `/static/*` and `/avatars/*`.
      - `config/rag_knowledge/` — Per-agent and shared knowledge base documents indexed by the RAG engine.
 2. **`engine/` (Immutable Core Engine & Built-ins Tier)**:
-   - Contains core application packages (**152 `.py` files** across **11 packages** enforced by a 5-tier unidirectional DAG) and built-in engine definitions:
+   - Contains core application packages (**155 `.py` files** across **11 packages** enforced by a 5-tier unidirectional DAG) and built-in engine definitions:
      - `engine/settings/system_agent_settings.json` — Engine-level configuration for the `orchestrator` and internal `system_agents` (`InternalRevisor`, `Challenger`, `Arbitrator`, `DiscussionScribe`).
      - `engine/workflows/` — Immutable seed workflow templates (`default_review_flow.json`, `default_sandwich.json`, `parallel_dialectic_flow.json`) used for integrity validation and factory resets.
-     - `engine/skills/builtin/` — **18 built-in** orchestration modifier, directive, and control-plane skills (`control_plane`, `first`, `forget_thread`, `rounds`, `max_words`, `min_words`, `open_debate`, `grant_skill`, `revoke_constraint`, `stop_discussion`, etc.).
+     - `engine/skills/builtin/` — **19 built-in** orchestration modifier, directive, and control-plane skills (`control_plane`, `first`, `forget_thread`, `rounds`, `max_words`, `min_words`, `open_debate`, `grant_skill`, `revoke_constraint`, `stop_discussion`, `usage_summary`, etc.).
      - `engine/avatars/` — Built-in fallback avatar assets (`image_99.png`).
      - Core Python packages across 5 tiers: `core` (`L1`), `config_store` (`L1.5`), `services`, `skills`, `nlp`, `prompts`, `pipeline` (`L2`), `orchestration`, `agents` (`L3`), `adapters`, `api` (`L4`).
 3. **`data/` (Runtime & Slack UI State Tier)**:
    - Contains dynamic runtime state, databases, caches, and Slack App Home UI state:
      - `data/state/app_settings.json` & `data/state/presidio_skill_exclusions.json` — Live Slack App Home toggles and automated Presidio keyword exclusions.
-     - `data/izvor.db` — SQLite WAL state database (11 tables).
+     - `data/izvor.db` — SQLite WAL state database (14 tables).
      - `data/audit/` — Cryptographically chained, HMAC-keyring-verified monthly JSONL audit logs.
      - `data/backups/` — Automated rolling backups for `agent_settings_backup.json`, `system_agent_settings_backup.json`, `system_settings_backup.json`, `app_settings_backup.json`, and `workflows/`.
      - `data/flat-histories/`, `data/thread_notes/`, `data/downloads/`, `data/pricing/`, `data/thread/`, `data/.rag_cache/`.
@@ -192,7 +195,7 @@ Izvor/
 │   ├── settings/                   # agent_settings.json & system_settings.json
 │   ├── skills/                     # Configurable agent tool skills (web_research, knowledge_base_rag, etc.)
 │   └── workflows/                  # Custom workflow topology presets
-├── engine/                         # PILLAR 2: Immutable Core Engine (152 .py files, 11 packages, 5 DAG Tiers)
+├── engine/                         # PILLAR 2: Immutable Core Engine (155 .py files, 11 packages, 5 DAG Tiers)
 │   ├── adapters/slack/             # Tier 4: Slack Webhook listeners, event routing, WorkspaceAdapter port
 │   │   └── actions/                # agent_actions, governance_actions, hitl_actions, scribe_actions, workflow_presets
 │   ├── agents/                     # Tier 3: System support agents (ThreadNotesAgent, UsageAgent)
@@ -212,7 +215,7 @@ Izvor/
 │   │   ├── slack/                  # Modular Slack WebClient wrapper (client_core, messages, files, views)
 │   │   └── slack_home/             # Modular App Home tab builders (agents, workflows, governance tabs)
 │   ├── settings/                   # system_agent_settings.json (Orchestrator & built-in system agents)
-│   ├── skills/                     # Tier 2: parser.py, policy.py, recommender.py, registry.py & 18 builtin/ skills
+│   ├── skills/                     # Tier 2: parser.py, policy.py, recommender.py, registry.py & 19 builtin/ skills
 │   └── workflows/                  # Immutable seed workflows (default_review_flow, default_sandwich, parallel_dialectic_flow)
 ├── data/                           # PILLAR 3: Runtime & Slack UI State
 │   ├── state/                      # app_settings.json & presidio_skill_exclusions.json
@@ -223,9 +226,10 @@ Izvor/
 │   ├── pricing/                    # 7-day LLM token pricing cache
 │   ├── thread/                     # Thread usage metadata
 │   ├── thread_notes/               # Channel-scoped Scribe live & conclusion note exports
-│   └── izvor.db                    # SQLite WAL state engine (11 tables)
-└── tests/                          # Test suites (unit/, integration/, e2e/ behavioral harness)
-    ├── unit/                       # Isolated component tests, parsers, and static checkers (71 files)
-    ├── integration/                # Multi-component, pipeline, SQLite, and Slack API tests (38 files)
-    └── e2e/                        # Synthetic Slack event and multi-turn behavioral simulation harness (8 files)
+│   └── izvor.db                    # SQLite WAL state engine (14 tables)
+└── tests/                          # Test suites (unit/, integration/, e2e/, evals/)
+    ├── unit/                       # Isolated component tests, parsers, and static checkers (74 files)
+    ├── integration/                # Multi-component, pipeline, SQLite, and Slack API tests (45 files)
+    ├── e2e/                        # Synthetic Slack event and multi-turn behavioral simulation harness (8 files)
+    └── evals/                      # Live AI evaluation & rating suite (8 top-level modules + 4 suite runners)
 ```

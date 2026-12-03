@@ -118,6 +118,7 @@ Refer to [`core/config.py`](file:///engine/core/config.py) and [`core/paths.py`]
 | `WEB_CONCURRENCY` | No | `1` | Must remain `1`; Izvor coordinates in-memory `asyncio.Task` cancellation and thread state within a single worker process. |
 | `THREAD_STATE_TTL_SECONDS` | No | `3600.0` | Idle TTL in seconds before inactive in-memory thread state is evicted (`MAX_TRACKED_THREADS` defaults to `500`). |
 | `USAGE_CHANNEL_NAME` | No | `izvor-usage` | Default Slack channel name (`USAGE_CHANNEL_ID` optional) for posting thread token/cost summaries. |
+| `IZVOR_TIMEZONE` | No | `Europe/Zagreb` | IANA timezone governing calendar day, week, and month boundaries for `daily_budget_usd` and `/usage`. |
 
 > [!WARNING]
 > If `ADMIN_PASSWORD` is left unset, all protected endpoints (`/api/*`) will reject incoming requests with HTTP 500/401 to prevent unauthenticated access. Always set a strong, random password.
@@ -138,10 +139,10 @@ All domain-specific customization lives inside `config/`:
 - **Avatars & RAG Knowledge ([`config/avatars/`](file:///config/avatars), [`config/rag_knowledge/`](file:///config/rag_knowledge))**: Drop custom avatar PNGs into `config/avatars/` and domain markdown/text/PDF documents into `config/rag_knowledge/shared/` or `config/rag_knowledge/<agent_id>/`.
 
 ### 2. Core Engine & Built-ins (`engine/`) — *Do Not Modify During Configuration*
-The `engine/` directory contains the core Python runtime (**152 modules** across **11 packages**, including `engine/config_store/` and `engine/api/`) and immutable system definitions. Avoid modifying files in `engine/` unless performing a deliberate architectural refactoring:
+The `engine/` directory contains the core Python runtime (**155 modules** across **11 packages**, including `engine/config_store/` and `engine/api/`) and immutable system definitions. Avoid modifying files in `engine/` unless performing a deliberate architectural refactoring:
 - **System Agents & Orchestrator ([`engine/settings/system_agent_settings.json`](file:///engine/settings/system_agent_settings.json))**: Read-only engine configuration for the `orchestrator` (`fast_model`, `reasoning_model`) and the **4 built-in `system_agents`** (`InternalRevisor`, `Challenger`, `Arbitrator`, and `DiscussionScribe`), backed up to [`data/backups/system_agent_settings_backup.json`](file:///data/backups/system_agent_settings_backup.json) for emergency failover.
 - **Built-in System Prompts ([`engine/prompts/system_agents/`](file:///engine/prompts/system_agents) & [`engine/prompts/shared/`](file:///engine/prompts/shared))**: Core prompt assembly rules, nomination syntax, and system prompt templates (`Arbitrator.md`, `Challenger.md`, `Discussion_Scribe_Live.md`, `Discussion_Scribe_Conclusion.md`, `InternalRevisor.md`, `Intent_Extractor.md`, `Language_Detector.md`, `Pricing_Agent.md`).
-- **Built-in Control & Modifier Skills ([`engine/skills/builtin/`](file:///engine/skills/builtin))**: **18 built-in** orchestration and directive skills (`control_plane`, `first`, `forget_thread`, `rounds`, `max_words`, `min_words`, `scribe_max_words`, `scribe_min_words`, `open_debate`, `grant_skill`, `grant_skill_for_all`, `revoke_skill_for_all`, `revoke_constraint`, `exclude_agents`, `include_agents`, `list_skills`, `stop_discussion`, `thread_history`).
+- **Built-in Control & Modifier Skills ([`engine/skills/builtin/`](file:///engine/skills/builtin))**: **19 built-in** orchestration and directive skills (`control_plane`, `first`, `forget_thread`, `rounds`, `max_words`, `min_words`, `scribe_max_words`, `scribe_min_words`, `open_debate`, `grant_skill`, `grant_skill_for_all`, `revoke_skill_for_all`, `revoke_constraint`, `exclude_agents`, `include_agents`, `list_skills`, `stop_discussion`, `thread_history`, `usage_summary`).
 - **Seed Workflows ([`engine/workflows/`](file:///engine/workflows))**: Protected system default workflow presets (`default_review_flow.json`, `default_sandwich.json`, `parallel_dialectic_flow.json`).
 
 ### 3. Runtime & Slack UI State (`data/`) — *Managed Automatically at Runtime*
@@ -206,7 +207,7 @@ System operational parameters, security guardrails, and timeouts are managed by 
 | `retention_event_dedup_days` | `1` | Retention window in days before `event_dedup` rows are purged. |
 | `retention_expired_grace_days` | `7` | Grace window in days past expiration before `hitl_approvals` and `thread_skills` rows are deleted. |
 | `retention_thread_sessions_days` | `90` | Retention window in days before inactive `thread_sessions` (and linked context/usage/notes rows) are purged (`0` disables). |
-| `retention_spend_ledger_days` | `0` | Opt-in retention window in days before `spend_ledger` rows are deleted (`0` = disabled by default). |
+| `retention_spend_ledger_days` | `0` | Opt-in retention window in days before `spend_ledger` and `test_spend_ledger` rows are deleted (`0` = disabled by default). |
 | `retention_downloads_hours` | `24` | TTL in hours before cached Slack attachments in `data/downloads/` are evicted (`0` disables). |
 | `retention_flat_histories_days` | `0` | Opt-in retention window in days before `data/flat-histories/` and `data/thread_notes/` Markdown archives are deleted (`0` = disabled by default). |
 | `retention_audit_anchors_compact_enabled` | `true` | Compacts intermediate `audit_anchors` rows on closed past months (always keeping terminal `MAX(seq)` for on-disk `audit_YYYY_MM.jsonl` files) and prunes orphaned months. |
