@@ -559,3 +559,12 @@ def test_render_markdown_report_preserves_full_details():
     expected_sanitized = ("A" * 160) + " line2 / pipe " + ("B" * 160)
     assert expected_sanitized in md
 
+
+def test_debate_sanitize_turn_for_judge_strips_metadata_and_flags_empty():
+    from tests.evals.suites.debate_eval import _sanitize_turn_for_judge
+
+    raw = "Log-first architecture proposal.\n\n/[Sceptic]\n\n{anthropic/claude-opus-5-5 : 6470/811}"
+    assert _sanitize_turn_for_judge(raw) == "Log-first architecture proposal."
+    assert _sanitize_turn_for_judge("/[Innovator]\n\n{anthropic/claude-opus-5-5 : 6901/669}") == "<EMPTY TURN>"
+    assert _sanitize_turn_for_judge("") == "<EMPTY TURN>"
+

@@ -281,7 +281,7 @@ class PostRecordStage:
                     f"[ROUTER] Final round completed for thread {ctx.thread_key}. Concluding discussion."
                 )
         if not ctx.output.final_text:
-            if ctx.force_termination:
+            if ctx.force_termination or ctx.input.isolated_branch:
                 ctx.output.final_text = "(No text response generated)"
             else:
                 if ctx.next_designated_agent:
@@ -338,7 +338,11 @@ class PostRecordStage:
                 or getattr(ctx.output, "halted", False)
                 or cb_tripped
             )
-            if not is_halted_turn:
+            if ctx.input.isolated_branch:
+                from orchestration.nomination import strip_all_nominations
+
+                ctx.output.final_text = strip_all_nominations(ctx.output.final_text)
+            elif not is_halted_turn:
                 ctx.output.final_text = enforce_valid_nomination(
                     ctx.output.final_text,
                     ctx.agent_key,
@@ -356,6 +360,7 @@ class PostRecordStage:
                 or cb_tripped
             ):
                 from orchestration.nomination import strip_all_nominations
+
                 ctx.output.final_text = strip_all_nominations(ctx.output.final_text)
 
         retries = thread_state_manager.get_retry_queue(
@@ -540,7 +545,8 @@ class PostRecordStage:
             ctx.output.is_completed = bool(
                 ctx.force_termination
                 or (
-                    not non_self_remaining
+                    not ctx.input.isolated_branch
+                    and not non_self_remaining
                     and not has_pending_retries
                     and not has_nominated_next
                 )

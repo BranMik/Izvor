@@ -181,6 +181,7 @@ def build_llm_messages(
     channel_id: str | None = None,
     thread_ts: str | None = None,
     max_words: int | None = None,
+    isolated_branch: bool = False,
 ) -> list[dict[str, Any]]:
     """
     Constructs a normalized, provider-safe message sequence for LiteLLM.
@@ -347,7 +348,11 @@ def build_llm_messages(
 
     # Dynamic orchestration directive
     orchestration_block = ""
-    if force_termination:
+    if isolated_branch:
+        orchestration_block = render_prompt_template(
+            "turn_directives", "orchestration_isolated_branch"
+        )
+    elif force_termination:
         orchestration_block = render_prompt_template(
             "turn_directives", "orchestration_force_termination"
         )

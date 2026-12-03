@@ -228,7 +228,9 @@ class ContextPrepStage:
         mode = wf_snap.get("mode") if wf_snap else get_orchestration_mode()
         ctx.next_designated_agent = None
         ctx.eligible_remaining_agents = list(ctx.remaining)
-        if not ctx.force_termination and ctx.remaining:
+        if ctx.input.isolated_branch:
+            ctx.eligible_remaining_agents = []
+        elif not ctx.force_termination and ctx.remaining:
             from config_store.agent_settings import get_challenger_agent, get_arbitrator_agent
 
             challenger_agent_key = get_challenger_agent()
@@ -488,5 +490,6 @@ class ContextPrepStage:
             channel_id=ctx.input.channel_id,
             thread_ts=ctx.input.thread_ts,
             max_words=active_max_words,
+            isolated_branch=ctx.input.isolated_branch,
         )
         return None

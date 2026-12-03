@@ -86,6 +86,24 @@ def _normalize_speaker_name(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(name or "").lower())
 
 
+_TOKEN_FOOTER_TAIL_RE = re.compile(r"(?:\n+|\s*)\{[^\n{}]*?\b\d+/\d+\}\s*$")
+_STANDALONE_NOMINATION_TAIL_RE = re.compile(
+    r"(?:\n+|^)\s*/\[\s*[^\]\r\n]+?\s*\](?:\s+next)?\s*[.!?]?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_turn_for_judge(text: str) -> str:
+    """Strips Slack UI token footers and standalone trailing nomination tags for judge evaluation."""
+    cleaned = str(text or "").strip()
+    prev = None
+    while prev != cleaned:
+        prev = cleaned
+        cleaned = _TOKEN_FOOTER_TAIL_RE.sub("", cleaned).rstrip()
+        cleaned = _STANDALONE_NOMINATION_TAIL_RE.sub("", cleaned).rstrip()
+    return cleaned or "<EMPTY TURN>"
+
+
 def _evaluate_deterministic_checks(
     case: dict[str, Any],
     agent_messages: list[dict[str, Any]],
@@ -257,7 +275,7 @@ async def run_debate_suite(
                             case_cost += debate_usd
 
                         transcript_lines = [
-                            f"[{m.get('username', 'Agent')}]: {str(m.get('text') or '').strip()}"
+                            f"[{m.get('username', 'Agent')}]: {_sanitize_turn_for_judge(str(m.get('text') or ''))}"
                             for m in agent_msgs
                         ]
                         transcript = "\n\n".join(transcript_lines) or "<NO AGENT MESSAGES PRODUCED>"

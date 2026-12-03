@@ -418,3 +418,92 @@ async def test_scatter_gather_two_rounds_through_real_turn_pipeline_and_partial_
         if orig_sandwich:
             set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False)
         thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_scatter_branch_suppresses_nominations_in_prompt_and_post_record():
+    """Isolated parallel scatter branches omit nomination directives, strip emitted tags, and never mark thread complete."""
+    from unittest.mock import AsyncMock
+    from orchestration.stages.context_prep import ContextPrepStage
+    from orchestration.stages.post_record import PostRecordStage
+    from orchestration.protocols import PipelineDeps
+    from orchestration.thread_state import thread_state_manager
+    from orchestration.turn_pipeline import TurnContext
+
+    ch = "C_SG_SUPPRESS_NOM"
+    ts = "1700005099.0001"
+    orig_mode = get_orchestration_mode()
+    orig_sandwich = get_sandwich_config()
+    thread_state_manager.cleanup_thread(ch, ts)
+
+    async def _noop_sleep(_sec: float) -> None:
+        return None
+
+    async def _noop_post_agent(**_kwargs):
+        return {"ok": True, "ts": "1700005099.0002"}
+
+    try:
+        set_orchestration_mode("scatter_gather", save=False)
+        set_sandwich_config(["agent-10001"], ["agent-10008"], save=False)
+        snapshot = ["agent-10002", "agent-10003", "agent-10008"]
+        thread_state_manager.set_initial_prompt(ch, ts, "Design active-active failover")
+        thread_state_manager.set_remaining_agents(ch, ts, list(snapshot))
+
+        deps = PipelineDeps(
+            slack_poster=_noop_post_agent,
+            history_fetcher=AsyncMock(return_value=[]),
+            files_fetcher=AsyncMock(return_value=[]),
+            debate_turn_pacing_seconds=0.0,
+            slack_post_pause_seconds=0.0,
+            sleep_fn=_noop_sleep,
+            token_recorder=lambda **_kw: None,
+            notes_updater=lambda **_kw: None,
+            usage_updater=lambda **_kw: None,
+            flat_history_recorder=lambda **_kw: None,
+        )
+
+        ctx = TurnContext(
+            channel_id=ch,
+            thread_ts=ts,
+            raw_text="Design active-active failover",
+            is_bot_trigger=True,
+            target_agent_override="agent-10002",
+            isolated_branch=True,
+            branch_remaining=list(snapshot),
+            in_memory_history=[{"role": "user", "content": "Design active-active failover"}],
+        )
+        ctx.agent_key = "agent-10002"
+        ctx.agent_cfg = {
+            "model": "test-model",
+            "username": "Innovator",
+            "displayname": "Innovator",
+            "system_prompt": "You are Innovator.",
+            "skills": [],
+        }
+        ctx.prompt = "Design active-active failover"
+        ctx.remaining = list(snapshot)
+
+        prep_stage = ContextPrepStage(deps)
+        await prep_stage.stage_prepare_context(ctx)
+
+        assert ctx.eligible_remaining_agents == []
+        assert ctx.next_designated_agent is None
+        assert ctx.remaining == snapshot
+        user_msg = ctx.messages[-1]["content"]
+        assert "PARALLEL SPECIALIST BRANCH" in user_msg
+        assert "AVAILABLE AGENTS WHO HAVE NOT SPOKEN YET" not in user_msg
+        assert "DESIGNATED NEXT AGENT" not in user_msg
+
+        ctx.output.final_text = "Independent domain perspective.\n\n/[agent-10003]"
+        ctx.remaining = []
+        post_stage = PostRecordStage(deps)
+        await post_stage.stage_post_and_record(ctx)
+
+        assert "/[agent-10003]" not in ctx.output.final_text
+        assert "Independent domain perspective." in ctx.output.final_text
+        assert ctx.output.is_completed is False
+    finally:
+        set_orchestration_mode(orig_mode, save=False)
+        if orig_sandwich:
+            set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False)
+        thread_state_manager.cleanup_thread(ch, ts)
