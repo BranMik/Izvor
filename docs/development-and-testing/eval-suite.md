@@ -37,11 +37,16 @@ For `debate` scenarios, [`RubricJudge`](../../tests/evals/scorers.py) evaluates 
 
 ### Provider-Agnostic Judge Resolution
 Judge model resolution follows this precedence:
-1. `--judge-model <provider/model>` CLI flag
+1. `--judge-model <provider/model>` CLI flag (or `--eval-judge-model` in pytest)
 2. `IZVOR_EVAL_JUDGE_MODEL` environment variable
 3. `default_reasoning_model` from [`config/settings/system_settings.json`](../../config/settings/system_settings.json)
 
 If the selected model's API key is missing in `.env`, `resolve_model_with_fallback()` automatically falls back to an active provider key.
+
+Per-call judge timeout resolution follows:
+1. `--judge-timeout <seconds>` CLI flag (or `--eval-judge-timeout` in pytest)
+2. `IZVOR_EVAL_JUDGE_TIMEOUT` environment variable
+3. Default `120.0` seconds (aligned with production LLM call timeouts), with automatic single retry on transient timeouts or provider availability errors.
 
 ---
 

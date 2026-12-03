@@ -38,6 +38,7 @@ class EvalRunner:
         case_ids: set[str] | None = None,
         trials: int = 1,
         judge_model: str | None = None,
+        judge_timeout_seconds: float | None = None,
         max_cost_usd: float = 1.0,
         results_dir: Path = DEFAULT_RESULTS_DIR,
     ) -> None:
@@ -48,6 +49,7 @@ class EvalRunner:
         self.case_ids = {c.strip().upper() for c in case_ids if c.strip()} if case_ids else None
         self.trials = max(1, int(trials))
         self.judge_model_explicit = judge_model
+        self.judge_timeout_seconds = judge_timeout_seconds
         self.max_cost_usd = float(max_cost_usd)
         self.results_dir = Path(results_dir)
         self.spend_tracker = SpendTracker(max_cost_usd=self.max_cost_usd)
@@ -57,7 +59,11 @@ class EvalRunner:
         run_id = now.strftime("%Y%m%d_%H%M%S")
         timestamp_utc = now.isoformat()
         active_judge_model = resolve_judge_model(self.judge_model_explicit)
-        judge = RubricJudge(model=active_judge_model, spend_tracker=self.spend_tracker)
+        judge = RubricJudge(
+            model=active_judge_model,
+            spend_tracker=self.spend_tracker,
+            timeout_seconds=self.judge_timeout_seconds,
+        )
 
         run_start = time.time()
         suite_summaries: dict[str, SuiteSummary] = {}
@@ -154,6 +160,12 @@ def main(argv: list[str] | None = None) -> int:
         help="Override LLM-as-judge model (defaults to IZVOR_EVAL_JUDGE_MODEL or default_reasoning_model)",
     )
     parser.add_argument(
+        "--judge-timeout",
+        type=float,
+        default=None,
+        help="Per-call LLM-as-judge timeout in seconds (defaults to IZVOR_EVAL_JUDGE_TIMEOUT or 120.0)",
+    )
+    parser.add_argument(
         "--max-cost-usd",
         type=float,
         default=1.00,
@@ -212,6 +224,7 @@ def main(argv: list[str] | None = None) -> int:
         case_ids=selected_cases,
         trials=args.trials,
         judge_model=args.judge_model,
+        judge_timeout_seconds=args.judge_timeout,
         max_cost_usd=args.max_cost_usd,
         results_dir=args.results_dir,
     )

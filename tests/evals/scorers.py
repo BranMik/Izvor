@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
 import os
 import re
 from collections.abc import Awaitable, Callable, Mapping
@@ -11,7 +12,25 @@ import litellm
 
 from core.config import get_default_reasoning_model
 from core.model_catalog import resolve_model_with_fallback
-from tests.evals.models import RubricJudgment, SpendTracker
+from tests.evals.models import BudgetExceededError, RubricJudgment, SpendTracker
+
+DEFAULT_JUDGE_TIMEOUT_SECONDS: float = 120.0
+DEFAULT_JUDGE_MAX_ATTEMPTS: int = 2
+
+_RETRYABLE_JUDGE_ERROR_MARKERS: tuple[str, ...] = (
+    "429",
+    "500",
+    "502",
+    "503",
+    "504",
+    "rate limit",
+    "overloaded",
+    "temporarily unavailable",
+    "timed out",
+    "timeout",
+    "connection reset",
+    "service unavailable",
+)
 
 
 def compute_classification_metrics(pairs: list[tuple[bool, bool]]) -> dict[str, float | int]:
@@ -117,6 +136,44 @@ def resolve_judge_model(
     ).model
 
 
+def resolve_judge_timeout(
+    explicit_timeout: float | None = None,
+    env: Mapping[str, str] | None = None,
+) -> float:
+    """
+    Resolves the per-call LLM-as-judge timeout in seconds using precedence:
+    explicit_timeout -> IZVOR_EVAL_JUDGE_TIMEOUT -> DEFAULT_JUDGE_TIMEOUT_SECONDS (120.0).
+    """
+    if explicit_timeout is not None:
+        raw_val: Any = explicit_timeout
+    else:
+        active_env = env if env is not None else os.environ
+        env_timeout = str(active_env.get("IZVOR_EVAL_JUDGE_TIMEOUT") or "").strip()
+        if not env_timeout:
+            return DEFAULT_JUDGE_TIMEOUT_SECONDS
+        raw_val = env_timeout
+
+    try:
+        parsed = float(raw_val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Invalid judge timeout value: {raw_val!r}") from exc
+    if not math.isfinite(parsed) or parsed <= 0:
+        raise ValueError(f"Judge timeout must be a finite positive number, got {raw_val!r}")
+    return parsed
+
+
+def _is_retryable_judge_error(exc: BaseException) -> bool:
+    if isinstance(exc, (BudgetExceededError, ValueError)):
+        return False
+    if isinstance(exc, (TimeoutError, asyncio.TimeoutError, ConnectionError)):
+        return True
+    status_code = getattr(exc, "status_code", None)
+    if status_code in {429, 500, 502, 503, 504}:
+        return True
+    text = str(exc).lower()
+    return any(marker in text for marker in _RETRYABLE_JUDGE_ERROR_MARKERS)
+
+
 def extract_json_object(raw_text: str) -> dict[str, Any]:
     """Parses a JSON object from raw model output, handling markdown fences and surrounding prose."""
     cleaned = str(raw_text or "").strip()
@@ -168,13 +225,19 @@ class RubricJudge:
         model: str | None = None,
         spend_tracker: SpendTracker | None = None,
         completion_fn: Callable[..., Awaitable[Any]] | None = None,
-        timeout_seconds: float = 45.0,
+        timeout_seconds: float | None = None,
+        max_attempts: int = DEFAULT_JUDGE_MAX_ATTEMPTS,
+        retry_backoff_seconds: float = 2.0,
+        sleep_fn: Callable[[float], Awaitable[Any]] | None = None,
     ) -> None:
         self._explicit_model = model
         self._resolved_model: str | None = None
         self.spend_tracker = spend_tracker
         self.completion_fn = completion_fn
-        self.timeout_seconds = float(timeout_seconds)
+        self.timeout_seconds = resolve_judge_timeout(timeout_seconds)
+        self.max_attempts = max(1, int(max_attempts))
+        self.retry_backoff_seconds = max(0.0, float(retry_backoff_seconds))
+        self._sleep_fn = sleep_fn or asyncio.sleep
         self.last_usage: dict[str, int | float] = {
             "prompt_tokens": 0,
             "completion_tokens": 0,
@@ -229,17 +292,42 @@ class RubricJudge:
         )
 
         call_fn = self.completion_fn or litellm.acompletion
-        response = await asyncio.wait_for(
-            call_fn(
-                model=active_model,
-                messages=[
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                temperature=0.0,
-            ),
-            timeout=self.timeout_seconds,
-        )
+        call_kwargs: dict[str, Any] = {
+            "model": active_model,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_prompt},
+            ],
+            "temperature": 0.0,
+        }
+        if self.completion_fn is None:
+            call_kwargs["timeout"] = self.timeout_seconds
+            call_kwargs["num_retries"] = 0
+
+        response: Any = None
+        for attempt in range(1, self.max_attempts + 1):
+            if self.spend_tracker is not None:
+                self.spend_tracker.check_budget()
+            try:
+                response = await asyncio.wait_for(
+                    call_fn(**call_kwargs),
+                    timeout=self.timeout_seconds,
+                )
+                break
+            except (TimeoutError, asyncio.TimeoutError):
+                timeout_exc = TimeoutError(
+                    f"RubricJudge ({active_model}) timed out after {self.timeout_seconds:.1f}s "
+                    f"(attempt {attempt}/{self.max_attempts})"
+                )
+                if attempt < self.max_attempts:
+                    await self._sleep_fn(self.retry_backoff_seconds * attempt)
+                    continue
+                raise timeout_exc from None
+            except Exception as exc:
+                if _is_retryable_judge_error(exc) and attempt < self.max_attempts:
+                    await self._sleep_fn(self.retry_backoff_seconds * attempt)
+                    continue
+                raise
 
         p_toks, c_toks = _extract_usage_tokens(response)
         cost = 0.0

@@ -22,12 +22,18 @@ async def test_eval_suite(suite_name: str, request):
         if hasattr(request.config, "getoption")
         else None
     )
+    judge_timeout = (
+        request.config.getoption("eval_judge_timeout")
+        if hasattr(request.config, "getoption")
+        else None
+    )
     case_ids = {c.strip().upper() for c in str(raw_case).split(",") if c.strip()} if raw_case else None
 
     runner = EvalRunner(
         suites=[suite_name],
         case_ids=case_ids,
         judge_model=judge_model,
+        judge_timeout_seconds=judge_timeout,
         max_cost_usd=max_cost,
         results_dir=DEFAULT_RESULTS_DIR,
     )

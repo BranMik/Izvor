@@ -10,6 +10,17 @@ class BudgetExceededError(RuntimeError):
     """Raised when an evaluation run reaches or exceeds its configured USD budget cap."""
 
 
+def format_eval_error(exc: BaseException) -> str:
+    """Formats an exception cleanly, preserving type name when str(exc) is empty (e.g. TimeoutError)."""
+    exc_type = type(exc).__name__
+    msg = str(exc).strip()
+    if not msg:
+        return exc_type
+    if msg.startswith(f"{exc_type}:"):
+        return msg
+    return f"{exc_type}: {msg}"
+
+
 class RubricJudgment(BaseModel):
     """Structured LLM-as-judge evaluation over 1-5 rubric dimensions."""
 

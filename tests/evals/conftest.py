@@ -54,4 +54,12 @@ def pytest_addoption(parser):
         default=None,
         help="Optional override model for LLM-as-judge",
     )
+    parser.addoption(
+        "--eval-judge-timeout",
+        dest="eval_judge_timeout",
+        action="store",
+        type=float,
+        default=None,
+        help="Optional per-call timeout in seconds for LLM-as-judge",
+    )
 

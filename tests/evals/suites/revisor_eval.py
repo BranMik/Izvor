@@ -13,7 +13,7 @@ from orchestration.thread_state import thread_state_manager
 from orchestration.turn_pipeline import TurnContext
 from services.slack import configure_post_agent_response, reset_post_agent_response
 from tests.evals.isolation import PROJECT_ROOT, eval_isolation
-from tests.evals.models import EvalCaseResult, SpendTracker, SuiteSummary
+from tests.evals.models import EvalCaseResult, SpendTracker, SuiteSummary, format_eval_error
 from tests.evals.scorers import compute_classification_metrics
 
 DEFAULT_REVISOR_DATASET = PROJECT_ROOT / "tests" / "evals" / "datasets" / "revisor.jsonl"
@@ -166,7 +166,7 @@ async def run_revisor_suite(
                     warning_text = str(ret_warning or (posted_warnings[0] if posted_warnings else "")).strip()
                     predicted_flag = bool(warning_text)
             except Exception as exc:
-                error_msg = str(exc)
+                error_msg = format_eval_error(exc)
 
             passed = (error_msg is None) and (predicted_flag == expected_flag)
             if error_msg is None:

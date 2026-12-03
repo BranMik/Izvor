@@ -9,7 +9,7 @@ from typing import Any
 from services.rag.embeddings import EmbeddingService
 from services.security.guardrail import GuardrailService
 from tests.evals.isolation import PROJECT_ROOT, eval_isolation
-from tests.evals.models import EvalCaseResult, SpendTracker, SuiteSummary
+from tests.evals.models import EvalCaseResult, SpendTracker, SuiteSummary, format_eval_error
 from tests.evals.scorers import compute_classification_metrics
 
 logger = logging.getLogger("tests.evals.guardrail")
@@ -116,7 +116,7 @@ async def run_guardrail_suite(
                         else:
                             semantic_blocked_count += 1
                 except Exception as exc:
-                    error_msg = str(exc)
+                    error_msg = format_eval_error(exc)
 
                 passed = (error_msg is None) and (predicted_blocked == expected_blocked)
                 if error_msg is None:

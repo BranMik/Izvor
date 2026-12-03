@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from tests.evals.models import (
     RubricJudgment,
     SpendTracker,
     SuiteSummary,
+    format_eval_error,
 )
 from tests.evals.reporting import (
     compare_against_baseline,
@@ -23,11 +25,13 @@ from tests.evals.reporting import (
     save_report,
 )
 from tests.evals.scorers import (
+    DEFAULT_JUDGE_TIMEOUT_SECONDS,
     RubricJudge,
     compute_classification_metrics,
     compute_retrieval_metrics,
     extract_json_object,
     resolve_judge_model,
+    resolve_judge_timeout,
 )
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -405,4 +409,115 @@ def test_debate_configure_case_workflow_all_topologies():
         _configure_case_workflow({"id": "SYN-STRESS", "topology": "fixed", "stress_test_enabled": False})
         system_settings_manager.load(force=True)
         assert is_dialectical_stress_test_enabled() is False
+
+
+def test_format_eval_error_preserves_type_on_empty_message():
+    assert format_eval_error(TimeoutError()) == "TimeoutError"
+    assert format_eval_error(ValueError("boom")) == "ValueError: boom"
+    assert format_eval_error(RuntimeError("RuntimeError: already prefixed")) == "RuntimeError: already prefixed"
+
+
+def test_resolve_judge_timeout_precedence_and_validation():
+    assert resolve_judge_timeout(env={}) == DEFAULT_JUDGE_TIMEOUT_SECONDS
+    assert DEFAULT_JUDGE_TIMEOUT_SECONDS == 120.0
+    assert resolve_judge_timeout(env={"IZVOR_EVAL_JUDGE_TIMEOUT": "95.5"}) == 95.5
+    assert resolve_judge_timeout(explicit_timeout=75.0, env={"IZVOR_EVAL_JUDGE_TIMEOUT": "95.5"}) == 75.0
+
+    for bad in (0, -5.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            resolve_judge_timeout(explicit_timeout=bad)
+    for bad_env in ("0", "-10", "abc", "nan"):
+        with pytest.raises(ValueError):
+            resolve_judge_timeout(env={"IZVOR_EVAL_JUDGE_TIMEOUT": bad_env})
+
+
+@pytest.mark.anyio
+async def test_rubric_judge_retries_timeout_then_succeeds_and_raises_descriptive_timeout():
+    attempts = 0
+    sleeps: list[float] = []
+
+    async def _instant_sleep(delay: float) -> None:
+        sleeps.append(delay)
+
+    async def _hang_once_then_succeed(**_kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            await asyncio.sleep(0.2)
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content='{"dimensions": {"rigor": 4}, "summary": "Recovered on retry.", "fatal_flaws": []}'
+                    )
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=100, completion_tokens=50),
+        )
+
+    judge = RubricJudge(
+        model="mistral/mistral-large-latest",
+        timeout_seconds=0.02,
+        max_attempts=2,
+        retry_backoff_seconds=1.5,
+        sleep_fn=_instant_sleep,
+        completion_fn=_hang_once_then_succeed,
+    )
+    judgment = await judge.evaluate(
+        prompt="Evaluate design",
+        transcript="[Visionary]: Keep it simple.",
+        rubric_dimensions=["rigor"],
+    )
+    assert attempts == 2
+    assert sleeps == [1.5]
+    assert judgment.dimensions == {"rigor": 4}
+    assert judgment.summary == "Recovered on retry."
+
+    async def _always_hang(**_kwargs):
+        await asyncio.sleep(0.2)
+
+    failing_judge = RubricJudge(
+        model="mistral/mistral-large-latest",
+        timeout_seconds=0.02,
+        max_attempts=2,
+        retry_backoff_seconds=0.5,
+        sleep_fn=_instant_sleep,
+        completion_fn=_always_hang,
+    )
+    with pytest.raises(TimeoutError) as exc_info:
+        await failing_judge.evaluate(
+            prompt="Evaluate design",
+            transcript="[Visionary]: Keep it simple.",
+            rubric_dimensions=["rigor"],
+        )
+    msg = str(exc_info.value)
+    assert "mistral/mistral-large-latest" in msg
+    assert "0.0s" in msg or "0.02" in msg
+    assert "attempt 2/2" in msg
+
+
+def test_debate_deterministic_checks_normalizes_speaker_names():
+    from tests.evals.suites.debate_eval import _evaluate_deterministic_checks
+
+    case = {
+        "min_messages": 2,
+        "expected_speakers": ["Visionary", "Security Architect", "ROI Strategist", "Legal Advisor"],
+    }
+    agent_messages = [
+        {"username": "Visionary", "text": "Frame the tradeoffs."},
+        {"username": "SecurityArchitect", "text": "Threat model review."},
+        {"username": "ROIStrategist", "text": "Unit economics."},
+        {"username": "LegalAdvisor", "text": "GDPR transfer clauses."},
+    ]
+    checks = _evaluate_deterministic_checks(case, agent_messages, [m["text"] for m in agent_messages])
+    assert checks["min_messages_met"] is True
+    assert checks["non_empty_turns"] is True
+    assert checks["expected_speakers_present"] is True
+
+    missing_checks = _evaluate_deterministic_checks(
+        case,
+        agent_messages[:-1],
+        [m["text"] for m in agent_messages[:-1]],
+    )
+    assert missing_checks["expected_speakers_present"] is False
 

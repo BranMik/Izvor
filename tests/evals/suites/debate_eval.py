@@ -4,12 +4,19 @@ import asyncio
 import importlib
 import json
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
 
 from tests.evals.isolation import PROJECT_ROOT, eval_isolation
-from tests.evals.models import EvalCaseResult, RubricJudgment, SpendTracker, SuiteSummary
+from tests.evals.models import (
+    EvalCaseResult,
+    RubricJudgment,
+    SpendTracker,
+    SuiteSummary,
+    format_eval_error,
+)
 from tests.evals.scorers import RubricJudge
 
 DEFAULT_DEBATE_DATASET = PROJECT_ROOT / "tests" / "evals" / "datasets" / "debate.jsonl"
@@ -75,6 +82,10 @@ def _configure_case_workflow(case: dict[str, Any]) -> None:
         system_settings_manager.save()
 
 
+def _normalize_speaker_name(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(name or "").lower())
+
+
 def _evaluate_deterministic_checks(
     case: dict[str, Any],
     agent_messages: list[dict[str, Any]],
@@ -89,9 +100,14 @@ def _evaluate_deterministic_checks(
 
     expected_speakers = [str(s) for s in (case.get("expected_speakers") or [])]
     if expected_speakers:
-        seen_speakers = {str(m.get("username") or "").strip().lower() for m in agent_messages}
+        seen_speakers = {
+            _normalize_speaker_name(m.get("username") or "")
+            for m in agent_messages
+        }
         checks["expected_speakers_present"] = all(
-            any(exp.lower() in sp for sp in seen_speakers) for exp in expected_speakers
+            bool(_normalize_speaker_name(exp))
+            and any(_normalize_speaker_name(exp) in sp for sp in seen_speakers)
+            for exp in expected_speakers
         )
 
     max_words_limit = case.get("max_words_limit")
@@ -274,7 +290,7 @@ async def run_debate_suite(
                         reset_router_deps()
                         mcp_client_manager.reset_transport_factory()
             except Exception as exc:
-                error_msg = str(exc)
+                error_msg = format_eval_error(exc)
                 details = error_msg
 
             score = float(rubric.overall_score) if rubric is not None else 0.0

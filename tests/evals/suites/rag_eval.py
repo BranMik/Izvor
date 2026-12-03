@@ -14,7 +14,7 @@ from services.rag.service import RAGService
 from services.rag.sync_engine import SyncReconciliationEngine
 from services.rag.vector_store import VectorStore
 from tests.evals.isolation import PROJECT_ROOT, eval_isolation
-from tests.evals.models import EvalCaseResult, SpendTracker, SuiteSummary
+from tests.evals.models import EvalCaseResult, SpendTracker, SuiteSummary, format_eval_error
 from tests.evals.scorers import compute_retrieval_metrics
 
 DEFAULT_RAG_DATASET = PROJECT_ROOT / "tests" / "evals" / "datasets" / "rag.jsonl"
@@ -166,7 +166,7 @@ async def run_rag_suite(
                         k=top_k,
                     )
                 except Exception as exc:
-                    error_msg = str(exc)
+                    error_msg = format_eval_error(exc)
                     metrics = {
                         "recall_at_k": 0.0,
                         "hit_at_k": 0.0,
