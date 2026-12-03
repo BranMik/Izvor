@@ -937,10 +937,6 @@ class AgentSettingsManager:
 
         return False
 
-    def reload(self) -> set[str]:
-        """Forces an explicit reload of agent settings from the active settings file."""
-        return self.load()
-
     def _snapshot_mutable_state(self) -> dict[str, Any]:
         return {
             "enabled_agents": set(self.enabled_agents),

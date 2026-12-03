@@ -367,3 +367,42 @@ def test_reporting_save_baseline_and_regression_diff(tmp_path: Path):
     console_text = render_console_summary(cur_report, diff=diff)
     assert "REGRESSION" in console_text
 
+
+def test_debate_configure_case_workflow_all_topologies():
+    from config_store.agent_settings import settings_manager
+    from config_store.system_settings import (
+        is_dialectical_stress_test_enabled,
+        system_settings_manager,
+    )
+    from tests.evals.isolation import eval_isolation
+    from tests.evals.suites.debate_eval import _configure_case_workflow
+
+    cases = _load_jsonl(DATASETS_DIR / "debate.jsonl")
+    assert len(cases) == 5
+
+    assert not hasattr(settings_manager, "reload")
+    assert not hasattr(settings_manager.workflow_manager, "reload")
+
+    for case in cases:
+        with eval_isolation(record_test_spend=False):
+            _configure_case_workflow(case)
+
+            assert settings_manager.active_workflow_id == "eval_case_flow"
+            assert settings_manager.orchestration_mode == case["topology"]
+            assert settings_manager.enabled_agents == set(case["enabled_agents"])
+
+            if case["topology"] == "fixed":
+                assert settings_manager.fixed_chain == list(case["fixed_chain"])
+            else:
+                assert settings_manager.sandwich_start_chain == list(case["start_chain"])
+                assert settings_manager.sandwich_end_chain == list(case["end_chain"])
+
+            if case["id"] == "DEB-05":
+                assert system_settings_manager.dialectical_stress_test["enabled"] is True
+                assert system_settings_manager.get_convergence_consecutive_threshold() == 2
+
+    with eval_isolation(record_test_spend=False):
+        _configure_case_workflow({"id": "SYN-STRESS", "topology": "fixed", "stress_test_enabled": False})
+        system_settings_manager.load(force=True)
+        assert is_dialectical_stress_test_enabled() is False
+

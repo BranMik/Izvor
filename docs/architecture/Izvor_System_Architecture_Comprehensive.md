@@ -305,7 +305,7 @@ flowchart TD
 ## 6. Deliberation Topologies, Workflows & Dialectical Convergence
 
 ### 6.1 Two-Tier Workflow Preset Management ([engine/config_store/workflow_manager.py](../../engine/config_store/workflow_manager.py))
-`WorkflowManager` merges two directories of workflow presets while protecting reserved system default IDs (`REQUIRED_DEFAULT_WORKFLOW_IDS`):
+`WorkflowManager` is a stateless file repository—reading JSON presets directly from disk on every `get_workflow()` / `list_workflows()` call and persisting custom presets atomically via `save_workflow()` (no in-memory preset cache or `reload()` method). It merges two directories of workflow presets while protecting reserved system default IDs (`REQUIRED_DEFAULT_WORKFLOW_IDS`):
 1. **Immutable Engine Seed Workflows ([engine/workflows/](../../engine/workflows))**:
    - [default_review_flow.json](../../engine/workflows/default_review_flow.json) (`mode: "fixed"`): `Visionary` → `Innovator` → `Sceptic` → `EngineeringLead` → `ProductStrategist`.
    - [default_sandwich.json](../../engine/workflows/default_sandwich.json) (`mode: "sandwich"`):

@@ -41,33 +41,38 @@ def _configure_case_workflow(case: dict[str, Any]) -> None:
         settings_manager.enabled_agents.update(str(a) for a in case["enabled_agents"])
 
     topology = str(case.get("topology") or "sandwich").strip().lower()
-    wf_payload: dict[str, Any] = {
-        "id": "eval_case_flow",
-        "name": f"Eval Case Flow ({case.get('id', 'case')})",
-        "mode": topology,
-        "description": "Isolated evaluation workflow preset",
-    }
-    if topology == "fixed":
-        wf_payload["fixed_config"] = {"chain": list(case.get("fixed_chain") or [])}
-    else:
-        wf_payload["sandwich_config"] = {
-            "start_chain": list(case.get("start_chain") or []),
-            "end_chain": list(case.get("end_chain") or []),
-        }
+    settings_manager.workflow_manager.save_workflow(
+        name=f"Eval Case Flow ({case.get('id', 'case')})",
+        mode=topology,
+        sandwich_config=(
+            {
+                "start_chain": list(case.get("start_chain") or []),
+                "end_chain": list(case.get("end_chain") or []),
+            }
+            if topology != "fixed"
+            else None
+        ),
+        fixed_config={"chain": list(case.get("fixed_chain") or [])} if topology == "fixed" else None,
+        description="Isolated evaluation workflow preset",
+        workflow_id="eval_case_flow",
+    )
+    if not settings_manager.apply_workflow("eval_case_flow", save=True):
+        raise RuntimeError(
+            f"Failed to apply eval workflow 'eval_case_flow' for case {case.get('id', 'case')}"
+        )
 
-    wf_dir = settings_manager.workflow_manager.workflows_dir
-    wf_dir.mkdir(parents=True, exist_ok=True)
-    (wf_dir / "eval_case_flow.json").write_text(json.dumps(wf_payload, indent=2), encoding="utf-8")
-    settings_manager.workflow_manager.reload()
-    settings_manager.apply_workflow("eval_case_flow", save=True)
-
+    sys_dirty = False
     if case.get("stress_test_enabled") is not None:
         system_settings_manager.dialectical_stress_test["enabled"] = bool(case["stress_test_enabled"])
+        sys_dirty = True
     if case.get("convergence_consecutive_threshold") is not None:
         system_settings_manager.set_convergence_consecutive_threshold(
             int(case["convergence_consecutive_threshold"]),
-            save=True,
+            save=False,
         )
+        sys_dirty = True
+    if sys_dirty:
+        system_settings_manager.save()
 
 
 def _evaluate_deterministic_checks(
