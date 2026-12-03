@@ -412,6 +412,80 @@ def parse_list(slash_cmd: str, text: str, known_items: set[str] | None = None) -
     return True, items_list, cleaned_text
 
 
+def parse_token_list(
+    slash_cmd: str,
+    text: str,
+    allowed_tokens: set[str] | None = None,
+    max_tokens: int = 2,
+) -> tuple[bool, list[str], str]:
+    """
+    Extracts up to `max_tokens` whitespace-separated option tokens following a slash command
+    on the same line (e.g. `/usage week detailed`, `/usage [month] [detailed]`, `/usage: day`).
+    Stops at newlines, Slack mentions (<@...>), another slash command (/...), or resolved agent tags.
+    """
+    if not text:
+        return False, [], ""
+
+    cmd_match = re.search(
+        rf"(?:^|[\r\n\s]){re.escape(slash_cmd)}(?![a-zA-Z0-9_-])",
+        text,
+        re.IGNORECASE,
+    )
+    if not cmd_match:
+        return False, [], text
+
+    start_idx = cmd_match.start()
+    curr_idx = cmd_match.end()
+
+    delim_match = re.match(r"[ \t]*[:=]?[ \t]*", text[curr_idx:])
+    if delim_match:
+        curr_idx += delim_match.end()
+
+    matched_end = cmd_match.end()
+    remainder = text[curr_idx:]
+    normalized_allowed = {t.strip().lower() for t in allowed_tokens} if allowed_tokens else None
+
+    tokens: list[str] = []
+    offset = 0
+    limit = max(1, int(max_tokens))
+
+    while offset < len(remainder) and len(tokens) < limit:
+        if offset > 0:
+            ws_match = re.match(r"[ \t]+", remainder[offset:])
+            if not ws_match:
+                break
+            ws_len = ws_match.end()
+        else:
+            ws_len = 0
+
+        slice_rem = remainder[offset + ws_len :]
+        if not slice_rem or slice_rem[0] in ("\r", "\n", "/") or slice_rem.startswith("<@"):
+            break
+
+        t_match = re.match(r"(\[[^\]\r\n]+\]|[a-zA-Z0-9_-]+)", slice_rem)
+        if not t_match:
+            break
+
+        raw_token = t_match.group(1)
+        is_bracketed = raw_token.startswith("[") and raw_token.endswith("]")
+        clean_token = raw_token.strip("[]").strip().lower()
+        if not clean_token:
+            break
+
+        # Do not swallow agent tags (e.g., `/usage [agent-10008]`) as invalid command flags
+        is_known_allowed = bool(normalized_allowed and clean_token in normalized_allowed)
+        if not is_known_allowed:
+            if is_bracketed or entity_resolver.resolve_agent_name(clean_token):
+                break
+
+        tokens.append(clean_token)
+        offset += ws_len + t_match.end()
+        matched_end = curr_idx + offset
+
+    cleaned = remove_command_span(text, start_idx, matched_end)
+    return True, tokens, cleaned
+
+
 def strip_all_slash_commands(text: str) -> str:
     """
     Dynamically strips all registered slash commands and their arguments
@@ -447,6 +521,11 @@ def strip_all_slash_commands(text: str) -> str:
             _, cleaned = parse_terminal_flag(trigger, cleaned)
         elif arg_type in ("token", "str"):
             _, _, cleaned = parse_token(trigger, cleaned)
+        elif arg_type == "token_list":
+            raw_allowed = trg_cfg.get("allowed_tokens")
+            allowed_set = {str(t).strip().lower() for t in raw_allowed} if isinstance(raw_allowed, list) else None
+            max_toks = int(trg_cfg.get("max_tokens", 2))
+            _, _, cleaned = parse_token_list(trigger, cleaned, allowed_tokens=allowed_set, max_tokens=max_toks)
         elif arg_type == "list":
             _, _, cleaned = parse_list(trigger, cleaned)
         else:

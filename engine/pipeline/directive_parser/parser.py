@@ -15,9 +15,10 @@ from .slash_parser import (
     parse_single_agent_directive,
     parse_terminal_flag,
     parse_token,
+    parse_token_list,
 )
 
-_STANDALONE_EXCLUSIVE_ACTIONS = frozenset({"list_skills", "revoke_constraint", "forget_thread"})
+_STANDALONE_EXCLUSIVE_ACTIONS = frozenset({"list_skills", "revoke_constraint", "forget_thread", "usage_summary"})
 
 logger = logging.getLogger(__name__)
 
@@ -350,6 +351,24 @@ class DirectiveParser:
                     if matched:
                         p_name = param_name or ("skills" if "skill" in skill_def.name else "items")
                         actions.append(ActionDirective(name=skill_def.name, params={p_name: items_list}))
+
+                elif arg_type == "token_list":
+                    raw_allowed = trg_cfg.get("allowed_tokens")
+                    allowed_set = (
+                        {str(t).strip().lower() for t in raw_allowed}
+                        if isinstance(raw_allowed, list)
+                        else None
+                    )
+                    max_toks = int(trg_cfg.get("max_tokens", 2))
+                    matched, tokens_list, text_cleaned = parse_token_list(
+                        slash_cmd,
+                        text_cleaned,
+                        allowed_tokens=allowed_set,
+                        max_tokens=max_toks,
+                    )
+                    if matched:
+                        p_name = param_name or "args"
+                        actions.append(ActionDirective(name=skill_def.name, params={p_name: tokens_list}))
 
                 elif arg_type in ("none", "flag"):
                     matched, text_cleaned = parse_terminal_flag(slash_cmd, text_cleaned)

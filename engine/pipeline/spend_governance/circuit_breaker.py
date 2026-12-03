@@ -1,14 +1,43 @@
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, tzinfo
 import logging
+from typing import Any, Literal
 
+from core.config import get_report_timezone
 from core.database import get_connection, get_db_transaction
-from core.domain import SpendMetrics
+from core.domain import PeriodSpendSummary, SpendMetrics
 from services.pricing_service import get_model_pricing
 
 logger = logging.getLogger(__name__)
+
+UsagePeriod = Literal["day", "week", "month"]
+
+
+def get_period_bounds(
+    period: UsagePeriod,
+    now: datetime | None = None,
+    tz: tzinfo | None = None,
+) -> tuple[datetime, datetime]:
+    """Returns (start_dt, end_dt) for the current calendar day, ISO week (Mon-now), or month in IZVOR_TIMEZONE."""
+    target_tz = tz if tz is not None else get_report_timezone()
+    if now is not None:
+        now_dt = now.astimezone(target_tz) if now.tzinfo is not None else now.replace(tzinfo=target_tz)
+    else:
+        now_dt = datetime.now(target_tz)
+
+    if period == "day":
+        start_date = now_dt.date()
+    elif period == "week":
+        start_date = now_dt.date() - timedelta(days=now_dt.weekday())
+    elif period == "month":
+        start_date = now_dt.date().replace(day=1)
+    else:
+        raise ValueError(f"Unsupported usage period: {period!r}")
+
+    start_dt = datetime(start_date.year, start_date.month, start_date.day, 0, 0, 0, tzinfo=target_tz)
+    return start_dt, now_dt
 
 
 def _parse_session_id(session_id: str) -> tuple[str, str]:
@@ -100,9 +129,8 @@ class SpendGovernance:
 
     def get_daily_fallback_cost_usd(self) -> float:
         """DAR-09: returns in-memory fallback cost for today, surviving clear_session() and
-        honoring UTC midnight + _daily_reset_offset_ts."""
-        now = datetime.now(timezone.utc)
-        today_start = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        honoring IZVOR_TIMEZONE midnight + _daily_reset_offset_ts."""
+        today_start = get_period_bounds("day")[0].timestamp()
         with self._lock:
             cutoff = max(today_start, self._daily_reset_offset_ts or 0.0)
             self._daily_fallback_entries = [
@@ -164,14 +192,14 @@ class SpendGovernance:
 
     def get_daily_spend(self) -> float:
         """Returns the current accumulated spend for today in USD from SQLite spend_ledger."""
-        now = datetime.now(timezone.utc)
-        today_start = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+        today_start = get_period_bounds("day")[0].timestamp()
+        cutoff = max(today_start, getattr(self, "_daily_reset_offset_ts", 0.0) or 0.0)
 
         try:
             with get_connection() as conn:
                 row = conn.execute(
                     "SELECT COALESCE(SUM(cost_usd), 0.0) AS daily_cost FROM spend_ledger WHERE timestamp >= ?;",
-                    (max(today_start, getattr(self, "_daily_reset_offset_ts", 0.0) or 0.0),),
+                    (cutoff,),
                 ).fetchone()
                 if row:
                     return round(float(row["daily_cost"]), 6)
@@ -185,10 +213,110 @@ class SpendGovernance:
 
     def reset_daily_spend(self) -> None:
         """Manually resets the daily spend ledger."""
-        now = datetime.now(timezone.utc)
         with self._lock:
-            self._daily_reset_offset_ts = now.timestamp()
+            self._daily_reset_offset_ts = time.time()
             self._daily_fallback_entries.clear()
+
+    def get_usage_summary(
+        self,
+        period: UsagePeriod,
+        *,
+        now: datetime | None = None,
+        tz: tzinfo | None = None,
+    ) -> PeriodSpendSummary:
+        """Aggregates token and USD spend from SQLite spend_ledger for the calendar period in IZVOR_TIMEZONE."""
+        start_dt, end_dt = get_period_bounds(period, now=now, tz=tz)
+        start_ts = start_dt.timestamp()
+        end_ts = end_dt.timestamp()
+        tz_label = end_dt.tzname() or str(end_dt.tzinfo or "UTC")
+
+        models: dict[str, dict[str, Any]] = {}
+        total_prompt = 0
+        total_completion = 0
+        total_cost = 0.0
+        total_calls = 0
+        thread_count = 0
+
+        try:
+            with get_connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT
+                        model_name,
+                        COALESCE(SUM(prompt_tokens), 0) AS p,
+                        COALESCE(SUM(completion_tokens), 0) AS c,
+                        COALESCE(SUM(cost_usd), 0.0) AS cost,
+                        COUNT(*) AS calls
+                    FROM spend_ledger
+                    WHERE timestamp >= ? AND timestamp <= ?
+                    GROUP BY model_name
+                    ORDER BY cost DESC, (p + c) DESC, model_name ASC;
+                    """,
+                    (start_ts, end_ts),
+                ).fetchall()
+                for r in rows:
+                    m_name = str(r["model_name"])
+                    p_toks = int(r["p"])
+                    c_toks = int(r["c"])
+                    m_cost = float(r["cost"])
+                    m_calls = int(r["calls"])
+                    models[m_name] = {
+                        "prompt_tokens": p_toks,
+                        "completion_tokens": c_toks,
+                        "total_tokens": p_toks + c_toks,
+                        "cost_usd": round(m_cost, 6),
+                        "call_count": m_calls,
+                    }
+                    total_prompt += p_toks
+                    total_completion += c_toks
+                    total_cost += m_cost
+                    total_calls += m_calls
+
+                t_row = conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT channel_id || ':' || thread_ts) AS thread_count
+                    FROM spend_ledger
+                    WHERE timestamp >= ? AND timestamp <= ? AND channel_id != 'system';
+                    """,
+                    (start_ts, end_ts),
+                ).fetchone()
+                if t_row is not None:
+                    thread_count = int(t_row["thread_count"])
+        except sqlite3.Error as e:
+            logger.error(f"[SPEND GOVERNANCE] Failed querying {period} usage summary from SQLite: {e}")
+            raise
+
+        return PeriodSpendSummary(
+            period=period,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            timezone_name=tz_label,
+            total_prompt_tokens=total_prompt,
+            total_completion_tokens=total_completion,
+            total_tokens=total_prompt + total_completion,
+            total_cost_usd=round(total_cost, 6),
+            call_count=total_calls,
+            thread_count=thread_count,
+            models=models,
+        )
+
+    def get_multi_period_usage_summary(
+        self,
+        periods: tuple[UsagePeriod, ...] = ("day", "week", "month"),
+        *,
+        now: datetime | None = None,
+        tz: tzinfo | None = None,
+    ) -> dict[str, PeriodSpendSummary]:
+        """Computes usage summaries across multiple periods using a single consistent timestamp snapshot."""
+        target_tz = tz if tz is not None else get_report_timezone()
+        if now is not None:
+            snapshot_now = now.astimezone(target_tz) if now.tzinfo is not None else now.replace(tzinfo=target_tz)
+        else:
+            snapshot_now = datetime.now(target_tz)
+        return {
+            p: self.get_usage_summary(p, now=snapshot_now, tz=target_tz)
+            for p in periods
+        }
 
     def calculate_spend(self, session_id: str) -> SpendMetrics:
         """

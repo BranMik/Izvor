@@ -153,6 +153,23 @@ class SpendMetrics:
 
 
 @dataclass
+class PeriodSpendSummary:
+    """Aggregated token and USD spend metrics for a calendar time window."""
+
+    period: Literal["day", "week", "month"]
+    start_ts: float
+    end_ts: float
+    timezone_name: str
+    total_prompt_tokens: int = 0
+    total_completion_tokens: int = 0
+    total_tokens: int = 0
+    total_cost_usd: float = 0.0
+    call_count: int = 0
+    thread_count: int = 0
+    models: dict[str, dict[str, Any]] = field(default_factory=dict)
+
+
+@dataclass
 class TurnCheckpoint:
     """Represents a durable checkpoint of an in-flight agent turn paused for HITL approval or circuit breaker."""
 

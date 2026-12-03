@@ -48,10 +48,23 @@ def build_governance_blocks(
     weekly_pricing_status_str: str,
     expiry_hours: float,
     daily_budget: float = 10.0,
+    daily_spend: float | None = None,
     skill_filter_on: bool = True,
     skill_filter_status_str: str = "🟢 *Enabled (ON)*",
 ) -> list[dict[str, Any]]:
     """Generates Block Kit elements for spend circuit-breaker, scribe, and TTL governance."""
+    if daily_spend is not None:
+        if daily_budget > 0:
+            pct = (daily_spend / daily_budget) * 100.0
+            status_icon = "🔴" if daily_spend >= daily_budget else ("🟡" if pct >= 80.0 else "🟢")
+            spend_line = (
+                f"Today's spend: {status_icon} *${daily_spend:.4f} / ${daily_budget:.2f} USD* ({pct:.1f}%)\n"
+            )
+        else:
+            spend_line = f"Today's spend: *${daily_spend:.4f} USD* _(No daily cap)_\n"
+    else:
+        spend_line = ""
+
     return [
         {
             "type": "section",
@@ -170,8 +183,9 @@ def build_governance_blocks(
                 "type": "mrkdwn",
                 "text": (
                     f"\n *────────💰 Workspace Daily Budget Cap:────────* \n"
+                    f"{spend_line}"
                     f"Current limit: *${daily_budget:.2f} USD / day*\n"
-                    f"_Global spend limit for the entire workspace. All turns pause when daily budget is reached._"
+                    f"_Global spend limit for the entire workspace (IZVOR_TIMEZONE calendar day). All turns pause when daily budget is reached._"
                 ),
             },
         },

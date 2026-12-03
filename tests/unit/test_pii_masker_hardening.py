@@ -181,7 +181,7 @@ def test_sync_skill_exclusions_creates_json_and_caps_keywords(tmp_path):
         non_auto_skills = {
             "grant_skill", "grant_skill_for_all", "revoke_skill_for_all",
             "revoke_constraint", "rounds", "stop_discussion", "first",
-            "open_debate", "list_skills", "control_plane"
+            "open_debate", "list_skills", "control_plane", "usage_summary",
         }
         for s in non_auto_skills:
             assert s not in data["skills"]

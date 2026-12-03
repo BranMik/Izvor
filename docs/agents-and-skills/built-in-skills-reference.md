@@ -1,6 +1,6 @@
 # Built-in Skills & Directives Reference
 
-This document provides a complete reference guide for all **22 platform skills and directives** (**4 configurable** in `config/skills/` and **18 built-in** in `engine/skills/builtin/`) supported by **Izvor**, including their tool names, slash command syntax, parameter constraints, and security privilege requirements.
+This document provides a complete reference guide for all **23 platform skills and directives** (**4 configurable** in `config/skills/` and **19 built-in** in `engine/skills/builtin/`) supported by **Izvor**, including their tool names, slash command syntax, parameter constraints, and security privilege requirements.
 
 ---
 
@@ -29,6 +29,7 @@ This document provides a complete reference guide for all **22 platform skills a
 | [`include_agents`](#include_agents) | Directive | Adds specific personas to the active debate pool (`off` requires Slack Admin). | `/include AgentA, AgentB` | `[include: AgentA, AgentB]` | Standard (`off` = **Slack Admin**) |
 | [`exclude_agents`](#exclude_agents) | Directive | Removes specific personas from the active debate pool (`off` requires Slack Admin). | `/exclude AgentA` | `[exclude: AgentA]` | Standard (`off` = **Slack Admin**) |
 | [`list_skills`](#list_skills) | Directive | Deterministically posts the thread-aware directory of skills and authorized agents directly from `SkillRegistry` (no LLM call) and halts further turns. | `/list_skills` | `[list_skills]` | **Slash Origin Only** |
+| [`usage_summary`](#usage_summary) | Directive | Deterministically summarizes workspace token consumption and estimated USD expenses from `spend_ledger` for day, week, and/or month in `IZVOR_TIMEZONE` (no LLM call) and halts further turns. | `/usage [day\|week\|month] [detailed]` | — *(Slash Only)* | **Slash Origin Only (All Users)** |
 | [`forget_thread`](#forget_thread) | GDPR Purge | Permanently purges persisted SQLite records, flat histories, thread notes, downloads, and caches for the current thread. | `/forget_thread` (`/forget-thread`) | — *(Slash Only)* | **Slack Admin + Slash Origin** |
 
 ---
@@ -85,6 +86,11 @@ This document provides a complete reference guide for all **22 platform skills a
 - **Location**: [`skills/open_debate/SKILL.md`](file:///engine/skills/builtin/open_debate/SKILL.md)
 - **Triggers**: `/open_debate <Agent>`, `/open-debate <Agent>`, or `/opendebate <Agent>`
 - **Description**: Designates the specified agent as the opening speaker and bypasses fixed start/end workflow chains. All agents participate in an open dynamic debate (up to 3 rounds) where each speaker nominates the next peer.
+
+### `usage_summary`
+- **Location**: [`skills/usage_summary/SKILL.md`](file:///engine/skills/builtin/usage_summary/SKILL.md)
+- **Triggers**: `/usage`, `/usage_summary`, `/usage-summary`, `/spend` (supports `[day | today | week | month | all]` and `[detailed | detail | details]` in any order)
+- **Behavior & Privilege Boundary**: Runs deterministically (`auto_detect: false`, `requires_admin: false`, zero LLM calls) by querying SQLite `spend_ledger` across calendar periods in `IZVOR_TIMEZONE` (default `Europe/Zagreb`), posting grand totals (or per-model breakdowns when `detailed` is supplied) and halting further agent turns.
 
 ### `grant_skill`, `grant_skill_for_all`, `revoke_skill_for_all`, `revoke_constraint` & `forget_thread`
 - **Locations**: [`skills/grant_skill/SKILL.md`](file:///engine/skills/builtin/grant_skill/SKILL.md), [`skills/grant_skill_for_all/SKILL.md`](file:///engine/skills/builtin/grant_skill_for_all/SKILL.md), [`skills/revoke_skill_for_all/SKILL.md`](file:///engine/skills/builtin/revoke_skill_for_all/SKILL.md), [`skills/revoke_constraint/SKILL.md`](file:///engine/skills/builtin/revoke_constraint/SKILL.md), [`skills/forget_thread/SKILL.md`](file:///engine/skills/builtin/forget_thread/SKILL.md)

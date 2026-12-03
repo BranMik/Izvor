@@ -28,6 +28,7 @@ def build_app_home_view(
     convergence_fast_forward_enabled: bool | None = None,
     skill_filter_enabled: bool | None = None,
     user_id: str | None = None,
+    daily_spend: float | None = None,
 ) -> dict[str, Any]:
     """
     Generates the Block Kit Home Tab view for the Slack Application Home page.
@@ -61,6 +62,14 @@ def build_app_home_view(
     sync_settings_if_modified()
     expiry_hours = get_thread_skill_expiration_time()
     daily_budget = get_daily_budget_usd()
+    if daily_spend is None:
+        try:
+            from pipeline.spend_governance import spend_governance
+
+            daily_spend = spend_governance.get_daily_spend() + spend_governance.get_daily_fallback_cost_usd()
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[SLACK HOME] Failed fetching today's spend for App Home: {e}")
+            daily_spend = None
     ws_ctx = get_workspace_context()
     is_admin = is_slack_admin(user_id)
     agents_cfg = get_agents_config()
@@ -222,6 +231,7 @@ def build_app_home_view(
             weekly_pricing_status_str=weekly_pricing_status_str,
             expiry_hours=expiry_hours,
             daily_budget=daily_budget,
+            daily_spend=daily_spend,
             skill_filter_on=skill_filter_on,
             skill_filter_status_str=skill_filter_status_str,
         )

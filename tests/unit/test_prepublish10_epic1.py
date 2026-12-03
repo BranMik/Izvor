@@ -96,7 +96,7 @@ async def test_web_fetch_budget_enforced_across_asyncio_to_thread():
 
 
 def test_slack_app_home_daily_budget_rendering():
-    """TKT-1002: build_governance_blocks should render daily budget input and presets."""
+    """TKT-1002: build_governance_blocks should render daily budget input, presets, and today's spend."""
     blocks = build_governance_blocks(
         cb_enabled=True,
         cb_threshold=1.5,
@@ -109,7 +109,16 @@ def test_slack_app_home_daily_budget_rendering():
         weekly_pricing_status_str="ON",
         expiry_hours=24.0,
         daily_budget=25.0,
+        daily_spend=3.25,
     )
+    budget_sections = [
+        b for b in blocks if b.get("block_id", "").startswith("daily_budget_section_")
+    ]
+    assert len(budget_sections) == 1
+    budget_text = budget_sections[0]["text"]["text"]
+    assert "Today's spend:" in budget_text
+    assert "$3.2500 / $25.00 USD" in budget_text
+
     action_ids = []
     for b in blocks:
         if b.get("type") == "actions":
