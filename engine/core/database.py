@@ -384,6 +384,24 @@ EVENT_DEDUP_THREAD_SCOPE_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_event_dedup_thread ON event_dedup(channel_id, thread_ts);",
 ]
 
+TEST_SPEND_LEDGER_STATEMENTS = [
+    """
+    CREATE TABLE IF NOT EXISTS test_spend_ledger (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        source TEXT NOT NULL DEFAULT 'e2e',
+        run_id TEXT DEFAULT NULL,
+        channel_id TEXT NOT NULL,
+        thread_ts TEXT NOT NULL,
+        model_name TEXT NOT NULL,
+        prompt_tokens INTEGER NOT NULL,
+        completion_tokens INTEGER NOT NULL,
+        cost_usd REAL NOT NULL,
+        timestamp REAL NOT NULL
+    );
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_test_spend_timestamp ON test_spend_ledger(timestamp);",
+]
+
 MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (1, "baseline_schema", BASELINE_SCHEMA_STATEMENTS),
     (2, "audit_anchors_and_indices", AUDIT_ANCHORS_STATEMENTS),
@@ -398,6 +416,7 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (11, "audit_anchors_file_size_column", AUDIT_ANCHORS_FILE_SIZE_STATEMENTS),
     (12, "seed_thread_generations_from_checkpoints", SEED_THREAD_GENERATIONS_STATEMENTS),
     (13, "event_dedup_thread_scope", EVENT_DEDUP_THREAD_SCOPE_STATEMENTS),
+    (14, "test_spend_ledger", TEST_SPEND_LEDGER_STATEMENTS),
 ]
 
 

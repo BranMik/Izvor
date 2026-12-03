@@ -31,7 +31,13 @@ class EvalIsolationPaths:
 
 
 @contextmanager
-def eval_isolation(copy_guardrail_signatures: bool = False) -> Iterator[EvalIsolationPaths]:
+def eval_isolation(
+    copy_guardrail_signatures: bool = False,
+    *,
+    record_test_spend: bool = True,
+    run_id: str | None = None,
+    test_spend_target_db: Path | None = None,
+) -> Iterator[EvalIsolationPaths]:
     """
     Isolates all mutable Izvor singletons (SQLite DB, settings, backups, audit logs,
     flat histories, thread notes, local_tools sandbox, LanceDB guardrail) into a temporary
@@ -204,7 +210,20 @@ def eval_isolation(copy_guardrail_signatures: bool = False) -> Iterator[EvalIsol
             )
         finally:
             guardrail_service.clear_cache()
+            db_manager.stop_writer()
             db_manager.close_all_connections()
+            if record_test_spend:
+                try:
+                    from pipeline.spend_governance import sync_spend_ledger_to_test_ledger
+
+                    sync_spend_ledger_to_test_ledger(
+                        iso / "eval_izvor.db",
+                        target_db_path=test_spend_target_db,
+                        source="eval",
+                        run_id=run_id,
+                    )
+                except Exception:  # noqa: BLE001
+                    pass
             if in_pytest:
                 db_manager.configure_paths(db_path=prev_db_path)
                 audit_logger.configure_paths(audit_dir=prev_audit_dir)

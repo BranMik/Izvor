@@ -1,18 +1,101 @@
+from datetime import datetime, timedelta, tzinfo
+import logging
+from pathlib import Path
 import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta, tzinfo
-import logging
 from typing import Any, Literal
 
 from core.config import get_report_timezone
-from core.database import get_connection, get_db_transaction
+from core.database import DatabaseManager, get_connection, get_db_transaction
 from core.domain import PeriodSpendSummary, SpendMetrics
+from core.paths import DB_PATH
 from services.pricing_service import get_model_pricing
 
 logger = logging.getLogger(__name__)
 
 UsagePeriod = Literal["day", "week", "month"]
+LedgerScope = Literal["production", "testing"]
+
+_LEDGER_TABLES: dict[LedgerScope, str] = {
+    "production": "spend_ledger",
+    "testing": "test_spend_ledger",
+}
+
+
+def sync_spend_ledger_to_test_ledger(
+    source_db_path: Path | str,
+    target_db_path: Path | str | None = None,
+    *,
+    source: str = "e2e",
+    run_id: str | None = None,
+    min_id: int = 0,
+) -> int:
+    """
+    Copies recorded live-LLM spend_ledger rows (with id > min_id) from an isolated
+    temporary test DB into the canonical DB's test_spend_ledger table without mutating
+    global db_manager state.
+    """
+    src = Path(source_db_path).resolve()
+    target = Path(target_db_path if target_db_path is not None else DB_PATH).resolve()
+    if not src.exists() or src == target:
+        return 0
+
+    rows: list[tuple[Any, ...]] = []
+    src_conn = sqlite3.connect(str(src), timeout=5.0)
+    try:
+        src_conn.row_factory = sqlite3.Row
+        table_exists = src_conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'spend_ledger';"
+        ).fetchone()
+        if not table_exists:
+            return 0
+        fetched = src_conn.execute(
+            """
+            SELECT channel_id, thread_ts, model_name, prompt_tokens, completion_tokens, cost_usd, timestamp
+            FROM spend_ledger
+            WHERE id > ? AND (prompt_tokens > 0 OR completion_tokens > 0 OR cost_usd > 0.0)
+            ORDER BY id ASC;
+            """,
+            (int(min_id),),
+        ).fetchall()
+        src_label = (source or "e2e").strip() or "e2e"
+        for r in fetched:
+            rows.append(
+                (
+                    src_label,
+                    run_id,
+                    str(r["channel_id"]),
+                    str(r["thread_ts"]),
+                    str(r["model_name"]),
+                    int(r["prompt_tokens"]),
+                    int(r["completion_tokens"]),
+                    float(r["cost_usd"]),
+                    float(r["timestamp"]),
+                )
+            )
+    finally:
+        src_conn.close()
+
+    if not rows:
+        return 0
+
+    target_mgr = DatabaseManager(db_path=target)
+    try:
+        with target_mgr.transaction(immediate=True) as target_conn:
+            target_conn.executemany(
+                """
+                INSERT INTO test_spend_ledger (
+                    source, run_id, channel_id, thread_ts, model_name,
+                    prompt_tokens, completion_tokens, cost_usd, timestamp
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                rows,
+            )
+    finally:
+        target_mgr.close_all_connections()
+
+    return len(rows)
 
 
 def get_period_bounds(
@@ -217,14 +300,35 @@ class SpendGovernance:
             self._daily_reset_offset_ts = time.time()
             self._daily_fallback_entries.clear()
 
+    def get_daily_test_spend(self) -> float:
+        """Returns today's accumulated testing spend (E2E & AI Evals) in USD from test_spend_ledger."""
+        today_start = get_period_bounds("day")[0].timestamp()
+        try:
+            with get_connection() as conn:
+                row = conn.execute(
+                    "SELECT COALESCE(SUM(cost_usd), 0.0) AS daily_test_cost FROM test_spend_ledger WHERE timestamp >= ?;",
+                    (today_start,),
+                ).fetchone()
+                if row:
+                    return round(float(row["daily_test_cost"]), 6)
+        except sqlite3.Error as e:
+            logger.error(f"[SPEND GOVERNANCE] Failed querying daily test spend from SQLite: {e}")
+            raise
+        return 0.0
+
     def get_usage_summary(
         self,
         period: UsagePeriod,
         *,
+        ledger: LedgerScope = "production",
         now: datetime | None = None,
         tz: tzinfo | None = None,
     ) -> PeriodSpendSummary:
-        """Aggregates token and USD spend from SQLite spend_ledger for the calendar period in IZVOR_TIMEZONE."""
+        """Aggregates token and USD spend from SQLite spend_ledger or test_spend_ledger in IZVOR_TIMEZONE."""
+        table_name = _LEDGER_TABLES.get(ledger)
+        if table_name is None:
+            raise ValueError(f"Unsupported ledger scope: {ledger!r}")
+
         start_dt, end_dt = get_period_bounds(period, now=now, tz=tz)
         start_ts = start_dt.timestamp()
         end_ts = end_dt.timestamp()
@@ -240,14 +344,14 @@ class SpendGovernance:
         try:
             with get_connection() as conn:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT
                         model_name,
                         COALESCE(SUM(prompt_tokens), 0) AS p,
                         COALESCE(SUM(completion_tokens), 0) AS c,
                         COALESCE(SUM(cost_usd), 0.0) AS cost,
                         COUNT(*) AS calls
-                    FROM spend_ledger
+                    FROM {table_name}
                     WHERE timestamp >= ? AND timestamp <= ?
                     GROUP BY model_name
                     ORDER BY cost DESC, (p + c) DESC, model_name ASC;
@@ -273,9 +377,9 @@ class SpendGovernance:
                     total_calls += m_calls
 
                 t_row = conn.execute(
-                    """
+                    f"""
                     SELECT COUNT(DISTINCT channel_id || ':' || thread_ts) AS thread_count
-                    FROM spend_ledger
+                    FROM {table_name}
                     WHERE timestamp >= ? AND timestamp <= ? AND channel_id != 'system';
                     """,
                     (start_ts, end_ts),
@@ -283,7 +387,7 @@ class SpendGovernance:
                 if t_row is not None:
                     thread_count = int(t_row["thread_count"])
         except sqlite3.Error as e:
-            logger.error(f"[SPEND GOVERNANCE] Failed querying {period} usage summary from SQLite: {e}")
+            logger.error(f"[SPEND GOVERNANCE] Failed querying {ledger} {period} usage summary from SQLite: {e}")
             raise
 
         return PeriodSpendSummary(
@@ -304,6 +408,7 @@ class SpendGovernance:
         self,
         periods: tuple[UsagePeriod, ...] = ("day", "week", "month"),
         *,
+        ledger: LedgerScope = "production",
         now: datetime | None = None,
         tz: tzinfo | None = None,
     ) -> dict[str, PeriodSpendSummary]:
@@ -314,7 +419,7 @@ class SpendGovernance:
         else:
             snapshot_now = datetime.now(target_tz)
         return {
-            p: self.get_usage_summary(p, now=snapshot_now, tz=target_tz)
+            p: self.get_usage_summary(p, ledger=ledger, now=snapshot_now, tz=target_tz)
             for p in periods
         }
 

@@ -142,7 +142,7 @@ The App Home dashboard organizes controls into structured blocks (strictly cappe
 
   - **Per-Thread USD Spend Limit (`circuit_breaker_threshold_usd`)**: Dollar threshold that pauses a thread.
 
-  - **Daily Workspace Budget (`daily_budget_usd`)**: Global calendar-day spend cap aligned to `IZVOR_TIMEZONE` (enforced unconditionally across all turns), displayed in App Home alongside a live **Today's Spend / Daily Cap** indicator (`🟢` <80%, `🟡` 80–99.9%, `🔴` ≥100%).
+  - **Daily Workspace Budget (`daily_budget_usd`)**: Global calendar-day spend cap aligned to `IZVOR_TIMEZONE` (enforced unconditionally across all production turns), displayed in App Home as **Production (Prod + Test) / Cap** with the live status indicator (`🟢` <80%, `🟡` 80–99.9%, `🔴` ≥100%) driven by Production spend against the cap.
 
 
 

@@ -250,6 +250,18 @@ class RubricJudge:
             "completion_tokens": c_toks,
             "cost_usd": cost,
         }
+        if self.completion_fn is None and (p_toks > 0 or c_toks > 0):
+            try:
+                from pipeline.spend_governance import spend_governance
+
+                spend_governance.record_usage(
+                    session_id="eval:rubric_judge",
+                    model_name=active_model,
+                    prompt_tokens=p_toks,
+                    completion_tokens=c_toks,
+                )
+            except Exception:  # noqa: BLE001
+                pass
 
         choices = getattr(response, "choices", None)
         if not choices:

@@ -110,6 +110,7 @@ def test_slack_app_home_daily_budget_rendering():
         expiry_hours=24.0,
         daily_budget=25.0,
         daily_spend=3.25,
+        daily_test_spend=1.75,
     )
     budget_sections = [
         b for b in blocks if b.get("block_id", "").startswith("daily_budget_section_")
@@ -117,7 +118,8 @@ def test_slack_app_home_daily_budget_rendering():
     assert len(budget_sections) == 1
     budget_text = budget_sections[0]["text"]["text"]
     assert "Today's spend:" in budget_text
-    assert "$3.2500 / $25.00 USD" in budget_text
+    assert "$3.2500 ($5.0000) / $25.00 USD" in budget_text
+    assert "Production (Prod + Test) / Cap" in budget_text
 
     action_ids = []
     for b in blocks:

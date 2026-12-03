@@ -145,6 +145,7 @@ def prune_expired_records(
         "thread_skills": 0,
         "thread_sessions": 0,
         "spend_ledger": 0,
+        "test_spend_ledger": 0,
         "audit_anchors": 0,
         "downloads": 0,
         "flat_histories": 0,
@@ -212,7 +213,7 @@ def prune_expired_records(
                         if tbl == "thread_sessions":
                             pruned_counts["thread_sessions"] = cur.rowcount
 
-            # 7. Opt-in spend_ledger pruning (0 = disabled)
+            # 7. Opt-in spend_ledger & test_spend_ledger pruning (0 = disabled)
             if spend_days > 0:
                 spend_cutoff = now - (spend_days * 86400.0)
                 c_spend = conn.execute(
@@ -220,6 +221,11 @@ def prune_expired_records(
                     (spend_cutoff,),
                 )
                 pruned_counts["spend_ledger"] = c_spend.rowcount
+                c_test_spend = conn.execute(
+                    "DELETE FROM test_spend_ledger WHERE timestamp < ?;",
+                    (spend_cutoff,),
+                )
+                pruned_counts["test_spend_ledger"] = c_test_spend.rowcount
 
             # 8. Safe audit_anchors compaction & orphan pruning
             if compact_anchors:
@@ -252,7 +258,7 @@ def prune_expired_records(
             "[RETENTION] Pruned expired records: "
             + ", ".join(f"{k}={v}" for k, v in pruned_counts.items() if k in {
                 "turn_checkpoints", "turn_traces", "event_dedup", "hitl_approvals",
-                "thread_skills", "thread_sessions", "spend_ledger", "audit_anchors",
+                "thread_skills", "thread_sessions", "spend_ledger", "test_spend_ledger", "audit_anchors",
             })
         )
     except Exception as e:  # noqa: BLE001

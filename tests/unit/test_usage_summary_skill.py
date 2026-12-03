@@ -458,16 +458,19 @@ def format_summary_stub(period, now_dt):
 
 
 @pytest.mark.parametrize(
-    ("daily_spend", "daily_budget", "expected_fragment"),
+    ("daily_spend", "daily_test_spend", "daily_budget", "expected_fragment"),
     [
-        (2.5, 10.0, "🟢 *$2.5000 / $10.00 USD* (25.0%)"),
-        (8.5, 10.0, "🟡 *$8.5000 / $10.00 USD* (85.0%)"),
-        (12.0, 10.0, "🔴 *$12.0000 / $10.00 USD* (120.0%)"),
-        (1.2345, 0.0, "Today's spend: *$1.2345 USD* _(No daily cap)_"),
+        (2.5, 0.0, 10.0, "🟢 *$2.5000 ($2.5000) / $10.00 USD* (25.0%) — _Production (Prod + Test) / Cap_"),
+        (2.5, 9.0, 10.0, "🟢 *$2.5000 ($11.5000) / $10.00 USD* (25.0%) — _Production (Prod + Test) / Cap_"),
+        (8.5, 1.0, 10.0, "🟡 *$8.5000 ($9.5000) / $10.00 USD* (85.0%) — _Production (Prod + Test) / Cap_"),
+        (10.5, 1.0, 10.0, "🔴 *$10.5000 ($11.5000) / $10.00 USD* (105.0%) — _Production (Prod + Test) / Cap_"),
+        (1.2345, 0.5, 0.0, "Today's spend: *$1.2345 ($1.7345) USD* _(Production (Prod + Test) • No daily cap)_"),
     ],
 )
-def test_governance_blocks_daily_spend_status_indicators(daily_spend, daily_budget, expected_fragment):
-    """Verify Today's Spend / Cap thresholds and status icons in App Home governance blocks."""
+def test_governance_blocks_daily_spend_status_indicators(
+    daily_spend, daily_test_spend, daily_budget, expected_fragment
+):
+    """Verify Today's Spend / Cap uses Production (Prod + Test) / Cap with Production-only icon/pct."""
     blocks = build_governance_blocks(
         cb_enabled=True,
         cb_threshold=1.0,
@@ -481,13 +484,14 @@ def test_governance_blocks_daily_spend_status_indicators(daily_spend, daily_budg
         expiry_hours=4.0,
         daily_budget=daily_budget,
         daily_spend=daily_spend,
+        daily_test_spend=daily_test_spend,
     )
     budget_block = next(b for b in blocks if b.get("block_id", "").startswith("daily_budget_section_"))
     assert expected_fragment in budget_block["text"]["text"]
 
 
 def test_build_app_home_view_reads_live_daily_spend_and_handles_errors(tmp_path):
-    """build_app_home_view() renders live Today's Spend from spend_ledger and survives DB errors."""
+    """build_app_home_view() renders live Production (Prod + Test) / Cap and survives DB errors."""
     prev_db = db_manager.db_path
     prev_budget = get_daily_budget_usd()
     db_manager.configure_paths(db_path=tmp_path / "home_spend.db")
@@ -497,12 +501,25 @@ def test_build_app_home_view_reads_live_daily_spend_and_handles_errors(tmp_path)
         set_daily_budget_usd(20.0, save=False)
         now_ts = datetime.now(ZoneInfo("Europe/Zagreb")).timestamp()
         _insert_ledger_row("C_HOME", "55.66", "gemini/gemini-4-neon", 500, 500, 4.0, now_ts)
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO test_spend_ledger (
+                    source, run_id, channel_id, thread_ts, model_name,
+                    prompt_tokens, completion_tokens, cost_usd, timestamp
+                ) VALUES ('e2e', 'TEST_RUN_1', 'C_TEST', '77.88', 'gemini/gemini-4-neon', 200, 100, 1.5, ?);
+                """,
+                (now_ts,),
+            )
 
         view = build_app_home_view(user_id="U_ADMIN")
         budget_block = next(
             b for b in view["blocks"] if b.get("block_id", "").startswith("daily_budget_section_")
         )
-        assert "Today's spend: 🟢 *$4.0000 / $20.00 USD* (20.0%)" in budget_block["text"]["text"]
+        assert (
+            "Today's spend: 🟢 *$4.0000 ($5.5000) / $20.00 USD* (20.0%) — _Production (Prod + Test) / Cap_"
+            in budget_block["text"]["text"]
+        )
 
         # DB failure falls back cleanly without breaking App Home render
         with patch(
@@ -517,4 +534,258 @@ def test_build_app_home_view_reads_live_daily_spend_and_handles_errors(tmp_path)
         assert "Current limit: *$20.00 USD / day*" in budget_block_err["text"]["text"]
     finally:
         set_daily_budget_usd(prev_budget, save=False)
+        db_manager.configure_paths(db_path=prev_db)
+
+
+# ---------------------------------------------------------------------------
+# 7. Separate test_spend_ledger, E2E/Eval Sync & /usage Production/Testing UI
+# ---------------------------------------------------------------------------
+
+
+def test_migration_14_and_testing_ledger_isolation(tmp_path):
+    """test_spend_ledger exists via Migration 14 and never trips production daily circuit breaker."""
+    from core.database import MIGRATIONS, DatabaseManager
+
+    prev_db = db_manager.db_path
+    db_file = tmp_path / "mig14.db"
+    db_manager.configure_paths(db_path=db_file)
+    try:
+        with db_manager.get_connection() as conn:
+            ver = conn.execute("PRAGMA user_version;").fetchone()[0]
+            assert ver == MIGRATIONS[-1][0] == 14
+            tbl = conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'test_spend_ledger';"
+            ).fetchone()
+            assert tbl is not None
+
+        now_dt = datetime.now(ZoneInfo("Europe/Zagreb"))
+        now_ts = now_dt.timestamp()
+        _insert_ledger_row("C_PROD", "1.1", "gemini/gemini-4-neon", 100, 50, 1.0, now_ts)
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO test_spend_ledger (
+                    source, run_id, channel_id, thread_ts, model_name,
+                    prompt_tokens, completion_tokens, cost_usd, timestamp
+                ) VALUES ('e2e', 'RUN_1', 'C_TEST', '2.2', 'mistral/mistral-large-latest', 5000, 2000, 50.0, ?);
+                """,
+                (now_ts,),
+            )
+
+        sg = SpendGovernance()
+        assert sg.get_daily_spend() == pytest.approx(1.0)
+        assert sg.get_daily_test_spend() == pytest.approx(50.0)
+
+        # Production cap ($10) must NOT trip despite $50 testing spend
+        tripped, _, _ = sg.is_budget_exceeded("C_PROD:1.1", threshold_usd=20.0, daily_budget_usd=10.0)
+        assert tripped is False
+        assert sg.reserve_budget("C_PROD:1.1", "res_1", 0.5, threshold_usd=20.0, daily_budget_usd=10.0) is True
+        sg.release_reservation("C_PROD:1.1", "res_1")
+
+        prod_day = sg.get_usage_summary("day", ledger="production", now=now_dt)
+        test_day = sg.get_usage_summary("day", ledger="testing", now=now_dt)
+        assert prod_day.total_cost_usd == pytest.approx(1.0)
+        assert prod_day.total_tokens == 150
+        assert test_day.total_cost_usd == pytest.approx(50.0)
+        assert test_day.total_tokens == 7000
+
+        # Ensure DatabaseManager standalone instance works cleanly too
+        _ = DatabaseManager
+    finally:
+        db_manager.configure_paths(db_path=prev_db)
+
+
+def test_sync_spend_ledger_to_test_ledger_copies_nonzero_rows(tmp_path):
+    """sync_spend_ledger_to_test_ledger copies non-zero rows cleanly without mutating global db_manager."""
+    from core.database import DatabaseManager
+    from pipeline.spend_governance import sync_spend_ledger_to_test_ledger
+
+    src_db = tmp_path / "src_e2e.db"
+    target_db = tmp_path / "target_prod.db"
+    prev_global_db = db_manager.db_path
+
+    src_mgr = DatabaseManager(db_path=src_db)
+    try:
+        with src_mgr.transaction(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO spend_ledger (channel_id, thread_ts, model_name, prompt_tokens, completion_tokens, cost_usd, timestamp)
+                VALUES
+                    ('C_T', '1.1', 'gemini/gemini-4-neon', 200, 100, 0.012, 1796290000.0),
+                    ('C_T', '1.2', 'gemini/gemini-4-neon', 0, 0, 0.0, 1796290010.0);
+                """
+            )
+    finally:
+        src_mgr.close_all_connections()
+
+    # Same-path and missing-source guards
+    assert sync_spend_ledger_to_test_ledger(tmp_path / "missing.db", target_db) == 0
+    assert sync_spend_ledger_to_test_ledger(src_db, src_db) == 0
+
+    inserted = sync_spend_ledger_to_test_ledger(
+        src_db, target_db, source="e2e", run_id="TEST_RUN_99-[TC-01]"
+    )
+    assert inserted == 1
+    assert db_manager.db_path == prev_global_db
+
+    check_mgr = DatabaseManager(db_path=target_db)
+    try:
+        with check_mgr.get_connection() as conn:
+            rows = conn.execute("SELECT * FROM test_spend_ledger;").fetchall()
+            assert len(rows) == 1
+            assert rows[0]["source"] == "e2e"
+            assert rows[0]["run_id"] == "TEST_RUN_99-[TC-01]"
+            assert rows[0]["prompt_tokens"] == 200
+            assert rows[0]["completion_tokens"] == 100
+            assert rows[0]["cost_usd"] == pytest.approx(0.012)
+            prod_rows = conn.execute("SELECT COUNT(*) FROM spend_ledger;").fetchone()[0]
+            assert prod_rows == 0
+    finally:
+        check_mgr.close_all_connections()
+
+
+@pytest.mark.anyio
+async def test_e2e_runner_syncs_only_live_llm_runs(tmp_path):
+    """E2ETestRunner syncs spend_ledger to test_spend_ledger ONLY for live-LLM runs (never mock/hybrid)."""
+    from core.database import DatabaseManager
+    from pipeline.spend_governance import spend_governance
+    from tests.e2e.runner import E2ETestRunner
+    from tests.e2e.scenarios import Scenario, ScenarioResult
+
+    async def _stub_run(client):
+        spend_governance.record_usage("C_E2E_STUB:1.1", "gemini/gemini-4-neon", 300, 120)
+        return ScenarioResult(id="TC-STUB", name="Stub", passed=True, details="ok")
+
+    sc = Scenario(id="TC-STUB", name="Stub", category="unit", capability="stub", run_fn=_stub_run)
+
+    # 1. Mocked run must NOT sync
+    target_mock = tmp_path / "target_mock.db"
+    mock_runner = E2ETestRunner(mock=True, test_spend_target_db=target_mock)
+    try:
+        res_mock = await mock_runner.run_scenario(sc)
+        assert res_mock.passed is True
+    finally:
+        await mock_runner.aclose()
+    assert not target_mock.exists()
+
+    # 2. Live-LLM run MUST sync into test_spend_target_db
+    target_live = tmp_path / "target_live.db"
+    live_runner = E2ETestRunner(
+        allow_all_live_llm=True,
+        mock=False,
+        mocked_llm=False,
+        live_slack=False,
+        test_spend_target_db=target_live,
+    )
+    try:
+        res_live = await live_runner.run_scenario(sc)
+        assert res_live.passed is True
+    finally:
+        await live_runner.aclose()
+
+    assert target_live.exists()
+    check_mgr = DatabaseManager(db_path=target_live)
+    try:
+        with check_mgr.get_connection() as conn:
+            rows = conn.execute("SELECT * FROM test_spend_ledger;").fetchall()
+            assert len(rows) == 1
+            assert rows[0]["source"] == "e2e"
+            assert rows[0]["channel_id"] == "C_E2E_STUB"
+            assert rows[0]["prompt_tokens"] == 300
+            assert rows[0]["completion_tokens"] == 120
+    finally:
+        check_mgr.close_all_connections()
+
+
+@pytest.mark.anyio
+async def test_eval_isolation_and_rubric_judge_spend_sync(tmp_path):
+    """eval_isolation syncs live RubricJudge usage into test_spend_ledger; injected completion_fn skips DB write."""
+    from core.database import DatabaseManager
+    from tests.evals.isolation import eval_isolation
+    from tests.evals.scorers import RubricJudge
+
+    target_eval_db = tmp_path / "target_eval.db"
+
+    fake_resp = SimpleNamespace(
+        choices=[SimpleNamespace(message=SimpleNamespace(content='{"dimensions":{"clarity":5},"summary":"ok","fatal_flaws":[]}'))],
+        usage=SimpleNamespace(prompt_tokens=250, completion_tokens=60),
+    )
+
+    with eval_isolation(run_id="eval_run_42", test_spend_target_db=target_eval_db):
+        # 1. Injected completion_fn (unit-test double) must NOT write to spend_ledger
+        mock_judge = RubricJudge(model="gemini/gemini-4-neon", completion_fn=AsyncMock(return_value=fake_resp))
+        await mock_judge.evaluate(prompt="p", transcript="t", rubric_dimensions=["clarity"])
+
+        # 2. Live judge path (completion_fn=None) MUST record to temp spend_ledger
+        live_judge = RubricJudge(model="gemini/gemini-4-neon", completion_fn=None)
+        with patch("tests.evals.scorers.litellm.acompletion", AsyncMock(return_value=fake_resp)):
+            await live_judge.evaluate(prompt="p", transcript="t", rubric_dimensions=["clarity"])
+
+    assert target_eval_db.exists()
+    check_mgr = DatabaseManager(db_path=target_eval_db)
+    try:
+        with check_mgr.get_connection() as conn:
+            rows = conn.execute("SELECT * FROM test_spend_ledger;").fetchall()
+            assert len(rows) == 1
+            assert rows[0]["source"] == "eval"
+            assert rows[0]["run_id"] == "eval_run_42"
+            assert rows[0]["channel_id"] == "eval"
+            assert rows[0]["thread_ts"] == "rubric_judge"
+            assert rows[0]["prompt_tokens"] == 250
+            assert rows[0]["completion_tokens"] == 60
+    finally:
+        check_mgr.close_all_connections()
+
+
+@pytest.mark.anyio
+async def test_usage_summary_action_renders_testing_only_when_nonzero(tmp_path):
+    """/usage omits Testing when 0 and shows Production + Testing + Combined Total when Testing > 0."""
+    prev_db = db_manager.db_path
+    prev_budget = get_daily_budget_usd()
+    db_manager.configure_paths(db_path=tmp_path / "usage_dual.db")
+    configure_report_timezone("Europe/Zagreb")
+
+    posted: list[str] = []
+
+    async def _capture_post(channel_id: str, thread_ts: str, text: str, **_kwargs) -> dict:
+        posted.append(text)
+        return {"ok": True}
+
+    configure_post_system_message(_capture_post)
+    try:
+        set_daily_budget_usd(10.0, save=False)
+        now_ts = datetime.now(ZoneInfo("Europe/Zagreb")).timestamp()
+        _insert_ledger_row("C_PROD", "1.1", "gemini/gemini-4-neon", 1000, 500, 0.20, now_ts)
+
+        ctx = SimpleNamespace(input=SimpleNamespace(channel_id="C_PROD", thread_ts="1.1", user_id="U_USER"))
+
+        # 1. Testing == 0 -> Testing section omitted
+        await usage_summary_run(ctx, {"args": ["day"]})
+        assert "Testing (E2E & Evals)" not in posted[0]
+        assert "Combined Total" not in posted[0]
+
+        # 2. Insert Testing spend -> Production, Testing, Combined Total all shown (summary & detailed)
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute(
+                """
+                INSERT INTO test_spend_ledger (
+                    source, run_id, channel_id, thread_ts, model_name,
+                    prompt_tokens, completion_tokens, cost_usd, timestamp
+                ) VALUES ('e2e', 'RUN_1', 'C_TEST', '2.2', 'mistral/mistral-large-latest', 400, 100, 0.05, ?);
+                """,
+                (now_ts,),
+            )
+
+        await usage_summary_run(ctx, {"args": ["day", "detailed"]})
+        dual_report = posted[1]
+        assert "Production:" in dual_report
+        assert "Testing (E2E & Evals):" in dual_report
+        assert "Combined Total:" in dual_report
+        assert "*2,000* tokens" in dual_report
+        assert "$0.25000 USD" in dual_report
+        assert "gemini/gemini-4-neon" in dual_report
+        assert "mistral/mistral-large-latest" in dual_report
+    finally:
+        set_daily_budget_usd(prev_budget, save=False)
+        reset_post_system_message()
         db_manager.configure_paths(db_path=prev_db)

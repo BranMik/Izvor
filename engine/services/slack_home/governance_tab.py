@@ -49,19 +49,26 @@ def build_governance_blocks(
     expiry_hours: float,
     daily_budget: float = 10.0,
     daily_spend: float | None = None,
+    daily_test_spend: float = 0.0,
     skill_filter_on: bool = True,
     skill_filter_status_str: str = "🟢 *Enabled (ON)*",
 ) -> list[dict[str, Any]]:
     """Generates Block Kit elements for spend circuit-breaker, scribe, and TTL governance."""
     if daily_spend is not None:
+        safe_test_spend = max(0.0, float(daily_test_spend or 0.0))
+        total_spend = daily_spend + safe_test_spend
         if daily_budget > 0:
             pct = (daily_spend / daily_budget) * 100.0
             status_icon = "🔴" if daily_spend >= daily_budget else ("🟡" if pct >= 80.0 else "🟢")
             spend_line = (
-                f"Today's spend: {status_icon} *${daily_spend:.4f} / ${daily_budget:.2f} USD* ({pct:.1f}%)\n"
+                f"Today's spend: {status_icon} *${daily_spend:.4f} (${total_spend:.4f}) / ${daily_budget:.2f} USD* "
+                f"({pct:.1f}%) — _Production (Prod + Test) / Cap_\n"
             )
         else:
-            spend_line = f"Today's spend: *${daily_spend:.4f} USD* _(No daily cap)_\n"
+            spend_line = (
+                f"Today's spend: *${daily_spend:.4f} (${total_spend:.4f}) USD* "
+                f"_(Production (Prod + Test) • No daily cap)_\n"
+            )
     else:
         spend_line = ""
 

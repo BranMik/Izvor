@@ -320,7 +320,9 @@ class E2ETestRunner:
         run_id: str | None = None,
         run_num: int | None = None,
         mock: bool = False,
+        test_spend_target_db: Path | None = None,
     ) -> None:
+        self.test_spend_target_db = test_spend_target_db
         self.mock = mock
         if mock:
             self.live_slack = False
@@ -406,6 +408,18 @@ class E2ETestRunner:
         orig_pause = system_settings_manager.slack_post_pause_seconds
         orig_signing_secret = os.environ.get("SLACK_SIGNING_SECRET")
 
+        initial_spend_id = 0
+        if self.allow_all_live_llm and not self.mock and not self.mocked_llm:
+            try:
+                from core.database import get_connection
+
+                with get_connection() as conn:
+                    row = conn.execute("SELECT COALESCE(MAX(id), 0) AS max_id FROM spend_ledger;").fetchone()
+                    if row is not None:
+                        initial_spend_id = int(row["max_id"])
+            except Exception:  # noqa: BLE001
+                initial_spend_id = 0
+
         try:
             # Ensure authentic HMAC-SHA256 verification succeeds when no real signing secret is in env
             if not orig_signing_secret or orig_signing_secret == "your-slack-signing-secret":
@@ -468,6 +482,28 @@ class E2ETestRunner:
             return res
         finally:
             await self.client.drain_background_tasks()
+            if self.allow_all_live_llm and not self.mock and not self.mocked_llm:
+                try:
+                    from core.database import db_manager
+                    from pipeline.spend_governance import sync_spend_ledger_to_test_ledger
+
+                    db_manager.stop_writer()
+                    synced = sync_spend_ledger_to_test_ledger(
+                        db_manager.db_path,
+                        target_db_path=self.test_spend_target_db,
+                        source="e2e",
+                        run_id=scenario_tag,
+                        min_id=initial_spend_id,
+                    )
+                    if synced:
+                        logger.debug(
+                            "[E2E] Synced %d live spend row(s) to test_spend_ledger (%s)",
+                            synced,
+                            scenario_tag,
+                        )
+                except Exception as sync_err:  # noqa: BLE001
+                    logger.warning("[E2E] Failed syncing live spend to test_spend_ledger: %s", sync_err)
+
             if orig_signing_secret is None:
                 os.environ.pop("SLACK_SIGNING_SECRET", None)
             else:
