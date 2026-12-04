@@ -2,11 +2,16 @@
 Tests for the centralized AppIntegrityValidator in core/integrity_checks.py.
 """
 
+from __future__ import annotations
+
 import json
 from pathlib import Path
 
-
+from config_store.agent_settings import AgentSettingsManager
+from config_store.startup_diagnostics import StartupDiagnosticsManager, startup_diagnostics
+from config_store.system_settings import SystemSettingsManager
 from orchestration.integrity_checks import AppIntegrityValidator
+from skills.registry import SkillRegistry
 
 
 # ---------------------------------------------------------------------------
@@ -17,15 +22,17 @@ def _make_payload(*agent_ids: str, names: dict[str, str] | None = None) -> dict:
     """Build a minimal valid payload with the given agent IDs."""
     agents = {}
     for aid in agent_ids:
+        label = (names or {}).get(aid, aid)
         agents[aid] = {
-            "name": (names or {}).get(aid, aid),
-            "model": "anthropic/claude-opus-5",
-            "username": aid,
-            "icon_url": "static/img.png",
+            "name": label,
+            "displayname": f"Display {label}",
+            "model": "anthropic/claude-opus-5-5",
+            "username": label,
+            "icon_url": "avatars/img.png",
             "is_short_output": False,
             "skills": [],
         }
-    return {"agents": agents, "enabled_agents": list(agent_ids)}
+    return {"workflow_config": "default_review_flow", "agents": agents, "enabled_agents": list(agent_ids)}
 
 
 def _write_persona(personas_dir: Path, agent_id: str) -> None:
@@ -86,11 +93,21 @@ class TestDuplicateAgentNames:
     def test_duplicate_names_warn(self, caplog):
         payload = _make_payload("agent-10001", "agent-10002")
         payload["agents"]["agent-10001"]["username"] = "SameName"
-        payload["agents"]["agent-10002"]["username"] = "SameName"
+        payload["agents"]["agent-10002"]["username"] = "samename"
         result = AppIntegrityValidator.check_duplicate_agent_names(payload)
         assert "Duplicate agent username" in caplog.text
         # Both agents are kept (warning only)
         assert len(result["agents"]) == 2
+
+    def test_duplicate_displaynames_and_system_collision_warn(self, caplog):
+        payload = _make_payload("agent-10001", "agent-10002", "agent-10003")
+        payload["agents"]["agent-10001"]["displayname"] = "Shared Display"
+        payload["agents"]["agent-10002"]["displayname"] = "shared display"
+        payload["agents"]["agent-10003"]["username"] = "challenger"
+        sys_agents = {"Challenger": {"username": "Challenger", "displayname": "Dialectical Challenger"}}
+        AppIntegrityValidator.check_duplicate_agent_names(payload, system_agents_config=sys_agents)
+        assert "Duplicate agent displayname" in caplog.text
+        assert "collides (case-insensitive) with system agent 'Challenger'" in caplog.text
 
     def test_missing_name_ignored(self, caplog):
         payload = _make_payload("agent-10001")
@@ -204,15 +221,15 @@ class TestOrphanedPersonaFiles:
         AppIntegrityValidator.check_orphaned_persona_files(payload, personas)
         assert "agent-99999.md" in caplog.text
 
-    def test_system_personas_ignored(self, tmp_path, caplog):
-        """System persona files (e.g. Orchestrator.md) don't match agent-* glob."""
+    def test_stray_non_agent_persona_flagged(self, tmp_path, caplog):
+        """Stray non-agent-*.md files inside config/personas/ must be flagged."""
         personas = tmp_path / "personas"
         personas.mkdir()
-        (personas / "Orchestrator.md").write_text("# Orch", encoding="utf-8")
+        (personas / "Visionary.md").write_text("# Stray", encoding="utf-8")
         payload = _make_payload("agent-10001")
         _write_persona(personas, "agent-10001")
         AppIntegrityValidator.check_orphaned_persona_files(payload, personas)
-        assert "Orphaned persona file" not in caplog.text
+        assert "Stray or misnamed persona file 'Visionary.md'" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -270,6 +287,11 @@ class TestRunAllChecks:
         personas.mkdir()
         wf_dir = tmp_path / "workflows"
         wf_dir.mkdir()
+        avatars = tmp_path / "avatars"
+        avatars.mkdir()
+        (avatars / "img.png").write_bytes(b"png")
+        rag_dir = tmp_path / "rag_knowledge"
+        rag_dir.mkdir()
 
         _write_persona(personas, "agent-10001")
         _write_persona(personas, "agent-10002")
@@ -277,7 +299,12 @@ class TestRunAllChecks:
 
         payload = _make_payload("agent-10001", "agent-10002")
         result = AppIntegrityValidator.run_all_checks(
-            payload, personas_dir=personas, workflows_dir=wf_dir
+            payload,
+            personas_dir=personas,
+            workflows_dir=wf_dir,
+            avatars_dir=avatars,
+            engine_avatars_dir=tmp_path / "empty_engine_avatars",
+            rag_knowledge_dir=rag_dir,
         )
         assert set(result["agents"].keys()) == {"agent-10001", "agent-10002"}
 
@@ -305,42 +332,92 @@ class TestRunAllChecks:
 # ---------------------------------------------------------------------------
 
 class TestSystemAgentSettingsIntegrity:
-    def test_valid_system_agents_pass(self, caplog):
+    def _write_system_prompts(self, sys_prompts_dir: Path) -> None:
+        sys_prompts_dir.mkdir(parents=True, exist_ok=True)
+        for fname in (
+            "Challenger.md",
+            "Arbitrator.md",
+            "InternalRevisor.md",
+            "Discussion_Scribe_Live.md",
+            "Discussion_Scribe_Conclusion.md",
+            "Pricing_Agent.md",
+        ):
+            (sys_prompts_dir / fname).write_text(f"# {fname}", encoding="utf-8")
+
+    def test_valid_system_agents_pass(self, tmp_path, caplog):
+        sys_prompts = tmp_path / "system_agents"
+        self._write_system_prompts(sys_prompts)
+        avatars = tmp_path / "avatars"
+        avatars.mkdir()
+        (avatars / "image_99.png").write_bytes(b"png")
         payload = {
-            "orchestrator": {"fast_model": "gemini-flash"},
+            "orchestrator": {
+                "fast_model": "gemini/gemini-4-hydrogen",
+                "reasoning_model": "mistral/mistral-large-latest",
+                "icon_url": "avatars/image_99.png",
+            },
             "system_agents": {
-                "Challenger": {"model": "gemini-flash"},
-                "Arbitrator": {"model": "gemini-flash"},
+                "Challenger": {"model": "mistral/mistral-large-latest", "icon_url": "avatars/image_99.png"},
+                "Arbitrator": {"model": "mistral/mistral-large-latest", "icon_url": "avatars/image_99.png"},
+                "InternalRevisor": {"model": "anthropic/claude-haiku-5-5", "icon_url": "avatars/image_99.png"},
+                "DiscussionScribe": {"model": "mistral/mistral-small-latest", "icon_url": "avatars/image_99.png"},
+                "PricingAgent": {"model": "gemini/gemini-4-hydrogen", "icon_url": "avatars/image_99.png"},
             },
         }
-        AppIntegrityValidator.check_system_agent_settings_integrity(payload)
+        AppIntegrityValidator.check_system_agent_settings_integrity(
+            payload,
+            system_agents_dir=sys_prompts,
+            avatars_dir=avatars,
+            engine_avatars_dir=tmp_path / "empty_engine_avatars",
+        )
         assert "INTEGRITY" not in caplog.text
 
-    def test_missing_orchestrator_warns(self, caplog):
+    def test_missing_orchestrator_warns(self, tmp_path, caplog):
+        sys_prompts = tmp_path / "system_agents"
+        self._write_system_prompts(sys_prompts)
         payload = {
             "system_agents": {
-                "Challenger": {"model": "gemini-flash"},
-                "Arbitrator": {"model": "gemini-flash"},
+                "Challenger": {"model": "mistral/mistral-large-latest"},
+                "Arbitrator": {"model": "mistral/mistral-large-latest"},
+                "InternalRevisor": {"model": "anthropic/claude-haiku-5-5"},
+                "DiscussionScribe": {"model": "mistral/mistral-small-latest"},
+                "PricingAgent": {"model": "gemini/gemini-4-hydrogen"},
             },
         }
-        AppIntegrityValidator.check_system_agent_settings_integrity(payload)
+        AppIntegrityValidator.check_system_agent_settings_integrity(
+            payload, system_agents_dir=sys_prompts, avatars_dir=tmp_path / "a", engine_avatars_dir=tmp_path / "b"
+        )
         assert "Required setting 'orchestrator' is missing" in caplog.text
 
-    def test_missing_system_agents_warns(self, caplog):
-        payload = {"orchestrator": {"fast_model": "gemini-flash"}}
-        AppIntegrityValidator.check_system_agent_settings_integrity(payload)
+    def test_missing_system_agents_warns(self, tmp_path, caplog):
+        payload = {
+            "orchestrator": {
+                "fast_model": "gemini/gemini-4-hydrogen",
+                "reasoning_model": "mistral/mistral-large-latest",
+            }
+        }
+        AppIntegrityValidator.check_system_agent_settings_integrity(
+            payload, system_agents_dir=tmp_path / "s", avatars_dir=tmp_path / "a", engine_avatars_dir=tmp_path / "b"
+        )
         assert "Required setting 'system_agents' is missing" in caplog.text
 
-    def test_missing_dialectical_system_agent_warns(self, caplog):
+    def test_missing_required_system_agents_and_prompts_warn(self, tmp_path, caplog):
+        sys_prompts = tmp_path / "system_agents"
+        sys_prompts.mkdir()
         payload = {
-            "orchestrator": {"fast_model": "gemini-flash"},
+            "orchestrator": {"fast_model": "gemini-flash", "reasoning_model": "mistral/mistral-large-latest"},
             "system_agents": {
-                "InternalRevisor": {"model": "gemini-flash"},
+                "InternalRevisor": {"model": "anthropic/claude-haiku-5-5"},
             },
         }
-        AppIntegrityValidator.check_system_agent_settings_integrity(payload)
-        assert "Required dialectical system agent 'Challenger' is missing" in caplog.text
-        assert "Required dialectical system agent 'Arbitrator' is missing" in caplog.text
+        AppIntegrityValidator.check_system_agent_settings_integrity(
+            payload, system_agents_dir=sys_prompts, avatars_dir=tmp_path / "a", engine_avatars_dir=tmp_path / "b"
+        )
+        assert "Required system agent 'Challenger' is missing" in caplog.text
+        assert "Required system agent 'Arbitrator' is missing" in caplog.text
+        assert "Required system agent 'PricingAgent' is missing" in caplog.text
+        assert "Missing system prompt file 'InternalRevisor.md'" in caplog.text
+        assert "does not follow 'provider/model' format" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -487,4 +564,360 @@ class TestDefaultWorkflowsIntegrity:
         wm = WorkflowManager(workflows_dir=wf_dir, engine_workflows_dir=engine_dir)
         assert wm.get_workflow("default_review_flow") is not None
         assert wm.get_workflow("parallel_dialectic_flow") is not None
+
+
+# ---------------------------------------------------------------------------
+# 12. StartupDiagnosticsManager archiving & Markdown warning log
+# ---------------------------------------------------------------------------
+
+class TestStartupDiagnosticsManager:
+    def test_archive_file_preserves_raw_bytes_and_deduplicates_sha(self, tmp_path):
+        invalid_dir = tmp_path / "invalid_settings"
+        warnings_md = tmp_path / "startup_warnings.md"
+        mgr = StartupDiagnosticsManager(
+            invalid_settings_dir=invalid_dir,
+            warnings_file=warnings_md,
+            max_archives=3,
+            max_warning_runs=2,
+        )
+
+        src = tmp_path / "agent_settings.json"
+        raw_bytes = b'{"agents": {"agent-10001": {}, "agent-10001": {}}}'
+        src.write_bytes(raw_bytes)
+
+        first = mgr.archive_file(src, reason="duplicate_json_keys")
+        second = mgr.archive_file(src, reason="duplicate_json_keys")
+        assert first is not None
+        assert second == first
+        assert first.read_bytes() == raw_bytes
+        assert len(list(invalid_dir.iterdir())) == 1
+
+    def test_archive_file_refuses_dotenv(self, tmp_path):
+        mgr = StartupDiagnosticsManager(
+            invalid_settings_dir=tmp_path / "invalid_settings",
+            warnings_file=tmp_path / "startup_warnings.md",
+        )
+        env_file = tmp_path / ".env"
+        env_file.write_text("SECRET=123", encoding="utf-8")
+        assert mgr.archive_file(env_file, reason="test") is None
+        assert not (tmp_path / "invalid_settings").exists()
+
+    def test_archive_retention_cap_and_markdown_append_cap(self, tmp_path):
+        invalid_dir = tmp_path / "invalid_settings"
+        warnings_md = tmp_path / "startup_warnings.md"
+        mgr = StartupDiagnosticsManager(
+            invalid_settings_dir=invalid_dir,
+            warnings_file=warnings_md,
+            max_archives=2,
+            max_warning_runs=2,
+        )
+
+        for idx in range(3):
+            f = tmp_path / f"bad_{idx}.json"
+            f.write_text(f'{{"idx": {idx}}}', encoding="utf-8")
+            mgr.archive_file(f, reason="test")
+        assert len(list(invalid_dir.iterdir())) == 2
+
+        # Clean run writes nothing
+        mgr.begin_startup_session()
+        assert mgr.flush_to_markdown() is None
+        assert not warnings_md.exists()
+
+        # Three runs with warnings retain only the latest 2 sections
+        for run_idx in range(3):
+            mgr.begin_startup_session()
+            mgr.record_warning("test", f"Warning run {run_idx}", source="cfg.json")
+            mgr.flush_to_markdown()
+
+        content = warnings_md.read_text(encoding="utf-8")
+        assert content.count("## ") == 2
+        assert "Warning run 0" not in content
+        assert "Warning run 1" in content
+        assert "Warning run 2" in content
+
+
+# ---------------------------------------------------------------------------
+# 13. Expanded ConfigIntegrityValidator checks
+# ---------------------------------------------------------------------------
+
+class TestExpandedIntegrityChecks:
+    def test_enabled_agents_duplicates_and_unknown_warn(self, caplog):
+        payload = _make_payload("agent-10001")
+        payload["enabled_agents"] = ["agent-10001", "agent-10001", "agent-99999"]
+        AppIntegrityValidator.check_enabled_agents(payload)
+        assert "Duplicate agent ID 'agent-10001' in 'enabled_agents'" in caplog.text
+        assert "unknown or invalid agent 'agent-99999'" in caplog.text
+
+    def test_avatar_files_checked_against_dirs_and_external_urls_allowed(self, tmp_path, caplog):
+        avatars = tmp_path / "avatars"
+        engine_avatars = tmp_path / "engine_avatars"
+        avatars.mkdir()
+        engine_avatars.mkdir()
+        (avatars / "custom.png").write_bytes(b"png")
+        (engine_avatars / "builtin.png").write_bytes(b"png")
+
+        payload = _make_payload("agent-10001", "agent-10002", "agent-10003", "agent-10004")
+        payload["agents"]["agent-10001"]["icon_url"] = "avatars/custom.png"
+        payload["agents"]["agent-10002"]["icon_url"] = "static/builtin.png"
+        payload["agents"]["agent-10003"]["icon_url"] = "https://example.com/a.png"
+        payload["agents"]["agent-10004"]["icon_url"] = "avatars/missing.png"
+
+        AppIntegrityValidator.check_avatar_files(
+            payload, avatars_dir=avatars, engine_avatars_dir=engine_avatars
+        )
+        assert "missing.png" in caplog.text
+        assert "custom.png" not in caplog.text
+        assert "builtin.png" not in caplog.text
+
+    def test_rag_knowledge_folders_warns_on_orphan_only(self, tmp_path, caplog):
+        rag_dir = tmp_path / "rag_knowledge"
+        (rag_dir / "shared").mkdir(parents=True)
+        (rag_dir / "agent-10001").mkdir(parents=True)
+        (rag_dir / "agent-99999").mkdir(parents=True)
+
+        payload = _make_payload("agent-10001")
+        AppIntegrityValidator.check_rag_knowledge_folders(payload, rag_knowledge_dir=rag_dir)
+        assert "agent-99999/" in caplog.text
+        assert "shared/" not in caplog.text
+        assert "agent-10001/" not in caplog.text
+
+    def test_workflow_extended_checks_and_repeated_fixed_chain_allowed(self, tmp_path, caplog):
+        eng_dir = tmp_path / "engine_workflows"
+        wf_dir = tmp_path / "workflows"
+        eng_dir.mkdir()
+        wf_dir.mkdir()
+
+        # Valid engine default
+        (eng_dir / "default_review_flow.json").write_text(
+            json.dumps({
+                "id": "default_review_flow",
+                "name": "Default Review",
+                "mode": "fixed",
+                "fixed_config": {"chain": ["agent-10001"]},
+            }),
+            encoding="utf-8",
+        )
+        # Valid custom workflow with intentional repeated agent in fixed chain
+        (wf_dir / "repeat_ok.json").write_text(
+            json.dumps({
+                "id": "repeat_ok",
+                "name": "Repeat OK",
+                "mode": "fixed",
+                "fixed_config": {"chain": ["agent-10001", "agent-10002", "agent-10001"]},
+            }),
+            encoding="utf-8",
+        )
+        # Shadowing default, mismatched stem, duplicate name, invalid mode
+        (wf_dir / "shadow.json").write_text(
+            json.dumps({
+                "id": "default_review_flow",
+                "name": "Repeat OK",
+                "mode": "bogus_mode",
+            }),
+            encoding="utf-8",
+        )
+        # Empty fixed chain
+        (wf_dir / "empty_fixed.json").write_text(
+            json.dumps({
+                "id": "empty_fixed",
+                "name": "Empty Fixed",
+                "mode": "fixed",
+                "fixed_config": {"chain": []},
+            }),
+            encoding="utf-8",
+        )
+        # Duplicate JSON keys in workflow file -> archived
+        (wf_dir / "dupe_keys.json").write_text(
+            '{"id": "dupe_keys", "name": "Dupe Keys", "mode": "sandwich", "mode": "sandwich"}',
+            encoding="utf-8",
+        )
+
+        payload = _make_payload("agent-10001", "agent-10002")
+        AppIntegrityValidator.check_workflow_references(payload, wf_dir, engine_workflows_dir=eng_dir)
+
+        assert "differs from filename stem" in caplog.text
+        assert "attempts to shadow reserved system default" in caplog.text
+        assert "Duplicate workflow name" in caplog.text
+        assert "invalid mode 'bogus_mode'" in caplog.text
+        assert "empty or missing 'fixed_config.chain'" in caplog.text
+        assert "Duplicate JSON key 'mode' detected in dupe_keys.json" in caplog.text
+        archived_names = [p.name for p in startup_diagnostics.invalid_settings_dir.iterdir()]
+        assert any(n.startswith("shadow_") for n in archived_names)
+        assert any(n.startswith("dupe_keys_") for n in archived_names)
+
+    def test_system_settings_logical_bounds_warn(self, caplog):
+        data = {
+            "default_fast_model": "gemini-flash",
+            "default_reasoning_model": "mistral/mistral-large-latest",
+            "max_discussion_turns": 10,
+            "max_tool_iterations": 3,
+            "strict_privacy_mode_enabled": True,
+            "dialectical_stress_test": {"enabled": True, "consecutive_threshold": 3},
+            "debate_turn_pacing_seconds": 3.0,
+            "rag": {"max_chunk_chars": 500, "chunk_overlap_chars": 600, "min_chunk_chars": 500},
+            "output_constraints": {"default_max_words": 100, "short_max_words": 150},
+            "log_level": "VERBOSE",
+            "guardrail_fail_mode": "permissive",
+        }
+        AppIntegrityValidator.check_system_settings_integrity(data)
+        assert "does not follow 'provider/model' format" in caplog.text
+        assert "rag.chunk_overlap_chars" in caplog.text
+        assert "rag.min_chunk_chars" in caplog.text
+        assert "short_max_words" in caplog.text
+        assert "Unrecognized log_level" in caplog.text
+        assert "Unrecognized guardrail_fail_mode" in caplog.text
+
+
+# ---------------------------------------------------------------------------
+# 14. Raw-file archiving & backup suppression on managers
+# ---------------------------------------------------------------------------
+
+class TestArchivingAndBackupProtection:
+    def test_agent_settings_archives_duplicate_keys_and_skips_backup_overwrite(self, tmp_path):
+        settings_file = tmp_path / "agent_settings.json"
+        backup_file = tmp_path / "agent_settings_backup.json"
+        sys_file = tmp_path / "system_agent_settings.json"
+        sys_backup = tmp_path / "system_agent_settings_backup.json"
+        personas = tmp_path / "personas"
+        workflows = tmp_path / "workflows"
+        avatars = tmp_path / "avatars"
+        rag_dir = tmp_path / "rag"
+        personas.mkdir()
+        workflows.mkdir()
+        avatars.mkdir()
+        rag_dir.mkdir()
+        (avatars / "img.png").write_bytes(b"png")
+        (personas / "agent-10001.md").write_text("# A1", encoding="utf-8")
+        (workflows / "default_review_flow.json").write_text(
+            json.dumps({"id": "default_review_flow", "name": "Default", "mode": "fixed", "fixed_config": {"chain": ["agent-10001"]}}),
+            encoding="utf-8",
+        )
+        sys_file.write_text(json.dumps({"orchestrator": {}, "system_agents": {}}), encoding="utf-8")
+        backup_file.write_text('{"sentinel": "clean_backup"}', encoding="utf-8")
+
+        raw_dupe = (
+            '{\n'
+            '  "workflow_config": "default_review_flow",\n'
+            '  "enabled_agents": ["agent-10001"],\n'
+            '  "agents": {\n'
+            '    "agent-10001": {"username": "First", "displayname": "First", "model": "gemini/g", "icon_url": "avatars/img.png"},\n'
+            '    "agent-10001": {"username": "Second", "displayname": "Second", "model": "gemini/g", "icon_url": "avatars/img.png"}\n'
+            '  }\n'
+            '}'
+        )
+        settings_file.write_text(raw_dupe, encoding="utf-8")
+
+        mgr = AgentSettingsManager(
+            settings_file=settings_file,
+            backup_file=backup_file,
+            system_agent_settings_file=sys_file,
+            system_agent_backup_file=sys_backup,
+            backup_interval_seconds=0.0,
+            auto_load=False,
+            workflows_dir=workflows,
+        )
+        mgr.configure_paths(
+            personas_dir=personas,
+            avatars_dir=avatars,
+            engine_avatars_dir=tmp_path / "empty_eng_av",
+            rag_knowledge_dir=rag_dir,
+        )
+        mgr.load()
+
+        # Raw duplicate file archived untouched
+        archives = list(startup_diagnostics.invalid_settings_dir.glob("agent_settings_*.json"))
+        assert len(archives) == 1
+        assert archives[0].read_text(encoding="utf-8") == raw_dupe
+        # Backup was NOT overwritten with degraded/collapsed config
+        assert backup_file.read_text(encoding="utf-8") == '{"sentinel": "clean_backup"}'
+
+    def test_system_settings_archives_duplicate_keys_and_skips_backup_overwrite(self, tmp_path):
+        sys_file = tmp_path / "system_settings.json"
+        sys_backup = tmp_path / "system_settings_backup.json"
+        sys_backup.write_text('{"sentinel": "clean_sys_backup"}', encoding="utf-8")
+        raw_dupe = (
+            '{"default_fast_model": "gemini/a", "default_fast_model": "gemini/b", '
+            '"default_reasoning_model": "mistral/m"}'
+        )
+        sys_file.write_text(raw_dupe, encoding="utf-8")
+
+        mgr = SystemSettingsManager(settings_file=sys_file, backup_file=sys_backup, auto_load=True)
+        assert mgr.default_fast_model == "gemini/b"
+        archives = list(startup_diagnostics.invalid_settings_dir.glob("system_settings_*.json"))
+        assert len(archives) == 1
+        assert archives[0].read_text(encoding="utf-8") == raw_dupe
+        assert sys_backup.read_text(encoding="utf-8") == '{"sentinel": "clean_sys_backup"}'
+
+
+# ---------------------------------------------------------------------------
+# 15. Skill registry duplicate/trigger checks & cross-reference validation
+# ---------------------------------------------------------------------------
+
+class TestSkillAndCrossReferenceIntegrity:
+    def _write_skill(self, root: Path, folder: str, name: str, *, scope: str = "agent", slash: list[str] | None = None, mcp_server: str = "") -> None:
+        s_dir = root / folder
+        s_dir.mkdir(parents=True, exist_ok=True)
+        slash_yaml = "\n".join(f"    - {s}" for s in (slash or []))
+        triggers_block = f"triggers:\n  auto_detect: false\n  slash:\n{slash_yaml}" if slash else "triggers:\n  auto_detect: false"
+        mcp_block = f"\nmcp_server: {mcp_server}\nmcp_tools:\n  - '*'" if mcp_server else ""
+        content = (
+            f"---\n"
+            f"name: {name}\n"
+            f"display_name: {name}\n"
+            f"description: test skill\n"
+            f"scope: {scope}\n"
+            f"requires_human_ITL: false\n"
+            f"requires_admin: false\n"
+            f"{triggers_block}"
+            f"{mcp_block}\n"
+            f"---\n"
+            f"Instructions.\n"
+        )
+        (s_dir / "SKILL.md").write_text(content, encoding="utf-8")
+
+    def test_duplicate_skill_name_and_slash_triggers_detected_and_archived(self, tmp_path):
+        builtin_dir = tmp_path / "builtin"
+        custom_dir = tmp_path / "custom"
+        self._write_skill(builtin_dir, "ctrl", "control_plane", scope="orchestrator", slash=["/cmd"])
+        self._write_skill(custom_dir, "alpha_one", "alpha", scope="agent", slash=["/alpha"])
+        self._write_skill(custom_dir, "alpha_two", "alpha", scope="agent", slash=["/other"])
+        self._write_skill(custom_dir, "beta", "beta", scope="agent", slash=["/dup"])
+        self._write_skill(custom_dir, "gamma", "gamma", scope="agent", slash=["/dup"])
+        self._write_skill(custom_dir, "shadow_ctrl", "control_plane", scope="agent", slash=["/shadow"])
+
+        reg = SkillRegistry(root_dir=[builtin_dir, custom_dir], auto_load=True)
+        warnings = reg.get_last_reload_warnings()
+        assert any("Duplicate skill name 'alpha'" in w for w in warnings)
+        assert any("Duplicate slash trigger '/dup'" in w for w in warnings)
+        assert any("shadow builtin skill 'control_plane'" in w for w in warnings)
+        assert list(startup_diagnostics.invalid_settings_dir.glob("SKILL_*.md"))
+
+    def test_cross_references_flag_unknown_duplicate_non_agent_skill_and_mcp(self, tmp_path):
+        custom_dir = tmp_path / "custom"
+        self._write_skill(custom_dir, "mod_skill", "mod_skill", scope="prompt_modifier")
+        self._write_skill(custom_dir, "mcp_skill", "mcp_skill", scope="agent", mcp_server="missing_srv")
+        self._write_skill(custom_dir, "disabled_mcp_skill", "disabled_mcp_skill", scope="agent", mcp_server="disabled_srv")
+        self._write_skill(custom_dir, "good_skill", "good_skill", scope="agent")
+
+        reg = SkillRegistry(root_dir=[custom_dir], auto_load=True)
+        agents_cfg = {
+            "agent-10001": {
+                "skills": ["good_skill", "good_skill", "unknown_skill", "mod_skill"],
+            }
+        }
+        mcp_servers = {"disabled_srv": {"enabled": False}}
+
+        warnings = AppIntegrityValidator.validate_skills_and_cross_references(
+            agents_config=agents_cfg,
+            system_agents_config={},
+            skill_registry=reg,
+            mcp_servers=mcp_servers,
+        )
+        joined = "\n".join(warnings)
+        assert "duplicate skill 'good_skill'" in joined
+        assert "unknown skill 'unknown_skill'" in joined
+        assert "non-agent skill 'mod_skill'" in joined
+        assert "unconfigured MCP server 'missing_srv'" in joined
+        assert "disabled MCP server 'disabled_srv'" in joined
+
 

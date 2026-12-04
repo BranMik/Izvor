@@ -13,6 +13,7 @@ from typing import Any
 
 import yaml
 
+from config_store.startup_diagnostics import startup_diagnostics
 from core.domain import ToolPrincipal
 from core.paths import ENGINE_SKILLS_DIR, SKILLS_DIR
 from core.registry import set_skill_registry_provider
@@ -61,9 +62,15 @@ class SkillRegistry:
             self.root_dir = Path(root_dir)
         self._lock = threading.RLock()
         self._skills: dict[str, SkillDefinition] = {}
+        self._last_reload_warnings: list[str] = []
         self._loaded = False
         if auto_load:
             self.reload()
+
+    def get_last_reload_warnings(self) -> list[str]:
+        """Returns a copy of warnings collected during the most recent reload()."""
+        with self._lock:
+            return list(self._last_reload_warnings)
 
     def ensure_loaded(self) -> None:
         """Lazily populates the registry once using double-checked locking."""
@@ -76,7 +83,9 @@ class SkillRegistry:
     def reload(self) -> None:
         """Scans root_dirs for subdirectories containing SKILL.md and atomically swaps the registry."""
         new_skills: dict[str, SkillDefinition] = {}
+        skill_sources: dict[str, Path] = {}
         builtin_names: set[str] = set()
+        reload_warnings: list[str] = []
         try:
             resolved_builtin = ENGINE_SKILLS_DIR.resolve()
         except OSError:
@@ -104,6 +113,15 @@ class SkillRegistry:
                             logger.critical(
                                 f"[SECURITY] Blocked attempt by '{skill_file}' to shadow builtin skill '{skill_def.name}'!"
                             )
+                            archived = startup_diagnostics.archive_file(
+                                skill_file, reason=f"shadowed_builtin_skill_{skill_def.name}"
+                            )
+                            msg = (
+                                f"Blocked custom skill '{skill_file}' attempting to shadow builtin skill '{skill_def.name}'."
+                            )
+                            if archived:
+                                msg += f" Raw file archived to '{archived}'."
+                            reload_warnings.append(msg)
                             try:
                                 from services.audit_logger import log_audit_event
 
@@ -120,19 +138,70 @@ class SkillRegistry:
                                 logger.debug(f"[SKILLS] Failed to emit SKILL_SHADOWING_BLOCKED audit event: {audit_err}")
                             continue
 
+                        if skill_def.name in new_skills:
+                            prev_file = skill_sources.get(skill_def.name)
+                            archived = startup_diagnostics.archive_file(
+                                skill_file, reason=f"duplicate_skill_{skill_def.name}"
+                            )
+                            msg = (
+                                f"Duplicate skill name '{skill_def.name}' in '{skill_file}' "
+                                f"overwrites earlier definition from '{prev_file}'."
+                            )
+                            if archived:
+                                msg += f" Raw file archived to '{archived}'."
+                            logger.warning(f"[SKILLS] {msg}")
+                            reload_warnings.append(msg)
+
                         new_skills[skill_def.name] = skill_def
+                        skill_sources[skill_def.name] = skill_file
                         if is_builtin_dir:
                             builtin_names.add(skill_def.name)
                         logger.debug(
                             f"[SKILLS] Loaded declarative skill '{skill_def.name}' ({skill_def.scope}) from {skill_file}"
                         )
+                    else:
+                        archived = startup_diagnostics.archive_file(skill_file, reason="invalid_skill_frontmatter")
+                        msg = f"Ignored invalid or malformed SKILL.md at '{skill_file}'."
+                        if archived:
+                            msg += f" Raw file archived to '{archived}'."
+                        reload_warnings.append(msg)
                 except SkillIntegrityError:
                     raise
                 except (OSError, yaml.YAMLError, ValueError, TypeError, KeyError, AttributeError) as e:
                     logger.error(f"[SKILLS] Failed to parse {skill_file}: {e}")
+                    archived = startup_diagnostics.archive_file(skill_file, reason="invalid_skill_file")
+                    msg = f"Failed to parse skill '{skill_file}': {e}"
+                    if archived:
+                        msg += f" Raw file archived to '{archived}'."
+                    reload_warnings.append(msg)
+
+        # Detect duplicate slash triggers across loaded skills
+        seen_triggers: dict[str, str] = {}
+        for skill in new_skills.values():
+            slash_list = skill.triggers.get("slash") or []
+            if isinstance(slash_list, str):
+                slash_list = [slash_list]
+            if not isinstance(slash_list, list):
+                continue
+            for cmd in slash_list:
+                cleaned = str(cmd).strip().lower()
+                if not cleaned:
+                    continue
+                if not cleaned.startswith("/"):
+                    cleaned = f"/{cleaned}"
+                if cleaned in seen_triggers and seen_triggers[cleaned] != skill.name:
+                    msg = (
+                        f"Duplicate slash trigger '{cleaned}' declared by skill '{skill.name}' "
+                        f"(already claimed by '{seen_triggers[cleaned]}')."
+                    )
+                    logger.warning(f"[SKILLS] {msg}")
+                    reload_warnings.append(msg)
+                else:
+                    seen_triggers[cleaned] = skill.name
 
         with self._lock:
             self._skills = new_skills
+            self._last_reload_warnings = reload_warnings
             self._loaded = True
 
     def _parse_skill_file(self, file_path: Path) -> SkillDefinition | None:

@@ -14,6 +14,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from config_store.integrity import ConfigIntegrityValidator
 from config_store.settings_store import JsonSettingsStore
+from config_store.startup_diagnostics import startup_diagnostics
 from core.paths import PROJECT_ROOT, SYSTEM_BACKUP_FILE, SYSTEM_SETTINGS_FILE
 
 logger = logging.getLogger(__name__)
@@ -34,6 +35,8 @@ DEFAULT_PROTECTED_WRITE_PATHS: list[str] = [
     "engine/settings/system_agent_settings.json",
     "data/state/app_settings.json",
     "data/state/presidio_skill_exclusions.json",
+    "data/invalid_settings",
+    "data/startup_warnings.md",
 ]
 
 
@@ -232,6 +235,7 @@ class SystemSettingsManager:
         self.default_reasoning_model: str = ""
         self._loaded_from_disk: bool = False
         self._last_load_error: str | None = None
+        self._has_integrity_issues: bool = False
         self.internal_revisor_enabled: bool = True
         self.shared_evidence_max_chars: int = 40_000
         self._shared_evidence_max_chars_manually_set: bool = False
@@ -357,6 +361,7 @@ class SystemSettingsManager:
         self._last_loaded_mtime = 0.0
         self._loaded_from_disk = False
         self._last_load_error = None
+        self._has_integrity_issues = False
         self._store.invalidate_cache()
         has_backup = bool(self.default_backup_file and self.default_backup_file.exists())
         if self.default_settings_file.exists() or has_backup:
@@ -379,6 +384,7 @@ class SystemSettingsManager:
         self._last_loaded_mtime = 0.0
         self._loaded_from_disk = False
         self._last_load_error = None
+        self._has_integrity_issues = False
         self._store.invalidate_cache()
         has_backup = bool(self.default_backup_file and self.default_backup_file.exists())
         if self.default_settings_file.exists() or has_backup:
@@ -605,17 +611,58 @@ class SystemSettingsManager:
             if not force and mtime == self._last_loaded_mtime and self._last_loaded_mtime > 0:
                 return
 
+            has_issues = False
+            if has_primary:
+                try:
+                    raw_text = target_file.read_text(encoding="utf-8")
+                    dupes = ConfigIntegrityValidator.check_duplicate_ids_in_raw_json(
+                        raw_text, source_name=target_file.name
+                    )
+                    if dupes:
+                        archived = startup_diagnostics.archive_file(target_file, reason="duplicate_json_keys")
+                        if archived:
+                            startup_diagnostics.record_warning(
+                                "duplicate_json_key",
+                                f"Duplicate JSON keys detected in {target_file.name}; raw file archived.",
+                                source=target_file.name,
+                                archived_copy=str(archived),
+                            )
+                        has_issues = True
+                except OSError:
+                    pass
+
             model = self._store.load(force=True)
             if self._store.loaded_from_source not in ("primary", "backup"):
+                if has_primary:
+                    archived = startup_diagnostics.archive_file(target_file, reason="invalid_system_settings")
+                    startup_diagnostics.record_warning(
+                        "system_settings",
+                        f"Failed to load valid JSON from {target_file.name}: {self._store.last_error}",
+                        source=target_file.name,
+                        archived_copy=str(archived) if archived else "",
+                    )
+                    has_issues = True
+                self._has_integrity_issues = has_issues
                 self._loaded_from_disk = False
                 self._last_load_error = (
                     self._store.last_error or f"Failed to load valid JSON from {target_file}"
                 )
                 return
 
+            if has_primary and self._store.loaded_from_source == "backup":
+                archived = startup_diagnostics.archive_file(target_file, reason="invalid_system_settings")
+                startup_diagnostics.record_warning(
+                    "system_settings",
+                    f"Primary {target_file.name} failed validation; fell back to emergency backup.",
+                    source=target_file.name,
+                    archived_copy=str(archived) if archived else "",
+                )
+                has_issues = True
+
             data = self._store.get_raw_data()
             ConfigIntegrityValidator.check_system_settings_integrity(data)
 
+            self._has_integrity_issues = has_issues
             self._raw_data = copy.deepcopy(data)
             self._apply_model_to_fields(model)
             self._loaded_from_disk = True
@@ -623,6 +670,15 @@ class SystemSettingsManager:
             self._last_loaded_mtime = mtime
             logger.debug(f"[SYSTEM_SETTINGS] Loaded settings from {mtime_target} ({self._store.loaded_from_source})")
         except Exception as e:  # noqa: BLE001
+            if has_primary:
+                archived = startup_diagnostics.archive_file(target_file, reason="invalid_system_settings")
+                startup_diagnostics.record_warning(
+                    "system_settings",
+                    f"Failed loading {target_file.name}: {e}",
+                    source=target_file.name,
+                    archived_copy=str(archived) if archived else "",
+                )
+            self._has_integrity_issues = True
             self._loaded_from_disk = False
             self._last_load_error = str(e)
             logger.error(f"[SYSTEM_SETTINGS] Failed to load {target_file}: {e}")
@@ -706,11 +762,14 @@ class SystemSettingsManager:
             self._raw_data = copy.deepcopy(payload)
             self._loaded_from_disk = True
             self._last_load_error = None
+            self._has_integrity_issues = False
             self._maybe_update_backup(payload)
         except (OSError, TypeError, ValueError) as e:
             logger.error(f"[SYSTEM_SETTINGS] Error saving settings to {target_file}: {e}")
 
     def _maybe_update_backup(self, payload: dict[str, Any]) -> None:
+        if self._has_integrity_issues:
+            return
         try:
             now = time.time()
             backup = self.default_backup_file

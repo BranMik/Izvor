@@ -244,7 +244,7 @@ This document provides complete technical specifications for the HTTP endpoints 
 ### 7.1 Authenticated Subsystem Readiness
 - **Endpoint**: `GET /api/health/ready`
 - **Authentication**: Admin Basic Auth
-- **Behavior**: Returns HTTP `200 OK` (`status`: `"ready"` or `"degraded"` for non-fatal warmup failures) or HTTP `503 Service Unavailable` (`"starting"` or `"unhealthy"` if `database` fails), with per-component details (`database`, `audit_integrity`, `pricing_cache`, `rag_sync`, `retention_prune`, `pii_masker`, `mcp_discovery`).
+- **Behavior**: Returns HTTP `200 OK` (`status`: `"ready"` or `"degraded"` for non-fatal warmup/integrity warnings) or HTTP `503 Service Unavailable` (`"starting"` or `"unhealthy"` if `database` fails), with per-component details (`database`, `config_integrity`, `audit_integrity`, `pricing_cache`, `rag_sync`, `retention_prune`, `pii_masker`, `mcp_discovery`) plus `startup_warnings_count` and `startup_warnings`.
 - **Response** (`200 OK` / `503 Service Unavailable`, `AdminReadinessResponse`):
 ```json
 {
@@ -252,6 +252,12 @@ This document provides complete technical specifications for the HTTP endpoints 
   "service": "Izvor Multi-Agent Hub",
   "startup_complete": true,
   "components": {
+    "config_integrity": {
+      "status": "ready",
+      "detail": "",
+      "critical": false,
+      "updated_at": 1790455180.05
+    },
     "database": {
       "status": "ready",
       "detail": "",
@@ -264,7 +270,9 @@ This document provides complete technical specifications for the HTTP endpoints 
       "critical": false,
       "updated_at": 1790455181.45
     }
-  }
+  },
+  "startup_warnings_count": 0,
+  "startup_warnings": []
 }
 ```
 

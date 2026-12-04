@@ -1,0 +1,288 @@
+"""
+Startup diagnostics manager (Layer 1.5).
+
+Provides raw-byte archiving of invalid/duplicate config files to data/invalid_settings/
+and bounded, date-grouped Markdown warning persistence to data/startup_warnings.md.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import logging
+import os
+from pathlib import Path
+import re
+import tempfile
+import threading
+
+from core.paths import INVALID_SETTINGS_DIR, STARTUP_WARNINGS_FILE
+
+logger = logging.getLogger(__name__)
+
+_HEADER_TITLE = "# Izvor Startup Warnings"
+_SECTION_HEADING_RE = re.compile(r"(?m)^## ")
+
+
+@dataclass(frozen=True)
+class StartupWarning:
+    """Represents a single deduplicated warning recorded during startup."""
+
+    category: str
+    message: str
+    source: str = ""
+    archived_copy: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "category": self.category,
+            "message": self.message,
+            "source": self.source,
+            "archived_copy": self.archived_copy,
+        }
+
+
+class StartupDiagnosticsManager:
+    """
+    Thread-safe manager for raw invalid-settings archiving and startup warning logs.
+    Supports path injection via configure_paths() / reset_paths() for test isolation.
+    """
+
+    def __init__(
+        self,
+        invalid_settings_dir: Path | None = None,
+        warnings_file: Path | None = None,
+        max_archives: int = 50,
+        max_warning_runs: int = 100,
+    ) -> None:
+        self._default_invalid_settings_dir = (
+            Path(invalid_settings_dir) if invalid_settings_dir is not None else INVALID_SETTINGS_DIR
+        )
+        self._default_warnings_file = (
+            Path(warnings_file) if warnings_file is not None else STARTUP_WARNINGS_FILE
+        )
+        self.invalid_settings_dir: Path = self._default_invalid_settings_dir
+        self.warnings_file: Path = self._default_warnings_file
+        self.max_archives: int = max(1, int(max_archives))
+        self.max_warning_runs: int = max(1, int(max_warning_runs))
+        self._lock = threading.RLock()
+        self._session_warnings: list[StartupWarning] = []
+        self._seen_keys: set[tuple[str, str]] = set()
+
+    def configure_paths(
+        self,
+        invalid_settings_dir: Path | str | None = None,
+        warnings_file: Path | str | None = None,
+    ) -> None:
+        """Configures isolated output paths for tests and runtime overrides."""
+        with self._lock:
+            if invalid_settings_dir is not None:
+                self.invalid_settings_dir = Path(invalid_settings_dir)
+            if warnings_file is not None:
+                self.warnings_file = Path(warnings_file)
+            self._session_warnings.clear()
+            self._seen_keys.clear()
+
+    def reset_paths(self) -> None:
+        """Resets paths back to canonical system defaults."""
+        with self._lock:
+            self.invalid_settings_dir = self._default_invalid_settings_dir
+            self.warnings_file = self._default_warnings_file
+            self._session_warnings.clear()
+            self._seen_keys.clear()
+
+    def begin_startup_session(self) -> None:
+        """Clears buffered warnings before a new lifespan startup pass."""
+        with self._lock:
+            self._session_warnings.clear()
+            self._seen_keys.clear()
+
+    def record_warning(
+        self,
+        category: str,
+        message: str,
+        *,
+        source: str = "",
+        archived_copy: str = "",
+    ) -> None:
+        """Records a warning for the current startup session, deduplicating identical entries."""
+        clean_cat = str(category or "general").strip() or "general"
+        clean_msg = str(message or "").strip()
+        if not clean_msg:
+            return
+        clean_src = str(source or "").strip()
+        clean_arch = str(archived_copy or "").strip()
+        dedup_key = (clean_cat, clean_msg)
+
+        with self._lock:
+            if dedup_key in self._seen_keys:
+                # Enrich existing entry if archived_copy was discovered afterward
+                if clean_arch:
+                    for idx, existing in enumerate(self._session_warnings):
+                        if (existing.category, existing.message) == dedup_key and not existing.archived_copy:
+                            self._session_warnings[idx] = StartupWarning(
+                                category=existing.category,
+                                message=existing.message,
+                                source=existing.source or clean_src,
+                                archived_copy=clean_arch,
+                            )
+                            break
+                return
+            self._seen_keys.add(dedup_key)
+            self._session_warnings.append(
+                StartupWarning(
+                    category=clean_cat,
+                    message=clean_msg,
+                    source=clean_src,
+                    archived_copy=clean_arch,
+                )
+            )
+
+    def get_session_warnings(self) -> list[dict[str, str]]:
+        """Returns a thread-safe snapshot of warnings recorded in the active session."""
+        with self._lock:
+            return [w.to_dict() for w in self._session_warnings]
+
+    def _atomic_write_bytes(self, target_path: Path, data: bytes) -> None:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path_str = tempfile.mkstemp(
+            dir=target_path.parent,
+            prefix=f"{target_path.name}.tmp_",
+        )
+        try:
+            with os.fdopen(fd, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path_str, target_path)
+        except Exception:
+            if os.path.exists(tmp_path_str):
+                try:
+                    os.remove(tmp_path_str)
+                except OSError:
+                    pass
+            raise
+
+    def _prune_old_archives(self) -> None:
+        if not self.invalid_settings_dir.is_dir():
+            return
+        files = [p for p in self.invalid_settings_dir.iterdir() if p.is_file() and not p.name.endswith(".tmp_")]
+        if len(files) <= self.max_archives:
+            return
+        files.sort(key=lambda p: p.stat().st_mtime)
+        excess = len(files) - self.max_archives
+        for old_file in files[:excess]:
+            try:
+                old_file.unlink()
+            except OSError as err:
+                logger.debug("[STARTUP DIAGNOSTICS] Could not prune archive '%s': %s", old_file, err)
+
+    def archive_file(self, source_path: Path | str, reason: str) -> Path | None:
+        """
+        Copies raw bytes of an invalid or duplicate configuration file into invalid_settings_dir
+        prior to resolution or overwrite. Deduplicates identical content by SHA-256 prefix.
+        Refuses .env* files to prevent copying secrets.
+        """
+        src = Path(source_path)
+        if not src.is_file():
+            return None
+        if src.name.startswith(".env"):
+            logger.warning("[STARTUP DIAGNOSTICS] Refused archiving protected env file '%s'.", src.name)
+            return None
+
+        try:
+            raw_bytes = src.read_bytes()
+        except OSError as err:
+            logger.warning("[STARTUP DIAGNOSTICS] Failed reading '%s' for archiving: %s", src, err)
+            return None
+
+        sha12 = hashlib.sha256(raw_bytes).hexdigest()[:12]
+        with self._lock:
+            self.invalid_settings_dir.mkdir(parents=True, exist_ok=True)
+            existing = sorted(self.invalid_settings_dir.glob(f"{src.stem}_*_{sha12}{src.suffix}"))
+            if existing:
+                return existing[0]
+
+            timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            dest = self.invalid_settings_dir / f"{src.stem}_{timestamp}_{sha12}{src.suffix}"
+            try:
+                self._atomic_write_bytes(dest, raw_bytes)
+                self._prune_old_archives()
+            except OSError as err:
+                logger.warning("[STARTUP DIAGNOSTICS] Failed archiving '%s' to '%s': %s", src, dest, err)
+                return None
+
+        logger.info(
+            "[STARTUP DIAGNOSTICS] Archived raw file '%s' (%s) to '%s'.",
+            src.name,
+            reason,
+            dest,
+        )
+        return dest
+
+    def _split_markdown_sections(self, content: str) -> list[str]:
+        matches = list(_SECTION_HEADING_RE.finditer(content))
+        if not matches:
+            return []
+        sections: list[str] = []
+        for idx, m in enumerate(matches):
+            start = m.start()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(content)
+            sec = content[start:end].strip()
+            if sec:
+                sections.append(sec)
+        return sections
+
+    def flush_to_markdown(self) -> Path | None:
+        """
+        Appends the current session's warnings as a date-stamped Markdown section
+        in warnings_file, preserving historical runs up to max_warning_runs.
+        Returns None without touching disk if no warnings were recorded.
+        """
+        with self._lock:
+            if not self._session_warnings:
+                return None
+            warnings_snapshot = list(self._session_warnings)
+            target = self.warnings_file
+
+            now_local = datetime.now().astimezone()
+            ts_label = now_local.strftime("%Y-%m-%d %H:%M:%S %Z").strip()
+            lines = [f"## {ts_label} — {len(warnings_snapshot)} startup warning(s)", ""]
+            for w in warnings_snapshot:
+                entry = f"- **[{w.category}]** {w.message}"
+                if w.source:
+                    entry += f" _(source: `{w.source}`)_"
+                if w.archived_copy:
+                    entry += f" _(archived copy: `{w.archived_copy}`)_"
+                lines.append(entry)
+            new_section = "\n".join(lines).strip()
+
+            existing_sections: list[str] = []
+            if target.is_file():
+                try:
+                    existing_text = target.read_text(encoding="utf-8")
+                    existing_sections = self._split_markdown_sections(existing_text)
+                except OSError as err:
+                    logger.warning("[STARTUP DIAGNOSTICS] Failed reading existing warnings log '%s': %s", target, err)
+
+            combined = existing_sections + [new_section]
+            if len(combined) > self.max_warning_runs:
+                combined = combined[-self.max_warning_runs :]
+
+            body = f"{_HEADER_TITLE}\n\n" + "\n\n".join(combined) + "\n"
+            try:
+                self._atomic_write_bytes(target, body.encode("utf-8"))
+                return target
+            except OSError as err:
+                logger.warning("[STARTUP DIAGNOSTICS] Failed writing startup warnings to '%s': %s", target, err)
+                return None
+
+
+startup_diagnostics = StartupDiagnosticsManager()
+
+__all__ = [
+    "StartupDiagnosticsManager",
+    "StartupWarning",
+    "startup_diagnostics",
+]

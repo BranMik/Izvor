@@ -30,6 +30,7 @@ class ReadinessRegistry:
         self._lock = threading.Lock()
         self._startup_complete: bool = False
         self._components: dict[str, ComponentStatus] = {}
+        self._startup_warnings: list[dict[str, str]] = []
 
     def mark_component(
         self,
@@ -55,11 +56,17 @@ class ReadinessRegistry:
         with self._lock:
             self._startup_complete = bool(complete)
 
+    def set_startup_warnings(self, warnings: list[dict[str, str]]) -> None:
+        """Records the latest startup validation warnings for authenticated readiness probes."""
+        with self._lock:
+            self._startup_warnings = [dict(w) for w in (warnings or []) if isinstance(w, dict)]
+
     def reset(self) -> None:
         """Resets all readiness state (primarily for test isolation)."""
         with self._lock:
             self._startup_complete = False
             self._components.clear()
+            self._startup_warnings.clear()
 
     def get_summary(self) -> dict[str, Any]:
         """
@@ -69,6 +76,7 @@ class ReadinessRegistry:
         """
         with self._lock:
             startup_complete = self._startup_complete
+            warnings_snapshot = [dict(w) for w in self._startup_warnings]
             components_snapshot = {
                 name: {
                     "status": comp.status,
@@ -106,6 +114,8 @@ class ReadinessRegistry:
             "ready": is_ready,
             "startup_complete": startup_complete,
             "components": components_snapshot,
+            "startup_warnings_count": len(warnings_snapshot),
+            "startup_warnings": warnings_snapshot,
         }
 
 

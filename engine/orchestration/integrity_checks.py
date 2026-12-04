@@ -12,12 +12,136 @@ from pathlib import Path
 from typing import Any
 
 from config_store.integrity import ConfigIntegrityValidator
+from config_store.startup_diagnostics import startup_diagnostics
 
 logger = logging.getLogger(__name__)
 
 
 class AppIntegrityValidator(ConfigIntegrityValidator):
-    """Application startup and runtime integrity checks including audit log verification."""
+    """Application startup and runtime integrity checks including audit log and skill cross-reference verification."""
+
+    @classmethod
+    def validate_skills_and_cross_references(
+        cls,
+        agents_config: dict[str, Any],
+        system_agents_config: dict[str, Any],
+        skill_registry: Any,
+        mcp_servers: dict[str, Any] | None = None,
+    ) -> list[str]:
+        """
+        Cross-checks loaded skills against agent assignments and configured MCP servers,
+        and records any skill-reload warnings into startup_diagnostics.
+        """
+        warnings: list[str] = []
+
+        def _emit(category: str, msg: str, *, source: str = "") -> None:
+            warnings.append(msg)
+            logger.warning("[INTEGRITY] %s", msg)
+            startup_diagnostics.record_warning(category, msg, source=source)
+
+        for reload_msg in getattr(skill_registry, "get_last_reload_warnings", lambda: [])():
+            warnings.append(reload_msg)
+            startup_diagnostics.record_warning("skills", reload_msg, source="skill_registry")
+
+        listed_skills = skill_registry.list_skills() if skill_registry is not None else []
+        registered_skills = {s.name: s for s in listed_skills}
+
+        if isinstance(agents_config, dict):
+            for agent_key, cfg in agents_config.items():
+                if not isinstance(cfg, dict):
+                    continue
+                raw_skills = cfg.get("skills", [])
+                if not isinstance(raw_skills, list):
+                    continue
+                seen_agent_skills: set[str] = set()
+                for sk_name in raw_skills:
+                    if not isinstance(sk_name, str) or not sk_name.strip():
+                        continue
+                    clean_sk = sk_name.strip()
+                    if clean_sk in seen_agent_skills:
+                        _emit(
+                            "skills",
+                            f"Agent '{agent_key}' lists duplicate skill '{clean_sk}'.",
+                            source="agent_settings.json",
+                        )
+                    else:
+                        seen_agent_skills.add(clean_sk)
+
+                    sk_def = registered_skills.get(clean_sk)
+                    if sk_def is None:
+                        _emit(
+                            "skills",
+                            f"Agent '{agent_key}' references unknown skill '{clean_sk}'.",
+                            source="agent_settings.json",
+                        )
+                    elif sk_def.scope != "agent":
+                        _emit(
+                            "skills",
+                            f"Agent '{agent_key}' assigns non-agent skill '{clean_sk}' (scope='{sk_def.scope}').",
+                            source="agent_settings.json",
+                        )
+
+        if isinstance(system_agents_config, dict):
+            for sys_key, cfg in system_agents_config.items():
+                if not isinstance(cfg, dict):
+                    continue
+                raw_skills = cfg.get("skills", [])
+                if not isinstance(raw_skills, list):
+                    continue
+                seen_sys_skills: set[str] = set()
+                for sk_name in raw_skills:
+                    if not isinstance(sk_name, str) or not sk_name.strip():
+                        continue
+                    clean_sk = sk_name.strip()
+                    if clean_sk in seen_sys_skills:
+                        _emit(
+                            "skills",
+                            f"System agent '{sys_key}' lists duplicate skill '{clean_sk}'.",
+                            source="system_agent_settings.json",
+                        )
+                    else:
+                        seen_sys_skills.add(clean_sk)
+
+                    sk_def = registered_skills.get(clean_sk)
+                    if sk_def is None:
+                        _emit(
+                            "skills",
+                            f"System agent '{sys_key}' references unknown skill '{clean_sk}'.",
+                            source="system_agent_settings.json",
+                        )
+                    elif sk_def.scope == "prompt_modifier":
+                        _emit(
+                            "skills",
+                            f"System agent '{sys_key}' assigns prompt_modifier skill '{clean_sk}' as a tool skill.",
+                            source="system_agent_settings.json",
+                        )
+
+        mcp_map = mcp_servers if isinstance(mcp_servers, dict) else {}
+        for sk_def in listed_skills:
+            server_name = str(getattr(sk_def, "mcp_server", "") or "").strip()
+            if not server_name:
+                continue
+            if server_name not in mcp_map:
+                _emit(
+                    "mcp",
+                    f"Skill '{sk_def.name}' references unconfigured MCP server '{server_name}'.",
+                    source=f"skills/{sk_def.name}",
+                )
+            else:
+                srv_cfg = mcp_map[server_name]
+                is_enabled = (
+                    srv_cfg.get("enabled", True)
+                    if isinstance(srv_cfg, dict)
+                    else getattr(srv_cfg, "enabled", True)
+                )
+                if is_enabled is False:
+                    _emit(
+                        "mcp",
+                        f"Skill '{sk_def.name}' references disabled MCP server '{server_name}'.",
+                        source=f"skills/{sk_def.name}",
+                    )
+
+        return warnings
 
     @classmethod
     def check_audit_log_integrity(

@@ -13,6 +13,7 @@ from typing import Any
 from config_store.app_settings import AppSettingsManager, app_settings_manager
 from config_store.integrity import ConfigIntegrityValidator
 from config_store.settings_store import atomic_write_json
+from config_store.startup_diagnostics import startup_diagnostics
 from config_store.system_settings import SystemSettingsManager, system_settings_manager
 from config_store.workflow_manager import WorkflowManager, slugify, workflow_manager
 from core.config import (
@@ -24,9 +25,13 @@ from core.models import OrchestrationMode, REQUIRED_DEFAULT_WORKFLOW_IDS, is_dia
 from core.paths import (
     AGENT_BACKUP_FILE as BACKUP_FILE,
     AGENT_SETTINGS_FILE as SETTINGS_FILE,
+    AVATARS_DIR,
+    ENGINE_AVATARS_DIR,
     PERSONAS_DIR,
+    RAG_KNOWLEDGE_DIR,
     SYSTEM_AGENT_BACKUP_FILE,
     SYSTEM_AGENT_SETTINGS_FILE,
+    SYSTEM_AGENTS_DIR,
 )
 
 logger = logging.getLogger(__name__)
@@ -167,9 +172,16 @@ class AgentSettingsManager:
         self.workflow_config: str | None = DEFAULT_WORKFLOW_ID
         self.active_workflow_id: str | None = DEFAULT_WORKFLOW_ID
 
-        # Emergency backup status
+        # Emergency backup & integrity status
         self.is_running_from_backup: bool = False
         self.backup_error_reason: str | None = None
+        self._has_integrity_issues: bool = False
+        self._has_system_agent_integrity_issues: bool = False
+        self._personas_dir: Path | None = None
+        self._avatars_dir: Path | None = None
+        self._engine_avatars_dir: Path | None = None
+        self._rag_knowledge_dir: Path | None = None
+        self._system_agents_dir: Path | None = None
         self._last_loaded_mtime: float = 0.0
         self._last_workflow_mtime: float = 0.0
         self._raw_data: dict[str, Any] = {}
@@ -247,6 +259,11 @@ class AgentSettingsManager:
         system_agent_backup_file: Path | str | None = None,
         workflows_dir: Path | str | None = None,
         engine_workflows_dir: Path | str | None = None,
+        personas_dir: Path | str | None = None,
+        avatars_dir: Path | str | None = None,
+        engine_avatars_dir: Path | str | None = None,
+        rag_knowledge_dir: Path | str | None = None,
+        system_agents_dir: Path | str | None = None,
     ) -> None:
         if settings_file is not None:
             self.default_settings_file = Path(settings_file)
@@ -260,6 +277,16 @@ class AgentSettingsManager:
         if system_agent_backup_file is not None:
             self.default_system_agent_backup_file = Path(system_agent_backup_file)
             self._custom_system_agent_backup_file = True
+        if personas_dir is not None:
+            self._personas_dir = Path(personas_dir)
+        if avatars_dir is not None:
+            self._avatars_dir = Path(avatars_dir)
+        if engine_avatars_dir is not None:
+            self._engine_avatars_dir = Path(engine_avatars_dir)
+        if rag_knowledge_dir is not None:
+            self._rag_knowledge_dir = Path(rag_knowledge_dir)
+        if system_agents_dir is not None:
+            self._system_agents_dir = Path(system_agents_dir)
         if workflows_dir is not None or engine_workflows_dir is not None:
             self.workflow_manager.configure_paths(
                 workflows_dir=workflows_dir,
@@ -276,10 +303,37 @@ class AgentSettingsManager:
         self.default_backup_file = BACKUP_FILE
         self.default_system_agent_settings_file = SYSTEM_AGENT_SETTINGS_FILE
         self.default_system_agent_backup_file = SYSTEM_AGENT_BACKUP_FILE
+        self._personas_dir = None
+        self._avatars_dir = None
+        self._engine_avatars_dir = None
+        self._rag_knowledge_dir = None
+        self._system_agents_dir = None
+        self._has_integrity_issues = False
+        self._has_system_agent_integrity_issues = False
         self._custom_challenger_agent = None
         self._custom_arbitrator_agent = None
         self._rendered_output_constraints = None
         self.workflow_manager.reset_paths()
+
+    @property
+    def active_personas_dir(self) -> Path:
+        return self._personas_dir if self._personas_dir is not None else Path(PERSONAS_DIR)
+
+    @property
+    def active_avatars_dir(self) -> Path:
+        return self._avatars_dir if self._avatars_dir is not None else Path(AVATARS_DIR)
+
+    @property
+    def active_engine_avatars_dir(self) -> Path:
+        return self._engine_avatars_dir if self._engine_avatars_dir is not None else Path(ENGINE_AVATARS_DIR)
+
+    @property
+    def active_rag_knowledge_dir(self) -> Path:
+        return self._rag_knowledge_dir if self._rag_knowledge_dir is not None else Path(RAG_KNOWLEDGE_DIR)
+
+    @property
+    def active_system_agents_dir(self) -> Path:
+        return self._system_agents_dir if self._system_agents_dir is not None else Path(SYSTEM_AGENTS_DIR)
 
     @property
     def active_settings_file(self) -> Path:
@@ -336,7 +390,7 @@ class AgentSettingsManager:
             logger.warning(f"[SETTINGS VALIDATION] Agent '{key}' is missing valid 'icon_url'. Skipping.")
             return False
 
-        persona_file = PERSONAS_DIR / f"{key}.md"
+        persona_file = self.active_personas_dir / f"{key}.md"
         if not persona_file.exists():
             logger.warning(
                 f"[SETTINGS VALIDATION] Persona prompt file '{persona_file.name}' not found for agent '{key}'. Skipping."
@@ -477,9 +531,13 @@ class AgentSettingsManager:
         ewf_dir = getattr(getattr(self, "workflow_manager", None), "engine_workflows_dir", None)
         data = ConfigIntegrityValidator.run_all_checks(
             data,
-            personas_dir=PERSONAS_DIR,
+            personas_dir=self.active_personas_dir,
             workflows_dir=wf_dir,
             engine_workflows_dir=ewf_dir,
+            avatars_dir=self.active_avatars_dir,
+            engine_avatars_dir=self.active_engine_avatars_dir,
+            rag_knowledge_dir=self.active_rag_knowledge_dir,
+            system_agents_config=self.system_agents_config,
         )
 
         raw_agents = data.get("agents", {})
@@ -598,19 +656,54 @@ class AgentSettingsManager:
         backup_file = self.active_system_agent_backup_file
         data = None
         loaded_from_primary = False
+        self._has_system_agent_integrity_issues = False
 
         if target_file.exists():
             try:
                 with open(target_file, "r", encoding="utf-8") as f:
                     raw_text = f.read()
-                ConfigIntegrityValidator.check_duplicate_ids_in_raw_json(raw_text)
+                dupes = ConfigIntegrityValidator.check_duplicate_ids_in_raw_json(
+                    raw_text, source_name=target_file.name
+                )
+                if dupes:
+                    archived = startup_diagnostics.archive_file(target_file, reason="duplicate_json_keys")
+                    if archived:
+                        startup_diagnostics.record_warning(
+                            "duplicate_json_key",
+                            f"Duplicate JSON keys detected in {target_file.name}; raw file archived.",
+                            source=target_file.name,
+                            archived_copy=str(archived),
+                        )
+                    self._has_system_agent_integrity_issues = True
                 parsed = json.loads(raw_text)
                 if isinstance(parsed, dict):
+                    ConfigIntegrityValidator.check_system_agent_settings_integrity(
+                        parsed,
+                        system_agents_dir=self.active_system_agents_dir,
+                        avatars_dir=self.active_avatars_dir,
+                        engine_avatars_dir=self.active_engine_avatars_dir,
+                    )
                     data = parsed
                     loaded_from_primary = True
                 else:
+                    archived = startup_diagnostics.archive_file(target_file, reason="invalid_system_agent_settings")
+                    startup_diagnostics.record_warning(
+                        "system_agent_settings",
+                        f"Invalid JSON object in {target_file.name}; attempting backup failover.",
+                        source=target_file.name,
+                        archived_copy=str(archived) if archived else "",
+                    )
+                    self._has_system_agent_integrity_issues = True
                     logger.warning(f"[SETTINGS] Invalid JSON object in {target_file.name}. Trying backup.")
             except (OSError, ValueError, TypeError, json.JSONDecodeError) as e:
+                archived = startup_diagnostics.archive_file(target_file, reason="invalid_system_agent_settings")
+                startup_diagnostics.record_warning(
+                    "system_agent_settings",
+                    f"Failed to read {target_file.name}: {e}",
+                    source=target_file.name,
+                    archived_copy=str(archived) if archived else "",
+                )
+                self._has_system_agent_integrity_issues = True
                 logger.warning(f"[SETTINGS] Failed to read {target_file.name}: {e}. Trying backup.")
 
         if not isinstance(data, dict) and backup_file.exists():
@@ -680,6 +773,9 @@ class AgentSettingsManager:
 
     def check_and_update_system_agent_backup(self) -> bool:
         """Updates emergency backup copy for system_agent_settings.json."""
+        if self._has_system_agent_integrity_issues:
+            return False
+
         target_file = self.active_system_agent_settings_file
         backup_file = self.active_system_agent_backup_file
 
@@ -717,7 +813,7 @@ class AgentSettingsManager:
         2. Backup is older than backup_interval_seconds (7 days).
         Never overwrites backup while running in emergency backup mode.
         """
-        if self.is_running_from_backup:
+        if self.is_running_from_backup or self._has_integrity_issues:
             return False
 
         target_file = self.active_settings_file
@@ -767,14 +863,50 @@ class AgentSettingsManager:
 
         target_file = self.active_settings_file
         err_reason: str | None = None
+        self._has_integrity_issues = False
 
         if target_file.exists():
             try:
                 with open(target_file, "r", encoding="utf-8") as f:
                     raw_text = f.read()
-                ConfigIntegrityValidator.check_duplicate_ids_in_raw_json(raw_text)
+                dupes = ConfigIntegrityValidator.check_duplicate_ids_in_raw_json(
+                    raw_text, source_name=target_file.name
+                )
+                if dupes:
+                    archived = startup_diagnostics.archive_file(target_file, reason="duplicate_json_keys")
+                    if archived:
+                        startup_diagnostics.record_warning(
+                            "duplicate_json_key",
+                            f"Duplicate JSON keys detected in {target_file.name}; raw file archived.",
+                            source=target_file.name,
+                            archived_copy=str(archived),
+                        )
+                    self._has_integrity_issues = True
                 data = json.loads(raw_text)
+                raw_agent_keys = (
+                    set(data["agents"].keys())
+                    if isinstance(data, dict) and isinstance(data.get("agents"), dict)
+                    else set()
+                )
+                raw_enabled = data.get("enabled_agents") if isinstance(data, dict) else None
                 if self._parse_and_validate_payload(data, target_file.name):
+                    dropped_agents = raw_agent_keys - set(self.agents_config.keys())
+                    invalid_enabled = isinstance(raw_enabled, list) and (
+                        len(raw_enabled) != len(set(raw_enabled))
+                        or any(not isinstance(k, str) or k not in self.agents_config for k in raw_enabled)
+                    )
+                    if dropped_agents or invalid_enabled:
+                        archived = startup_diagnostics.archive_file(
+                            target_file, reason="invalid_or_dropped_agents"
+                        )
+                        if archived:
+                            startup_diagnostics.record_warning(
+                                "agent_settings",
+                                f"Raw {target_file.name} archived prior to dropping/filtering invalid agent entries.",
+                                source=target_file.name,
+                                archived_copy=str(archived),
+                            )
+                        self._has_integrity_issues = True
                     self.is_running_from_backup = False
                     self.backup_error_reason = None
                     try:
@@ -786,8 +918,24 @@ class AgentSettingsManager:
                     return set(self.enabled_agents)
                 else:
                     err_reason = f"Schema validation failed in {target_file.name}"
+                    archived = startup_diagnostics.archive_file(target_file, reason="invalid_agent_settings")
+                    startup_diagnostics.record_warning(
+                        "agent_settings",
+                        err_reason,
+                        source=target_file.name,
+                        archived_copy=str(archived) if archived else "",
+                    )
+                    self._has_integrity_issues = True
             except (OSError, json.JSONDecodeError, TypeError, ValueError) as e:
                 err_reason = f"Unreadable/corrupted JSON in {target_file.name}: {e}"
+                archived = startup_diagnostics.archive_file(target_file, reason="invalid_agent_settings")
+                startup_diagnostics.record_warning(
+                    "agent_settings",
+                    err_reason,
+                    source=target_file.name,
+                    archived_copy=str(archived) if archived else "",
+                )
+                self._has_integrity_issues = True
         else:
             err_reason = f"Active settings file '{target_file.name}' not found."
 
@@ -890,6 +1038,7 @@ class AgentSettingsManager:
                 self._raw_data = copy.deepcopy(data)
                 self.is_running_from_backup = False
                 self.backup_error_reason = None
+                self._has_integrity_issues = False
                 try:
                     self._last_loaded_mtime = target_file.stat().st_mtime
                 except OSError as e:

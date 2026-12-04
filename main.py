@@ -25,7 +25,9 @@ from config_store.agent_settings import (
     load_enabled_agents,
     register_on_agents_changed,
     set_prompt_builder_hook,
+    settings_manager,
 )
+from config_store.startup_diagnostics import startup_diagnostics
 from config_store.system_settings import system_settings_manager
 from core.database import db_manager
 from core.llm_utils import set_pii_masker_instance
@@ -244,6 +246,8 @@ async def lifespan(app: FastAPI):
     from core.database import init_db
     from services.readiness import readiness_registry
 
+    startup_diagnostics.begin_startup_session()
+
     try:
         validate_system_settings_startup()
         readiness_registry.mark_component("system_settings", "ready", critical=True)
@@ -291,18 +295,27 @@ async def lifespan(app: FastAPI):
     validate_audit_configuration()
 
     if not get_admin_password():
-        logger.warning(
-            "[SECURITY] ADMIN_PASSWORD is not configured in environment/.env. "
+        admin_pw_msg = (
+            "ADMIN_PASSWORD is not configured in environment/.env. "
             "Protected admin endpoints (/api/*) will reject all requests."
         )
+        logger.warning("[SECURITY] %s", admin_pw_msg)
+        startup_diagnostics.record_warning("security", admin_pw_msg, source=".env")
     enabled = load_enabled_agents()
     logger.info(f"[STARTUP] Loaded {len(enabled)} enabled debate agents from persistent storage.")
     skill_registry.reload()
     logger.info(f"[STARTUP] Loaded {len(skill_registry.list_skills())} declarative skills from disk.")
 
-    # Run startup audit log integrity and HMAC key continuity check
+    # Run startup audit log integrity and HMAC key continuity check + cross-layer config checks
     from orchestration.integrity_checks import AppIntegrityValidator
     from services.audit_logger import send_admin_audit_alert
+
+    AppIntegrityValidator.validate_skills_and_cross_references(
+        agents_config=settings_manager.agents_config,
+        system_agents_config=settings_manager.system_agents_config,
+        skill_registry=skill_registry,
+        mcp_servers=system_settings_manager.get_mcp_servers(),
+    )
 
     audit_status = AppIntegrityValidator.check_audit_log_integrity()
     readiness_registry.mark_component(
@@ -317,6 +330,7 @@ async def lifespan(app: FastAPI):
         hmac_status = hmac_check.get("status")
         msg = hmac_check.get("message")
         logger.warning(f"[SECURITY STARTUP] AUDIT_HMAC_SECRET mismatch: {msg}")
+        startup_diagnostics.record_warning("audit_integrity", f"AUDIT_HMAC_SECRET mismatch: {msg}", source="data/audit")
 
         if not audit_status["valid"]:
             # Combined alert: secret mismatch caused chain verification failure
@@ -356,6 +370,11 @@ async def lifespan(app: FastAPI):
     elif not audit_status["valid"]:
         err_msg = "; ".join(audit_status["errors"])
         logger.critical(f"[SECURITY STARTUP] Audit log integrity violation detected: {err_msg}")
+        startup_diagnostics.record_warning(
+            "audit_integrity",
+            f"Audit log integrity violation detected: {err_msg}",
+            source="data/audit",
+        )
         from core.task_utils import safe_create_task
 
         safe_create_task(
@@ -366,6 +385,16 @@ async def lifespan(app: FastAPI):
             ),
             name="startup_audit_alert_integrity_violation",
         )
+
+    session_warnings = startup_diagnostics.get_session_warnings()
+    warnings_file = startup_diagnostics.flush_to_markdown()
+    readiness_registry.set_startup_warnings(session_warnings)
+    readiness_registry.mark_component(
+        "config_integrity",
+        "ready" if not session_warnings else "degraded",
+        detail="" if not session_warnings else f"{len(session_warnings)} startup warning(s); see {warnings_file}",
+        critical=False,
+    )
 
     from services.audit_logger import set_main_event_loop
     from services.retention_service import prune_expired_records

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class PublicHealthResponse(BaseModel):
@@ -83,6 +83,8 @@ class AdminReadinessResponse(BaseModel):
     service: str
     startup_complete: bool
     components: dict[str, ComponentReadinessItem]
+    startup_warnings_count: int = 0
+    startup_warnings: list[dict[str, str]] = Field(default_factory=list)
 
 
 class TurnTraceItemResponse(BaseModel):

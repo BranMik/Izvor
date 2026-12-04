@@ -17,6 +17,7 @@ from config_store.agent_settings import (
     set_prompt_builder_hook,
     settings_manager,
 )
+from config_store.startup_diagnostics import startup_diagnostics
 from core.llm_utils import (
     configure_default_llm_guard,
     configure_llm_settings_file,
@@ -175,6 +176,7 @@ def _session_config_templates():
     audit_logger.invalidate_cache()
     pricing_service.reset_paths()
     settings_manager.reset_paths()
+    startup_diagnostics.reset_paths()
     app_settings_manager.reset_paths()
     system_settings_manager.reset_paths()
     reset_llm_settings_file()  # DA-406: restore llm_utils fallback to the canonical settings file
@@ -297,6 +299,20 @@ def isolate_agent_settings_for_tests(tmp_path, _session_config_templates):
     settings_manager.orchestrator_config.clear()
     settings_manager.orchestrator_config.update(orig_orchestrator)
     settings_manager.active_workflow_id = orig_active_wf_id
+
+
+@pytest.fixture(autouse=True)
+def isolate_startup_diagnostics_for_tests(tmp_path):
+    """
+    Prevents tests from writing into real data/invalid_settings/ or data/startup_warnings.md.
+    """
+    iso_dir = tmp_path / "_conftest_iso"
+    startup_diagnostics.configure_paths(
+        invalid_settings_dir=iso_dir / "invalid_settings",
+        warnings_file=iso_dir / "startup_warnings.md",
+    )
+    yield
+    startup_diagnostics.begin_startup_session()
 
 
 @pytest.fixture(autouse=True)

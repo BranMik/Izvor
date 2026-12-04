@@ -97,6 +97,8 @@ APP_SETTINGS_FILE = _resolve_env_path("IZVOR_APP_SETTINGS_FILE", STATE_DIR / "ap
 PRESIDIO_SKILL_EXCLUSIONS_FILE = _resolve_env_path(
     "IZVOR_PRESIDIO_SKILL_EXCLUSIONS_FILE", STATE_DIR / "presidio_skill_exclusions.json"
 )
+INVALID_SETTINGS_DIR = _resolve_env_path("IZVOR_INVALID_SETTINGS_DIR", DATA_DIR / "invalid_settings")
+STARTUP_WARNINGS_FILE = _resolve_env_path("IZVOR_STARTUP_WARNINGS_FILE", DATA_DIR / "startup_warnings.md")
 DB_PATH = _resolve_env_path("IZVOR_DB_PATH", DATA_DIR / "izvor.db")
 BACKUPS_DIR = _resolve_env_path("IZVOR_BACKUPS_DIR", DATA_DIR / "backups")
 SYSTEM_BACKUP_FILE = BACKUPS_DIR / "system_settings_backup.json"
@@ -167,6 +169,7 @@ __all__ = [
     "ENGINE_SKILLS_DIR",
     "ENGINE_WORKFLOWS_DIR",
     "FLAT_HISTORIES_DIR",
+    "INVALID_SETTINGS_DIR",
     "LANCEDB_DIR",
     "MANIFEST_PATH",
     "MODEL_PROVIDER_CATALOG_FILE",
@@ -183,6 +186,7 @@ __all__ = [
     "SETTINGS_DIR",
     "SHARED_PROMPTS_DIR",
     "SKILLS_DIR",
+    "STARTUP_WARNINGS_FILE",
     "STATE_DIR",
     "SYSTEM_AGENT_BACKUP_FILE",
     "SYSTEM_AGENT_SETTINGS_FILE",

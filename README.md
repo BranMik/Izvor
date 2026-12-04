@@ -42,7 +42,7 @@
 
 **Izvor** (`v0.10.0`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation and Orchestration Platform for Slack** built on FastAPI, LiteLLM, SQLite (WAL mode), LanceDB + Tantivy hybrid RAG, Microsoft Presidio privacy filters, and the Model Context Protocol (MCP).
 
-Instead of relying on a single generic chatbot that is prone to sycophancy or narrow framing, Izvor orchestrates structured, multi-turn discussions among **multiple specialized debate personas** (16 default OOB, such as *Visionary*, *Innovator*, *Sceptic*, *Security Architect*, *ROI Strategist*, *Legal Advisor*, and *Tactician*) and **4 built-in system agents** (*Discussion Scribe*, *Internal Revisor*, *Dialectical Challenger*, and *Arbitrator*) directly inside Slack threads. Personas critique one another, dynamically nominate peers, invoke sandboxed tools, and synthesize actionable conclusions under strict cost, privacy, and security guardrails.
+Instead of relying on a single generic chatbot that is prone to sycophancy or narrow framing, Izvor orchestrates structured, multi-turn discussions among **multiple specialized debate personas** (17 default OOB, such as *Visionary*, *Innovator*, *Sceptic*, *Security Architect*, *ROI Strategist*, *Legal Advisor*, and *Tactician*) and **5 built-in system agents** (*Discussion Scribe*, *Internal Revisor*, *Dialectical Challenger*, *Arbitrator*, and *Pricing Agent*) directly inside Slack threads. Personas critique one another, dynamically nominate peers, invoke sandboxed tools, and synthesize actionable conclusions under strict cost, privacy, and security guardrails.
 
 ---
 
@@ -86,14 +86,14 @@ https://github.com/user-attachments/assets/53767391-790a-4f28-ba39-7cfc34ef92cc
 
 Izvor is structured around a **3-Pillar Physical Layout** ([paths.py](engine/core/paths.py)) and a strict **5-Tier Unidirectional DAG Architecture** (`155` Python files across `11` engine packages):
 
-1. **`config/` (Implementer Configuration Pillar)**: Customizable settings ([agent_settings.json](config/settings/agent_settings.json), [system_settings.json](config/settings/system_settings.json)), 16 persona Markdown prompts (`config/personas/`), agent tool skills (`config/skills/`, 4 OOB), custom workflows (`config/workflows/`), and RAG documents (`config/rag_knowledge/`).
-2. **`engine/` (Immutable Core Engine Pillar)**: 155 Python modules across 5 DAG tiers enforced by AST checks in [test_architecture_layers.py](tests/unit/test_architecture_layers.py):
+1. **`config/` (Implementer Configuration Pillar)**: Customizable settings ([agent_settings.json](config/settings/agent_settings.json), [system_settings.json](config/settings/system_settings.json)), 17 persona Markdown prompts (`config/personas/`), agent tool skills (`config/skills/`, 4 OOB), custom workflows (`config/workflows/`), and RAG documents (`config/rag_knowledge/`).
+2. **`engine/` (Immutable Core Engine Pillar)**: Python modules across 5 DAG tiers enforced by AST checks in [test_architecture_layers.py](tests/unit/test_architecture_layers.py):
    - **Tier 1 (`engine/core/`)**: Zero-upward-import foundation (`database.py`, `domain.py`, `models.py`, `paths.py`, `llm_utils.py`, `slack_security.py`, `logging_filters.py`).
-   - **Tier 1.5 (`engine/config_store/`)**: Single-Source-of-Truth config & preset persistence (`WorkflowManager`, `AgentSettingsManager`, `SystemSettingsManager`, `AppSettingsManager`, `JsonSettingsStore`, `ConfigIntegrityValidator`).
+   - **Tier 1.5 (`engine/config_store/`)**: Single-Source-of-Truth config & preset persistence (`WorkflowManager`, `AgentSettingsManager`, `SystemSettingsManager`, `AppSettingsManager`, `JsonSettingsStore`, `ConfigIntegrityValidator`, `StartupDiagnosticsManager`).
    - **Tier 2 (`engine/services/`, `engine/skills/`, `engine/nlp/`, `engine/prompts/`, `engine/pipeline/`)**: Directive parsing, Sandwich/Scatter-Gather routing, hybrid RAG (`LanceDB` + `Tantivy` BM25), MCP client manager, PII masking, HITL, pricing, audit logging, `ReadinessRegistry` (`readiness.py`), Prometheus metrics (`metrics.py`), loop-aware telemetry batch flusher (`telemetry.py`), and `ThreadSkillsManager`.
-   - **Tier 3 (`engine/orchestration/`, `engine/agents/`)**: `DiscussionLoop`, the 5-stage `TurnPipeline` (`ToolLoopRunner`, `ControlPlaneHandler`, `TurnFinalizer`), `ThreadStateManager`, `RevisorService`, and background support agents (`ThreadNotesAgent`, `UsageAgent`).
+   - **Tier 3 (`engine/orchestration/`, `engine/agents/`)**: `DiscussionLoop`, the 5-stage `TurnPipeline` (`ToolLoopRunner`, `ControlPlaneHandler`, `TurnFinalizer`), `ThreadStateManager`, `RevisorService`, `AppIntegrityValidator`, and background support agents (`ThreadNotesAgent`, `UsageAgent`).
    - **Tier 4 (`engine/api/`, `engine/adapters/slack/`, [main.py](main.py))**: FastAPI server lifespan (`WEB_CONCURRENCY > 1` fail-fast + graceful task & telemetry drain), Public & Admin REST API (`engine/api/`, incl. `/health/ready`, `/api/health/ready`, `/api/traces`, `/api/metrics`, `DELETE /api/threads/{channel_id}/{thread_ts}`), Slack webhook ingress, and `SlackWorkspaceAdapter`.
-3. **`data/` (Runtime & UI State Pillar)**: Embedded SQLite WAL database (`data/izvor.db` with 14 tables), Slack App Home state (`data/state/app_settings.json`), Presidio exclusions (`data/state/presidio_skill_exclusions.json`), hash-chained audit logs (`data/audit/`), Scribe thread notes (`data/thread_notes/`), thread downloads (`data/downloads/`), exported flat histories (`data/flat-histories/`), LanceDB vector indices (`data/.rag_cache/`), pricing cache (`data/pricing/`), and rolling backups (`data/backups/`).
+3. **`data/` (Runtime & UI State Pillar)**: Embedded SQLite WAL database (`data/izvor.db` with 14 tables), Slack App Home state (`data/state/app_settings.json`), Presidio exclusions (`data/state/presidio_skill_exclusions.json`), hash-chained audit logs (`data/audit/`), Scribe thread notes (`data/thread_notes/`), thread downloads (`data/downloads/`), exported flat histories (`data/flat-histories/`), LanceDB vector indices (`data/.rag_cache/`), pricing cache (`data/pricing/`), rolling backups (`data/backups/`), startup configuration warning history (`data/startup_warnings.md`), and raw snapshots of invalid/duplicate configuration files (`data/invalid_settings/`).
 
 ---
 
@@ -401,7 +401,7 @@ All implementer customization lives in **`config/`** and **`agents_resources/`**
 > For exhaustive field tables, validation rules, reload behavior, and full copy-paste examples, see the **[Configuration & Customization Guide (`docs/getting-started/configuration-guide.md`)](docs/getting-started/configuration-guide.md)**.
 
 ### 8.1 Adding & Modifying Debate Agents (`config/settings/agent_settings.json` & `config/personas/`)
-- **Persona Prompt (Required):** Create or edit `config/personas/<agent_id>.md` (e.g., [`config/personas/agent-10001.md`](config/personas/agent-10001.md)). Keys must follow `agent-<digits>` (e.g., `agent-10017`).
+- **Persona Prompt (Required):** Create or edit `config/personas/<agent_id>.md` (e.g., [`config/personas/agent-10001.md`](config/personas/agent-10001.md)). Keys must follow `agent-<digits>`. **Recommended practice:** reserve `agent-10000`–`agent-19999` for shipped out-of-the-box personas and start custom configurator-added agent IDs at `agent-20000` (`agent-20000`, `agent-20001`, …) to avoid upstream ID collisions.
 - **Agent Definition:** Add or update the entry in [`config/settings/agent_settings.json`](config/settings/agent_settings.json) under `"agents"` (`username`, `displayname`, `model`, `icon_url`, `is_short_output`, `skills`) and include its ID in `"enabled_agents"` to join default panel debates.
 - **Avatars & Live Edits:** Drop custom PNGs into [`config/avatars/`](config/avatars) (referenced as `"avatars/<file>.png"`), or toggle agents, models, prompts, and skills live via **Slack App Home → Agents Tab**.
 
@@ -539,6 +539,12 @@ Slack fetches avatar URLs server-side using `BASE_AVATAR_URL` + `avatars/...` ([
 
 - Because Python 3.14+ defers annotation evaluation by default (PEP 649), union annotations mixing `|` with forward-referenced string literals (e.g., `str | "MyClass"`) silently succeed on Python 3.14+ but crash eagerly on import/startup on Python **3.11, 3.12, and 3.13**.
 - Fix: pull the latest commit (fixed in [`engine/core/models.py`](engine/core/models.py) via `from __future__ import annotations`), or add `from __future__ import annotations` at the top of any new module using `|` with string annotations. Run `pytest tests/unit/test_code_hygiene.py` (`test_no_eager_string_union_annotations_without_future`) to catch regressions before deploying to Python 3.11–3.13. *(Note: `requires-python` targets `>=3.11`, with Python `3.14+` as the primary verified runtime.)*
+
+### 9. Startup Configuration Validation Warnings (`data/startup_warnings.md` & `data/invalid_settings/`)
+
+On every server startup, [`ConfigIntegrityValidator`](engine/config_store/integrity.py), [`AppIntegrityValidator`](engine/orchestration/integrity_checks.py), and [`SkillRegistry`](engine/skills/registry.py) validate settings, duplicate JSON keys, persona/avatar files, workflows, RAG folders, skill definitions/slash triggers, and agent-skill/MCP cross-references:
+- **Persistent warning history (`data/startup_warnings.md`):** Whenever startup emits warnings, a dated Markdown entry is appended once per boot to `data/startup_warnings.md` (git-ignored, up to the latest 100 boots) and exposed on the authenticated `GET /api/health/ready` endpoint (`config_integrity` component + `startup_warnings`). Clean boots without warnings do not touch the file.
+- **Raw snapshot preservation (`data/invalid_settings/`):** Before duplicate JSON keys or invalid/dropped configuration entries are resolved or overwritten on a later `save()`, [`StartupDiagnosticsManager`](engine/config_store/startup_diagnostics.py) copies the untouched raw file into `data/invalid_settings/` (SHA-256 deduplicated) and suppresses emergency-backup refresh so clean backups are not overwritten.
 
 ---
 

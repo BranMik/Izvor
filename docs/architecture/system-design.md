@@ -148,9 +148,9 @@ Izvor uses the modern async context manager lifespan pattern in [`main.py`](file
 - **File**: [`services/rag/sync_engine.py`](file:///engine/services/rag/sync_engine.py)
 - **Behavior**: Scans `config/rag_knowledge/` for new, changed, or deleted documents, updating manifest hashes, `__meta__.config_hash` drift re-indexing, and LanceDB/Tantivy index vectors.
 
-### 8. Readiness Registry & Telemetry Batch Flusher
-- **Files**: [`services/readiness.py`](file:///engine/services/readiness.py), [`services/telemetry.py`](file:///engine/services/telemetry.py), [`services/metrics.py`](file:///engine/services/metrics.py)
-- **Behavior**: `readiness_registry` tracks `database` (critical, HTTP 503 on failure) and non-critical warm-up subsystems (`audit_integrity`, `pricing_cache`, `rag_sync`, `retention_prune`, `pii_masker`, `mcp_discovery`) surfaced on `GET /health/ready` and `GET /api/health/ready`, while `GET /api/metrics` renders Prometheus text metrics. `start_telemetry_flusher()` runs a loop-aware single-flight batch worker (`50` spans / `5.0s`), drained cleanly on shutdown by `drain_turn_traces()`.
+### 8. Readiness Registry, Startup Diagnostics & Telemetry Batch Flusher
+- **Files**: [`services/readiness.py`](file:///engine/services/readiness.py), [`config_store/startup_diagnostics.py`](file:///engine/config_store/startup_diagnostics.py), [`services/telemetry.py`](file:///engine/services/telemetry.py), [`services/metrics.py`](file:///engine/services/metrics.py)
+- **Behavior**: `readiness_registry` tracks `database` (critical, HTTP 503 on failure) and non-critical subsystems (`config_integrity`, `audit_integrity`, `pricing_cache`, `rag_sync`, `retention_prune`, `pii_masker`, `mcp_discovery`) surfaced on `GET /health/ready` and `GET /api/health/ready`, while `GET /api/metrics` renders Prometheus text metrics. `StartupDiagnosticsManager` archives raw duplicate/invalid configuration files to `data/invalid_settings/` prior to resolution and appends date-grouped startup warnings to `data/startup_warnings.md`. `start_telemetry_flusher()` runs a loop-aware single-flight batch worker (`50` spans / `5.0s`), drained cleanly on shutdown by `drain_turn_traces()`.
 
 ---
 
@@ -162,7 +162,7 @@ Izvor enforces a strict 3-tier architectural separation to isolate **implementer
    - Contains all assets intended to be customized by implementers when deploying or tailoring Izvor to a specific domain or organization:
      - `config/settings/agent_settings.json` — Debate panel agent roster, models, default skills, and active workflow topology.
      - `config/settings/system_settings.json` — System operational parameters, timeouts, model defaults, RAG chunking/embedding settings, P2 guardrail/PII NER/audit keyring config, and security burst limits.
-     - `config/personas/` — System prompt markdown templates for debate panel personas (`agent-10001.md` through `agent-10016.md`).
+     - `config/personas/` — System prompt markdown templates for debate panel personas (`agent-10001.md` through `agent-10017.md`; custom agents recommended at `agent-20000+`).
      - `config/workflows/` — Implementer-defined custom workflow presets (`idea_architecture_feasibility_review.json`, `idea_conceptual_feasibility_review.json`, `quick_tech_triage.json`, etc.).
      - `config/skills/` — Implementer-configurable agent tool skills (`document_authoring`, `document_reader`, `knowledge_base_rag`, `web_research`).
      - `config/avatars/` — Custom persona avatar images served at `/static/*` and `/avatars/*`.

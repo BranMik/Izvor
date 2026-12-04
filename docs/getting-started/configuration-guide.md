@@ -8,7 +8,7 @@ This guide is the complete implementer reference for customizing **Izvor** — c
   - [Quick-Reference Configuration Matrix](#quick-reference-configuration-matrix)
 - [2. Adding & Modifying Debate Agents](#2-adding--modifying-debate-agents)
   - [2.1 `config/settings/agent_settings.json` Schema & Field Impact](#21-configsettingsagent_settingsjson-schema--field-impact)
-  - [2.2 Example: Adding a New Debate Persona (`agent-10018`)](#22-example-adding-a-new-debate-persona-agent-10018)
+  - [2.2 Example: Adding a New Debate Persona (`agent-20000`)](#22-example-adding-a-new-debate-persona-agent-20000)
 - [3. Adding & Modifying Configurable Skills (`config/skills/`)](#3-adding--modifying-configurable-skills-configskills)
   - [3.1 Complete `SKILL.md` YAML Frontmatter Specification](#31-complete-skillmd-yaml-frontmatter-specification)
   - [3.2 Example A: Custom Python Tool-Backed Skill (`config/skills/jira_lookup/`)](#32-example-a-custom-python-tool-backed-skill-configskillsjira_lookup)
@@ -67,7 +67,7 @@ Debate panel personas are configured in [`config/settings/agent_settings.json`](
 |---|---|---|---|
 | `workflow_config` | `string` | Yes | Active workflow preset ID (matching `<id>.json` in `config/workflows/` or a built-in default like `"default_review_flow"`). If missing on disk, `AppIntegrityValidator` falls back to `"default_review_flow"`. |
 | `enabled_agents` | `list[string]` | Yes | Canonical IDs (e.g., `["agent-10001", "agent-10002"]`) of agents eligible for panel debates, Sandwich/Scatter-Gather middle pools, and `/open_debate`. Agents omitted here remain registered for explicit `/[Agent]` or `/include` calls unless invalid. If the key is omitted entirely, all valid agents in `agents` default to enabled. |
-| `agents` | `object` | Yes | Dictionary mapping canonical agent IDs to their configuration objects. Keys **must** match `^agent-\d+$` (e.g., `agent-10018`) — malformed keys are dropped on load by `AppIntegrityValidator.check_agent_id_format()`. |
+| `agents` | `object` | Yes | Dictionary mapping canonical agent IDs to their configuration objects. Keys **must** match `^agent-\d+$` — malformed keys are dropped on load by `AppIntegrityValidator.check_agent_id_format()`. **Recommended practice:** reserve `agent-10000`–`agent-19999` for shipped OOB agents and start custom agent IDs at `agent-20000` (`agent-20000`, `agent-20001`, …). |
 
 #### Per-Agent Fields (`agents["agent-XXXXX"]`)
 
@@ -84,11 +84,14 @@ Debate panel personas are configured in [`config/settings/agent_settings.json`](
 > **Mandatory Persona Prompt File (`config/personas/<agent_id>.md`)**:
 > Every key in `agents` **must** have a matching Markdown file at `config/personas/<agent_id>.md` (for example [`config/personas/agent-10001.md`](file:///config/personas/agent-10001.md)). During validation (`AgentSettingsManager._validate_agent_entry()` and `AppIntegrityValidator.check_missing_prompt_files()`), any agent entry without a matching `.md` file — or missing `model`, `username`, `displayname`, or `icon_url` — is **removed from active registration**.
 
-### 2.2 Example: Adding a New Debate Persona (`agent-10018`)
+### 2.2 Example: Adding a New Debate Persona (`agent-20000`)
 
-1. **Create the persona prompt file** at `config/personas/agent-10018.md`:
+> [!TIP]
+> **Custom Agent ID Range (`agent-20000+`)**: Shipped out-of-the-box personas occupy `agent-10001`–`agent-10017`. Starting your custom personas at `agent-20000` avoids ID collisions with future upstream additions.
+
+1. **Create the persona prompt file** at `config/personas/agent-20000.md`:
    ```markdown
-   <agent_specification id="agent-10018" role="The Data Engineer" cluster="Cluster 2: Architecture & Data">
+   <agent_specification id="agent-20000" role="The Data Engineer" cluster="Cluster 2: Architecture & Data">
      <cognitive_objective>
        Evaluate data pipelines, storage engines, schema evolution, ETL/ELT reliability, and analytics latency tradeoffs.
      </cognitive_objective>
@@ -116,10 +119,10 @@ Debate panel personas are configured in [`config/settings/agent_settings.json`](
      "workflow_config": "default_review_flow",
      "enabled_agents": [
        "agent-10001",
-       "agent-10018"
+       "agent-20000"
      ],
      "agents": {
-       "agent-10018": {
+       "agent-20000": {
          "username": "DataEngineer",
          "model": "gemini/gemini-3.8-flash",
          "displayname": "Data Engineer",
@@ -544,3 +547,19 @@ Top-level P2/P3 guardrail, PII NER, audit keyring, and retention keys configurab
   - `max_file_size_mb`: `50.0` (files larger than 50 MB are rejected by `read_document`).
   - `max_write_bytes`: `1048576` (1 MB cap on `write_document`).
   - **Filename & write confinement:** `validate_resource_filename()` blocks `..` traversal, absolute paths, `:`, NUL bytes, and Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1–9`, `LPT1–9`). `write_document` also unconditionally blocks `.py` files, `.env*`, `.git/`, and settings files, and respects any extra glob/path patterns added to `workspace_write_blacklist_additional` in `system_settings.json`.
+
+---
+
+## 8. Startup Configuration Validation & Diagnostics
+
+On every server boot (`main.py` `lifespan()`), Izvor runs a warn-and-continue validation sweep across all configuration tiers using [`ConfigIntegrityValidator`](file:///engine/config_store/integrity.py), [`AppIntegrityValidator`](file:///engine/orchestration/integrity_checks.py), [`SkillRegistry`](file:///engine/skills/registry.py), and [`StartupDiagnosticsManager`](file:///engine/config_store/startup_diagnostics.py):
+
+- **Checks performed at startup:**
+  - Duplicate JSON keys in `agent_settings.json`, `system_settings.json`, `system_agent_settings.json`, and workflow JSONs.
+  - Required system agents (`Challenger`, `Arbitrator`, `InternalRevisor`, `DiscussionScribe`, `PricingAgent`), `orchestrator` models, `engine/prompts/system_agents/*.md` files, and local avatar paths.
+  - Panel agent ID format (`^agent-\d+$`), required fields, missing persona `.md` files, orphaned `agent-*.md` or stray non-`agent-*.md` files in `config/personas/`, case-insensitive duplicate `username`/`displayname` collisions (including collisions with system agents), `enabled_agents` duplicates/typos, missing local avatar files, and `provider/model` string format.
+  - Workflow JSON parsing, duplicate workflow `id`/`name`, filename stem vs `id` mismatch, custom shadowing of reserved defaults, invalid `mode`, empty `fixed_config.chain`, and dangling agent references.
+  - RAG knowledge folder orphans under `config/rag_knowledge/` (ignoring `shared/`), plus `system_settings.json` logical bounds (`rag` chunk sizes, `output_constraints`, `log_level`, `guardrail_fail_mode`).
+  - Skill reload checks (same-tier duplicate skill `name`, built-in shadowing attempts, duplicate `/slash` triggers) and cross-layer checks (agent/system-agent `skills` existence, duplicates, scope mismatches, and `mcp_server` existence/enabled status).
+- **Raw-file archiving (`data/invalid_settings/`):** Whenever duplicate JSON keys, parse failures, dropped/invalid agents, or colliding workflow/skill files are detected, raw bytes are immediately copied to `data/invalid_settings/` (SHA-256 deduplicated, bounded, `.env*` excluded) before any in-memory resolution or later `save()` can overwrite them, and emergency backup refreshes are suppressed while issues remain.
+- **Persistent warning history (`data/startup_warnings.md`):** Warnings are appended once per startup under a dated Markdown heading in `data/startup_warnings.md` (configurable via `IZVOR_STARTUP_WARNINGS_FILE` / `IZVOR_INVALID_SETTINGS_DIR`) and surfaced on `GET /api/health/ready` (`config_integrity`, `startup_warnings_count`, `startup_warnings`).

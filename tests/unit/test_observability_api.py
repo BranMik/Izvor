@@ -29,11 +29,15 @@ def test_readiness_critical_only_503_gating() -> None:
         # 2. Startup completes + database ready + non-critical warmup degraded -> 200 degraded
         readiness_registry.mark_component("database", "ready", critical=True)
         readiness_registry.mark_component("pricing_cache", "degraded", detail="TimeoutError: remote down", critical=False)
+        readiness_registry.set_startup_warnings(
+            [{"category": "workflows", "message": "Sample startup warning", "source": "wf.json", "archived_copy": ""}]
+        )
         readiness_registry.mark_startup_complete(True)
 
         r_deg = client.get("/health/ready")
         assert r_deg.status_code == 200
         assert r_deg.json()["status"] == "degraded"
+        assert "startup_warnings" not in r_deg.json()
 
         r_admin_deg = client.get("/api/health/ready", headers=_basic_auth_header())
         assert r_admin_deg.status_code == 200
@@ -41,6 +45,8 @@ def test_readiness_critical_only_503_gating() -> None:
         assert body_deg["status"] == "degraded"
         assert body_deg["startup_complete"] is True
         assert body_deg["components"]["pricing_cache"]["detail"] == "TimeoutError: remote down"
+        assert body_deg["startup_warnings_count"] == 1
+        assert body_deg["startup_warnings"][0]["message"] == "Sample startup warning"
 
         # 3. Critical component failure -> 503 unhealthy
         readiness_registry.mark_component("database", "failed", detail="OperationalError: disk full", critical=True)

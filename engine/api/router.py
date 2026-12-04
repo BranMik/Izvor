@@ -256,6 +256,8 @@ async def admin_readiness_check() -> JSONResponse:
         service="Izvor Multi-Agent Hub",
         startup_complete=summary["startup_complete"],
         components=summary["components"],
+        startup_warnings_count=summary.get("startup_warnings_count", 0),
+        startup_warnings=summary.get("startup_warnings", []),
     )
     return JSONResponse(content=payload.model_dump(), status_code=code)
 

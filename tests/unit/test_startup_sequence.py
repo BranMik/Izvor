@@ -62,3 +62,70 @@ def test_testclient_startup_lifecycle():
         response = client.get("/docs")
         assert response.status_code == 200
 
+
+@pytest.mark.anyio
+async def test_lifespan_clean_repo_config_has_zero_config_warnings(tmp_path):
+    """
+    Verify that booting lifespan against the shipped repo configuration emits zero
+    config/persona/workflow/skill integrity warnings and records config_integrity readiness.
+    """
+    from config_store.startup_diagnostics import startup_diagnostics
+    from core.config import set_admin_credentials_override
+    from services.readiness import readiness_registry
+
+    warnings_md = tmp_path / "startup_warnings.md"
+    invalid_dir = tmp_path / "invalid_settings"
+    startup_diagnostics.configure_paths(invalid_settings_dir=invalid_dir, warnings_file=warnings_md)
+    set_admin_credentials_override("admin", "test-pass")
+    try:
+        async with lifespan(app):
+            summary = readiness_registry.get_summary()
+            assert "config_integrity" in summary["components"]
+            non_audit_warnings = [
+                w for w in summary["startup_warnings"] if w.get("category") != "audit_integrity"
+            ]
+            assert non_audit_warnings == [], f"Unexpected startup config warnings: {non_audit_warnings}"
+            if not summary["startup_warnings"]:
+                assert summary["components"]["config_integrity"]["status"] == "ready"
+                assert not warnings_md.exists()
+    finally:
+        set_admin_credentials_override(None, None)
+
+
+@pytest.mark.anyio
+async def test_lifespan_flushes_startup_warnings_once_per_boot(tmp_path):
+    """
+    Verify that startup warnings detected during lifespan are flushed once to startup_warnings.md
+    and surfaced on readiness_registry.
+    """
+    from config_store.agent_settings import settings_manager
+    from config_store.startup_diagnostics import startup_diagnostics
+    from core.config import set_admin_credentials_override
+    from services.readiness import readiness_registry
+
+    warnings_md = tmp_path / "startup_warnings.md"
+    invalid_dir = tmp_path / "invalid_settings"
+    startup_diagnostics.configure_paths(invalid_settings_dir=invalid_dir, warnings_file=warnings_md)
+
+    # Inject a stray persona file into an isolated personas dir for this boot
+    iso_personas = tmp_path / "personas"
+    iso_personas.mkdir()
+    for aid in settings_manager.agents_config:
+        (iso_personas / f"{aid}.md").write_text(f"# {aid}", encoding="utf-8")
+    (iso_personas / "stray_persona.md").write_text("# Stray", encoding="utf-8")
+
+    settings_manager.configure_paths(personas_dir=iso_personas)
+    set_admin_credentials_override("admin", "test-pass")
+    try:
+        async with lifespan(app):
+            summary = readiness_registry.get_summary()
+            assert summary["components"]["config_integrity"]["status"] == "degraded"
+            assert any("stray_persona.md" in w["message"] for w in summary["startup_warnings"])
+            assert warnings_md.is_file()
+            text = warnings_md.read_text(encoding="utf-8")
+            assert text.count("## ") == 1
+            assert "stray_persona.md" in text
+    finally:
+        set_admin_credentials_override(None, None)
+        settings_manager.reset_paths()
+

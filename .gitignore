@@ -73,6 +73,8 @@ data/state/*
 !data/state/app_settings.json
 !data/state/.gitkeep
 data/.rag_cache/
+data/invalid_settings/
+data/startup_warnings.md
 data/*.db*
 *.db
 *.db-wal

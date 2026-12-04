@@ -81,6 +81,8 @@ def test_default_paths_exist_or_resolve_to_repo_layout():
     assert paths.DB_PATH == root / "data" / "izvor.db"
     assert paths.APP_SETTINGS_FILE == root / "data" / "state" / "app_settings.json"
     assert paths.PRESIDIO_SKILL_EXCLUSIONS_FILE == root / "data" / "state" / "presidio_skill_exclusions.json"
+    assert paths.INVALID_SETTINGS_DIR == root / "data" / "invalid_settings"
+    assert paths.STARTUP_WARNINGS_FILE == root / "data" / "startup_warnings.md"
     assert paths.AGENT_BACKUP_FILE == root / "data" / "backups" / "agent_settings_backup.json"
     assert paths.SYSTEM_AGENT_BACKUP_FILE == root / "data" / "backups" / "system_agent_settings_backup.json"
     assert paths.APP_BACKUP_FILE == root / "data" / "backups" / "app_settings_backup.json"
@@ -109,6 +111,8 @@ def test_environment_variable_overrides(tmp_path):
     custom_notes = tmp_path / "custom_notes"
     custom_histories = tmp_path / "custom_histories"
     custom_exclusions = tmp_path / "custom_exclusions.json"
+    custom_invalid_dir = tmp_path / "custom_invalid_settings"
+    custom_warnings_file = tmp_path / "custom_startup_warnings.md"
 
     custom_env = {
         "IZVOR_DATA_DIR": str(custom_data),
@@ -121,6 +125,8 @@ def test_environment_variable_overrides(tmp_path):
         "IZVOR_THREAD_NOTES_DIR": str(custom_notes),
         "IZVOR_HISTORIES_DIR": str(custom_histories),
         "IZVOR_PRESIDIO_SKILL_EXCLUSIONS_FILE": str(custom_exclusions),
+        "IZVOR_INVALID_SETTINGS_DIR": str(custom_invalid_dir),
+        "IZVOR_STARTUP_WARNINGS_FILE": str(custom_warnings_file),
     }
 
     assert paths._resolve_env_path("IZVOR_DATA_DIR", paths.DATA_DIR, env=custom_env) == custom_data
@@ -133,6 +139,8 @@ def test_environment_variable_overrides(tmp_path):
     assert paths._resolve_env_path("IZVOR_THREAD_NOTES_DIR", paths.THREAD_NOTES_DIR, env=custom_env) == custom_notes
     assert paths._resolve_env_path("IZVOR_HISTORIES_DIR", paths.FLAT_HISTORIES_DIR, env=custom_env) == custom_histories
     assert paths._resolve_env_path("IZVOR_PRESIDIO_SKILL_EXCLUSIONS_FILE", paths.PRESIDIO_SKILL_EXCLUSIONS_FILE, env=custom_env) == custom_exclusions
+    assert paths._resolve_env_path("IZVOR_INVALID_SETTINGS_DIR", paths.INVALID_SETTINGS_DIR, env=custom_env) == custom_invalid_dir
+    assert paths._resolve_env_path("IZVOR_STARTUP_WARNINGS_FILE", paths.STARTUP_WARNINGS_FILE, env=custom_env) == custom_warnings_file
 
 
 def test_circular_import_resilience():
@@ -145,6 +153,7 @@ def test_circular_import_resilience():
         "core.model_catalog",
         "config_store.agent_settings",
         "config_store.app_settings",
+        "config_store.startup_diagnostics",
         "config_store.system_settings",
         "services.thread_skills_store",
         "config_store.workflow_manager",

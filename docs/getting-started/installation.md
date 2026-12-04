@@ -115,6 +115,8 @@ Refer to [`core/config.py`](file:///engine/core/config.py) and [`core/paths.py`]
 | `BASE_AVATAR_URL` | Recommended | `https://izvor.local/` | Public HTTPS URL of this deployment so Slack servers can fetch custom persona avatars at `/avatars/*`. |
 | `TOOLS_WORKSPACE_DIR` | No | `.` | Workspace root directory (`IZVOR_WORKSPACE_DIR` also supported); agent document tools remain sandboxed to `agents_resources/`. |
 | `IZVOR_DB_PATH` | No | `data/izvor.db` | Path to persistent SQLite WAL state database (part of the `IZVOR_*` path overrides in [`core/paths.py`](file:///engine/core/paths.py)). |
+| `IZVOR_INVALID_SETTINGS_DIR` | No | `data/invalid_settings` | Directory where untouched raw copies of invalid/duplicate config files are archived before resolution. |
+| `IZVOR_STARTUP_WARNINGS_FILE` | No | `data/startup_warnings.md` | Path to the persistent date-grouped Markdown log of startup configuration warnings. |
 | `WEB_CONCURRENCY` | No | `1` | Must remain `1`; Izvor coordinates in-memory `asyncio.Task` cancellation and thread state within a single worker process. |
 | `THREAD_STATE_TTL_SECONDS` | No | `3600.0` | Idle TTL in seconds before inactive in-memory thread state is evicted (`MAX_TRACKED_THREADS` defaults to `500`). |
 | `USAGE_CHANNEL_NAME` | No | `izvor-usage` | Default Slack channel name (`USAGE_CHANNEL_ID` optional) for posting thread token/cost summaries. |
@@ -131,7 +133,7 @@ Izvor separates its codebase into three distinct physical pillars ([`core/paths.
 
 ### 1. Implementer Configuration (`config/`) — *Customize Freely*
 All domain-specific customization lives inside `config/`:
-- **Debate Panel Roster ([`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json))**: Define your debate panel agents (16 default OOB: `agent-10001`..`agent-10016`), their display names, LLM models, `is_short_output` flags, assigned tool skills, `enabled_agents`, and active `workflow_config`.
+- **Debate Panel Roster ([`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json))**: Define your debate panel agents (17 default OOB: `agent-10001`..`agent-10017`; start custom agent IDs at `agent-20000+`), their display names, LLM models, `is_short_output` flags, assigned tool skills, `enabled_agents`, and active `workflow_config`.
 - **Debate Persona Prompts ([`config/personas/`](file:///config/personas))**: Edit or add markdown system prompts (e.g., `config/personas/agent-10001.md`) to shape each agent's personality, domain expertise, and analytical style.
 - **Workflow Topologies ([`config/workflows/`](file:///config/workflows))**: Create or modify custom multi-agent workflow JSON presets (Sandwich chains, Fixed sequences, Parallel Dialectic pools).
 - **Agent Tool Skills ([`config/skills/`](file:///config/skills))**: Add or customize extensible tool-backed agent skills (4 OOB: `web_research`, `knowledge_base_rag`, `document_reader`, `document_authoring`).
@@ -140,7 +142,7 @@ All domain-specific customization lives inside `config/`:
 
 ### 2. Core Engine & Built-ins (`engine/`) — *Do Not Modify During Configuration*
 The `engine/` directory contains the core Python runtime (**155 modules** across **11 packages**, including `engine/config_store/` and `engine/api/`) and immutable system definitions. Avoid modifying files in `engine/` unless performing a deliberate architectural refactoring:
-- **System Agents & Orchestrator ([`engine/settings/system_agent_settings.json`](file:///engine/settings/system_agent_settings.json))**: Read-only engine configuration for the `orchestrator` (`fast_model`, `reasoning_model`) and the **4 built-in `system_agents`** (`InternalRevisor`, `Challenger`, `Arbitrator`, and `DiscussionScribe`), backed up to [`data/backups/system_agent_settings_backup.json`](file:///data/backups/system_agent_settings_backup.json) for emergency failover.
+- **System Agents & Orchestrator ([`engine/settings/system_agent_settings.json`](file:///engine/settings/system_agent_settings.json))**: Read-only engine configuration for the `orchestrator` (`fast_model`, `reasoning_model`) and the **5 built-in `system_agents`** (`InternalRevisor`, `Challenger`, `Arbitrator`, `DiscussionScribe`, and `PricingAgent`), backed up to [`data/backups/system_agent_settings_backup.json`](file:///data/backups/system_agent_settings_backup.json) for emergency failover.
 - **Built-in System Prompts ([`engine/prompts/system_agents/`](file:///engine/prompts/system_agents) & [`engine/prompts/shared/`](file:///engine/prompts/shared))**: Core prompt assembly rules, nomination syntax, and system prompt templates (`Arbitrator.md`, `Challenger.md`, `Discussion_Scribe_Live.md`, `Discussion_Scribe_Conclusion.md`, `InternalRevisor.md`, `Intent_Extractor.md`, `Language_Detector.md`, `Pricing_Agent.md`).
 - **Built-in Control & Modifier Skills ([`engine/skills/builtin/`](file:///engine/skills/builtin))**: **19 built-in** orchestration and directive skills (`control_plane`, `first`, `forget_thread`, `rounds`, `max_words`, `min_words`, `scribe_max_words`, `scribe_min_words`, `open_debate`, `grant_skill`, `grant_skill_for_all`, `revoke_skill_for_all`, `revoke_constraint`, `exclude_agents`, `include_agents`, `list_skills`, `stop_discussion`, `thread_history`, `usage_summary`).
 - **Seed Workflows ([`engine/workflows/`](file:///engine/workflows))**: Protected system default workflow presets (`default_review_flow.json`, `default_sandwich.json`, `parallel_dialectic_flow.json`).
@@ -149,7 +151,7 @@ The `engine/` directory contains the core Python runtime (**155 modules** across
 The `data/` directory stores live databases, caches, audit logs, and Slack UI state:
 - **Slack App Home State ([`data/state/app_settings.json`](file:///data/state/app_settings.json))**: Stores runtime toggles (circuit breaker thresholds, daily USD budget, Scribe toggle, convergence fast-forward, workspace baseline context). **Modify these via the Slack App Home UI rather than editing the JSON file directly.**
 - **Presidio Skill Exclusions ([`data/state/presidio_skill_exclusions.json`](file:///data/state/presidio_skill_exclusions.json))**: Automatically synchronized keyword allowlists for registered skills so Presidio NER never masks valid skill or tool identifiers.
-- **SQLite State Engine (`data/izvor.db`)**, **Audit Logs (`data/audit/`)**, **LanceDB Indices (`data/.rag_cache/lancedb/`)**, **Pricing Cache (`data/pricing/`)**, **Backups (`data/backups/`)**, **Scribe Thread Notes (`data/thread_notes/`)**, **Thread Downloads (`data/downloads/`)**, and **Transcripts (`data/flat-histories/`)**.
+- **SQLite State Engine (`data/izvor.db`)**, **Audit Logs (`data/audit/`)**, **LanceDB Indices (`data/.rag_cache/lancedb/`)**, **Pricing Cache (`data/pricing/`)**, **Backups (`data/backups/`)**, **Startup Warnings (`data/startup_warnings.md`)**, **Archived Invalid Settings (`data/invalid_settings/`)**, **Scribe Thread Notes (`data/thread_notes/`)**, **Thread Downloads (`data/downloads/`)**, and **Transcripts (`data/flat-histories/`)**.
 
 ---
 

@@ -27,6 +27,11 @@ from config_store.app_settings import (
 )
 from config_store.integrity import ConfigIntegrityValidator
 from config_store.settings_store import JsonSettingsStore, atomic_write_json
+from config_store.startup_diagnostics import (
+    StartupDiagnosticsManager,
+    StartupWarning,
+    startup_diagnostics,
+)
 from config_store.system_settings import (
     McpServerConfig,
     SystemSettingsManager,
@@ -44,6 +49,8 @@ __all__ = [
     "ConfigIntegrityValidator",
     "JsonSettingsStore",
     "McpServerConfig",
+    "StartupDiagnosticsManager",
+    "StartupWarning",
     "SystemSettingsManager",
     "SystemSettingsModel",
     "WorkflowManager",
@@ -64,6 +71,7 @@ __all__ = [
     "set_prompt_builder_hook",
     "settings_manager",
     "slugify",
+    "startup_diagnostics",
     "sync_settings_if_modified",
     "system_settings_manager",
     "unregister_on_agents_changed",
