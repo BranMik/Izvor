@@ -294,36 +294,71 @@ def test_new_upstream_oob_agents_auto_enable_with_existing_agent_state(tmp_path:
     assert "agent-10005" not in enabled  # opt-in stays off until enabled
 
 
-def test_base_and_custom_files_are_byte_immutable_across_all_mutations_and_deltas_prune(tmp_path: Path):
+def test_base_is_immutable_ui_model_skills_write_custom_and_prune_and_state_holds_toggles_only(tmp_path: Path):
     p = _seed_base_env(tmp_path)
+    (p["personas_dir"] / "agent-20001.md").write_text("# DomainArchitect", encoding="utf-8")
     p["custom_file"].write_text(
-        json.dumps({"removed_default_agents": [], "agents": {"agent-10001": {"model": "openai/gpt-6-luna"}}}, indent=2),
+        json.dumps(
+            {
+                "removed_default_agents": [],
+                "agents": {
+                    "agent-10001": {"model": "openai/gpt-6-luna"},
+                    "agent-20001": {
+                        "username": "DomainArchitect",
+                        "displayname": "Domain Architect",
+                        "model": "anthropic/claude-opus-5-5",
+                        "icon_url": "avatars/av1.png",
+                        "is_short_output": True,
+                        "skills": ["web_research"],
+                    },
+                },
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
     base_bytes_before = p["base_file"].read_bytes()
     custom_bytes_before = p["custom_file"].read_bytes()
 
     mgr = _make_manager(p)
+    # Operational toggle & workflow mutations write ONLY to agent_state.json; custom overlay untouched
     mgr.set_agent_enabled("agent-10001", False, save=True)
-    mgr.set_agent_model("agent-10002", "openai/gpt-6.2-astra", save=True)
-    mgr.set_agent_skills("agent-10003", ["web_research"], save=True)
     mgr.set_workflow_config("default_sandwich", save=True)
     mgr.apply_workflow("default_review_flow", save=True)
     mgr.set_all_agents_enabled(False, save=True)
     mgr.reset(save=True)
-
-    # Revert model and skills back to merged config values -> deltas should prune
-    mgr.set_agent_model("agent-10002", "anthropic/claude-opus-5-5", save=True)
-    mgr.set_agent_skills("agent-10003", [], save=True)
-
-    assert p["base_file"].read_bytes() == base_bytes_before
     assert p["custom_file"].read_bytes() == custom_bytes_before
 
+    # Model & skill mutations write directly to agent_settings_custom.json
+    mgr.set_agent_model("agent-10002", "openai/gpt-6.2-astra", save=True)
+    mgr.set_agent_skills("agent-10003", ["web_research"], save=True)
+    mgr.set_agent_model("agent-20001", "openai/gpt-6-luna", save=True)
+
+    custom_mid = json.loads(p["custom_file"].read_text(encoding="utf-8"))
+    assert custom_mid["agents"]["agent-10002"] == {"model": "openai/gpt-6.2-astra"}
+    assert custom_mid["agents"]["agent-10003"] == {"skills": ["web_research"]}
+    assert custom_mid["agents"]["agent-20001"]["model"] == "openai/gpt-6-luna"
+    assert mgr.get_agent_sources()["agent-10002"] == "custom_override"
+    assert mgr.get_agent_sources()["agent-10003"] == "custom_override"
+    assert mgr.get_agent_sources()["agent-20001"] == "custom"
+
+    # Revert OOB model and skills back to base catalog values -> keys & empty OOB entries prune
+    mgr.set_agent_model("agent-10002", "anthropic/claude-opus-5-5", save=True)
+    mgr.set_agent_skills("agent-10003", [], save=True)
+    custom_after = json.loads(p["custom_file"].read_text(encoding="utf-8"))
+    assert "agent-10002" not in custom_after["agents"]
+    assert "agent-10003" not in custom_after["agents"]
+    assert mgr.get_agent_sources()["agent-10002"] == "base"
+    assert mgr.get_agent_sources()["agent-10003"] == "base"
+    assert custom_after["agents"]["agent-20001"]["model"] == "openai/gpt-6-luna"
+
+    assert p["base_file"].read_bytes() == base_bytes_before
+
     state_on_disk = json.loads(p["state_file"].read_text(encoding="utf-8"))
-    assert state_on_disk["workflow_config"] == "default_review_flow"
-    assert state_on_disk["agent_enabled_overrides"] == {}
-    assert state_on_disk["model_overrides"] == {}
-    assert "skill_overrides" not in state_on_disk
+    assert state_on_disk == {
+        "workflow_config": "default_review_flow",
+        "agent_enabled_overrides": {},
+    }
 
 
 def test_sync_if_modified_handles_create_modify_and_delete(tmp_path: Path):
@@ -412,7 +447,6 @@ def test_ensure_files_scaffold_and_handle_permission_error(tmp_path: Path):
     assert json.loads(p["state_file"].read_text(encoding="utf-8")) == {
         "workflow_config": "default_review_flow",
         "agent_enabled_overrides": {},
-        "model_overrides": {},
     }
 
     p["custom_file"].unlink()

@@ -2,6 +2,7 @@
 Unit tests for core.model_catalog and Slack App Home model selection dropdown.
 """
 
+import json
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -119,9 +120,12 @@ def test_agent_settings_set_agent_model(tmp_path):
     assert mgr.set_agent_model("agent-10001", "openai/gpt-6-luna") is True
     assert mgr.agents_config["agent-10001"]["model"] == "openai/gpt-6-luna"
 
-    # Reload from isolated agent_state.json and verify base settings_file was never touched
+    # Reload from isolated agent_settings_custom.json and verify base settings_file & agent_state.json were never touched
     assert not test_settings_file.exists()
-    assert (tmp_path / "agent_state.json").exists()
+    assert not (tmp_path / "agent_state.json").exists()
+    custom_file = tmp_path / "agent_settings_custom.json"
+    assert custom_file.exists()
+    assert json.loads(custom_file.read_text(encoding="utf-8"))["agents"]["agent-10001"]["model"] == "openai/gpt-6-luna"
     mgr2 = AgentSettingsManager(settings_file=test_settings_file)
     mgr2.load()
     assert mgr2.agents_config["agent-10001"]["model"] == "openai/gpt-6-luna"

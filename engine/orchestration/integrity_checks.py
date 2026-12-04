@@ -43,8 +43,6 @@ class AppIntegrityValidator(ConfigIntegrityValidator):
         def _agent_source_file(agent_key: str) -> str:
             if agent_sources:
                 src = agent_sources.get(agent_key)
-                if src == "state_override":
-                    return "agent_state.json"
                 if src in ("custom", "custom_override"):
                     return "agent_settings_custom.json"
             return "agent_settings.json"

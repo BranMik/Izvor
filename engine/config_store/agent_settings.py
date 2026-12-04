@@ -117,8 +117,8 @@ class AgentSettingsManager:
     Manages persistent agent configurations, system agent models, and workflow selection
     across a three-layer architecture:
     1. Base OOB catalog (config/settings/agent_settings.json, read-only)
-    2. Implementer custom overlay (config/settings/agent_settings_custom.json, read-only)
-    3. Runtime/Slack UI state (data/state/agent_state.json, read/write)
+    2. Implementer custom overlay (config/settings/agent_settings_custom.json, read/write for agent overrides & additions)
+    3. Runtime/Slack UI state (data/state/agent_state.json, read/write for workflow_config & agent_enabled_overrides)
     plus read-only system agents (engine/settings/system_agent_settings.json).
     Includes atomic file writes, 7-day emergency backups, non-destructive failover, and manual restore.
     """
@@ -263,8 +263,6 @@ class AgentSettingsManager:
         self._agent_sources: dict[str, str] = {}
         self._removed_default_agents: set[str] = set()
         self._agent_enabled_overrides: dict[str, bool] = {}
-        self._model_overrides: dict[str, str] = {}
-        self._skill_overrides: dict[str, list[str]] = {}
         self._custom_challenger_agent: str | None = None
         self._custom_arbitrator_agent: str | None = None
         self._rendered_output_constraints: tuple[int, int] | None = None
@@ -543,7 +541,6 @@ class AgentSettingsManager:
         placeholder = {
             "workflow_config": DEFAULT_WORKFLOW_ID,
             "agent_enabled_overrides": {},
-            "model_overrides": {},
         }
         try:
             with self._save_lock:
@@ -1002,11 +999,8 @@ class AgentSettingsManager:
                 custom_data, set(raw_base_agents.keys())
             )
 
-        config_agents, removed_ids, agent_sources = merge_agent_catalog(
-            raw_base_agents, custom_data=custom_data, state_data=None
-        )
-        merged_agents, _, _ = merge_agent_catalog(
-            raw_base_agents, custom_data=custom_data, state_data=state_data
+        merged_agents, removed_ids, agent_sources = merge_agent_catalog(
+            raw_base_agents, custom_data=custom_data
         )
 
         wf_dir = getattr(getattr(self, "workflow_manager", None), "workflows_dir", None)
@@ -1096,30 +1090,10 @@ class AgentSettingsManager:
         self._state_raw_data = copy.deepcopy(validated_state)
         self._raw_data = copy.deepcopy(validated_state)
         self._config_agents = {
-            k: copy.deepcopy(config_agents[k]) for k in valid_agents if k in config_agents
+            k: copy.deepcopy(merged_agents[k]) for k in valid_agents if k in merged_agents
         }
         self._removed_default_agents = set(removed_ids)
-
-        effective_sources = {k: agent_sources[k] for k in valid_agents if k in agent_sources}
-        raw_skill_ov = validated_state.get("skill_overrides")
-        self._skill_overrides = {}
-        if isinstance(raw_skill_ov, dict):
-            for k, v in raw_skill_ov.items():
-                if isinstance(k, str) and k in valid_agents and isinstance(v, list):
-                    self._skill_overrides[k] = [s.strip() for s in v if isinstance(s, str) and s.strip()]
-                    effective_sources[k] = "state_override"
-        self._agent_sources = effective_sources
-
-        raw_model_ov = validated_state.get("model_overrides")
-        self._model_overrides = (
-            {
-                k: v.strip()
-                for k, v in raw_model_ov.items()
-                if isinstance(k, str) and k in valid_agents and isinstance(v, str) and v.strip()
-            }
-            if isinstance(raw_model_ov, dict)
-            else {}
-        )
+        self._agent_sources = {k: agent_sources[k] for k in valid_agents if k in agent_sources}
 
         raw_enabled_ov = validated_state.get("agent_enabled_overrides")
         self._agent_enabled_overrides = (
@@ -1416,8 +1390,8 @@ class AgentSettingsManager:
 
     def save(self) -> bool:
         """
-        Saves runtime UI state (workflow_config, delta-based agent_enabled_overrides,
-        model_overrides, and optional skill_overrides) exclusively to data/state/agent_state.json.
+        Saves runtime UI toggle and workflow state (workflow_config and delta-based
+        agent_enabled_overrides) exclusively to data/state/agent_state.json.
         Never modifies config/settings/agent_settings.json or config/settings/agent_settings_custom.json.
         Returns True when persisted successfully; rolls back in-memory _state_raw_data on error.
         """
@@ -1430,10 +1404,10 @@ class AgentSettingsManager:
         data = copy.deepcopy(prev_state_raw)
         data.pop("system_agents", None)
         data.pop("orchestrator", None)
+        data.pop("model_overrides", None)
+        data.pop("skill_overrides", None)
 
         enabled_overrides: dict[str, bool] = {}
-        model_overrides: dict[str, str] = {}
-        skill_overrides: dict[str, list[str]] = {}
 
         for aid in sorted(self.agents_config.keys()):
             cfg = self.agents_config[aid]
@@ -1445,24 +1419,8 @@ class AgentSettingsManager:
             if is_enabled != default_enabled:
                 enabled_overrides[aid] = is_enabled
 
-            if base_cfg is not None:
-                cur_model = str(cfg.get("model", "")).strip()
-                base_model = str(base_cfg.get("model", "")).strip()
-                if cur_model and cur_model != base_model:
-                    model_overrides[aid] = cur_model
-
-                cur_skills = [s.strip() for s in cfg.get("skills", []) if isinstance(s, str) and s.strip()]
-                base_skills = [s.strip() for s in base_cfg.get("skills", []) if isinstance(s, str) and s.strip()]
-                if cur_skills != base_skills:
-                    skill_overrides[aid] = cur_skills
-
         data["workflow_config"] = wf_ref
         data["agent_enabled_overrides"] = enabled_overrides
-        data["model_overrides"] = model_overrides
-        if skill_overrides:
-            data["skill_overrides"] = skill_overrides
-        else:
-            data.pop("skill_overrides", None)
 
         with self._save_lock:
             target_file = self.active_agent_state_file
@@ -1471,8 +1429,6 @@ class AgentSettingsManager:
                 self._state_raw_data = copy.deepcopy(data)
                 self._raw_data = copy.deepcopy(data)
                 self._agent_enabled_overrides = dict(enabled_overrides)
-                self._model_overrides = dict(model_overrides)
-                self._skill_overrides = copy.deepcopy(skill_overrides)
                 self._backup_sources.discard("agent_state.json")
                 self.is_running_from_backup = bool(self._backup_sources)
                 if not self.is_running_from_backup:
@@ -1485,8 +1441,7 @@ class AgentSettingsManager:
                     logger.debug(f"[SETTINGS] Error checking agent_state file mtime: {e}")
                 logger.info(
                     f"[SETTINGS] Saved runtime agent state ({len(self.enabled_agents)} enabled, "
-                    f"{len(enabled_overrides)} enabled overrides, {len(model_overrides)} model overrides, "
-                    f"workflow_config='{wf_ref}') to {target_file.name}"
+                    f"{len(enabled_overrides)} enabled overrides, workflow_config='{wf_ref}') to {target_file.name}"
                 )
                 self.check_and_update_state_backup()
                 _notify_agents_changed()
@@ -1496,6 +1451,91 @@ class AgentSettingsManager:
                 self._raw_data = copy.deepcopy(prev_state_raw)
                 logger.error(f"[SETTINGS] Error saving agent state: {e}")
                 return False
+
+    def save_custom_settings(self) -> bool:
+        """
+        Persists implementer overlay and Slack UI agent definition changes (models, skills,
+        custom agents, removed_default_agents) losslessly to config/settings/agent_settings_custom.json.
+        Never modifies config/settings/agent_settings.json or data/state/agent_state.json.
+        """
+        prev_custom_raw = (
+            copy.deepcopy(self._custom_raw_data)
+            if hasattr(self, "_custom_raw_data") and isinstance(self._custom_raw_data, dict)
+            else {}
+        )
+        data = copy.deepcopy(prev_custom_raw)
+        if not isinstance(data.get("removed_default_agents"), list):
+            data["removed_default_agents"] = sorted(self._removed_default_agents)
+        if not isinstance(data.get("agents"), dict):
+            data["agents"] = {}
+
+        with self._save_lock:
+            target_file = self.active_custom_settings_file
+            try:
+                self._atomic_write_json(target_file, data)
+                self._custom_raw_data = copy.deepcopy(data)
+                self._backup_sources.discard("agent_settings_custom.json")
+                self.is_running_from_backup = bool(self._backup_sources)
+                if not self.is_running_from_backup:
+                    self.backup_error_reason = None
+                self._has_custom_integrity_issues = False
+                self._custom_file_existed = True
+                try:
+                    self._last_custom_loaded_mtime = target_file.stat().st_mtime
+                except OSError as e:
+                    logger.debug(f"[SETTINGS] Error checking custom settings file mtime: {e}")
+                logger.info(f"[SETTINGS] Saved custom agent overlay to {target_file.name}")
+                self.check_and_update_custom_backup()
+                _notify_agents_changed()
+                return True
+            except (OSError, TypeError, ValueError) as e:
+                self._custom_raw_data = prev_custom_raw
+                logger.error(f"[SETTINGS] Error saving custom agent overlay: {e}")
+                return False
+
+    def _update_custom_agent_field(self, agent_key: str, field: str, value: Any) -> None:
+        """Updates or prunes a field for an agent in _custom_raw_data['agents'] and _config_agents."""
+        if not isinstance(self._custom_raw_data, dict):
+            self._custom_raw_data = {}
+        if not isinstance(self._custom_raw_data.get("removed_default_agents"), list):
+            self._custom_raw_data["removed_default_agents"] = sorted(self._removed_default_agents)
+        custom_agents = self._custom_raw_data.get("agents")
+        if not isinstance(custom_agents, dict):
+            custom_agents = {}
+            self._custom_raw_data["agents"] = custom_agents
+
+        base_agents = self._base_raw_data.get("agents", {}) if isinstance(self._base_raw_data, dict) else {}
+        base_entry = base_agents.get(agent_key) if isinstance(base_agents, dict) else None
+
+        existing = custom_agents.get(agent_key)
+        entry = dict(existing) if isinstance(existing, dict) else {}
+
+        if isinstance(base_entry, dict):
+            if field == "model":
+                base_val: Any = str(base_entry.get("model", "")).strip()
+            elif field == "skills":
+                base_val = [s.strip() for s in base_entry.get("skills", []) if isinstance(s, str) and s.strip()]
+            else:
+                base_val = base_entry.get(field)
+
+            if value == base_val:
+                entry.pop(field, None)
+            else:
+                entry[field] = copy.deepcopy(value)
+
+            if entry:
+                custom_agents[agent_key] = entry
+                self._agent_sources[agent_key] = "custom_override"
+            else:
+                custom_agents.pop(agent_key, None)
+                self._agent_sources[agent_key] = "base"
+        else:
+            entry[field] = copy.deepcopy(value)
+            custom_agents[agent_key] = entry
+            self._agent_sources[agent_key] = "custom"
+
+        if agent_key in self._config_agents and isinstance(self._config_agents[agent_key], dict):
+            self._config_agents[agent_key][field] = copy.deepcopy(value)
 
     def sync_if_modified(self) -> bool:
         """
@@ -1568,9 +1608,10 @@ class AgentSettingsManager:
             "_custom_challenger_agent": self._custom_challenger_agent,
             "_custom_arbitrator_agent": self._custom_arbitrator_agent,
             "_rendered_output_constraints": self._rendered_output_constraints,
+            "_custom_raw_data": copy.deepcopy(self._custom_raw_data),
+            "_config_agents": copy.deepcopy(self._config_agents),
+            "_agent_sources": dict(self._agent_sources),
             "_agent_enabled_overrides": dict(self._agent_enabled_overrides),
-            "_model_overrides": dict(self._model_overrides),
-            "_skill_overrides": copy.deepcopy(self._skill_overrides),
         }
 
     def _restore_mutable_state(self, snap: dict[str, Any]) -> None:
@@ -1588,9 +1629,10 @@ class AgentSettingsManager:
         self._custom_challenger_agent = snap["_custom_challenger_agent"]
         self._custom_arbitrator_agent = snap["_custom_arbitrator_agent"]
         self._rendered_output_constraints = snap["_rendered_output_constraints"]
+        self._custom_raw_data = copy.deepcopy(snap["_custom_raw_data"])
+        self._config_agents = copy.deepcopy(snap["_config_agents"])
+        self._agent_sources = dict(snap["_agent_sources"])
         self._agent_enabled_overrides = dict(snap["_agent_enabled_overrides"])
-        self._model_overrides = dict(snap["_model_overrides"])
-        self._skill_overrides = copy.deepcopy(snap["_skill_overrides"])
 
     @staticmethod
     def _probe_file_mtime(path: Path) -> tuple[bool, float]:
@@ -1609,8 +1651,6 @@ class AgentSettingsManager:
         snap.update({
             "system_agents_config": copy.deepcopy(self._system_agents_config),
             "orchestrator_config": copy.deepcopy(self._orchestrator_config),
-            "_config_agents": copy.deepcopy(self._config_agents),
-            "_agent_sources": dict(self._agent_sources),
             "_removed_default_agents": set(self._removed_default_agents),
             "_last_loaded_mtime": self._last_loaded_mtime,
             "_last_custom_loaded_mtime": self._last_custom_loaded_mtime,
@@ -1648,12 +1688,11 @@ class AgentSettingsManager:
         self._custom_challenger_agent = snap["_custom_challenger_agent"]
         self._custom_arbitrator_agent = snap["_custom_arbitrator_agent"]
         self._rendered_output_constraints = snap["_rendered_output_constraints"]
+        self._custom_raw_data = copy.deepcopy(snap["_custom_raw_data"])
         self._config_agents = copy.deepcopy(snap["_config_agents"])
         self._agent_sources = dict(snap["_agent_sources"])
         self._removed_default_agents = set(snap["_removed_default_agents"])
         self._agent_enabled_overrides = dict(snap["_agent_enabled_overrides"])
-        self._model_overrides = dict(snap["_model_overrides"])
-        self._skill_overrides = copy.deepcopy(snap["_skill_overrides"])
 
     def get_orchestration_mode(self) -> str:
         return self.orchestration_mode
@@ -1884,6 +1923,7 @@ class AgentSettingsManager:
             s.strip() for s in skills if isinstance(s, str) and s.strip()
         ]
         self.agents_config[agent_key]["skills"] = sanitized_skills
+        self._update_custom_agent_field(agent_key, "skills", sanitized_skills)
         oc = self.system_settings.get_output_constraints()
         self._rendered_output_constraints = (oc["default_max_words"], oc["short_max_words"])
         self.agents_config[agent_key]["system_prompt"] = _build_prompt_via_hook(
@@ -1894,7 +1934,7 @@ class AgentSettingsManager:
             short_max_words=oc["short_max_words"],
             personas_dir=self._personas_dir,
         )
-        if save and not self.save():
+        if save and not self.save_custom_settings():
             if snap is not None:
                 self._restore_mutable_state(snap)
             return False
@@ -1936,7 +1976,7 @@ class AgentSettingsManager:
         return False
 
     def set_agent_model(self, agent_key: str, model: str, save: bool = True) -> bool:
-        """Sets the LLM model for a panel agent and persists to settings JSON."""
+        """Sets the LLM model for a panel agent and persists to agent_settings_custom.json."""
         if agent_key not in self.agents_config:
             logger.warning(f"[SETTINGS] Cannot set model for unknown agent '{agent_key}'")
             return False
@@ -1948,7 +1988,8 @@ class AgentSettingsManager:
 
         snap = self._snapshot_mutable_state() if save else None
         self.agents_config[agent_key]["model"] = clean_model
-        if save and not self.save():
+        self._update_custom_agent_field(agent_key, "model", clean_model)
+        if save and not self.save_custom_settings():
             if snap is not None:
                 self._restore_mutable_state(snap)
             return False

@@ -17,7 +17,7 @@ In Izvor, personas are not simply "chatbots" with different system instructions.
 
 ## 📋 The Complete 17-Persona Roster
 
-The debate panel roster is loaded from the OOB base catalog in [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json), merged with local removals/additions in `config/settings/agent_settings_custom.json` and runtime UI overrides in `data/state/agent_state.json` via [`config_store/agent_settings.py`](file:///engine/config_store/agent_settings.py):
+The debate panel roster is loaded from the OOB base catalog in [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json), merged with local/Slack UI removals, field overrides, and custom additions in `config/settings/agent_settings_custom.json` plus runtime enablement/workflow state in `data/state/agent_state.json` via [`config_store/agent_settings.py`](file:///engine/config_store/agent_settings.py):
 
 | Agent ID | Display Name | Username Tag | Default LLM Model | Default Assigned Skills | Output Style |
 |---|---|---|---|---|---|

@@ -239,7 +239,7 @@ To update an existing deployment to the latest release without losing local conf
 In `v0.11.0`, `workflow_config` and `enabled_agents` moved out of tracked [`config/settings/agent_settings.json`](config/settings/agent_settings.json) into gitignored `data/state/agent_state.json`, and local agent customizations belong in `config/settings/agent_settings_custom.json`:
 1. Copy any custom agent definitions or OOB agent field overrides from `config/settings/agent_settings.json` into `config/settings/agent_settings_custom.json`.
 2. Reset tracked `config/settings/agent_settings.json` (and [`data/backups/agent_settings_backup.json`](data/backups/agent_settings_backup.json) if modified) before running `git pull`.
-3. Re-apply Slack App Home ON/OFF toggles, model overrides, and active workflow once after restarting (persisted in `data/state/agent_state.json`).
+3. Re-apply Slack App Home ON/OFF toggles and active workflow once after restarting (persisted in `data/state/agent_state.json`; agent model changes made in Slack persist directly into `config/settings/agent_settings_custom.json`).
 
 ---
 
@@ -423,8 +423,8 @@ All implementer customization lives in **`config/`** and **`agents_resources/`**
 ### 8.1 Adding & Modifying Debate Agents (`config/settings/agent_settings_custom.json` & `config/personas/`)
 Izvor separates debate agent configuration into three layers so upstream updates (`git pull`) and Slack UI clicks never conflict:
 1. **`config/settings/agent_settings.json` (Tracked OOB Base — Read-Only):** Ships the 17 default personas (`agent-10001`–`agent-10017`). Do not edit directly.
-2. **`config/settings/agent_settings_custom.json` (Gitignored Implementer Overlay — Auto-Scaffolded on Startup):** Use `"removed_default_agents": [...]` to remove unwanted OOB agents cleanly, patch fields on existing OOB agents, or define custom agents under `"agents"` (`agent-20000+` recommended).
-3. **`data/state/agent_state.json` (Gitignored Runtime / Slack UI State):** Persists the active `"workflow_config"` and minimal delta overrides (`"agent_enabled_overrides"`, `"model_overrides"`, `"skill_overrides"`). New upstream OOB agents auto-enable by default (`"enabled_by_default": true` unless overridden).
+2. **`config/settings/agent_settings_custom.json` (Gitignored Implementer & Slack UI Overlay — Auto-Scaffolded on Startup):** Single source for local customizations: use `"removed_default_agents": [...]` to hide unwanted OOB agents cleanly, patch fields on OOB agents (`"model"`, `"skills"`, etc. — Slack App Home model/skill changes write directly here and prune reverted OOB defaults automatically), or define custom agents under `"agents"` (`agent-20000+` recommended).
+3. **`data/state/agent_state.json` (Gitignored Runtime / Slack UI State):** Persists only operational state: the active `"workflow_config"` and delta `"agent_enabled_overrides"`. New upstream OOB agents auto-enable by default (`"enabled_by_default": true` unless overridden).
 - **Persona Prompt (Required):** Create `config/personas/<agent_id>.md` (e.g., `config/personas/agent-20000.md`). Keys must follow `agent-<digits>`.
 - **Avatars & Live Edits:** Drop custom PNGs into [`config/avatars/`](config/avatars) (referenced as `"avatars/<file>.png"`), or toggle agents, models, and workflows live via **Slack App Home → Agents Tab**.
 - *Upgrading from `v0.10.x` to `v0.11.0`?* See [Updating an Existing Installation](#updating-an-existing-installation).

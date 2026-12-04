@@ -59,8 +59,8 @@ Izvor enforces a strict **3-Pillar separation** ([`engine/core/paths.py`](file:/
 
 Debate panel personas use a 3-layer architecture so upstream updates (`git pull`) and Slack App Home clicks never overwrite each other:
 1. [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json) — Tracked OOB default catalog (read-only at runtime).
-2. `config/settings/agent_settings_custom.json` — Gitignored implementer overlay (auto-scaffolded on startup if missing) supporting `removed_default_agents`, OOB field overrides, and custom `agent-20000+` definitions.
-3. `data/state/agent_state.json` — Gitignored runtime/Slack UI state storing `"workflow_config"`, delta `"agent_enabled_overrides"`, `"model_overrides"`, and `"skill_overrides"`.
+2. `config/settings/agent_settings_custom.json` — Gitignored implementer & Slack UI overlay (auto-scaffolded on startup if missing) supporting `removed_default_agents`, OOB field overrides (including Slack App Home model/skill edits), and custom `agent-20000+` definitions.
+3. `data/state/agent_state.json` — Gitignored runtime/Slack UI toggle state storing `"workflow_config"` and delta `"agent_enabled_overrides"`.
 
 Paired with Markdown persona prompts in [`config/personas/`](file:///config/personas) and avatar icons in [`config/avatars/`](file:///config/avatars).
 
@@ -79,8 +79,6 @@ Paired with Markdown persona prompts in [`config/personas/`](file:///config/pers
 |---|---|---|
 | `workflow_config` | `string \| null` | Active workflow preset ID (matching `<id>.json` in `config/workflows/` or built-in defaults). Falls back to `"default_review_flow"` if missing. |
 | `agent_enabled_overrides` | `object` | Explicit `agent_id -> bool` deltas from each agent's `enabled_by_default` (`true` when omitted), allowing newly pulled OOB agents to auto-enable. |
-| `model_overrides` | `object` | Live `agent_id -> provider/model` overrides written by Slack App Home. |
-| `skill_overrides` | `object` | Optional `agent_id -> list[string]` overrides (written only when differing from base/custom config). |
 
 #### Per-Agent Fields (`agents["agent-XXXXX"]`)
 
@@ -145,7 +143,7 @@ Paired with Markdown persona prompts in [`config/personas/`](file:///config/pers
      }
    }
    ```
-4. **Modify existing agents anytime** either by patching fields in `config/settings/agent_settings_custom.json` and `config/personas/<agent_id>.md`, or live in Slack via **Slack App Home → Agents Tab** (enable/disable toggles and model selector persisted to `data/state/agent_state.json`).
+4. **Modify existing agents anytime** either by patching fields in `config/settings/agent_settings_custom.json` and `config/personas/<agent_id>.md`, or live in Slack via **Slack App Home → Agents Tab** (enable/disable toggles persist to `data/state/agent_state.json`, while model changes persist directly to `config/settings/agent_settings_custom.json`).
 
 ---
 

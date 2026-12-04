@@ -357,57 +357,14 @@ class ConfigIntegrityValidator:
                             source="agent_state.json",
                         )
 
-        model_ov = result.get("model_overrides")
-        if model_ov is not None:
-            if not isinstance(model_ov, dict):
+        for legacy_key in ("model_overrides", "skill_overrides"):
+            if legacy_key in result:
                 cls._warn(
                     "agent_state",
-                    "'model_overrides' in agent_state.json must be a JSON object.",
+                    f"Deprecated key '{legacy_key}' in agent_state.json is ignored; "
+                    "place agent model/skill overrides in config/settings/agent_settings_custom.json.",
                     source="agent_state.json",
                 )
-            else:
-                for aid, val in model_ov.items():
-                    if not isinstance(val, str) or not val.strip():
-                        cls._warn(
-                            "agent_state",
-                            f"model_overrides['{aid}'] has an empty or invalid model field.",
-                            source="agent_state.json",
-                        )
-                    elif "/" not in val:
-                        cls._warn(
-                            "agent_state",
-                            f"model_overrides['{aid}'] model '{val}' does not follow 'provider/model' format.",
-                            source="agent_state.json",
-                        )
-                    if aid not in known_agent_ids and aid not in removed:
-                        cls._warn(
-                            "agent_state",
-                            f"model_overrides references unknown agent '{aid}'.",
-                            source="agent_state.json",
-                        )
-
-        skill_ov = result.get("skill_overrides")
-        if skill_ov is not None:
-            if not isinstance(skill_ov, dict):
-                cls._warn(
-                    "agent_state",
-                    "'skill_overrides' in agent_state.json must be a JSON object.",
-                    source="agent_state.json",
-                )
-            else:
-                for aid, val in skill_ov.items():
-                    if not isinstance(val, list) or any(not isinstance(s, str) or not s.strip() for s in val):
-                        cls._warn(
-                            "agent_state",
-                            f"skill_overrides['{aid}'] must be a list of non-empty skill names.",
-                            source="agent_state.json",
-                        )
-                    if aid not in known_agent_ids and aid not in removed:
-                        cls._warn(
-                            "agent_state",
-                            f"skill_overrides references unknown agent '{aid}'.",
-                            source="agent_state.json",
-                        )
 
         return result
 

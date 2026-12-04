@@ -697,9 +697,8 @@ class TestExpandedIntegrityChecks:
         assert "Active workflow 'missing_wf' in agent_state.json does not exist" in caplog.text
         assert "agent_enabled_overrides['agent-10001'] must be a boolean" in caplog.text
         assert "agent_enabled_overrides references unknown agent 'agent-99999'" in caplog.text
-        assert "does not follow 'provider/model' format" in caplog.text
-        assert "model_overrides references unknown agent 'agent-99999'" in caplog.text
-        assert "skill_overrides references unknown agent 'agent-99999'" in caplog.text
+        assert "Deprecated key 'model_overrides' in agent_state.json is ignored" in caplog.text
+        assert "Deprecated key 'skill_overrides' in agent_state.json is ignored" in caplog.text
 
     def test_removed_default_agents_suppresses_orphan_and_inactive_engine_wf_warnings(self, tmp_path, caplog):
         personas = tmp_path / "personas"

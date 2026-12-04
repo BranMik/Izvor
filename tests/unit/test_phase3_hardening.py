@@ -176,29 +176,42 @@ def test_agent_settings_lossless_save(tmp_path: Path):
             }
         }
     }
+    custom_file = tmp_path / "agent_settings_custom.json"
+    initial_custom = {
+        "removed_default_agents": [],
+        "custom_overlay_meta": {"owner": "platform-team"},
+        "agents": {},
+    }
     initial_state = {
         "workflow_config": "default_review_flow",
         "custom_top_level_meta": {"version": 42, "tenant": "corp"},
         "agent_enabled_overrides": {},
-        "model_overrides": {},
     }
     base_text = json.dumps(base_payload, indent=2)
     settings_file.write_text(base_text, encoding="utf-8")
+    custom_file.write_text(json.dumps(initial_custom, indent=2), encoding="utf-8")
     state_file.write_text(json.dumps(initial_state, indent=2), encoding="utf-8")
 
     mgr = AgentSettingsManager(
         settings_file=settings_file,
         backup_file=backup_file,
+        custom_settings_file=custom_file,
         agent_state_file=state_file,
         auto_load=True,
     )
 
-    # Modify an existing config property and save -> persists in agent_state.json, base untouched
+    # Modify model -> persists losslessly in agent_settings_custom.json, base untouched
     mgr.set_agent_model("agent-10001", "gemini/gemini-3.0-ultra", save=True)
+    saved_custom = json.loads(custom_file.read_text(encoding="utf-8"))
+    assert saved_custom["custom_overlay_meta"] == {"owner": "platform-team"}
+    assert saved_custom["agents"]["agent-10001"]["model"] == "gemini/gemini-3.0-ultra"
 
+    # Toggle enablement -> persists losslessly in agent_state.json without model_overrides, base untouched
+    mgr.set_agent_enabled("agent-10001", False, save=True)
     saved_state = json.loads(state_file.read_text(encoding="utf-8"))
     assert saved_state["custom_top_level_meta"] == {"version": 42, "tenant": "corp"}
-    assert saved_state["model_overrides"] == {"agent-10001": "gemini/gemini-3.0-ultra"}
+    assert saved_state["agent_enabled_overrides"] == {"agent-10001": False}
+    assert "model_overrides" not in saved_state
     assert settings_file.read_text(encoding="utf-8") == base_text
 
 
