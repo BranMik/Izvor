@@ -128,7 +128,9 @@ def test_agent_settings_manager():
         assert mgr.app_settings.is_circuit_breaker_enabled() is True
         assert mgr.app_settings.get_circuit_breaker_threshold() == 3.75
 
-        # Persistence reload
+        # Persistence reload via agent_state.json without mutating settings_file
+        assert not settings_file.exists()
+        assert (Path(tmp_dir) / "agent_state.json").exists()
         mgr_reloaded = AgentSettingsManager(settings_file=settings_file)
         mgr_reloaded.load()
         assert mgr_reloaded.app_settings.is_circuit_breaker_enabled() is True

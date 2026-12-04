@@ -156,7 +156,7 @@ Configured in [`config_store/system_settings.py`](file:///engine/config_store/sy
 - `.git/` (version control repository integrity)
 - `data/audit/` (tamper-evident audit logs and backups)
 - `system_resources/` (internal project configurations)
-- `config/settings/agent_settings.json`, `engine/settings/system_agent_settings.json`, `config/settings/system_settings.json`, `data/state/app_settings.json`, `data/state/presidio_skill_exclusions.json`
+- `config/settings/agent_settings.json`, `config/settings/agent_settings_custom.json`, `engine/settings/system_agent_settings.json`, `config/settings/system_settings.json`, `data/state/app_settings.json`, `data/state/agent_state.json`, `data/state/presidio_skill_exclusions.json`
 
 ---
 

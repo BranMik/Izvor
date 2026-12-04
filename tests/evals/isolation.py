@@ -103,6 +103,10 @@ def eval_isolation(
     prev_pricing_cache = pricing_service.active_cache_file
     prev_settings_file = settings_manager.default_settings_file
     prev_backup_file = settings_manager.default_backup_file
+    prev_custom_settings_file = settings_manager.default_custom_settings_file
+    prev_custom_backup_file = settings_manager.default_custom_backup_file
+    prev_state_file = settings_manager.default_agent_state_file
+    prev_state_backup_file = settings_manager.default_agent_state_backup_file
     prev_sys_agent_file = settings_manager.default_system_agent_settings_file
     prev_sys_agent_backup = settings_manager.default_system_agent_backup_file
     prev_workflows_dir = settings_manager.workflow_manager.workflows_dir
@@ -184,6 +188,10 @@ def eval_isolation(
         settings_manager.configure_paths(
             settings_file=temp_settings,
             backup_file=temp_backup,
+            custom_settings_file=iso / "agent_settings_custom.json",
+            custom_backup_file=iso / "agent_settings_custom_backup.json",
+            agent_state_file=iso / "agent_state.json",
+            agent_state_backup_file=iso / "agent_state_backup.json",
             system_agent_settings_file=temp_sys_ag,
             system_agent_backup_file=temp_sys_ag_bak,
             workflows_dir=temp_wf,
@@ -231,6 +239,10 @@ def eval_isolation(
                 settings_manager.configure_paths(
                     settings_file=prev_settings_file,
                     backup_file=prev_backup_file,
+                    custom_settings_file=prev_custom_settings_file,
+                    custom_backup_file=prev_custom_backup_file,
+                    agent_state_file=prev_state_file,
+                    agent_state_backup_file=prev_state_backup_file,
                     system_agent_settings_file=prev_sys_agent_file,
                     system_agent_backup_file=prev_sys_agent_backup,
                     workflows_dir=prev_workflows_dir,

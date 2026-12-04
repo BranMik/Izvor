@@ -160,7 +160,8 @@ Izvor enforces a strict 3-tier architectural separation to isolate **implementer
 
 1. **`config/` (Implementer Configuration Tier)**:
    - Contains all assets intended to be customized by implementers when deploying or tailoring Izvor to a specific domain or organization:
-     - `config/settings/agent_settings.json` — Debate panel agent roster, models, default skills, and active workflow topology.
+     - `config/settings/agent_settings.json` — Read-only OOB debate panel agent catalog (`agents`).
+     - `config/settings/agent_settings_custom.json` — Gitignored local overlay (auto-scaffolded on startup) for `removed_default_agents`, OOB patches, and custom `agent-20000+` definitions.
      - `config/settings/system_settings.json` — System operational parameters, timeouts, model defaults, RAG chunking/embedding settings, P2 guardrail/PII NER/audit keyring config, and security burst limits.
      - `config/personas/` — System prompt markdown templates for debate panel personas (`agent-10001.md` through `agent-10017.md`; custom agents recommended at `agent-20000+`).
      - `config/workflows/` — Implementer-defined custom workflow presets (`idea_architecture_feasibility_review.json`, `idea_conceptual_feasibility_review.json`, `quick_tech_triage.json`, etc.).
@@ -176,10 +177,10 @@ Izvor enforces a strict 3-tier architectural separation to isolate **implementer
      - Core Python packages across 5 tiers: `core` (`L1`), `config_store` (`L1.5`), `services`, `skills`, `nlp`, `prompts`, `pipeline` (`L2`), `orchestration`, `agents` (`L3`), `adapters`, `api` (`L4`).
 3. **`data/` (Runtime & Slack UI State Tier)**:
    - Contains dynamic runtime state, databases, caches, and Slack App Home UI state:
-     - `data/state/app_settings.json` & `data/state/presidio_skill_exclusions.json` — Live Slack App Home toggles and automated Presidio keyword exclusions.
+     - `data/state/app_settings.json`, `data/state/agent_state.json` & `data/state/presidio_skill_exclusions.json` — Live Slack App Home toggles, active workflow, agent overrides, and automated Presidio keyword exclusions.
      - `data/izvor.db` — SQLite WAL state database (14 tables).
      - `data/audit/` — Cryptographically chained, HMAC-keyring-verified monthly JSONL audit logs.
-     - `data/backups/` — Automated rolling backups for `agent_settings_backup.json`, `system_agent_settings_backup.json`, `system_settings_backup.json`, `app_settings_backup.json`, and `workflows/`.
+     - `data/backups/` — Automated rolling backups for `agent_settings_backup.json`, `agent_settings_custom_backup.json`, `agent_state_backup.json`, `system_agent_settings_backup.json`, `system_settings_backup.json`, `app_settings_backup.json`, and `workflows/`.
      - `data/flat-histories/`, `data/thread_notes/`, `data/downloads/`, `data/pricing/`, `data/thread/`, `data/.rag_cache/`.
 
 ---
@@ -192,7 +193,7 @@ Izvor/
 │   ├── avatars/                    # Persona avatar images (image_01.png .. image_99.png)
 │   ├── personas/                   # Debate persona system prompts (agent-10001.md .. agent-10016.md)
 │   ├── rag_knowledge/              # Per-agent & shared RAG knowledge documents
-│   ├── settings/                   # agent_settings.json & system_settings.json
+│   ├── settings/                   # agent_settings.json, agent_settings_custom.json (gitignored) & system_settings.json
 │   ├── skills/                     # Configurable agent tool skills (web_research, knowledge_base_rag, etc.)
 │   └── workflows/                  # Custom workflow topology presets
 ├── engine/                         # PILLAR 2: Immutable Core Engine (155 .py files, 11 packages, 5 DAG Tiers)
@@ -218,7 +219,7 @@ Izvor/
 │   ├── skills/                     # Tier 2: parser.py, policy.py, recommender.py, registry.py & 19 builtin/ skills
 │   └── workflows/                  # Immutable seed workflows (default_review_flow, default_sandwich, parallel_dialectic_flow)
 ├── data/                           # PILLAR 3: Runtime & Slack UI State
-│   ├── state/                      # app_settings.json & presidio_skill_exclusions.json
+│   ├── state/                      # app_settings.json, agent_state.json & presidio_skill_exclusions.json
 │   ├── audit/                      # Chained HMAC-SHA256 monthly audit logs (keyring-capable)
 │   ├── backups/                    # Rolling JSON configuration backups
 │   ├── downloads/                  # Thread-scoped Slack attachments (<channel_id>_<thread_ts>/)

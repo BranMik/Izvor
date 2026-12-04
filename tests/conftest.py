@@ -1,4 +1,3 @@
-import copy
 import inspect
 import os
 import shutil
@@ -246,6 +245,10 @@ def isolate_agent_settings_for_tests(tmp_path, _session_config_templates):
     iso_dir.mkdir(parents=True, exist_ok=True)
     temp_settings = iso_dir / "agent_settings.json"
     temp_backup = iso_dir / "agent_settings_backup.json"
+    temp_custom_settings = iso_dir / "agent_settings_custom.json"
+    temp_custom_backup = iso_dir / "agent_settings_custom_backup.json"
+    temp_state = iso_dir / "agent_state.json"
+    temp_state_backup = iso_dir / "agent_state_backup.json"
     temp_sys_settings = iso_dir / "system_agent_settings.json"
     temp_sys_backup = iso_dir / "system_agent_settings_backup.json"
 
@@ -259,7 +262,7 @@ def isolate_agent_settings_for_tests(tmp_path, _session_config_templates):
     for wf_name, wf_tpl in _session_config_templates["workflows"].items():
         _write_template(temp_workflows_dir / wf_name, wf_tpl)
 
-    orig_active_wf_id = settings_manager.active_workflow_id
+    orig_state = settings_manager.snapshot_state()
 
     from config_store.workflow_manager import workflow_manager
 
@@ -267,38 +270,18 @@ def isolate_agent_settings_for_tests(tmp_path, _session_config_templates):
     settings_manager.configure_paths(
         settings_file=temp_settings,
         backup_file=temp_backup,
+        custom_settings_file=temp_custom_settings,
+        custom_backup_file=temp_custom_backup,
+        agent_state_file=temp_state,
+        agent_state_backup_file=temp_state_backup,
         system_agent_settings_file=temp_sys_settings,
         system_agent_backup_file=temp_sys_backup,
         workflows_dir=temp_workflows_dir,
     )
 
-    orig_enabled = set(settings_manager.enabled_agents)
-    orig_orchestration_mode = settings_manager.orchestration_mode
-    orig_sandwich_start = list(settings_manager.sandwich_start_chain)
-    orig_sandwich_end = list(settings_manager.sandwich_end_chain)
-    orig_fixed = list(settings_manager.fixed_chain)
-    orig_agents_config = copy.deepcopy(settings_manager.agents_config)
-    orig_system_agents = copy.deepcopy(settings_manager.system_agents_config)
-    orig_orchestrator = copy.deepcopy(settings_manager.orchestrator_config)
-
     yield
 
-    settings_manager.enabled_agents.clear()
-    settings_manager.enabled_agents.update(orig_enabled)
-    settings_manager.orchestration_mode = orig_orchestration_mode
-    settings_manager.sandwich_start_chain.clear()
-    settings_manager.sandwich_start_chain.extend(orig_sandwich_start)
-    settings_manager.sandwich_end_chain.clear()
-    settings_manager.sandwich_end_chain.extend(orig_sandwich_end)
-    settings_manager.fixed_chain.clear()
-    settings_manager.fixed_chain.extend(orig_fixed)
-    settings_manager.agents_config.clear()
-    settings_manager.agents_config.update(orig_agents_config)
-    settings_manager.system_agents_config.clear()
-    settings_manager.system_agents_config.update(orig_system_agents)
-    settings_manager.orchestrator_config.clear()
-    settings_manager.orchestrator_config.update(orig_orchestrator)
-    settings_manager.active_workflow_id = orig_active_wf_id
+    settings_manager.restore_state(orig_state)
 
 
 @pytest.fixture(autouse=True)

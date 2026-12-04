@@ -32,7 +32,7 @@ def _make_payload(*agent_ids: str, names: dict[str, str] | None = None) -> dict:
             "is_short_output": False,
             "skills": [],
         }
-    return {"workflow_config": "default_review_flow", "agents": agents, "enabled_agents": list(agent_ids)}
+    return {"agents": agents}
 
 
 def _write_persona(personas_dir: Path, agent_id: str) -> None:
@@ -427,25 +427,41 @@ class TestSystemAgentSettingsIntegrity:
 class TestRequiredSettingsKeys:
     def test_all_keys_present_no_warning(self, caplog):
         payload = {
-            "workflow_config": "default_sandwich",
+            "agents": {
+                "agent-10001": {
+                    "username": "agent-10001",
+                    "displayname": "Agent 1",
+                    "model": "provider/model",
+                    "icon_url": "avatars/img.png",
+                }
+            },
+        }
+        AppIntegrityValidator.check_required_settings_keys(payload)
+        assert "is missing from agent_settings" not in caplog.text
+        assert "Deprecated top-level key" not in caplog.text
+
+    def test_missing_keys_warn(self, caplog):
+        payload = {}
+        AppIntegrityValidator.check_required_settings_keys(payload)
+        assert "Required top-level setting 'agents'" in caplog.text
+        assert "is missing from agent_settings" in caplog.text
+
+    def test_legacy_keys_in_base_emit_diagnostic_warning(self, caplog):
+        payload = {
+            "workflow_config": "default_review_flow",
             "enabled_agents": ["agent-10001"],
             "agents": {
                 "agent-10001": {
                     "username": "agent-10001",
                     "displayname": "Agent 1",
                     "model": "provider/model",
+                    "icon_url": "avatars/img.png",
                 }
             },
-            "orchestrator": {},
         }
         AppIntegrityValidator.check_required_settings_keys(payload)
-        assert "is missing from agent_settings" not in caplog.text
-
-    def test_missing_keys_warn(self, caplog):
-        payload = {"agents": {}}
-        AppIntegrityValidator.check_required_settings_keys(payload)
-        assert "Required top-level setting" in caplog.text
-        assert "is missing from agent_settings" in caplog.text
+        assert "Deprecated top-level key 'workflow_config' in agent_settings.json is ignored in v0.11.0+" in caplog.text
+        assert "Deprecated top-level key 'enabled_agents' in agent_settings.json is ignored in v0.11.0+" in caplog.text
 
 
 # ---------------------------------------------------------------------------
@@ -641,12 +657,84 @@ class TestStartupDiagnosticsManager:
 # ---------------------------------------------------------------------------
 
 class TestExpandedIntegrityChecks:
-    def test_enabled_agents_duplicates_and_unknown_warn(self, caplog):
+    def test_custom_overlay_integrity_warnings(self, caplog):
+        custom_data = {
+            "system_agents": {},
+            "workflow_config": "default_review_flow",
+            "removed_default_agents": ["agent-10002", "agent-10002", "agent-99999"],
+            "agents": {
+                "agent-10002": {"model": "openai/gpt-6-luna"},
+                "bad_id": {"model": "openai/gpt-6-luna"},
+            },
+        }
+        AppIntegrityValidator.check_custom_agent_settings_integrity(
+            custom_data, {"agent-10001", "agent-10002"}
+        )
+        assert "Forbidden key 'system_agents'" in caplog.text
+        assert "Forbidden key 'workflow_config'" in caplog.text
+        assert "Duplicate agent ID 'agent-10002' in 'removed_default_agents'" in caplog.text
+        assert "unknown default agent 'agent-99999'" in caplog.text
+        assert "both 'removed_default_agents' and 'agents'" in caplog.text
+        assert "Custom agent ID 'bad_id' is malformed" in caplog.text
+
+    def test_agent_state_integrity_warnings(self, caplog, tmp_path):
+        wf_dir = tmp_path / "workflows"
+        wf_dir.mkdir()
+        state_data = {
+            "workflow_config": "missing_wf",
+            "agent_enabled_overrides": {"agent-10001": "yes", "agent-99999": False},
+            "model_overrides": {"agent-10001": "no_slash", "agent-99999": "openai/gpt-6-luna"},
+            "skill_overrides": {"agent-99999": ["web_research"]},
+        }
+        cleaned = AppIntegrityValidator.check_agent_state_integrity(
+            state_data,
+            {"agent-10001"},
+            removed_default_agents={"agent-10002"},
+            workflows_dir=wf_dir,
+            engine_workflows_dir=tmp_path / "eng_wf",
+        )
+        assert cleaned["workflow_config"] == "default_review_flow"
+        assert "Active workflow 'missing_wf' in agent_state.json does not exist" in caplog.text
+        assert "agent_enabled_overrides['agent-10001'] must be a boolean" in caplog.text
+        assert "agent_enabled_overrides references unknown agent 'agent-99999'" in caplog.text
+        assert "does not follow 'provider/model' format" in caplog.text
+        assert "model_overrides references unknown agent 'agent-99999'" in caplog.text
+        assert "skill_overrides references unknown agent 'agent-99999'" in caplog.text
+
+    def test_removed_default_agents_suppresses_orphan_and_inactive_engine_wf_warnings(self, tmp_path, caplog):
+        personas = tmp_path / "personas"
+        personas.mkdir()
+        _write_persona(personas, "agent-10001")
+        _write_persona(personas, "agent-10002")
+
+        rag_dir = tmp_path / "rag"
+        (rag_dir / "agent-10001").mkdir(parents=True)
+        (rag_dir / "agent-10002").mkdir(parents=True)
+
+        eng_wf = tmp_path / "eng_wf"
+        eng_wf.mkdir()
+        _write_workflow(eng_wf, "default_sandwich", ["agent-10001", "agent-10002"])
+        _write_workflow(eng_wf, "default_review_flow", ["agent-10001", "agent-10002"], mode="fixed")
+
         payload = _make_payload("agent-10001")
-        payload["enabled_agents"] = ["agent-10001", "agent-10001", "agent-99999"]
-        AppIntegrityValidator.check_enabled_agents(payload)
-        assert "Duplicate agent ID 'agent-10001' in 'enabled_agents'" in caplog.text
-        assert "unknown or invalid agent 'agent-99999'" in caplog.text
+        AppIntegrityValidator.check_orphaned_persona_files(
+            payload, personas, removed_default_agents={"agent-10002"}
+        )
+        AppIntegrityValidator.check_rag_knowledge_folders(
+            payload, rag_knowledge_dir=rag_dir, removed_default_agents={"agent-10002"}
+        )
+        # Inactive default_sandwich warning suppressed, active default_review_flow still warns
+        AppIntegrityValidator.check_workflow_references(
+            payload,
+            tmp_path / "user_wf",
+            engine_workflows_dir=eng_wf,
+            removed_default_agents={"agent-10002"},
+            active_workflow_id="default_review_flow",
+        )
+        assert "Orphaned persona file" not in caplog.text
+        assert "RAG knowledge folder" not in caplog.text
+        assert "Workflow 'default_sandwich'" not in caplog.text
+        assert "Workflow 'default_review_flow' references agent 'agent-10002'" in caplog.text
 
     def test_avatar_files_checked_against_dirs_and_external_urls_allowed(self, tmp_path, caplog):
         avatars = tmp_path / "avatars"
@@ -797,8 +885,6 @@ class TestArchivingAndBackupProtection:
 
         raw_dupe = (
             '{\n'
-            '  "workflow_config": "default_review_flow",\n'
-            '  "enabled_agents": ["agent-10001"],\n'
             '  "agents": {\n'
             '    "agent-10001": {"username": "First", "displayname": "First", "model": "gemini/g", "icon_url": "avatars/img.png"},\n'
             '    "agent-10001": {"username": "Second", "displayname": "Second", "model": "gemini/g", "icon_url": "avatars/img.png"}\n'

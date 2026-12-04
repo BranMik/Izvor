@@ -36,11 +36,10 @@ def test_agent_settings_ssot_loading():
     with tempfile.TemporaryDirectory() as tmp_dir:
         settings_file = Path(tmp_dir) / "agent_settings.json"
         backup_file = Path(tmp_dir) / "agent_settings_backup.json"
+        sys_file = Path(tmp_dir) / "system_agent_settings.json"
+        sys_backup = Path(tmp_dir) / "system_agent_settings_backup.json"
 
         data = {
-            "circuit_breaker_enabled": True,
-            "circuit_breaker_threshold_usd": 2.50,
-            "enabled_agents": ["agent-10001", "agent-10008"],
             "agents": {
                 "agent-10001": {
                     "model": "gemini/gemini-3.8-flash",
@@ -55,15 +54,21 @@ def test_agent_settings_ssot_loading():
                     "icon_url": "static/avatar_33.png",
                 },
             },
+        }
+        with open(settings_file, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+
+        sys_data = {
             "orchestrator": {
                 "fast_model": "gemini/gemini-3.8-flash",
                 "reasoning_model": "mistral/mistral-large-latest",
                 "username": "Orchestrator",
                 "icon_url": "static/image_99.png",
             },
+            "system_agents": {},
         }
-        with open(settings_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2)
+        with open(sys_file, "w", encoding="utf-8") as f:
+            json.dump(sys_data, f, indent=2)
 
         app_file = Path(tmp_dir) / "app_settings.json"
         app_data = {
@@ -76,6 +81,8 @@ def test_agent_settings_ssot_loading():
         mgr = AgentSettingsManager(
             settings_file=settings_file,
             backup_file=backup_file,
+            system_agent_settings_file=sys_file,
+            system_agent_backup_file=sys_backup,
             auto_load=True,
         )
 
@@ -579,7 +586,10 @@ def test_agent_settings_backup_contains_all_workflow_referenced_agents():
 
     assert set(backup_data["agents"].keys()) == set(active_data["agents"].keys())
     assert "agent-10017" in backup_data["agents"]
-    assert "agent-10017" in backup_data.get("enabled_agents", [])
+    assert "workflow_config" not in backup_data
+    assert "enabled_agents" not in backup_data
+    assert "workflow_config" not in active_data
+    assert "enabled_agents" not in active_data
 
     referenced_ids: set[str] = set()
     for wf_file in Path(ENGINE_WORKFLOWS_DIR).glob("*.json"):

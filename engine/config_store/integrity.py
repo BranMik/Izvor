@@ -72,6 +72,12 @@ def _local_avatar_exists(icon_url: str, avatars_dir: Path, engine_avatars_dir: P
     return (avatars_dir / rel).is_file() or (engine_avatars_dir / rel).is_file()
 
 
+def _source_file_for_agent(agent_key: str, agent_sources: dict[str, str] | None) -> str:
+    if agent_sources and agent_sources.get(agent_key) in ("custom", "custom_override"):
+        return "agent_settings_custom.json"
+    return "agent_settings.json"
+
+
 class ConfigIntegrityValidator:
     """Suite of integrity checks for settings, personas, avatars, RAG folders, and workflow presets."""
 
@@ -105,6 +111,9 @@ class ConfigIntegrityValidator:
         engine_avatars_dir: Path | None = None,
         rag_knowledge_dir: Path | None = None,
         system_agents_config: dict[str, Any] | None = None,
+        removed_default_agents: set[str] | None = None,
+        agent_sources: dict[str, str] | None = None,
+        active_workflow_id: str | None = None,
     ) -> dict:
         p_dir = personas_dir or _DEFAULT_PERSONAS_DIR
         w_dir = workflows_dir or _DEFAULT_WORKFLOWS_DIR
@@ -116,28 +125,58 @@ class ConfigIntegrityValidator:
 
         payload = copy.deepcopy(payload)
 
-        payload = cls.check_required_settings_keys(payload)
-        payload = cls.check_agent_id_format(payload)
-        payload = cls.check_duplicate_agent_names(payload, system_agents_config=system_agents_config)
-        payload = cls.check_missing_prompt_files(payload, p_dir)
-        payload = cls.check_enabled_agents(payload)
-        payload = cls.check_avatar_files(payload, avatars_dir=av_dir, engine_avatars_dir=eav_dir)
-        payload = cls.check_workflow_references(payload, w_dir, engine_workflows_dir=ew_dir)
+        payload = cls.check_required_settings_keys(payload, agent_sources=agent_sources)
+        payload = cls.check_agent_id_format(payload, agent_sources=agent_sources)
+        payload = cls.check_duplicate_agent_names(
+            payload, system_agents_config=system_agents_config, agent_sources=agent_sources
+        )
+        payload = cls.check_missing_prompt_files(payload, p_dir, agent_sources=agent_sources)
+        payload = cls.check_avatar_files(
+            payload, avatars_dir=av_dir, engine_avatars_dir=eav_dir, agent_sources=agent_sources
+        )
+        payload = cls.check_workflow_references(
+            payload,
+            w_dir,
+            engine_workflows_dir=ew_dir,
+            removed_default_agents=removed_default_agents,
+            active_workflow_id=active_workflow_id,
+        )
         payload = cls.check_default_workflows_integrity(payload, w_dir, backups_dir=b_dir, engine_workflows_dir=ew_dir)
-        payload = cls.check_active_workflow_exists(payload, w_dir, engine_workflows_dir=ew_dir)
-        payload = cls.check_orphaned_persona_files(payload, p_dir)
-        payload = cls.check_rag_knowledge_folders(payload, rag_knowledge_dir=rag_dir)
-        payload = cls.check_model_strings(payload)
+        payload = cls.check_active_workflow_exists(
+            payload, w_dir, engine_workflows_dir=ew_dir, active_workflow_id=active_workflow_id
+        )
+        payload = cls.check_orphaned_persona_files(payload, p_dir, removed_default_agents=removed_default_agents)
+        payload = cls.check_rag_knowledge_folders(
+            payload, rag_knowledge_dir=rag_dir, removed_default_agents=removed_default_agents
+        )
+        payload = cls.check_model_strings(payload, agent_sources=agent_sources)
         return payload
 
     @classmethod
-    def check_required_settings_keys(cls, payload: dict) -> dict:
+    def check_legacy_base_keys(cls, payload: dict) -> None:
+        if not isinstance(payload, dict):
+            return
+        for legacy_key in ("workflow_config", "enabled_agents"):
+            if legacy_key in payload:
+                cls._warn(
+                    "agent_settings",
+                    f"Deprecated top-level key '{legacy_key}' in agent_settings.json is ignored in v0.11.0+; "
+                    "runtime state is managed in data/state/agent_state.json.",
+                    source="agent_settings.json",
+                )
+
+    @classmethod
+    def check_required_settings_keys(
+        cls,
+        payload: dict,
+        *,
+        agent_sources: dict[str, str] | None = None,
+    ) -> dict:
         if not isinstance(payload, dict):
             cls._warn("agent_settings", "Agent settings payload is not a dictionary.", source="agent_settings.json")
             return payload
 
-        required_top = ("workflow_config", "enabled_agents", "agents")
-        for key in required_top:
+        for key in ("agents",):
             if key not in payload:
                 cls._warn(
                     "agent_settings",
@@ -145,19 +184,232 @@ class ConfigIntegrityValidator:
                     source="agent_settings.json",
                 )
 
+        cls.check_legacy_base_keys(payload)
+
         agents = payload.get("agents")
         if isinstance(agents, dict):
-            required_agent_fields = ("username", "displayname", "model")
+            required_agent_fields = ("username", "displayname", "model", "icon_url")
             for aid, acfg in agents.items():
                 if isinstance(acfg, dict):
+                    src = _source_file_for_agent(aid, agent_sources)
                     for field in required_agent_fields:
                         if not acfg.get(field):
                             cls._warn(
                                 "agent_settings",
                                 f"Agent '{aid}' is missing required field '{field}'.",
-                                source="agent_settings.json",
+                                source=src,
                             )
         return payload
+
+    @classmethod
+    def check_custom_agent_settings_integrity(
+        cls,
+        custom_data: Any,
+        base_agent_ids: set[str],
+    ) -> dict:
+        if not isinstance(custom_data, dict):
+            cls._warn(
+                "agent_settings_custom",
+                "Custom agent settings payload is not a dictionary.",
+                source="agent_settings_custom.json",
+            )
+            return {}
+
+        for forbidden_key in ("system_agents", "orchestrator", "workflow_config", "enabled_agents"):
+            if forbidden_key in custom_data:
+                cls._warn(
+                    "agent_settings_custom",
+                    f"Forbidden key '{forbidden_key}' in agent_settings_custom.json will be ignored.",
+                    source="agent_settings_custom.json",
+                )
+
+        removed_ids: set[str] = set()
+        raw_removed = custom_data.get("removed_default_agents")
+        if raw_removed is not None:
+            if not isinstance(raw_removed, list):
+                cls._warn(
+                    "agent_settings_custom",
+                    "'removed_default_agents' must be a list of agent IDs.",
+                    source="agent_settings_custom.json",
+                )
+            else:
+                for entry in raw_removed:
+                    if not isinstance(entry, str) or not entry.strip():
+                        cls._warn(
+                            "agent_settings_custom",
+                            f"Invalid non-string or empty entry {entry!r} in 'removed_default_agents'.",
+                            source="agent_settings_custom.json",
+                        )
+                        continue
+                    aid = entry.strip()
+                    if aid in removed_ids:
+                        cls._warn(
+                            "agent_settings_custom",
+                            f"Duplicate agent ID '{aid}' in 'removed_default_agents'.",
+                            source="agent_settings_custom.json",
+                        )
+                    else:
+                        removed_ids.add(aid)
+                    if aid not in base_agent_ids:
+                        cls._warn(
+                            "agent_settings_custom",
+                            f"removed_default_agents references unknown default agent '{aid}' not present in agent_settings.json.",
+                            source="agent_settings_custom.json",
+                        )
+
+        raw_agents = custom_data.get("agents")
+        if raw_agents is not None:
+            if not isinstance(raw_agents, dict):
+                cls._warn(
+                    "agent_settings_custom",
+                    "'agents' in agent_settings_custom.json must be a JSON object.",
+                    source="agent_settings_custom.json",
+                )
+            else:
+                for aid, acfg in raw_agents.items():
+                    if not re.match(r"^agent-\d+$", str(aid)):
+                        cls._warn(
+                            "agent_settings_custom",
+                            f"Custom agent ID '{aid}' is malformed (must match ^agent-\\d+$).",
+                            source="agent_settings_custom.json",
+                        )
+                    if not isinstance(acfg, dict):
+                        cls._warn(
+                            "agent_settings_custom",
+                            f"Custom agent '{aid}' configuration is not a dictionary.",
+                            source="agent_settings_custom.json",
+                        )
+                    if aid in removed_ids:
+                        cls._warn(
+                            "agent_settings_custom",
+                            f"Agent '{aid}' appears in both 'removed_default_agents' and 'agents' in agent_settings_custom.json; removal takes precedence.",
+                            source="agent_settings_custom.json",
+                        )
+
+        return custom_data
+
+    @classmethod
+    def check_agent_state_integrity(
+        cls,
+        state_data: Any,
+        known_agent_ids: set[str],
+        *,
+        removed_default_agents: set[str] | None = None,
+        workflows_dir: Path | None = None,
+        engine_workflows_dir: Path | None = None,
+    ) -> dict:
+        if not isinstance(state_data, dict):
+            cls._warn(
+                "agent_state",
+                "Agent state payload is not a dictionary.",
+                source="agent_state.json",
+            )
+            return {}
+
+        result = copy.deepcopy(state_data)
+        removed = removed_default_agents or set()
+
+        if "workflow_config" in result and result["workflow_config"] is not None:
+            wf_val = result["workflow_config"]
+            if not isinstance(wf_val, str) or not wf_val.strip():
+                cls._warn(
+                    "workflows",
+                    f"Invalid workflow_config {wf_val!r} in agent_state.json. Falling back to 'default_review_flow'.",
+                    source="agent_state.json",
+                )
+                result["workflow_config"] = "default_review_flow"
+            else:
+                from config_store.workflow_manager import WorkflowManager
+
+                clean_wf = wf_val.strip().removesuffix(".json")
+                wm = WorkflowManager(
+                    workflows_dir=workflows_dir or _DEFAULT_WORKFLOWS_DIR,
+                    engine_workflows_dir=engine_workflows_dir or ENGINE_WORKFLOWS_DIR,
+                )
+                if not wm.get_workflow_file_path(clean_wf):
+                    cls._warn(
+                        "workflows",
+                        f"Active workflow '{clean_wf}' in agent_state.json does not exist in workflows directory. Falling back to 'default_review_flow'.",
+                        source="agent_state.json",
+                    )
+                    result["workflow_config"] = "default_review_flow"
+
+        enabled_ov = result.get("agent_enabled_overrides")
+        if enabled_ov is not None:
+            if not isinstance(enabled_ov, dict):
+                cls._warn(
+                    "agent_state",
+                    "'agent_enabled_overrides' in agent_state.json must be a JSON object.",
+                    source="agent_state.json",
+                )
+            else:
+                for aid, val in enabled_ov.items():
+                    if not isinstance(val, bool):
+                        cls._warn(
+                            "agent_state",
+                            f"agent_enabled_overrides['{aid}'] must be a boolean (got {type(val).__name__}).",
+                            source="agent_state.json",
+                        )
+                    if aid not in known_agent_ids and aid not in removed:
+                        cls._warn(
+                            "agent_state",
+                            f"agent_enabled_overrides references unknown agent '{aid}'.",
+                            source="agent_state.json",
+                        )
+
+        model_ov = result.get("model_overrides")
+        if model_ov is not None:
+            if not isinstance(model_ov, dict):
+                cls._warn(
+                    "agent_state",
+                    "'model_overrides' in agent_state.json must be a JSON object.",
+                    source="agent_state.json",
+                )
+            else:
+                for aid, val in model_ov.items():
+                    if not isinstance(val, str) or not val.strip():
+                        cls._warn(
+                            "agent_state",
+                            f"model_overrides['{aid}'] has an empty or invalid model field.",
+                            source="agent_state.json",
+                        )
+                    elif "/" not in val:
+                        cls._warn(
+                            "agent_state",
+                            f"model_overrides['{aid}'] model '{val}' does not follow 'provider/model' format.",
+                            source="agent_state.json",
+                        )
+                    if aid not in known_agent_ids and aid not in removed:
+                        cls._warn(
+                            "agent_state",
+                            f"model_overrides references unknown agent '{aid}'.",
+                            source="agent_state.json",
+                        )
+
+        skill_ov = result.get("skill_overrides")
+        if skill_ov is not None:
+            if not isinstance(skill_ov, dict):
+                cls._warn(
+                    "agent_state",
+                    "'skill_overrides' in agent_state.json must be a JSON object.",
+                    source="agent_state.json",
+                )
+            else:
+                for aid, val in skill_ov.items():
+                    if not isinstance(val, list) or any(not isinstance(s, str) or not s.strip() for s in val):
+                        cls._warn(
+                            "agent_state",
+                            f"skill_overrides['{aid}'] must be a list of non-empty skill names.",
+                            source="agent_state.json",
+                        )
+                    if aid not in known_agent_ids and aid not in removed:
+                        cls._warn(
+                            "agent_state",
+                            f"skill_overrides references unknown agent '{aid}'.",
+                            source="agent_state.json",
+                        )
+
+        return result
 
     @classmethod
     def check_system_agent_settings_integrity(
@@ -274,7 +526,12 @@ class ConfigIntegrityValidator:
         return payload
 
     @classmethod
-    def check_agent_id_format(cls, payload: dict) -> dict:
+    def check_agent_id_format(
+        cls,
+        payload: dict,
+        *,
+        agent_sources: dict[str, str] | None = None,
+    ) -> dict:
         if "agents" not in payload or not isinstance(payload.get("agents"), dict):
             return payload
 
@@ -284,7 +541,7 @@ class ConfigIntegrityValidator:
                 cls._warn(
                     "agent_settings",
                     f"Agent ID '{agent_key}' is malformed (must match ^agent-\\d+$). This agent will be ignored.",
-                    source="agent_settings.json",
+                    source=_source_file_for_agent(agent_key, agent_sources),
                 )
                 continue
             valid_agents[agent_key] = agent_data
@@ -298,6 +555,7 @@ class ConfigIntegrityValidator:
         payload: dict,
         *,
         system_agents_config: dict[str, Any] | None = None,
+        agent_sources: dict[str, str] | None = None,
     ) -> dict:
         if "agents" not in payload or not isinstance(payload.get("agents"), dict):
             return payload
@@ -319,6 +577,7 @@ class ConfigIntegrityValidator:
             if not isinstance(agent_data, dict):
                 continue
 
+            src = _source_file_for_agent(agent_key, agent_sources)
             username = agent_data.get("username")
             if isinstance(username, str) and username.strip():
                 norm_u = username.strip().lower()
@@ -327,7 +586,7 @@ class ConfigIntegrityValidator:
                         "duplicate_agent_name",
                         f"Duplicate agent username '{username}' (case-insensitive) found on IDs "
                         f"'{seen_usernames[norm_u]}' and '{agent_key}'. Consider renaming one of them.",
-                        source="agent_settings.json",
+                        source=src,
                     )
                 else:
                     seen_usernames[norm_u] = agent_key
@@ -337,7 +596,7 @@ class ConfigIntegrityValidator:
                         "duplicate_agent_name",
                         f"Agent '{agent_key}' username '{username}' collides (case-insensitive) with "
                         f"{reserved_system_names[norm_u]}.",
-                        source="agent_settings.json",
+                        source=src,
                     )
 
             displayname = agent_data.get("displayname")
@@ -348,7 +607,7 @@ class ConfigIntegrityValidator:
                         "duplicate_agent_name",
                         f"Duplicate agent displayname '{displayname}' (case-insensitive) found on IDs "
                         f"'{seen_displaynames[norm_d]}' and '{agent_key}'. Consider renaming one of them.",
-                        source="agent_settings.json",
+                        source=src,
                     )
                 else:
                     seen_displaynames[norm_d] = agent_key
@@ -358,13 +617,19 @@ class ConfigIntegrityValidator:
                         "duplicate_agent_name",
                         f"Agent '{agent_key}' displayname '{displayname}' collides (case-insensitive) with "
                         f"{reserved_system_names[norm_d]}.",
-                        source="agent_settings.json",
+                        source=src,
                     )
 
         return payload
 
     @classmethod
-    def check_missing_prompt_files(cls, payload: dict, personas_dir: Path) -> dict:
+    def check_missing_prompt_files(
+        cls,
+        payload: dict,
+        personas_dir: Path,
+        *,
+        agent_sources: dict[str, str] | None = None,
+    ) -> dict:
         if "agents" not in payload or not isinstance(payload.get("agents"), dict):
             return payload
 
@@ -375,56 +640,12 @@ class ConfigIntegrityValidator:
                 cls._warn(
                     "personas",
                     f"Missing persona prompt file '{prompt_path.name}' for agent '{agent_key}'. Agent will be removed.",
-                    source="agent_settings.json",
+                    source=_source_file_for_agent(agent_key, agent_sources),
                 )
                 to_remove.append(agent_key)
 
         for key in to_remove:
             del payload["agents"][key]
-
-        return payload
-
-    @classmethod
-    def check_enabled_agents(cls, payload: dict) -> dict:
-        if not isinstance(payload, dict):
-            return payload
-
-        raw_enabled = payload.get("enabled_agents")
-        if raw_enabled is None:
-            return payload
-
-        if not isinstance(raw_enabled, list):
-            cls._warn(
-                "agent_settings",
-                "'enabled_agents' must be a list of agent IDs.",
-                source="agent_settings.json",
-            )
-            return payload
-
-        known_ids = set(payload.get("agents", {}).keys()) if isinstance(payload.get("agents"), dict) else set()
-        seen: set[str] = set()
-        for entry in raw_enabled:
-            if not isinstance(entry, str) or not entry.strip():
-                cls._warn(
-                    "agent_settings",
-                    f"Invalid non-string or empty entry {entry!r} in 'enabled_agents'.",
-                    source="agent_settings.json",
-                )
-                continue
-            if entry in seen:
-                cls._warn(
-                    "agent_settings",
-                    f"Duplicate agent ID '{entry}' in 'enabled_agents'.",
-                    source="agent_settings.json",
-                )
-            else:
-                seen.add(entry)
-            if entry not in known_ids:
-                cls._warn(
-                    "agent_settings",
-                    f"enabled_agents references unknown or invalid agent '{entry}'.",
-                    source="agent_settings.json",
-                )
 
         return payload
 
@@ -435,6 +656,7 @@ class ConfigIntegrityValidator:
         *,
         avatars_dir: Path | None = None,
         engine_avatars_dir: Path | None = None,
+        agent_sources: dict[str, str] | None = None,
     ) -> dict:
         if "agents" not in payload or not isinstance(payload.get("agents"), dict):
             return payload
@@ -454,7 +676,7 @@ class ConfigIntegrityValidator:
                 cls._warn(
                     "avatars",
                     f"Agent '{agent_key}' avatar file '{icon_url}' not found in '{av_dir.name}/' or '{eav_dir.name}/'.",
-                    source="agent_settings.json",
+                    source=_source_file_for_agent(agent_key, agent_sources),
                 )
 
         return payload
@@ -465,6 +687,9 @@ class ConfigIntegrityValidator:
         payload: dict,
         workflows_dir: Path,
         engine_workflows_dir: Path | None = None,
+        *,
+        removed_default_agents: set[str] | None = None,
+        active_workflow_id: str | None = None,
     ) -> dict:
         if "agents" not in payload or not isinstance(payload.get("agents"), dict):
             return payload
@@ -598,13 +823,32 @@ class ConfigIntegrityValidator:
                 if isinstance(fixed_cfg, dict):
                     refs.extend(fixed_cfg.get("chain", []))
 
+                removed_set = removed_default_agents or set()
+                raw_active = active_workflow_id if active_workflow_id is not None else payload.get("workflow_config")
+                active_wf_clean = str(raw_active).strip().removesuffix(".json") if isinstance(raw_active, str) and raw_active.strip() else None
+                is_active_wf = active_wf_clean is not None and wf_id == active_wf_clean
+
                 for ref in refs:
                     if isinstance(ref, str) and ref not in known_ids:
+                        if is_engine_dir and not is_active_wf and ref in removed_set:
+                            continue
                         cls._warn(
                             "workflows",
                             f"Workflow '{wf_file.stem}' references agent '{ref}' which is not present in agent_settings.",
                             source=wf_file.name,
                         )
+
+                if is_active_wf and mode_norm == OrchestrationMode.FIXED.value:
+                    fixed_cfg_obj = wf_data.get("fixed_config")
+                    fixed_chain_raw = fixed_cfg_obj.get("chain") if isinstance(fixed_cfg_obj, dict) else None
+                    if isinstance(fixed_chain_raw, list) and fixed_chain_raw:
+                        remaining_chain = [c for c in fixed_chain_raw if isinstance(c, str) and c in known_ids]
+                        if not remaining_chain:
+                            cls._warn(
+                                "workflows",
+                                f"Active fixed workflow '{wf_id}' has no remaining agents after applying removed_default_agents.",
+                                source=wf_file.name,
+                            )
 
         return payload
 
@@ -741,8 +985,10 @@ class ConfigIntegrityValidator:
         payload: dict,
         workflows_dir: Path,
         engine_workflows_dir: Path | None = None,
+        *,
+        active_workflow_id: str | None = None,
     ) -> dict:
-        active_wf_id = payload.get("workflow_config")
+        active_wf_id = active_workflow_id if active_workflow_id is not None else payload.get("workflow_config")
         if not active_wf_id:
             return payload
 
@@ -753,18 +999,26 @@ class ConfigIntegrityValidator:
             cls._warn(
                 "workflows",
                 f"Active workflow '{active_wf_id}' does not exist in workflows directory. Falling back to 'default_review_flow'.",
-                source="agent_settings.json",
+                source="agent_state.json",
             )
-            payload["workflow_config"] = "default_review_flow"
+            if "workflow_config" in payload:
+                payload["workflow_config"] = "default_review_flow"
 
         return payload
 
     @classmethod
-    def check_orphaned_persona_files(cls, payload: dict, personas_dir: Path) -> dict:
+    def check_orphaned_persona_files(
+        cls,
+        payload: dict,
+        personas_dir: Path,
+        *,
+        removed_default_agents: set[str] | None = None,
+    ) -> dict:
         if "agents" not in payload or not isinstance(payload.get("agents"), dict):
             return payload
 
         known_ids = set(payload["agents"].keys())
+        removed = removed_default_agents or set()
 
         if not personas_dir.is_dir():
             return payload
@@ -777,7 +1031,7 @@ class ConfigIntegrityValidator:
                     f"Stray or misnamed persona file '{md_file.name}' in personas directory does not match expected 'agent-<digits>.md' naming.",
                     source=md_file.name,
                 )
-            elif agent_id not in known_ids:
+            elif agent_id not in known_ids and agent_id not in removed:
                 cls._warn(
                     "personas",
                     f"Orphaned persona file '{md_file.name}' has no corresponding entry in agent_settings.",
@@ -791,6 +1045,8 @@ class ConfigIntegrityValidator:
         cls,
         payload: dict,
         rag_knowledge_dir: Path | None = None,
+        *,
+        removed_default_agents: set[str] | None = None,
     ) -> dict:
         if "agents" not in payload or not isinstance(payload.get("agents"), dict):
             return payload
@@ -800,12 +1056,13 @@ class ConfigIntegrityValidator:
             return payload
 
         known_ids = set(payload["agents"].keys())
+        removed = removed_default_agents or set()
         for subdir in sorted(rag_dir.iterdir()):
             if not subdir.is_dir():
                 continue
             if subdir.name == "shared" or subdir.name.startswith("."):
                 continue
-            if subdir.name not in known_ids:
+            if subdir.name not in known_ids and subdir.name not in removed:
                 cls._warn(
                     "rag_knowledge",
                     f"RAG knowledge folder '{subdir.name}/' has no matching agent entry in agent_settings.",
@@ -815,25 +1072,31 @@ class ConfigIntegrityValidator:
         return payload
 
     @classmethod
-    def check_model_strings(cls, payload: dict) -> dict:
+    def check_model_strings(
+        cls,
+        payload: dict,
+        *,
+        agent_sources: dict[str, str] | None = None,
+    ) -> dict:
         if "agents" not in payload or not isinstance(payload.get("agents"), dict):
             return payload
 
         for agent_key, agent_data in payload["agents"].items():
             if not isinstance(agent_data, dict):
                 continue
+            src = _source_file_for_agent(agent_key, agent_sources)
             model = agent_data.get("model", "")
             if not isinstance(model, str) or not model.strip():
                 cls._warn(
                     "agent_settings",
                     f"Agent '{agent_key}' has an empty or missing 'model' field.",
-                    source="agent_settings.json",
+                    source=src,
                 )
             elif "/" not in model:
                 cls._warn(
                     "agent_settings",
                     f"Agent '{agent_key}' model '{model}' does not follow 'provider/model' format.",
-                    source="agent_settings.json",
+                    source=src,
                 )
 
         return payload

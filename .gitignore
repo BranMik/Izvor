@@ -90,3 +90,8 @@ data/audit/*
 commit_msg_*.txt
 Bitna pitanja za analizu.md
 AGENTS.md
+
+# Local custom debate agent overlay and runtime backups
+config/settings/agent_settings_custom.json
+data/backups/agent_settings_custom_backup.json
+data/backups/agent_state_backup.json

@@ -162,21 +162,28 @@ def test_workflow_manager_handles_corrupted_file(tmp_path: Path):
 
 
 def test_agent_settings_workflow_integration(tmp_path: Path):
-    """Verify AgentSettingsManager persistence and application of workflow presets."""
+    """Verify AgentSettingsManager persistence of workflow_config in agent_state.json without touching agent_settings.json."""
     settings_file = tmp_path / "agent_settings.json"
+    state_file = tmp_path / "agent_state.json"
     wf_dir = tmp_path / "workflows"
     WorkflowManager(workflows_dir=wf_dir)
 
-    mgr = AgentSettingsManager(settings_file=settings_file, auto_load=False, workflows_dir=wf_dir)
+    mgr = AgentSettingsManager(
+        settings_file=settings_file,
+        agent_state_file=state_file,
+        auto_load=False,
+        workflows_dir=wf_dir,
+    )
     mgr.agents_config = {"agent-10001": {}, "agent-10008": {}, "agent-10011": {}, "agent-10003": {}}
     mgr.save()
 
-    # Verify agent_settings.json does not embed chains
-    with open(settings_file, "r", encoding="utf-8") as f:
+    # Verify agent_state.json stores workflow_config and does not embed chains
+    with open(state_file, "r", encoding="utf-8") as f:
         saved_raw = json.load(f)
     assert "workflow_config" in saved_raw
     assert "sandwich_config" not in saved_raw
     assert "fixed_config" not in saved_raw
+    assert not settings_file.exists()
 
     # Apply default_sandwich
     applied = mgr.apply_workflow("default_sandwich")
@@ -384,40 +391,26 @@ async def test_main_interactivity_workflow_actions():
 
 
 def test_agent_settings_file_structure_and_dynamic_load():
-    """Verify config/settings/agent_settings.json only has workflow_config and dynamically resolves chains."""
+    """Verify config/settings/agent_settings.json only holds base agents and dynamically resolves workflow from agent_state.json."""
     settings_file = Path(__file__).resolve().parents[2] / "config" / "settings" / "agent_settings.json"
     assert settings_file.exists()
 
     with open(settings_file, "r", encoding="utf-8") as f:
         data = json.load(f)
 
-    # Must contain workflow_config reference
-    assert "workflow_config" in data
-    assert data["workflow_config"] in (
-        "idea_architecture_feasibility_review",
-        "default_sandwich",
-        "default_review_flow",
-    )
-
-    # Must NOT contain embedded chain definitions
+    # Base agent_settings.json must NOT contain runtime state or embedded chains
+    assert "agents" in data
+    assert "workflow_config" not in data
+    assert "enabled_agents" not in data
     assert "sandwich_config" not in data
     assert "fixed_config" not in data
 
-    # Verify that loading this file populates chains dynamically
+    # Loading with isolated state defaults dynamically to default_review_flow
     mgr = AgentSettingsManager(settings_file=settings_file, auto_load=True)
-    assert mgr.get_workflow_config() == data["workflow_config"]
-    if data["workflow_config"] == "idea_architecture_feasibility_review":
-        assert mgr.get_orchestration_mode() == OrchestrationMode.FIXED.value
-        assert len(mgr.fixed_chain) > 0
-        assert "agent-10001" in mgr.fixed_chain
-        assert "agent-10008" in mgr.fixed_chain
-    elif data["workflow_config"] == "default_review_flow":
-        assert mgr.get_orchestration_mode() == OrchestrationMode.FIXED.value
-        assert len(mgr.fixed_chain) > 0
-        assert "agent-10001" in mgr.fixed_chain
-    else:
-        assert mgr.get_orchestration_mode() == OrchestrationMode.SANDWICH.value
-        assert len(mgr.sandwich_start_chain) > 0 or len(mgr.sandwich_end_chain) > 0
+    assert mgr.get_workflow_config() == "default_review_flow"
+    assert mgr.get_orchestration_mode() == OrchestrationMode.FIXED.value
+    assert len(mgr.fixed_chain) > 0
+    assert "agent-10001" in mgr.fixed_chain
 
 
 def test_workflow_config_switching_and_fallback(tmp_path: Path):
@@ -451,10 +444,16 @@ def test_workflow_config_switching_and_fallback(tmp_path: Path):
 
 
 def test_chain_mutation_persists_to_workflow_file(tmp_path: Path):
-    """Verify that updating chains updates the active workflow JSON file directly."""
+    """Verify that updating chains updates the active workflow JSON file and stores workflow_config in agent_state.json."""
     settings_file = tmp_path / "settings.json"
+    state_file = tmp_path / "agent_state.json"
     wf_dir = tmp_path / "workflows"
-    mgr = AgentSettingsManager(settings_file=settings_file, auto_load=False, workflows_dir=wf_dir)
+    mgr = AgentSettingsManager(
+        settings_file=settings_file,
+        agent_state_file=state_file,
+        auto_load=False,
+        workflows_dir=wf_dir,
+    )
     mgr.agents_config = {"agent-10001": {}, "agent-10008": {}, "agent-10011": {}}
 
     # Start with quick_tech_triage
@@ -479,11 +478,11 @@ def test_chain_mutation_persists_to_workflow_file(tmp_path: Path):
         file_data = json.load(f)
     assert file_data["fixed_config"]["chain"] == ["agent-10001", "agent-10011"]
 
-    # Verify agent_settings.json still does not embed the chain
-    with open(settings_file, "r", encoding="utf-8") as f:
-        settings_data = json.load(f)
-    assert "workflow_config" in settings_data
-    assert "fixed_config" not in settings_data
+    # Verify agent_state.json stores workflow_config without embedding the chain
+    with open(state_file, "r", encoding="utf-8") as f:
+        state_data = json.load(f)
+    assert state_data["workflow_config"] == "quick_tech_triage"
+    assert "fixed_config" not in state_data
 
 def test_default_review_flow_contains_5_adversarial_agents():
     """Verify default_review_flow is configured with 5 agents: Visionary, Innovator, Sceptic, EngineeringLead, ProductStrategist."""
@@ -572,7 +571,7 @@ async def test_thread_workflow_snapshot_isolates_inflight_discussion():
 
 
 def test_agent_settings_save_rolls_back_raw_data_on_write_error(tmp_path: Path):
-    """TKT-1414: save() returns False and restores _raw_data if atomic write fails."""
+    """TKT-1414: save() returns False and restores _state_raw_data if atomic write fails."""
     class _FailingWriteSettingsManager(AgentSettingsManager):
         fail_writes = False
 
@@ -582,15 +581,21 @@ def test_agent_settings_save_rolls_back_raw_data_on_write_error(tmp_path: Path):
             super()._atomic_write_json(file_path, data)
 
     settings_file = tmp_path / "settings.json"
+    state_file = tmp_path / "agent_state.json"
     wf_dir = tmp_path / "workflows"
-    mgr = _FailingWriteSettingsManager(settings_file=settings_file, auto_load=False, workflows_dir=wf_dir)
+    mgr = _FailingWriteSettingsManager(
+        settings_file=settings_file,
+        agent_state_file=state_file,
+        auto_load=False,
+        workflows_dir=wf_dir,
+    )
     mgr.save()
-    original_raw = dict(mgr._raw_data)
+    original_raw = dict(mgr._state_raw_data)
 
     mgr.workflow_config = "unsaved_new_wf"
     mgr.fail_writes = True
     ok = mgr.save()
 
     assert ok is False
-    assert mgr._raw_data == original_raw
-    assert json.loads(settings_file.read_text(encoding="utf-8")) == original_raw
+    assert mgr._state_raw_data == original_raw
+    assert json.loads(state_file.read_text(encoding="utf-8")) == original_raw

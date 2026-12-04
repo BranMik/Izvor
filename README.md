@@ -40,7 +40,7 @@
 
 ## 1. System Definition
 
-**Izvor** (`v0.10.0`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation and Orchestration Platform for Slack** built on FastAPI, LiteLLM, SQLite (WAL mode), LanceDB + Tantivy hybrid RAG, Microsoft Presidio privacy filters, and the Model Context Protocol (MCP).
+**Izvor** (`v0.11.0`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation and Orchestration Platform for Slack** built on FastAPI, LiteLLM, SQLite (WAL mode), LanceDB + Tantivy hybrid RAG, Microsoft Presidio privacy filters, and the Model Context Protocol (MCP).
 
 Instead of relying on a single generic chatbot that is prone to sycophancy or narrow framing, Izvor orchestrates structured, multi-turn discussions among **multiple specialized debate personas** (17 default OOB, such as *Visionary*, *Innovator*, *Sceptic*, *Security Architect*, *ROI Strategist*, *Legal Advisor*, and *Tactician*) and **5 built-in system agents** (*Discussion Scribe*, *Internal Revisor*, *Dialectical Challenger*, *Arbitrator*, and *Pricing Agent*) directly inside Slack threads. Personas critique one another, dynamically nominate peers, invoke sandboxed tools, and synthesize actionable conclusions under strict cost, privacy, and security guardrails.
 
@@ -86,14 +86,14 @@ https://github.com/user-attachments/assets/53767391-790a-4f28-ba39-7cfc34ef92cc
 
 Izvor is structured around a **3-Pillar Physical Layout** ([paths.py](engine/core/paths.py)) and a strict **5-Tier Unidirectional DAG Architecture** (`155` Python files across `11` engine packages):
 
-1. **`config/` (Implementer Configuration Pillar)**: Customizable settings ([agent_settings.json](config/settings/agent_settings.json), [system_settings.json](config/settings/system_settings.json)), 17 persona Markdown prompts (`config/personas/`), agent tool skills (`config/skills/`, 4 OOB), custom workflows (`config/workflows/`), and RAG documents (`config/rag_knowledge/`).
+1. **`config/` (Implementer Configuration Pillar)**: Shipped OOB agent defaults ([agent_settings.json](config/settings/agent_settings.json)), gitignored local overlay (`config/settings/agent_settings_custom.json`), system settings ([system_settings.json](config/settings/system_settings.json)), 17 persona Markdown prompts (`config/personas/`), agent tool skills (`config/skills/`, 4 OOB), custom workflows (`config/workflows/`), and RAG documents (`config/rag_knowledge/`).
 2. **`engine/` (Immutable Core Engine Pillar)**: Python modules across 5 DAG tiers enforced by AST checks in [test_architecture_layers.py](tests/unit/test_architecture_layers.py):
    - **Tier 1 (`engine/core/`)**: Zero-upward-import foundation (`database.py`, `domain.py`, `models.py`, `paths.py`, `llm_utils.py`, `slack_security.py`, `logging_filters.py`).
    - **Tier 1.5 (`engine/config_store/`)**: Single-Source-of-Truth config & preset persistence (`WorkflowManager`, `AgentSettingsManager`, `SystemSettingsManager`, `AppSettingsManager`, `JsonSettingsStore`, `ConfigIntegrityValidator`, `StartupDiagnosticsManager`).
    - **Tier 2 (`engine/services/`, `engine/skills/`, `engine/nlp/`, `engine/prompts/`, `engine/pipeline/`)**: Directive parsing, Sandwich/Scatter-Gather routing, hybrid RAG (`LanceDB` + `Tantivy` BM25), MCP client manager, PII masking, HITL, pricing, audit logging, `ReadinessRegistry` (`readiness.py`), Prometheus metrics (`metrics.py`), loop-aware telemetry batch flusher (`telemetry.py`), and `ThreadSkillsManager`.
    - **Tier 3 (`engine/orchestration/`, `engine/agents/`)**: `DiscussionLoop`, the 5-stage `TurnPipeline` (`ToolLoopRunner`, `ControlPlaneHandler`, `TurnFinalizer`), `ThreadStateManager`, `RevisorService`, `AppIntegrityValidator`, and background support agents (`ThreadNotesAgent`, `UsageAgent`).
    - **Tier 4 (`engine/api/`, `engine/adapters/slack/`, [main.py](main.py))**: FastAPI server lifespan (`WEB_CONCURRENCY > 1` fail-fast + graceful task & telemetry drain), Public & Admin REST API (`engine/api/`, incl. `/health/ready`, `/api/health/ready`, `/api/traces`, `/api/metrics`, `DELETE /api/threads/{channel_id}/{thread_ts}`), Slack webhook ingress, and `SlackWorkspaceAdapter`.
-3. **`data/` (Runtime & UI State Pillar)**: Embedded SQLite WAL database (`data/izvor.db` with 14 tables), Slack App Home state (`data/state/app_settings.json`), Presidio exclusions (`data/state/presidio_skill_exclusions.json`), hash-chained audit logs (`data/audit/`), Scribe thread notes (`data/thread_notes/`), thread downloads (`data/downloads/`), exported flat histories (`data/flat-histories/`), LanceDB vector indices (`data/.rag_cache/`), pricing cache (`data/pricing/`), rolling backups (`data/backups/`), startup configuration warning history (`data/startup_warnings.md`), and raw snapshots of invalid/duplicate configuration files (`data/invalid_settings/`).
+3. **`data/` (Runtime & UI State Pillar)**: Embedded SQLite WAL database (`data/izvor.db` with 14 tables), Slack App Home state (`data/state/app_settings.json`, `data/state/agent_state.json`), Presidio exclusions (`data/state/presidio_skill_exclusions.json`), hash-chained audit logs (`data/audit/`), Scribe thread notes (`data/thread_notes/`), thread downloads (`data/downloads/`), exported flat histories (`data/flat-histories/`), LanceDB vector indices (`data/.rag_cache/`), pricing cache (`data/pricing/`), rolling backups (`data/backups/`), startup configuration warning history (`data/startup_warnings.md`), and raw snapshots of invalid/duplicate configuration files (`data/invalid_settings/`).
 
 ---
 
@@ -250,7 +250,7 @@ Defined in [`engine/adapters/slack/events.py`](engine/adapters/slack/events.py),
 
 Izvor resolves persona keys, usernames, and display names flexibly (e.g., `SecurityArchitect`, `Security Architect`, or `agent-10008` from [`config/settings/agent_settings.json`](config/settings/agent_settings.json)):
 
-- **Default Multi-Agent Panel Debate** — runs the active workflow preset configured in Slack App Home / `agent_settings.json`:
+- **Default Multi-Agent Panel Debate** — runs the active workflow preset configured in Slack App Home (`data/state/agent_state.json`):
   ```text
   @Izvor We need to choose between multi-region active-active Postgres and single-region + read replicas. Analyze tradeoffs.
   ```
@@ -400,24 +400,33 @@ All implementer customization lives in **`config/`** and **`agents_resources/`**
 > [!TIP]
 > For exhaustive field tables, validation rules, reload behavior, and full copy-paste examples, see the **[Configuration & Customization Guide (`docs/getting-started/configuration-guide.md`)](docs/getting-started/configuration-guide.md)**.
 
-### 8.1 Adding & Modifying Debate Agents (`config/settings/agent_settings.json` & `config/personas/`)
-- **Persona Prompt (Required):** Create or edit `config/personas/<agent_id>.md` (e.g., [`config/personas/agent-10001.md`](config/personas/agent-10001.md)). Keys must follow `agent-<digits>`. **Recommended practice:** reserve `agent-10000`–`agent-19999` for shipped out-of-the-box personas and start custom configurator-added agent IDs at `agent-20000` (`agent-20000`, `agent-20001`, …) to avoid upstream ID collisions.
-- **Agent Definition:** Add or update the entry in [`config/settings/agent_settings.json`](config/settings/agent_settings.json) under `"agents"` (`username`, `displayname`, `model`, `icon_url`, `is_short_output`, `skills`) and include its ID in `"enabled_agents"` to join default panel debates.
-- **Avatars & Live Edits:** Drop custom PNGs into [`config/avatars/`](config/avatars) (referenced as `"avatars/<file>.png"`), or toggle agents, models, prompts, and skills live via **Slack App Home → Agents Tab**.
+### 8.1 Adding & Modifying Debate Agents (`config/settings/agent_settings_custom.json` & `config/personas/`)
+Izvor separates debate agent configuration into three layers so upstream updates (`git pull`) and Slack UI clicks never conflict:
+1. **`config/settings/agent_settings.json` (Tracked OOB Base — Read-Only):** Ships the 17 default personas (`agent-10001`–`agent-10017`). Do not edit directly.
+2. **`config/settings/agent_settings_custom.json` (Gitignored Implementer Overlay — Auto-Scaffolded on Startup):** Use `"removed_default_agents": [...]` to remove unwanted OOB agents cleanly, patch fields on existing OOB agents, or define custom agents under `"agents"` (`agent-20000+` recommended).
+3. **`data/state/agent_state.json` (Gitignored Runtime / Slack UI State):** Persists the active `"workflow_config"` and minimal delta overrides (`"agent_enabled_overrides"`, `"model_overrides"`, `"skill_overrides"`). New upstream OOB agents auto-enable by default (`"enabled_by_default": true` unless overridden).
+- **Persona Prompt (Required):** Create `config/personas/<agent_id>.md` (e.g., `config/personas/agent-20000.md`). Keys must follow `agent-<digits>`.
+- **Avatars & Live Edits:** Drop custom PNGs into [`config/avatars/`](config/avatars) (referenced as `"avatars/<file>.png"`), or toggle agents, models, and workflows live via **Slack App Home → Agents Tab**.
+
+#### Upgrading from `v0.10.x` to `v0.11.0`
+In `v0.11.0`, `workflow_config` and `enabled_agents` moved out of tracked `config/settings/agent_settings.json` into gitignored `data/state/agent_state.json`, and local customizations belong in `config/settings/agent_settings_custom.json`:
+1. Copy any custom agent definitions or OOB agent field overrides from `config/settings/agent_settings.json` into `config/settings/agent_settings_custom.json`.
+2. Reset tracked `config/settings/agent_settings.json` (and `data/backups/agent_settings_backup.json` if modified) before running `git pull`.
+3. Re-apply Slack App Home ON/OFF toggles, model overrides, and active workflow once (persisted in `data/state/agent_state.json`).
 
 ### 8.2 Adding & Modifying Skills (`config/skills/`)
 - **Create a Skill Directory:** Add `config/skills/<skill_name>/SKILL.md` with YAML frontmatter (`name`, `display_name`, `description`, `scope: agent`, `requires_admin: false|true`, `requires_human_ITL: false|true`, `tools`, and `triggers`) plus Markdown instructions. *(Never reuse built-in skill names from `engine/skills/builtin/`.)*
 - **Custom Python Tools:** Add `config/skills/<skill_name>/tools.py` exporting `TOOL_SCHEMAS` (LiteLLM function schemas) and `TOOL_HANDLERS` (`{tool_name: async_or_sync_fn}`).
-- **Authorize:** Add `<skill_name>` to an agent's `"skills"` array in [`agent_settings.json`](config/settings/agent_settings.json) or grant per-thread in Slack with `@Izvor /grant_skill <skill_name> /[Agent]`.
+- **Authorize:** Add `<skill_name>` to an agent's `"skills"` array in `config/settings/agent_settings_custom.json` (or `agent_settings.json` for OOB defaults) or grant per-thread in Slack with `@Izvor /grant_skill <skill_name> /[Agent]`.
 
 ### 8.3 Connecting External MCP Servers (`mcp_servers` + `SKILL.md`)
 1. **Configure the Server:** Under `"mcp_servers"` in [`config/settings/system_settings.json`](config/settings/system_settings.json), define a `stdio` command (`command`, `args`, `env` with `${ENV_VAR}` expansion from `.env`) or a remote `sse` / `streamable_http` endpoint (`url`, `headers`), plus `mutating_tools` (for Slack HITL approval) and `outbound_pii_masking`.
 2. **Bind to a Skill:** Create `config/skills/<skill_name>/SKILL.md` with `mcp_server: <server_key>` and `mcp_tools: ["tool_a", ...]` (or `["*"]`). Tools are auto-namespaced as `mcp__<server>__<tool>`.
-3. **Assign & Restart:** Assign the skill to agents in `agent_settings.json` and restart Izvor so startup discovers tools from enabled MCP servers.
+3. **Assign & Restart:** Assign the skill to agents in `config/settings/agent_settings_custom.json` and restart Izvor so startup discovers tools from enabled MCP servers.
 
 ### 8.4 Adding & Modifying Workflows (`config/workflows/`)
 - **Create or Edit a Preset JSON:** Add `config/workflows/<workflow_id>.json` using `"mode": "fixed"` (`fixed_config.chain`), `"mode": "sandwich"` (`sandwich_config.start_chain` / `end_chain`), or `"mode": "scatter_gather"` (Turn 1 framing + parallel branches + `end_chain`). *(Avoid reserved default IDs: `default_review_flow`, `default_sandwich`, `parallel_dialectic_flow`.)*
-- **Activate:** Set `"workflow_config": "<workflow_id>"` in [`agent_settings.json`](config/settings/agent_settings.json), or load/create/modify presets live via **Slack App Home → Workflows Tab**.
+- **Activate:** Load/create/modify presets live via **Slack App Home → Workflows Tab** (persisted in `data/state/agent_state.json` under `"workflow_config"`).
 
 ### 8.5 Adding & Updating RAG Knowledge Documents (`config/rag_knowledge/`)
 - **Folder Scoping:** Put organization-wide docs in [`config/rag_knowledge/shared/`](config/rag_knowledge/shared) (`scope="all"`), and persona-specific docs in `config/rag_knowledge/<agent_id>/` (e.g., [`config/rag_knowledge/agent-10008/`](config/rag_knowledge/agent-10008)) for `scope="self"` and `scope="all"`. Supported formats: `.md`, `.markdown`, `.txt`, `.pdf`.

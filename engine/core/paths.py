@@ -72,6 +72,9 @@ DATA_DIR = _resolve_env_path("IZVOR_DATA_DIR", PROJECT_ROOT / "data")
 SETTINGS_DIR = _resolve_env_path("IZVOR_SETTINGS_DIR", CONFIG_DIR / "settings")
 SYSTEM_SETTINGS_FILE = SETTINGS_DIR / "system_settings.json"
 AGENT_SETTINGS_FILE = SETTINGS_DIR / "agent_settings.json"
+AGENT_SETTINGS_CUSTOM_FILE = _resolve_env_path(
+    "IZVOR_AGENT_SETTINGS_CUSTOM_FILE", SETTINGS_DIR / "agent_settings_custom.json"
+)
 PERSONAS_DIR = _resolve_env_path("IZVOR_PERSONAS_DIR", CONFIG_DIR / "personas")
 WORKFLOWS_DIR = _resolve_env_path("IZVOR_WORKFLOWS_DIR", CONFIG_DIR / "workflows")
 SKILLS_DIR = _resolve_env_path("IZVOR_SKILLS_DIR", CONFIG_DIR / "skills")
@@ -94,6 +97,7 @@ ENGINE_AVATARS_DIR = ENGINE_DIR / "avatars"
 # 3. data/ Pillar (Runtime & UI-Managed State)
 STATE_DIR = _resolve_env_path("IZVOR_STATE_DIR", DATA_DIR / "state")
 APP_SETTINGS_FILE = _resolve_env_path("IZVOR_APP_SETTINGS_FILE", STATE_DIR / "app_settings.json")
+AGENT_STATE_FILE = _resolve_env_path("IZVOR_AGENT_STATE_FILE", STATE_DIR / "agent_state.json")
 PRESIDIO_SKILL_EXCLUSIONS_FILE = _resolve_env_path(
     "IZVOR_PRESIDIO_SKILL_EXCLUSIONS_FILE", STATE_DIR / "presidio_skill_exclusions.json"
 )
@@ -103,6 +107,8 @@ DB_PATH = _resolve_env_path("IZVOR_DB_PATH", DATA_DIR / "izvor.db")
 BACKUPS_DIR = _resolve_env_path("IZVOR_BACKUPS_DIR", DATA_DIR / "backups")
 SYSTEM_BACKUP_FILE = BACKUPS_DIR / "system_settings_backup.json"
 AGENT_BACKUP_FILE = BACKUPS_DIR / "agent_settings_backup.json"
+AGENT_CUSTOM_BACKUP_FILE = BACKUPS_DIR / "agent_settings_custom_backup.json"
+AGENT_STATE_BACKUP_FILE = BACKUPS_DIR / "agent_state_backup.json"
 SYSTEM_AGENT_BACKUP_FILE = BACKUPS_DIR / "system_agent_settings_backup.json"
 APP_BACKUP_FILE = BACKUPS_DIR / "app_settings_backup.json"
 WORKFLOWS_BACKUP_DIR = _resolve_env_path("IZVOR_WORKFLOWS_BACKUP_DIR", BACKUPS_DIR / "workflows")
@@ -151,7 +157,11 @@ def get_pricing_cache_file() -> Path:
 
 __all__ = [
     "AGENT_BACKUP_FILE",
+    "AGENT_CUSTOM_BACKUP_FILE",
+    "AGENT_SETTINGS_CUSTOM_FILE",
     "AGENT_SETTINGS_FILE",
+    "AGENT_STATE_BACKUP_FILE",
+    "AGENT_STATE_FILE",
     "AGENTS_RESOURCES_DIR",
     "APP_BACKUP_FILE",
     "APP_SETTINGS_FILE",

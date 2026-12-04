@@ -1,3 +1,4 @@
+import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -410,8 +411,13 @@ def test_build_app_home_view():
 
 
 def test_settings_persistence(tmp_path):
-    test_settings_path = tmp_path / "test_agent_settings.json"
-    settings_manager.configure_paths(settings_file=test_settings_path)
+    test_state_path = tmp_path / "test_agent_state.json"
+    test_state_backup_path = tmp_path / "test_agent_state_backup.json"
+    base_bytes_before = settings_manager.active_settings_file.read_bytes()
+    settings_manager.configure_paths(
+        agent_state_file=test_state_path,
+        agent_state_backup_file=test_state_backup_path,
+    )
 
     # 1. Reset and disable specific agents & set circuit-breaker config
     reset_enabled_agents()
@@ -420,7 +426,10 @@ def test_settings_persistence(tmp_path):
     set_circuit_breaker_enabled(True)
     set_circuit_breaker_threshold(3.50)
 
-    assert test_settings_path.exists()
+    assert test_state_path.exists()
+    assert settings_manager.active_settings_file.read_bytes() == base_bytes_before
+    persisted = json.loads(test_state_path.read_text(encoding="utf-8"))
+    assert persisted["agent_enabled_overrides"] == {"agent-10011": False, "agent-10002": False}
     assert "agent-10011" not in settings_manager.enabled_agents
     assert "agent-10002" not in settings_manager.enabled_agents
     assert is_circuit_breaker_enabled() is True

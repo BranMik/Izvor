@@ -281,13 +281,13 @@ async def test_async_flat_history_recording():
 
 
 def test_settings_manager_save_synchronous(tmp_path):
-    """B2: Verify AgentSettingsManager.save() writes synchronously without background race."""
+    """B2: Verify AgentSettingsManager.save() writes synchronously to agent_state.json without mutating agent_settings.json."""
     from config_store.agent_settings import AgentSettingsManager
 
     settings_file = tmp_path / "test_settings.json"
     backup_file = tmp_path / "test_backup.json"
+    state_file = tmp_path / "agent_state.json"
 
-    # Write initial settings file
     import json
     initial_data = {
         "agents": {
@@ -299,19 +299,25 @@ def test_settings_manager_save_synchronous(tmp_path):
                 "skills": [],
             }
         },
-        "enabled_agents": ["agent-10002"],
     }
+    base_text = json.dumps(initial_data)
     with open(settings_file, "w", encoding="utf-8") as f:
-        json.dump(initial_data, f)
+        f.write(base_text)
 
-    mgr = AgentSettingsManager(settings_file=settings_file, backup_file=backup_file, auto_load=True)
+    mgr = AgentSettingsManager(
+        settings_file=settings_file,
+        backup_file=backup_file,
+        agent_state_file=state_file,
+        auto_load=True,
+    )
     mgr.enabled_agents.clear()
     mgr.save()
 
-    # The file on disk must synchronously reflect the cleared enabled_agents immediately upon return
-    with open(settings_file, "r", encoding="utf-8") as f:
-        saved_data = json.load(f)
-    assert saved_data["enabled_agents"] == []
+    # agent_state.json must synchronously reflect the disabled override; agent_settings.json stays untouched
+    with open(state_file, "r", encoding="utf-8") as f:
+        saved_state = json.load(f)
+    assert saved_state["agent_enabled_overrides"] == {"agent-10002": False}
+    assert settings_file.read_text(encoding="utf-8") == base_text
 
 
 def test_rag_config_delegation_to_system_settings():

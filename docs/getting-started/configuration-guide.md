@@ -36,7 +36,7 @@ Izvor enforces a strict **3-Pillar separation** ([`engine/core/paths.py`](file:/
 
 - **`config/` & `agents_resources/` (Implementer-Owned — Customize Freely):** All debate panel personas, skills, workflows, RAG documents, external MCP server definitions, and operational settings live here.
 - **`engine/` (Immutable Core Engine — Do Not Modify):** Core runtime Python modules, built-in system prompts, built-in directive skills, and protected seed workflows. Leave `engine/` untouched during deployment and configuration.
-- **`data/` (Runtime State & Backups — Managed Automatically):** SQLite WAL database (`data/izvor.db`), LanceDB/Tantivy RAG indices (`data/.rag_cache/`), Slack App Home runtime state (`data/state/app_settings.json`), Presidio skill exclusions (`data/state/presidio_skill_exclusions.json`), and automatic rolling backups (`data/backups/`).
+- **`data/` (Runtime State & Backups — Managed Automatically):** SQLite WAL database (`data/izvor.db`), LanceDB/Tantivy RAG indices (`data/.rag_cache/`), Slack App Home runtime state (`data/state/app_settings.json`, `data/state/agent_state.json`), Presidio skill exclusions (`data/state/presidio_skill_exclusions.json`), and automatic rolling backups (`data/backups/`).
 
 > [!TIP]
 > You can relocate any pillar or file path at runtime via `IZVOR_*` environment variables in `.env` (for example `IZVOR_CONFIG_DIR`, `IZVOR_DATA_DIR`, `IZVOR_AGENTS_RESOURCES_DIR`, `IZVOR_RAG_KNOWLEDGE_DIR`). Relative paths resolve from the project root.
@@ -45,7 +45,7 @@ Izvor enforces a strict **3-Pillar separation** ([`engine/core/paths.py`](file:/
 
 | Target | Primary Location(s) | Slack UI / API Control | Reload Behavior | Automatic Backup |
 |---|---|---|---|---|
-| **Debate Agents** | [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json), [`config/personas/`](file:///config/personas), [`config/avatars/`](file:///config/avatars) | **App Home → Agents Tab** (`agents_tab.py`) | Hot-reloads on file mtime change (`sync_settings_if_modified`) for `agent_settings.json`; prompt edits reload on next settings sync or restart | `data/backups/agent_settings_backup.json` |
+| **Debate Agents** | [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json) (OOB base), `config/settings/agent_settings_custom.json` (gitignored overlay), `data/state/agent_state.json` (runtime state), [`config/personas/`](file:///config/personas), [`config/avatars/`](file:///config/avatars) | **App Home → Agents Tab** (`agents_tab.py`) | Hot-reloads on file create/modify/delete (`sync_settings_if_modified`) across all 3 layers; prompt edits reload on next settings sync or restart | `data/backups/agent_settings_backup.json`, `agent_settings_custom_backup.json`, `agent_state_backup.json` |
 | **Configurable Skills** | [`config/skills/`](file:///config/skills) (`<skill_name>/SKILL.md`, optional `tools.py`, `action.py`) | `GET /api/skills`, `@Izvor /list_skills`, `/grant_skill` | Loaded on startup and re-synced periodically (`skill_exclusions_sync_interval_seconds`); restart recommended for immediate `tools.py` / `SKILL.md` changes | Presidio allowlist synced to `data/state/presidio_skill_exclusions.json` |
 | **External MCP Servers** | `mcp_servers` in [`config/settings/system_settings.json`](file:///config/settings/system_settings.json) + `SKILL.md` binding | Bound via skill assignment in App Home or `/grant_skill` | Discovered on server startup (`discover_all_enabled_servers()`); restart server after adding/editing `mcp_servers` | `data/backups/system_settings_backup.json` |
 | **Workflows** | [`config/workflows/`](file:///config/workflows) (`<workflow_id>.json`) | **App Home → Workflows Tab** (`workflows_tab.py`) | `WorkflowManager` reads preset JSON files live from disk (stateless; no in-memory cache); `AgentSettingsManager` hot-reloads the active preset on file mtime change and App Home changes persist atomically | `data/backups/workflows/` |
@@ -57,17 +57,30 @@ Izvor enforces a strict **3-Pillar separation** ([`engine/core/paths.py`](file:/
 
 ## 2. Adding & Modifying Debate Agents
 
-Debate panel personas are configured in [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json), paired with Markdown persona prompts in [`config/personas/`](file:///config/personas) and avatar icons in [`config/avatars/`](file:///config/avatars).
+Debate panel personas use a 3-layer architecture so upstream updates (`git pull`) and Slack App Home clicks never overwrite each other:
+1. [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json) — Tracked OOB default catalog (read-only at runtime).
+2. `config/settings/agent_settings_custom.json` — Gitignored implementer overlay (auto-scaffolded on startup if missing) supporting `removed_default_agents`, OOB field overrides, and custom `agent-20000+` definitions.
+3. `data/state/agent_state.json` — Gitignored runtime/Slack UI state storing `"workflow_config"`, delta `"agent_enabled_overrides"`, `"model_overrides"`, and `"skill_overrides"`.
 
-### 2.1 `config/settings/agent_settings.json` Schema & Field Impact
+Paired with Markdown persona prompts in [`config/personas/`](file:///config/personas) and avatar icons in [`config/avatars/`](file:///config/avatars).
 
-#### Top-Level Fields
+### 2.1 `agent_settings.json`, `agent_settings_custom.json` & `agent_state.json` Schemas
 
-| Field | Type | Required | Impact |
-|---|---|---|---|
-| `workflow_config` | `string` | Yes | Active workflow preset ID (matching `<id>.json` in `config/workflows/` or a built-in default like `"default_review_flow"`). If missing on disk, `AppIntegrityValidator` falls back to `"default_review_flow"`. |
-| `enabled_agents` | `list[string]` | Yes | Canonical IDs (e.g., `["agent-10001", "agent-10002"]`) of agents eligible for panel debates, Sandwich/Scatter-Gather middle pools, and `/open_debate`. Agents omitted here remain registered for explicit `/[Agent]` or `/include` calls unless invalid. If the key is omitted entirely, all valid agents in `agents` default to enabled. |
-| `agents` | `object` | Yes | Dictionary mapping canonical agent IDs to their configuration objects. Keys **must** match `^agent-\d+$` — malformed keys are dropped on load by `AppIntegrityValidator.check_agent_id_format()`. **Recommended practice:** reserve `agent-10000`–`agent-19999` for shipped OOB agents and start custom agent IDs at `agent-20000` (`agent-20000`, `agent-20001`, …). |
+#### Base & Overlay Fields (`agent_settings.json` / `agent_settings_custom.json`)
+
+| Field | File | Type | Required | Impact |
+|---|---|---|---|---|
+| `removed_default_agents` | `agent_settings_custom.json` | `list[string]` | No (`[]`) | OOB base agent IDs removed completely from active registration and App Home (suppressing false orphan persona/RAG warnings). |
+| `agents` | Both | `object` | Yes (base) / No (custom) | Dictionary mapping canonical agent IDs (`^agent-\d+$`) to their configuration objects. Custom entries patch matching base IDs field-by-field (`skills` list replaces base) or add new `agent-20000+` agents. |
+
+#### Runtime State Fields (`data/state/agent_state.json`)
+
+| Field | Type | Impact |
+|---|---|---|
+| `workflow_config` | `string \| null` | Active workflow preset ID (matching `<id>.json` in `config/workflows/` or built-in defaults). Falls back to `"default_review_flow"` if missing. |
+| `agent_enabled_overrides` | `object` | Explicit `agent_id -> bool` deltas from each agent's `enabled_by_default` (`true` when omitted), allowing newly pulled OOB agents to auto-enable. |
+| `model_overrides` | `object` | Live `agent_id -> provider/model` overrides written by Slack App Home. |
+| `skill_overrides` | `object` | Optional `agent_id -> list[string]` overrides (written only when differing from base/custom config). |
 
 #### Per-Agent Fields (`agents["agent-XXXXX"]`)
 
@@ -113,14 +126,10 @@ Debate panel personas are configured in [`config/settings/agent_settings.json`](
    </agent_specification>
    ```
 2. **Add an avatar image** (optional, or reuse an existing icon) at `config/avatars/data_engineer.png`.
-3. **Register and enable the agent** in [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json):
+3. **Register the custom agent** in `config/settings/agent_settings_custom.json` (auto-scaffolded on first boot):
    ```json
    {
-     "workflow_config": "default_review_flow",
-     "enabled_agents": [
-       "agent-10001",
-       "agent-20000"
-     ],
+     "removed_default_agents": [],
      "agents": {
        "agent-20000": {
          "username": "DataEngineer",
@@ -136,7 +145,7 @@ Debate panel personas are configured in [`config/settings/agent_settings.json`](
      }
    }
    ```
-4. **Modify existing agents anytime** either by editing [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json) and `config/personas/<agent_id>.md`, or live in Slack via **Slack App Home → Agents Tab** (enable/disable toggles, model selector, system prompt modal, skills selector, and concise-output toggle).
+4. **Modify existing agents anytime** either by patching fields in `config/settings/agent_settings_custom.json` and `config/personas/<agent_id>.md`, or live in Slack via **Slack App Home → Agents Tab** (enable/disable toggles and model selector persisted to `data/state/agent_state.json`).
 
 ---
 

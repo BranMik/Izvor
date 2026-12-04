@@ -187,6 +187,10 @@ def test_no_monkeypatch_setattr_on_module_paths_or_managers():
     forbidden_targets = {
         "DOWNLOADS_DIR",
         "SETTINGS_FILE",
+        "AGENT_SETTINGS_CUSTOM_FILE",
+        "AGENT_CUSTOM_BACKUP_FILE",
+        "AGENT_STATE_FILE",
+        "AGENT_STATE_BACKUP_FILE",
         "SYSTEM_SETTINGS_FILE",
         "SYSTEM_BACKUP_FILE",
         "SYSTEM_AGENT_SETTINGS_FILE",
@@ -553,6 +557,10 @@ def test_no_patch_on_module_paths_or_managers():
     forbidden_targets = {
         "DOWNLOADS_DIR",
         "SETTINGS_FILE",
+        "AGENT_SETTINGS_CUSTOM_FILE",
+        "AGENT_CUSTOM_BACKUP_FILE",
+        "AGENT_STATE_FILE",
+        "AGENT_STATE_BACKUP_FILE",
         "SYSTEM_SETTINGS_FILE",
         "SYSTEM_BACKUP_FILE",
         "SYSTEM_AGENT_SETTINGS_FILE",

@@ -88,6 +88,10 @@ async def test_lifespan_clean_repo_config_has_zero_config_warnings(tmp_path):
             if not summary["startup_warnings"]:
                 assert summary["components"]["config_integrity"]["status"] == "ready"
                 assert not warnings_md.exists()
+            from config_store.agent_settings import settings_manager
+
+            assert settings_manager.active_custom_settings_file.is_file()
+            assert settings_manager.active_agent_state_file.is_file()
     finally:
         set_admin_credentials_override(None, None)
 

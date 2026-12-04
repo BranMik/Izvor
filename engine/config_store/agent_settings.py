@@ -20,11 +20,16 @@ from core.config import (
     AGENTS_CONFIG,
     ORCHESTRATOR_CONFIG,
     SYSTEM_AGENTS_CONFIG,
+    merge_agent_catalog,
 )
 from core.models import OrchestrationMode, REQUIRED_DEFAULT_WORKFLOW_IDS, is_dialectical_system_agent
 from core.paths import (
     AGENT_BACKUP_FILE as BACKUP_FILE,
+    AGENT_CUSTOM_BACKUP_FILE,
+    AGENT_SETTINGS_CUSTOM_FILE,
     AGENT_SETTINGS_FILE as SETTINGS_FILE,
+    AGENT_STATE_BACKUP_FILE,
+    AGENT_STATE_FILE,
     AVATARS_DIR,
     ENGINE_AVATARS_DIR,
     PERSONAS_DIR,
@@ -91,6 +96,7 @@ def _build_prompt_via_hook(
     is_short_output: bool | None = None,
     default_max_words: int | None = None,
     short_max_words: int | None = None,
+    personas_dir: Path | None = None,
 ) -> str:
     if _prompt_builder_hook is None:
         return ""
@@ -101,14 +107,19 @@ def _build_prompt_via_hook(
     }
     if is_short_output is not None:
         kwargs["is_short_output"] = is_short_output
+    if personas_dir is not None:
+        kwargs["personas_dir"] = personas_dir
     return _prompt_builder_hook(agent_key, **kwargs)
 
 
 class AgentSettingsManager:
     """
-    Manages persistent agent configurations, system agent models, and workflow selection.
-    Serves as the Single Source of Truth (SSOT) loaded from config/settings/agent_settings.json
-    and engine/settings/system_agent_settings.json.
+    Manages persistent agent configurations, system agent models, and workflow selection
+    across a three-layer architecture:
+    1. Base OOB catalog (config/settings/agent_settings.json, read-only)
+    2. Implementer custom overlay (config/settings/agent_settings_custom.json, read-only)
+    3. Runtime/Slack UI state (data/state/agent_state.json, read/write)
+    plus read-only system agents (engine/settings/system_agent_settings.json).
     Includes atomic file writes, 7-day emergency backups, non-destructive failover, and manual restore.
     """
 
@@ -121,11 +132,58 @@ class AgentSettingsManager:
         backup_interval_seconds: float = BACKUP_INTERVAL_SECONDS,
         auto_load: bool = True,
         workflows_dir: Path | None = None,
+        custom_settings_file: Path | None = None,
+        custom_backup_file: Path | None = None,
+        agent_state_file: Path | None = None,
+        agent_state_backup_file: Path | None = None,
     ):
         self.default_settings_file = settings_file or SETTINGS_FILE
         self._custom_settings_file = settings_file is not None
         self._custom_backup_file = backup_file is not None
         self.default_backup_file = backup_file or BACKUP_FILE
+
+        isolated_base = settings_file is not None or backup_file is not None
+        target_dir = Path(settings_file).parent if settings_file is not None else self.default_settings_file.parent
+
+        if custom_settings_file is not None:
+            self.default_custom_settings_file = Path(custom_settings_file)
+            self._custom_custom_settings_file = True
+        elif isolated_base:
+            self.default_custom_settings_file = target_dir / "agent_settings_custom.json"
+            self._custom_custom_settings_file = True
+        else:
+            self.default_custom_settings_file = AGENT_SETTINGS_CUSTOM_FILE
+            self._custom_custom_settings_file = False
+
+        if custom_backup_file is not None:
+            self.default_custom_backup_file = Path(custom_backup_file)
+            self._custom_custom_backup_file = True
+        elif isolated_base:
+            self.default_custom_backup_file = target_dir / "agent_settings_custom_backup.json"
+            self._custom_custom_backup_file = True
+        else:
+            self.default_custom_backup_file = AGENT_CUSTOM_BACKUP_FILE
+            self._custom_custom_backup_file = False
+
+        if agent_state_file is not None:
+            self.default_agent_state_file = Path(agent_state_file)
+            self._custom_agent_state_file = True
+        elif isolated_base:
+            self.default_agent_state_file = target_dir / "agent_state.json"
+            self._custom_agent_state_file = True
+        else:
+            self.default_agent_state_file = AGENT_STATE_FILE
+            self._custom_agent_state_file = False
+
+        if agent_state_backup_file is not None:
+            self.default_agent_state_backup_file = Path(agent_state_backup_file)
+            self._custom_agent_state_backup_file = True
+        elif isolated_base:
+            self.default_agent_state_backup_file = target_dir / "agent_state_backup.json"
+            self._custom_agent_state_backup_file = True
+        else:
+            self.default_agent_state_backup_file = AGENT_STATE_BACKUP_FILE
+            self._custom_agent_state_backup_file = False
 
         self.default_system_agent_settings_file = system_agent_settings_file or SYSTEM_AGENT_SETTINGS_FILE
         self._custom_system_agent_settings_file = system_agent_settings_file is not None
@@ -140,11 +198,10 @@ class AgentSettingsManager:
         else:
             self.workflow_manager = workflow_manager
 
-        if settings_file is not None or backup_file is not None:
+        if isolated_base:
             self._agents_config = {}
             self._system_agents_config = {}
             self._orchestrator_config = {}
-            target_dir = Path(settings_file).parent if settings_file is not None else self.default_settings_file.parent
             app_set_file = target_dir / "app_settings.json"
             sys_set_file = target_dir / "system_settings.json"
             self.app_settings = AppSettingsManager(settings_file=app_set_file, auto_load=True)
@@ -173,9 +230,12 @@ class AgentSettingsManager:
         self.active_workflow_id: str | None = DEFAULT_WORKFLOW_ID
 
         # Emergency backup & integrity status
+        self._backup_sources: set[str] = set()
         self.is_running_from_backup: bool = False
         self.backup_error_reason: str | None = None
         self._has_integrity_issues: bool = False
+        self._has_custom_integrity_issues: bool = False
+        self._has_state_integrity_issues: bool = False
         self._has_system_agent_integrity_issues: bool = False
         self._personas_dir: Path | None = None
         self._avatars_dir: Path | None = None
@@ -183,8 +243,21 @@ class AgentSettingsManager:
         self._rag_knowledge_dir: Path | None = None
         self._system_agents_dir: Path | None = None
         self._last_loaded_mtime: float = 0.0
+        self._last_custom_loaded_mtime: float = 0.0
+        self._custom_file_existed: bool = False
+        self._last_state_loaded_mtime: float = 0.0
+        self._state_file_existed: bool = False
         self._last_workflow_mtime: float = 0.0
         self._raw_data: dict[str, Any] = {}
+        self._base_raw_data: dict[str, Any] = {}
+        self._custom_raw_data: dict[str, Any] = {}
+        self._state_raw_data: dict[str, Any] = {}
+        self._config_agents: dict[str, dict[str, Any]] = {}
+        self._agent_sources: dict[str, str] = {}
+        self._removed_default_agents: set[str] = set()
+        self._agent_enabled_overrides: dict[str, bool] = {}
+        self._model_overrides: dict[str, str] = {}
+        self._skill_overrides: dict[str, list[str]] = {}
         self._custom_challenger_agent: str | None = None
         self._custom_arbitrator_agent: str | None = None
         self._rendered_output_constraints: tuple[int, int] | None = None
@@ -264,6 +337,10 @@ class AgentSettingsManager:
         engine_avatars_dir: Path | str | None = None,
         rag_knowledge_dir: Path | str | None = None,
         system_agents_dir: Path | str | None = None,
+        custom_settings_file: Path | str | None = None,
+        custom_backup_file: Path | str | None = None,
+        agent_state_file: Path | str | None = None,
+        agent_state_backup_file: Path | str | None = None,
     ) -> None:
         if settings_file is not None:
             self.default_settings_file = Path(settings_file)
@@ -271,6 +348,24 @@ class AgentSettingsManager:
         if backup_file is not None:
             self.default_backup_file = Path(backup_file)
             self._custom_backup_file = True
+        if custom_settings_file is not None:
+            self.default_custom_settings_file = Path(custom_settings_file)
+            self._custom_custom_settings_file = True
+            self._custom_file_existed, self._last_custom_loaded_mtime = self._probe_file_mtime(
+                self.default_custom_settings_file
+            )
+        if custom_backup_file is not None:
+            self.default_custom_backup_file = Path(custom_backup_file)
+            self._custom_custom_backup_file = True
+        if agent_state_file is not None:
+            self.default_agent_state_file = Path(agent_state_file)
+            self._custom_agent_state_file = True
+            self._state_file_existed, self._last_state_loaded_mtime = self._probe_file_mtime(
+                self.default_agent_state_file
+            )
+        if agent_state_backup_file is not None:
+            self.default_agent_state_backup_file = Path(agent_state_backup_file)
+            self._custom_agent_state_backup_file = True
         if system_agent_settings_file is not None:
             self.default_system_agent_settings_file = Path(system_agent_settings_file)
             self._custom_system_agent_settings_file = True
@@ -297,10 +392,18 @@ class AgentSettingsManager:
         """Resets configured paths back to canonical system defaults."""
         self._custom_settings_file = False
         self._custom_backup_file = False
+        self._custom_custom_settings_file = False
+        self._custom_custom_backup_file = False
+        self._custom_agent_state_file = False
+        self._custom_agent_state_backup_file = False
         self._custom_system_agent_settings_file = False
         self._custom_system_agent_backup_file = False
         self.default_settings_file = SETTINGS_FILE
         self.default_backup_file = BACKUP_FILE
+        self.default_custom_settings_file = AGENT_SETTINGS_CUSTOM_FILE
+        self.default_custom_backup_file = AGENT_CUSTOM_BACKUP_FILE
+        self.default_agent_state_file = AGENT_STATE_FILE
+        self.default_agent_state_backup_file = AGENT_STATE_BACKUP_FILE
         self.default_system_agent_settings_file = SYSTEM_AGENT_SETTINGS_FILE
         self.default_system_agent_backup_file = SYSTEM_AGENT_BACKUP_FILE
         self._personas_dir = None
@@ -308,7 +411,12 @@ class AgentSettingsManager:
         self._engine_avatars_dir = None
         self._rag_knowledge_dir = None
         self._system_agents_dir = None
+        self._backup_sources.clear()
+        self.is_running_from_backup = False
+        self.backup_error_reason = None
         self._has_integrity_issues = False
+        self._has_custom_integrity_issues = False
+        self._has_state_integrity_issues = False
         self._has_system_agent_integrity_issues = False
         self._custom_challenger_agent = None
         self._custom_arbitrator_agent = None
@@ -348,6 +456,30 @@ class AgentSettingsManager:
         return Path(BACKUP_FILE)
 
     @property
+    def active_custom_settings_file(self) -> Path:
+        if self._custom_custom_settings_file:
+            return self.default_custom_settings_file
+        return Path(AGENT_SETTINGS_CUSTOM_FILE)
+
+    @property
+    def active_custom_backup_file(self) -> Path:
+        if self._custom_custom_backup_file:
+            return self.default_custom_backup_file
+        return Path(AGENT_CUSTOM_BACKUP_FILE)
+
+    @property
+    def active_agent_state_file(self) -> Path:
+        if self._custom_agent_state_file:
+            return self.default_agent_state_file
+        return Path(AGENT_STATE_FILE)
+
+    @property
+    def active_agent_state_backup_file(self) -> Path:
+        if self._custom_agent_state_backup_file:
+            return self.default_agent_state_backup_file
+        return Path(AGENT_STATE_BACKUP_FILE)
+
+    @property
     def active_system_agent_settings_file(self) -> Path:
         if self._custom_system_agent_settings_file:
             return self.default_system_agent_settings_file
@@ -358,6 +490,63 @@ class AgentSettingsManager:
         if self._custom_system_agent_backup_file:
             return self.default_system_agent_backup_file
         return Path(SYSTEM_AGENT_BACKUP_FILE)
+
+    def get_agent_sources(self) -> dict[str, str]:
+        """Returns provenance map ('base', 'custom_override', 'custom') for registered debate agents."""
+        return dict(self._agent_sources)
+
+    def get_removed_default_agents(self) -> set[str]:
+        """Returns the set of OOB default agent IDs removed by agent_settings_custom.json."""
+        return set(self._removed_default_agents)
+
+    def get_backup_sources(self) -> set[str]:
+        """Returns filenames currently running in emergency backup failover mode."""
+        return set(self._backup_sources)
+
+    def ensure_custom_settings_file(self) -> bool:
+        """
+        Creates config/settings/agent_settings_custom.json with empty placeholder structure
+        if missing. Safe on read-only mounts (logs warning and returns False).
+        """
+        target = self.active_custom_settings_file
+        if target.exists():
+            return True
+        placeholder = {
+            "removed_default_agents": [],
+            "agents": {},
+        }
+        try:
+            with self._save_lock:
+                if not target.exists():
+                    self._atomic_write_json(target, placeholder)
+                    logger.info(f"[SETTINGS] Scaffolded default custom overlay file at {target}")
+            return True
+        except (OSError, PermissionError) as e:
+            logger.warning(f"[SETTINGS] Could not scaffold custom overlay file {target}: {e}")
+            return False
+
+    def ensure_agent_state_file(self) -> bool:
+        """
+        Creates data/state/agent_state.json with default runtime state if missing.
+        Safe on read-only mounts (logs warning and returns False).
+        """
+        target = self.active_agent_state_file
+        if target.exists():
+            return True
+        placeholder = {
+            "workflow_config": DEFAULT_WORKFLOW_ID,
+            "agent_enabled_overrides": {},
+            "model_overrides": {},
+        }
+        try:
+            with self._save_lock:
+                if not target.exists():
+                    self._atomic_write_json(target, placeholder)
+                    logger.info(f"[SETTINGS] Scaffolded default agent state file at {target}")
+            return True
+        except (OSError, PermissionError) as e:
+            logger.warning(f"[SETTINGS] Could not scaffold agent state file {target}: {e}")
+            return False
 
     def _atomic_write_json(self, target_path: Path, data: dict[str, Any]) -> None:
         """Writes JSON payload atomically using shared atomic_write_json."""
@@ -520,133 +709,6 @@ class AgentSettingsManager:
                 logger.debug(f"[SETTINGS] Error checking workflow mtime: {e}")
         return True
 
-    def _parse_and_validate_payload(self, data: dict[str, Any], source_name: str) -> bool:
-        """Parses and validates debate agent settings payload from JSON."""
-        if not isinstance(data, dict):
-            logger.error(f"[SETTINGS] Payload from {source_name} is not a valid JSON object.")
-            return False
-
-        self._raw_data = copy.deepcopy(data)
-        wf_dir = getattr(getattr(self, "workflow_manager", None), "workflows_dir", None)
-        ewf_dir = getattr(getattr(self, "workflow_manager", None), "engine_workflows_dir", None)
-        data = ConfigIntegrityValidator.run_all_checks(
-            data,
-            personas_dir=self.active_personas_dir,
-            workflows_dir=wf_dir,
-            engine_workflows_dir=ewf_dir,
-            avatars_dir=self.active_avatars_dir,
-            engine_avatars_dir=self.active_engine_avatars_dir,
-            rag_knowledge_dir=self.active_rag_knowledge_dir,
-            system_agents_config=self.system_agents_config,
-        )
-
-        raw_agents = data.get("agents", {})
-        if not isinstance(raw_agents, dict):
-            logger.error(f"[SETTINGS] 'agents' key in {source_name} is not a dictionary after validation.")
-            return False
-
-        oc = self.system_settings.get_output_constraints()
-        default_max_w = oc["default_max_words"]
-        short_max_w = oc["short_max_words"]
-        self._rendered_output_constraints = (default_max_w, short_max_w)
-
-        valid_agents: dict[str, dict[str, Any]] = {}
-        for key, cfg in raw_agents.items():
-            if self._validate_agent_entry(key, cfg):
-                is_short = bool(cfg.get("is_short_output", False))
-                skills = [
-                    s.strip()
-                    for s in cfg.get("skills", [])
-                    if isinstance(s, str) and s.strip()
-                ]
-                agent_entry: dict[str, Any] = {
-                    "username": cfg.get("username", key),
-                    "model": cfg["model"].strip(),
-                    "displayname": cfg["displayname"].strip(),
-                    "icon_url": cfg["icon_url"].strip(),
-                    "is_short_output": is_short,
-                    "skills": skills,
-                    "system_prompt": _build_prompt_via_hook(
-                        key,
-                        skills=skills,
-                        is_short_output=is_short,
-                        default_max_words=default_max_w,
-                        short_max_words=short_max_w,
-                    ),
-                }
-                valid_agents[key] = agent_entry
-
-        if not valid_agents:
-            logger.error(f"[SETTINGS] Zero valid agents found in {source_name}. Validation failed.")
-            return False
-
-        self._agents_config.update(valid_agents)
-        for stale_key in list(self._agents_config.keys()):
-            if stale_key not in valid_agents:
-                self._agents_config.pop(stale_key, None)
-
-        if "orchestrator" in data and isinstance(data["orchestrator"], dict):
-            raw_orch = data["orchestrator"]
-            default_fast = self.system_settings.default_fast_model
-            default_reasoning = self.system_settings.default_reasoning_model
-            self.orchestrator_config.update({
-                "fast_model": str(raw_orch.get("fast_model", default_fast)).strip(),
-                "reasoning_model": str(raw_orch.get("reasoning_model", default_reasoning)).strip(),
-                "username": str(raw_orch.get("username", "Orchestrator")).strip(),
-                "displayname": str(raw_orch.get("displayname", "Orchestrator")).strip(),
-                "icon_url": str(raw_orch.get("icon_url", "static/image_99.png")).strip(),
-            })
-
-        if "system_agents" in data and isinstance(data["system_agents"], dict):
-            for sys_k, sys_v in data["system_agents"].items():
-                if isinstance(sys_v, dict):
-                    sys_entry = dict(sys_v)
-                    if sys_v.get("model"):
-                        sys_entry["model"] = str(sys_v["model"]).strip()
-                    if sys_v.get("username"):
-                        sys_entry["username"] = str(sys_v["username"]).strip()
-                    if sys_v.get("displayname"):
-                        sys_entry["displayname"] = str(sys_v["displayname"]).strip()
-                    if sys_v.get("icon_url"):
-                        sys_entry["icon_url"] = str(sys_v["icon_url"]).strip()
-                    if sys_v.get("agent_key"):
-                        sys_entry["agent_key"] = str(sys_v["agent_key"]).strip()
-                    if "is_system_agent" in sys_v:
-                        sys_entry["is_system_agent"] = bool(sys_v["is_system_agent"])
-                    if sys_entry:
-                        self.system_agents_config[sys_k] = sys_entry
-
-        raw_wf = data.get("workflow_config")
-        if isinstance(raw_wf, str):
-            clean_wf = raw_wf.strip()
-            clean_wf = clean_wf.removesuffix(".json")
-            self.workflow_config = clean_wf
-            self.active_workflow_id = clean_wf
-        else:
-            self.workflow_config = None
-            self.active_workflow_id = None
-
-        self._load_workflow_details(self.workflow_config, fallback_data=data)
-
-        raw_enabled = data.get("enabled_agents")
-        if raw_enabled is not None:
-            if isinstance(raw_enabled, list):
-                valid_enabled = {k for k in raw_enabled if k in self.agents_config}
-            else:
-                valid_enabled = set()
-        else:
-            valid_enabled = set(self.agents_config.keys())
-
-        self.enabled_agents = set(valid_enabled)
-
-        logger.info(
-            f"[SETTINGS] Successfully validated payload from {source_name}: "
-            f"{len(self.agents_config)} agents registered, {len(self.enabled_agents)} enabled, "
-            f"workflow_config='{self.workflow_config}', mode='{self.orchestration_mode}', "
-            f"{len(self.system_agents_config)} system agents."
-        )
-        return True
-
     def _load_and_validate_system_agent_settings(self) -> None:
         """
         Loads read-only orchestrator and system agents configuration from
@@ -773,53 +835,23 @@ class AgentSettingsManager:
 
     def check_and_update_system_agent_backup(self) -> bool:
         """Updates emergency backup copy for system_agent_settings.json."""
-        if self._has_system_agent_integrity_issues:
-            return False
+        return self._maybe_update_backup_file(
+            self.active_system_agent_settings_file,
+            self.active_system_agent_backup_file,
+            skip=self._has_system_agent_integrity_issues,
+            label="system_agent",
+        )
 
-        target_file = self.active_system_agent_settings_file
-        backup_file = self.active_system_agent_backup_file
-
-        if not target_file.exists():
-            return False
-
-        needs_backup = False
-        if not backup_file.exists():
-            needs_backup = True
-        else:
-            try:
-                mtime = backup_file.stat().st_mtime
-                if (time.time() - mtime) >= self.backup_interval_seconds:
-                    needs_backup = True
-            except OSError:
-                needs_backup = True
-
-        if needs_backup:
-            try:
-                with open(target_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                self._atomic_write_json(backup_file, data)
-                logger.info(f"[SETTINGS] Updated emergency system agent backup: {backup_file.name}")
-                return True
-            except (OSError, ValueError, TypeError, json.JSONDecodeError) as e:
-                logger.error(f"[SETTINGS] Failed to update system agent backup: {e}")
-                return False
-
-        return False
-
-    def check_and_update_backup(self) -> bool:
-        """
-        Updates the emergency backup copy in data/backups/agent_settings_backup.json if:
-        1. Backup does not exist, or
-        2. Backup is older than backup_interval_seconds (7 days).
-        Never overwrites backup while running in emergency backup mode.
-        """
-        if self.is_running_from_backup or self._has_integrity_issues:
-            return False
-
-        target_file = self.active_settings_file
-        backup_file = self.active_backup_file
-
-        if not target_file.exists():
+    def _maybe_update_backup_file(
+        self,
+        source_file: Path,
+        backup_file: Path,
+        *,
+        skip: bool,
+        label: str,
+    ) -> bool:
+        """Refreshes a 7-day emergency backup copy unless skipped due to failover or integrity issues."""
+        if skip or not source_file.exists():
             return False
 
         needs_backup = False
@@ -831,29 +863,295 @@ class AgentSettingsManager:
                 if (time.time() - mtime) >= self.backup_interval_seconds:
                     needs_backup = True
             except OSError as e:
-                logger.debug(f"[SETTINGS] Error checking backup mtime: {e}")
+                logger.debug(f"[SETTINGS] Error checking {label} backup mtime: {e}")
                 needs_backup = True
 
         if needs_backup:
             try:
-                with open(target_file, "r", encoding="utf-8") as f:
+                with open(source_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                 self._atomic_write_json(backup_file, data)
-                logger.info(f"[SETTINGS] Updated 7-day emergency backup: {backup_file.name}")
+                logger.info(f"[SETTINGS] Updated 7-day emergency {label} backup: {backup_file.name}")
                 return True
             except (OSError, json.JSONDecodeError, TypeError, ValueError) as e:
-                logger.error(f"[SETTINGS] Failed to update emergency backup: {e}")
+                logger.error(f"[SETTINGS] Failed to update emergency {label} backup: {e}")
                 return False
 
         return False
 
+    def check_and_update_backup(self) -> bool:
+        """Updates the emergency backup copy in data/backups/agent_settings_backup.json."""
+        return self._maybe_update_backup_file(
+            self.active_settings_file,
+            self.active_backup_file,
+            skip=("agent_settings.json" in self._backup_sources) or self._has_integrity_issues,
+            label="agent_settings",
+        )
+
+    def check_and_update_custom_backup(self) -> bool:
+        """Updates the emergency backup copy in data/backups/agent_settings_custom_backup.json."""
+        return self._maybe_update_backup_file(
+            self.active_custom_settings_file,
+            self.active_custom_backup_file,
+            skip=("agent_settings_custom.json" in self._backup_sources) or self._has_custom_integrity_issues,
+            label="agent_settings_custom",
+        )
+
+    def check_and_update_state_backup(self) -> bool:
+        """Updates the emergency backup copy in data/backups/agent_state_backup.json."""
+        return self._maybe_update_backup_file(
+            self.active_agent_state_file,
+            self.active_agent_state_backup_file,
+            skip=("agent_state.json" in self._backup_sources) or self._has_state_integrity_issues,
+            label="agent_state",
+        )
+
+    def _read_layer_json(
+        self,
+        file_path: Path,
+        *,
+        source_label: str,
+        warning_category: str,
+        archive_reason: str,
+        required: bool = False,
+    ) -> tuple[dict[str, Any] | None, bool, str | None]:
+        """Reads and parses a JSON settings layer with duplicate-key check and raw archiving on error."""
+        if not file_path.exists():
+            err = f"Active settings file '{file_path.name}' not found."
+            if required:
+                return None, False, err
+            return None, False, None
+
+        had_issues = False
+        try:
+            with open(file_path, "r", encoding="utf-8") as f:
+                raw_text = f.read()
+            dupes = ConfigIntegrityValidator.check_duplicate_ids_in_raw_json(
+                raw_text, source_name=source_label
+            )
+            if dupes:
+                archived = startup_diagnostics.archive_file(file_path, reason="duplicate_json_keys")
+                if archived:
+                    startup_diagnostics.record_warning(
+                        "duplicate_json_key",
+                        f"Duplicate JSON keys detected in {file_path.name}; raw file archived.",
+                        source=file_path.name,
+                        archived_copy=str(archived),
+                    )
+                had_issues = True
+            parsed = json.loads(raw_text)
+            if not isinstance(parsed, dict):
+                err = f"Invalid JSON object in {file_path.name}"
+                archived = startup_diagnostics.archive_file(file_path, reason=archive_reason)
+                startup_diagnostics.record_warning(
+                    warning_category,
+                    err,
+                    source=file_path.name,
+                    archived_copy=str(archived) if archived else "",
+                )
+                return None, True, err
+            return parsed, had_issues, None
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as e:
+            err = f"Unreadable/corrupted JSON in {file_path.name}: {e}"
+            archived = startup_diagnostics.archive_file(file_path, reason=archive_reason)
+            startup_diagnostics.record_warning(
+                warning_category,
+                err,
+                source=file_path.name,
+                archived_copy=str(archived) if archived else "",
+            )
+            return None, True, err
+
+    def _read_backup_layer_json(self, backup_file: Path, *, label: str) -> dict[str, Any] | None:
+        if not backup_file.exists():
+            return None
+        try:
+            with open(backup_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except (OSError, json.JSONDecodeError, TypeError, ValueError) as e:
+            logger.error(f"[SETTINGS] Failed reading {label} emergency backup ({backup_file.name}): {e}")
+        return None
+
+    def _build_and_apply_merged_layers(
+        self,
+        base_data: dict[str, Any],
+        custom_data: dict[str, Any],
+        state_data: dict[str, Any],
+        *,
+        base_source_name: str,
+    ) -> bool:
+        """Merges base, custom overlay, and runtime state layers, validates, and populates active config."""
+        raw_base_agents = base_data.get("agents")
+        if not isinstance(raw_base_agents, dict):
+            logger.error(f"[SETTINGS] 'agents' key in {base_source_name} is not a dictionary.")
+            return False
+
+        ConfigIntegrityValidator.check_legacy_base_keys(base_data)
+
+        if custom_data:
+            ConfigIntegrityValidator.check_custom_agent_settings_integrity(
+                custom_data, set(raw_base_agents.keys())
+            )
+
+        config_agents, removed_ids, agent_sources = merge_agent_catalog(
+            raw_base_agents, custom_data=custom_data, state_data=None
+        )
+        merged_agents, _, _ = merge_agent_catalog(
+            raw_base_agents, custom_data=custom_data, state_data=state_data
+        )
+
+        wf_dir = getattr(getattr(self, "workflow_manager", None), "workflows_dir", None)
+        ewf_dir = getattr(getattr(self, "workflow_manager", None), "engine_workflows_dir", None)
+        validated_state = ConfigIntegrityValidator.check_agent_state_integrity(
+            state_data,
+            set(merged_agents.keys()),
+            removed_default_agents=removed_ids,
+            workflows_dir=wf_dir,
+            engine_workflows_dir=ewf_dir,
+        )
+
+        if "workflow_config" in validated_state:
+            raw_wf = validated_state.get("workflow_config")
+            wf_ref: str | None = (
+                raw_wf.strip().removesuffix(".json")
+                if isinstance(raw_wf, str) and raw_wf.strip()
+                else None
+            )
+        else:
+            wf_ref = DEFAULT_WORKFLOW_ID
+
+        checked_payload = ConfigIntegrityValidator.run_all_checks(
+            {"agents": merged_agents},
+            personas_dir=self.active_personas_dir,
+            workflows_dir=wf_dir,
+            engine_workflows_dir=ewf_dir,
+            avatars_dir=self.active_avatars_dir,
+            engine_avatars_dir=self.active_engine_avatars_dir,
+            rag_knowledge_dir=self.active_rag_knowledge_dir,
+            system_agents_config=self.system_agents_config,
+            removed_default_agents=removed_ids,
+            agent_sources=agent_sources,
+            active_workflow_id=wf_ref,
+        )
+
+        checked_agents = checked_payload.get("agents", {})
+        if not isinstance(checked_agents, dict):
+            logger.error("[SETTINGS] 'agents' key after validation is not a dictionary.")
+            return False
+
+        oc = self.system_settings.get_output_constraints()
+        default_max_w = oc["default_max_words"]
+        short_max_w = oc["short_max_words"]
+        self._rendered_output_constraints = (default_max_w, short_max_w)
+
+        valid_agents: dict[str, dict[str, Any]] = {}
+        for key, cfg in checked_agents.items():
+            if self._validate_agent_entry(key, cfg):
+                is_short = bool(cfg.get("is_short_output", False))
+                enabled_by_default = bool(cfg.get("enabled_by_default", True))
+                skills = [
+                    s.strip()
+                    for s in cfg.get("skills", [])
+                    if isinstance(s, str) and s.strip()
+                ]
+                agent_entry: dict[str, Any] = {
+                    "username": cfg.get("username", key),
+                    "model": cfg["model"].strip(),
+                    "displayname": cfg["displayname"].strip(),
+                    "icon_url": cfg["icon_url"].strip(),
+                    "is_short_output": is_short,
+                    "enabled_by_default": enabled_by_default,
+                    "skills": skills,
+                    "system_prompt": _build_prompt_via_hook(
+                        key,
+                        skills=skills,
+                        is_short_output=is_short,
+                        default_max_words=default_max_w,
+                        short_max_words=short_max_w,
+                        personas_dir=self._personas_dir,
+                    ),
+                }
+                valid_agents[key] = agent_entry
+
+        if not valid_agents:
+            logger.error(f"[SETTINGS] Zero valid agents found across merged layers ({base_source_name}).")
+            return False
+
+        self._agents_config.update(valid_agents)
+        for stale_key in list(self._agents_config.keys()):
+            if stale_key not in valid_agents:
+                self._agents_config.pop(stale_key, None)
+
+        self._base_raw_data = copy.deepcopy(base_data)
+        self._custom_raw_data = copy.deepcopy(custom_data)
+        self._state_raw_data = copy.deepcopy(validated_state)
+        self._raw_data = copy.deepcopy(validated_state)
+        self._config_agents = {
+            k: copy.deepcopy(config_agents[k]) for k in valid_agents if k in config_agents
+        }
+        self._removed_default_agents = set(removed_ids)
+
+        effective_sources = {k: agent_sources[k] for k in valid_agents if k in agent_sources}
+        raw_skill_ov = validated_state.get("skill_overrides")
+        self._skill_overrides = {}
+        if isinstance(raw_skill_ov, dict):
+            for k, v in raw_skill_ov.items():
+                if isinstance(k, str) and k in valid_agents and isinstance(v, list):
+                    self._skill_overrides[k] = [s.strip() for s in v if isinstance(s, str) and s.strip()]
+                    effective_sources[k] = "state_override"
+        self._agent_sources = effective_sources
+
+        raw_model_ov = validated_state.get("model_overrides")
+        self._model_overrides = (
+            {
+                k: v.strip()
+                for k, v in raw_model_ov.items()
+                if isinstance(k, str) and k in valid_agents and isinstance(v, str) and v.strip()
+            }
+            if isinstance(raw_model_ov, dict)
+            else {}
+        )
+
+        raw_enabled_ov = validated_state.get("agent_enabled_overrides")
+        self._agent_enabled_overrides = (
+            {
+                k: v
+                for k, v in raw_enabled_ov.items()
+                if isinstance(k, str) and k in valid_agents and isinstance(v, bool)
+            }
+            if isinstance(raw_enabled_ov, dict)
+            else {}
+        )
+        self.enabled_agents = {
+            aid
+            for aid in valid_agents
+            if self._agent_enabled_overrides.get(
+                aid, bool(self._config_agents.get(aid, {}).get("enabled_by_default", True))
+            )
+        }
+
+        self.workflow_config = wf_ref
+        self.active_workflow_id = wf_ref
+        self._load_workflow_details(self.workflow_config, fallback_data=validated_state)
+
+        logger.info(
+            f"[SETTINGS] Loaded merged layers ({base_source_name}): "
+            f"{len(self.agents_config)} agents registered ({len(self._removed_default_agents)} OOB removed), "
+            f"{len(self.enabled_agents)} enabled, workflow_config='{self.workflow_config}', "
+            f"mode='{self.orchestration_mode}', {len(self.system_agents_config)} system agents."
+        )
+        return True
+
     def load(self) -> set[str]:
         """
-        Loads agent settings from active settings JSON.
-        First loads system agents and orchestrator from active_system_agent_settings_file.
-        If active settings file is corrupted, unreadable, or missing:
-        - Loads from emergency backup into memory without modifying the broken active file.
-        - Sets is_running_from_backup = True.
+        Loads debate agent configuration across the 3-layer hierarchy:
+        1. Base OOB catalog (agent_settings.json)
+        2. Implementer custom overlay (agent_settings_custom.json)
+        3. Runtime/UI state (data/state/agent_state.json)
+        plus read-only system agents (system_agent_settings.json).
+        Fails over non-destructively to emergency backups on corruption.
         """
         with self._save_lock:
             return self._load_unlocked()
@@ -861,215 +1159,379 @@ class AgentSettingsManager:
     def _load_unlocked(self) -> set[str]:
         self._load_and_validate_system_agent_settings()
 
-        target_file = self.active_settings_file
-        err_reason: str | None = None
-        self._has_integrity_issues = False
+        base_file = self.active_settings_file
+        custom_file = self.active_custom_settings_file
+        state_file = self.active_agent_state_file
 
-        if target_file.exists():
-            try:
-                with open(target_file, "r", encoding="utf-8") as f:
-                    raw_text = f.read()
-                dupes = ConfigIntegrityValidator.check_duplicate_ids_in_raw_json(
-                    raw_text, source_name=target_file.name
-                )
-                if dupes:
-                    archived = startup_diagnostics.archive_file(target_file, reason="duplicate_json_keys")
-                    if archived:
-                        startup_diagnostics.record_warning(
-                            "duplicate_json_key",
-                            f"Duplicate JSON keys detected in {target_file.name}; raw file archived.",
-                            source=target_file.name,
-                            archived_copy=str(archived),
-                        )
-                    self._has_integrity_issues = True
-                data = json.loads(raw_text)
-                raw_agent_keys = (
-                    set(data["agents"].keys())
-                    if isinstance(data, dict) and isinstance(data.get("agents"), dict)
-                    else set()
-                )
-                raw_enabled = data.get("enabled_agents") if isinstance(data, dict) else None
-                if self._parse_and_validate_payload(data, target_file.name):
-                    dropped_agents = raw_agent_keys - set(self.agents_config.keys())
-                    invalid_enabled = isinstance(raw_enabled, list) and (
-                        len(raw_enabled) != len(set(raw_enabled))
-                        or any(not isinstance(k, str) or k not in self.agents_config for k in raw_enabled)
-                    )
-                    if dropped_agents or invalid_enabled:
-                        archived = startup_diagnostics.archive_file(
-                            target_file, reason="invalid_or_dropped_agents"
-                        )
-                        if archived:
-                            startup_diagnostics.record_warning(
-                                "agent_settings",
-                                f"Raw {target_file.name} archived prior to dropping/filtering invalid agent entries.",
-                                source=target_file.name,
-                                archived_copy=str(archived),
-                            )
-                        self._has_integrity_issues = True
-                    self.is_running_from_backup = False
-                    self.backup_error_reason = None
-                    try:
-                        self._last_loaded_mtime = target_file.stat().st_mtime
-                    except OSError as e:
-                        logger.debug(f"[SETTINGS] Error checking settings file mtime: {e}")
-                    self.check_and_update_backup()
-                    _notify_agents_changed()
-                    return set(self.enabled_agents)
+        self._has_integrity_issues = False
+        self._has_custom_integrity_issues = False
+        self._has_state_integrity_issues = False
+        backup_sources: set[str] = set()
+        backup_reasons: list[str] = []
+
+        # 1. Load required base OOB catalog (with backup failover)
+        base_data, base_issues, base_err = self._read_layer_json(
+            base_file,
+            source_label=base_file.name,
+            warning_category="agent_settings",
+            archive_reason="invalid_agent_settings",
+            required=True,
+        )
+        self._has_integrity_issues = base_issues
+
+        if base_data is not None and not isinstance(base_data.get("agents"), dict):
+            base_err = f"Schema validation failed in {base_file.name}"
+            archived = startup_diagnostics.archive_file(base_file, reason="invalid_agent_settings")
+            startup_diagnostics.record_warning(
+                "agent_settings",
+                base_err,
+                source=base_file.name,
+                archived_copy=str(archived) if archived else "",
+            )
+            self._has_integrity_issues = True
+            base_data = None
+
+        base_source_name = base_file.name
+        if base_data is None:
+            logger.warning(
+                f"[SETTINGS] Primary settings failed ({base_err}). Attempting failover to emergency backup: {self.active_backup_file.name}"
+            )
+            backup_base = self._read_backup_layer_json(self.active_backup_file, label="base")
+            if backup_base is not None and isinstance(backup_base.get("agents"), dict):
+                base_data = backup_base
+                base_source_name = self.active_backup_file.name
+                backup_sources.add("agent_settings.json")
+                if base_err:
+                    backup_reasons.append(base_err)
+            else:
+                msg = f"Failed to load agent settings from active file ({base_err}) and emergency backup."
+                logger.critical(f"[SETTINGS] {msg}")
+                raise RuntimeError(msg)
+
+        # 2. Load optional custom implementer overlay (with backup failover / base-only degradation)
+        custom_data: dict[str, Any] = {}
+        custom_existed = custom_file.exists()
+        if custom_existed:
+            parsed_custom, custom_issues, custom_err = self._read_layer_json(
+                custom_file,
+                source_label=custom_file.name,
+                warning_category="agent_settings_custom",
+                archive_reason="invalid_agent_settings_custom",
+                required=False,
+            )
+            self._has_custom_integrity_issues = custom_issues
+            if parsed_custom is not None:
+                custom_data = parsed_custom
+            else:
+                backup_custom = self._read_backup_layer_json(self.active_custom_backup_file, label="custom")
+                if backup_custom is not None:
+                    custom_data = backup_custom
+                    backup_sources.add("agent_settings_custom.json")
+                    if custom_err:
+                        backup_reasons.append(custom_err)
                 else:
-                    err_reason = f"Schema validation failed in {target_file.name}"
-                    archived = startup_diagnostics.archive_file(target_file, reason="invalid_agent_settings")
-                    startup_diagnostics.record_warning(
-                        "agent_settings",
-                        err_reason,
-                        source=target_file.name,
-                        archived_copy=str(archived) if archived else "",
-                    )
-                    self._has_integrity_issues = True
-            except (OSError, json.JSONDecodeError, TypeError, ValueError) as e:
-                err_reason = f"Unreadable/corrupted JSON in {target_file.name}: {e}"
-                archived = startup_diagnostics.archive_file(target_file, reason="invalid_agent_settings")
+                    self._has_custom_integrity_issues = True
+                    custom_data = {}
+
+        # 3. Load optional runtime state (with backup failover / default-state degradation)
+        state_data: dict[str, Any] = {}
+        state_existed = state_file.exists()
+        if state_existed:
+            parsed_state, state_issues, state_err = self._read_layer_json(
+                state_file,
+                source_label=state_file.name,
+                warning_category="agent_state",
+                archive_reason="invalid_agent_state",
+                required=False,
+            )
+            self._has_state_integrity_issues = state_issues
+            if parsed_state is not None:
+                state_data = parsed_state
+            else:
+                backup_state = self._read_backup_layer_json(self.active_agent_state_backup_file, label="state")
+                if backup_state is not None:
+                    state_data = backup_state
+                    backup_sources.add("agent_state.json")
+                    if state_err:
+                        backup_reasons.append(state_err)
+                else:
+                    self._has_state_integrity_issues = True
+                    state_data = {}
+
+        # 4. Merge, validate, and apply (failover base to backup if primary yielded zero valid agents)
+        applied = self._build_and_apply_merged_layers(
+            base_data,
+            custom_data,
+            state_data,
+            base_source_name=base_source_name,
+        )
+        if not applied and "agent_settings.json" not in backup_sources:
+            fail_reason = f"Schema validation failed in {base_file.name}"
+            archived = startup_diagnostics.archive_file(base_file, reason="invalid_agent_settings")
+            startup_diagnostics.record_warning(
+                "agent_settings",
+                fail_reason,
+                source=base_file.name,
+                archived_copy=str(archived) if archived else "",
+            )
+            self._has_integrity_issues = True
+            backup_base = self._read_backup_layer_json(self.active_backup_file, label="base")
+            if backup_base is not None and self._build_and_apply_merged_layers(
+                backup_base,
+                custom_data,
+                state_data,
+                base_source_name=self.active_backup_file.name,
+            ):
+                base_data = backup_base
+                backup_sources.add("agent_settings.json")
+                backup_reasons.append(fail_reason)
+                applied = True
+
+        if not applied:
+            msg = "Failed to load valid agent settings from active files and emergency backups."
+            logger.critical(f"[SETTINGS] {msg}")
+            raise RuntimeError(msg)
+
+        # Archive raw file if invalid/dropped agent entries were filtered out
+        raw_base_keys = set(base_data.get("agents", {}).keys()) if isinstance(base_data.get("agents"), dict) else set()
+        raw_custom_keys = (
+            set(custom_data.get("agents", {}).keys()) if isinstance(custom_data.get("agents"), dict) else set()
+        )
+        dropped_base = raw_base_keys - self._removed_default_agents - set(self._agents_config.keys())
+        dropped_custom = raw_custom_keys - self._removed_default_agents - set(self._agents_config.keys())
+
+        if dropped_base and "agent_settings.json" not in backup_sources and base_file.exists():
+            archived = startup_diagnostics.archive_file(base_file, reason="invalid_or_dropped_agents")
+            if archived:
                 startup_diagnostics.record_warning(
                     "agent_settings",
-                    err_reason,
-                    source=target_file.name,
-                    archived_copy=str(archived) if archived else "",
+                    f"Raw {base_file.name} archived prior to dropping/filtering invalid agent entries.",
+                    source=base_file.name,
+                    archived_copy=str(archived),
                 )
-                self._has_integrity_issues = True
-        else:
-            err_reason = f"Active settings file '{target_file.name}' not found."
+            self._has_integrity_issues = True
 
-        backup_file = self.active_backup_file
-        logger.warning(
-            f"[SETTINGS] Primary settings failed ({err_reason}). Attempting failover to emergency backup: {backup_file.name}"
-        )
+        if dropped_custom and "agent_settings_custom.json" not in backup_sources and custom_file.exists():
+            archived = startup_diagnostics.archive_file(custom_file, reason="invalid_or_dropped_agents")
+            if archived:
+                startup_diagnostics.record_warning(
+                    "agent_settings_custom",
+                    f"Raw {custom_file.name} archived prior to dropping/filtering invalid agent entries.",
+                    source=custom_file.name,
+                    archived_copy=str(archived),
+                )
+            self._has_custom_integrity_issues = True
 
-        if backup_file.exists():
-            try:
-                with open(backup_file, "r", encoding="utf-8") as f:
-                    backup_data = json.load(f)
-                if self._parse_and_validate_payload(backup_data, backup_file.name):
-                    self.is_running_from_backup = True
-                    self.backup_error_reason = err_reason
-                    logger.warning(
-                        f"[SETTINGS] System is running in EMERGENCY BACKUP MODE using {backup_file.name}. "
-                        f"Original file '{target_file.name}' was left untouched."
-                    )
-                    _notify_agents_changed()
-                    return set(self.enabled_agents)
-            except (OSError, json.JSONDecodeError, TypeError, ValueError) as backup_err:
-                logger.critical(f"[SETTINGS] Failed reading emergency backup: {backup_err}")
+        self._backup_sources = backup_sources
+        self.is_running_from_backup = bool(backup_sources)
+        self.backup_error_reason = "; ".join(backup_reasons) if backup_reasons else None
 
-        msg = f"Failed to load agent settings from active file ({err_reason}) and emergency backup."
-        logger.critical(f"[SETTINGS] {msg}")
-        raise RuntimeError(msg)
+        if self.is_running_from_backup:
+            logger.warning(
+                f"[SETTINGS] System is running in EMERGENCY BACKUP MODE for: {sorted(backup_sources)}."
+            )
+
+        try:
+            self._last_loaded_mtime = base_file.stat().st_mtime if base_file.exists() else 0.0
+        except OSError:
+            self._last_loaded_mtime = 0.0
+
+        self._custom_file_existed = custom_existed
+        try:
+            self._last_custom_loaded_mtime = custom_file.stat().st_mtime if custom_existed else 0.0
+        except OSError:
+            self._last_custom_loaded_mtime = 0.0
+
+        self._state_file_existed = state_existed
+        try:
+            self._last_state_loaded_mtime = state_file.stat().st_mtime if state_existed else 0.0
+        except OSError:
+            self._last_state_loaded_mtime = 0.0
+
+        self.check_and_update_backup()
+        self.check_and_update_custom_backup()
+        self.check_and_update_state_backup()
+        _notify_agents_changed()
+        return set(self.enabled_agents)
 
     def restore_from_backup(self) -> bool:
         """
-        Restores the active settings file by copying the emergency backup over it.
-        Resets emergency backup mode upon successful load.
+        Restores active configuration file(s) running in emergency backup mode from their
+        corresponding emergency backups, validates before writing, and reloads cleanly.
         """
         with self._save_lock:
-            backup_file = self.active_backup_file
-            target_file = self.active_settings_file
+            targets_to_restore = set(self._backup_sources) or {"agent_settings.json"}
+            mapping = {
+                "agent_settings.json": (self.active_settings_file, self.active_backup_file),
+                "agent_settings_custom.json": (self.active_custom_settings_file, self.active_custom_backup_file),
+                "agent_state.json": (self.active_agent_state_file, self.active_agent_state_backup_file),
+            }
 
-            if not backup_file.exists():
-                logger.error(f"[SETTINGS] Cannot restore: emergency backup file '{backup_file}' does not exist.")
-                return False
-
-            try:
-                with open(backup_file, "r", encoding="utf-8") as f:
-                    backup_data = json.load(f)
-
-                if not self._parse_and_validate_payload(backup_data, backup_file.name):
-                    logger.error("[SETTINGS] Emergency backup data failed validation. Restore aborted.")
+            restored_any = False
+            for source_key in sorted(targets_to_restore):
+                pair = mapping.get(source_key)
+                if not pair:
+                    continue
+                target_file, backup_file = pair
+                if not backup_file.exists():
+                    logger.error(
+                        f"[SETTINGS] Cannot restore {source_key}: emergency backup '{backup_file}' does not exist."
+                    )
+                    return False
+                try:
+                    with open(backup_file, "r", encoding="utf-8") as f:
+                        backup_data = json.load(f)
+                    if not isinstance(backup_data, dict):
+                        logger.error(f"[SETTINGS] Emergency backup '{backup_file.name}' is not a JSON object.")
+                        return False
+                    if source_key == "agent_settings.json":
+                        raw_agents = backup_data.get("agents")
+                        if not isinstance(raw_agents, dict) or not any(
+                            self._validate_agent_entry(k, v) for k, v in raw_agents.items()
+                        ):
+                            logger.error("[SETTINGS] Base emergency backup data failed validation. Restore aborted.")
+                            return False
+                    self._atomic_write_json(target_file, backup_data)
+                    restored_any = True
+                    logger.info(f"[SETTINGS] Restored '{target_file.name}' from '{backup_file.name}'.")
+                except (OSError, json.JSONDecodeError, TypeError, ValueError) as e:
+                    logger.error(f"[SETTINGS] Error executing restore for {source_key}: {e}")
                     return False
 
-                self._atomic_write_json(target_file, backup_data)
-                self.is_running_from_backup = False
-                self.backup_error_reason = None
-                self.load()
-                logger.info(f"[SETTINGS] Successfully restored active settings file from {backup_file.name}.")
-                return True
-            except (OSError, json.JSONDecodeError, TypeError, ValueError) as e:
-                logger.error(f"[SETTINGS] Error executing restore from backup: {e}")
+            if not restored_any:
                 return False
+
+            self._backup_sources.clear()
+            self.is_running_from_backup = False
+            self.backup_error_reason = None
+            self.load()
+            return True
 
     def save(self) -> bool:
         """
-        Saves current enabled debate agents, agent configurations,
-        and workflow reference to config/settings/agent_settings.json.
-        Does NOT save orchestrator or system agents (read-only in engine/settings/system_agent_settings.json).
-        Returns True when persisted successfully; rolls back in-memory _raw_data on error.
+        Saves runtime UI state (workflow_config, delta-based agent_enabled_overrides,
+        model_overrides, and optional skill_overrides) exclusively to data/state/agent_state.json.
+        Never modifies config/settings/agent_settings.json or config/settings/agent_settings_custom.json.
+        Returns True when persisted successfully; rolls back in-memory _state_raw_data on error.
         """
-        wf_ref = self.workflow_config or self.active_workflow_id
-        prev_raw = copy.deepcopy(self._raw_data) if hasattr(self, "_raw_data") and isinstance(self._raw_data, dict) else {}
-        data = copy.deepcopy(prev_raw)
+        wf_ref = self.workflow_config if self.workflow_config is not None else self.active_workflow_id
+        prev_state_raw = (
+            copy.deepcopy(self._state_raw_data)
+            if hasattr(self, "_state_raw_data") and isinstance(self._state_raw_data, dict)
+            else {}
+        )
+        data = copy.deepcopy(prev_state_raw)
         data.pop("system_agents", None)
         data.pop("orchestrator", None)
 
-        data["workflow_config"] = wf_ref
-        data["enabled_agents"] = sorted(self.enabled_agents)
+        enabled_overrides: dict[str, bool] = {}
+        model_overrides: dict[str, str] = {}
+        skill_overrides: dict[str, list[str]] = {}
 
-        if "agents" not in data or not isinstance(data["agents"], dict):
-            data["agents"] = {}
-        for k, v in self.agents_config.items():
-            existing_agent = data["agents"].get(k, {}) if isinstance(data["agents"].get(k), dict) else {}
-            agent_payload = {
-                "username": v.get("username", k),
-                "model": v.get("model", ""),
-                "displayname": v.get("displayname", k),
-                "icon_url": v.get("icon_url", ""),
-                "is_short_output": bool(v.get("is_short_output", False)),
-                "skills": list(v.get("skills", [])),
-            }
-            existing_agent.update(agent_payload)
-            existing_agent.pop("special_role", None)
-            existing_agent.pop("challenger_priority", None)
-            data["agents"][k] = existing_agent
-        for k in list(data["agents"].keys()):
-            if k not in self.agents_config:
-                del data["agents"][k]
+        for aid in sorted(self.agents_config.keys()):
+            cfg = self.agents_config[aid]
+            base_cfg = self._config_agents.get(aid)
+            default_enabled = bool(
+                (base_cfg if base_cfg is not None else cfg).get("enabled_by_default", True)
+            )
+            is_enabled = aid in self.enabled_agents
+            if is_enabled != default_enabled:
+                enabled_overrides[aid] = is_enabled
+
+            if base_cfg is not None:
+                cur_model = str(cfg.get("model", "")).strip()
+                base_model = str(base_cfg.get("model", "")).strip()
+                if cur_model and cur_model != base_model:
+                    model_overrides[aid] = cur_model
+
+                cur_skills = [s.strip() for s in cfg.get("skills", []) if isinstance(s, str) and s.strip()]
+                base_skills = [s.strip() for s in base_cfg.get("skills", []) if isinstance(s, str) and s.strip()]
+                if cur_skills != base_skills:
+                    skill_overrides[aid] = cur_skills
+
+        data["workflow_config"] = wf_ref
+        data["agent_enabled_overrides"] = enabled_overrides
+        data["model_overrides"] = model_overrides
+        if skill_overrides:
+            data["skill_overrides"] = skill_overrides
+        else:
+            data.pop("skill_overrides", None)
 
         with self._save_lock:
-            target_file = self.active_settings_file
+            target_file = self.active_agent_state_file
             try:
                 self._atomic_write_json(target_file, data)
+                self._state_raw_data = copy.deepcopy(data)
                 self._raw_data = copy.deepcopy(data)
-                self.is_running_from_backup = False
-                self.backup_error_reason = None
-                self._has_integrity_issues = False
+                self._agent_enabled_overrides = dict(enabled_overrides)
+                self._model_overrides = dict(model_overrides)
+                self._skill_overrides = copy.deepcopy(skill_overrides)
+                self._backup_sources.discard("agent_state.json")
+                self.is_running_from_backup = bool(self._backup_sources)
+                if not self.is_running_from_backup:
+                    self.backup_error_reason = None
+                self._has_state_integrity_issues = False
+                self._state_file_existed = True
                 try:
-                    self._last_loaded_mtime = target_file.stat().st_mtime
+                    self._last_state_loaded_mtime = target_file.stat().st_mtime
                 except OSError as e:
-                    logger.debug(f"[SETTINGS] Error checking settings file mtime: {e}")
+                    logger.debug(f"[SETTINGS] Error checking agent_state file mtime: {e}")
                 logger.info(
-                    f"[SETTINGS] Saved settings ({len(self.enabled_agents)} enabled agents, "
+                    f"[SETTINGS] Saved runtime agent state ({len(self.enabled_agents)} enabled, "
+                    f"{len(enabled_overrides)} enabled overrides, {len(model_overrides)} model overrides, "
                     f"workflow_config='{wf_ref}') to {target_file.name}"
                 )
-                self.check_and_update_backup()
+                self.check_and_update_state_backup()
                 _notify_agents_changed()
                 return True
             except (OSError, TypeError, ValueError) as e:
-                self._raw_data = prev_raw
-                logger.error(f"[SETTINGS] Error saving agent settings: {e}")
+                self._state_raw_data = prev_state_raw
+                self._raw_data = copy.deepcopy(prev_state_raw)
+                logger.error(f"[SETTINGS] Error saving agent state: {e}")
                 return False
 
     def sync_if_modified(self) -> bool:
         """
-        Reloads configuration from active settings file or active workflow file
-        if either was modified on disk since the last load/save.
+        Reloads configuration if base agent_settings.json, agent_settings_custom.json,
+        agent_state.json, or the active workflow preset file was created, modified, or deleted on disk.
         """
-        target_file = self.active_settings_file
-        if target_file.exists():
+        base_file = self.active_settings_file
+        if base_file.exists():
             try:
-                mtime = target_file.stat().st_mtime
-                last_mtime = getattr(self, "_last_loaded_mtime", 0.0)
-                if mtime > last_mtime:
+                mtime = base_file.stat().st_mtime
+                if mtime > getattr(self, "_last_loaded_mtime", 0.0):
                     self.load()
                     return True
             except (OSError, RuntimeError) as e:
-                logger.debug(f"[SETTINGS] Error checking settings file mtime: {e}")
+                logger.debug(f"[SETTINGS] Error checking base settings mtime: {e}")
+
+        custom_file = self.active_custom_settings_file
+        custom_exists = custom_file.exists()
+        if custom_exists != getattr(self, "_custom_file_existed", False):
+            self.load()
+            return True
+        if custom_exists:
+            try:
+                c_mtime = custom_file.stat().st_mtime
+                if c_mtime > getattr(self, "_last_custom_loaded_mtime", 0.0):
+                    self.load()
+                    return True
+            except (OSError, RuntimeError) as e:
+                logger.debug(f"[SETTINGS] Error checking custom overlay mtime: {e}")
+
+        state_file = self.active_agent_state_file
+        state_exists = state_file.exists()
+        if state_exists != getattr(self, "_state_file_existed", False):
+            self.load()
+            return True
+        if state_exists:
+            try:
+                s_mtime = state_file.stat().st_mtime
+                if s_mtime > getattr(self, "_last_state_loaded_mtime", 0.0):
+                    self.load()
+                    return True
+            except (OSError, RuntimeError) as e:
+                logger.debug(f"[SETTINGS] Error checking agent state mtime: {e}")
 
         wf_id = self.workflow_config or self.active_workflow_id
         if wf_id:
@@ -1077,8 +1539,7 @@ class AgentSettingsManager:
             if wf_file and wf_file.exists():
                 try:
                     wf_mtime = wf_file.stat().st_mtime
-                    last_wf_mtime = getattr(self, "_last_workflow_mtime", 0.0)
-                    if wf_mtime > last_wf_mtime:
+                    if wf_mtime > getattr(self, "_last_workflow_mtime", 0.0):
                         self.load()
                         return True
                 except (OSError, RuntimeError) as e:
@@ -1100,6 +1561,9 @@ class AgentSettingsManager:
             "_custom_challenger_agent": self._custom_challenger_agent,
             "_custom_arbitrator_agent": self._custom_arbitrator_agent,
             "_rendered_output_constraints": self._rendered_output_constraints,
+            "_agent_enabled_overrides": dict(self._agent_enabled_overrides),
+            "_model_overrides": dict(self._model_overrides),
+            "_skill_overrides": copy.deepcopy(self._skill_overrides),
         }
 
     def _restore_mutable_state(self, snap: dict[str, Any]) -> None:
@@ -1117,6 +1581,72 @@ class AgentSettingsManager:
         self._custom_challenger_agent = snap["_custom_challenger_agent"]
         self._custom_arbitrator_agent = snap["_custom_arbitrator_agent"]
         self._rendered_output_constraints = snap["_rendered_output_constraints"]
+        self._agent_enabled_overrides = dict(snap["_agent_enabled_overrides"])
+        self._model_overrides = dict(snap["_model_overrides"])
+        self._skill_overrides = copy.deepcopy(snap["_skill_overrides"])
+
+    @staticmethod
+    def _probe_file_mtime(path: Path) -> tuple[bool, float]:
+        """Returns (exists, st_mtime_or_0) without raising on OSError."""
+        exists = path.exists()
+        if not exists:
+            return False, 0.0
+        try:
+            return True, path.stat().st_mtime
+        except OSError:
+            return True, 0.0
+
+    def snapshot_state(self) -> dict[str, Any]:
+        """Captures full in-memory manager state for test isolation restore."""
+        snap = self._snapshot_mutable_state()
+        snap.update({
+            "system_agents_config": copy.deepcopy(self._system_agents_config),
+            "orchestrator_config": copy.deepcopy(self._orchestrator_config),
+            "_config_agents": copy.deepcopy(self._config_agents),
+            "_agent_sources": dict(self._agent_sources),
+            "_removed_default_agents": set(self._removed_default_agents),
+            "_last_loaded_mtime": self._last_loaded_mtime,
+            "_last_custom_loaded_mtime": self._last_custom_loaded_mtime,
+            "_custom_file_existed": self._custom_file_existed,
+            "_last_state_loaded_mtime": self._last_state_loaded_mtime,
+            "_state_file_existed": self._state_file_existed,
+        })
+        return snap
+
+    def restore_state(self, snap: dict[str, Any]) -> None:
+        """Restores full in-memory manager state captured by snapshot_state()."""
+        self.enabled_agents.clear()
+        self.enabled_agents.update(snap["enabled_agents"])
+        self._agents_config.clear()
+        self._agents_config.update(snap["agents_config"])
+        self._system_agents_config.clear()
+        self._system_agents_config.update(snap["system_agents_config"])
+        self._orchestrator_config.clear()
+        self._orchestrator_config.update(snap["orchestrator_config"])
+        self.orchestration_mode = snap["orchestration_mode"]
+        self.sandwich_start_chain.clear()
+        self.sandwich_start_chain.extend(snap["sandwich_start_chain"])
+        self.sandwich_end_chain.clear()
+        self.sandwich_end_chain.extend(snap["sandwich_end_chain"])
+        self.fixed_chain.clear()
+        self.fixed_chain.extend(snap["fixed_chain"])
+        self.workflow_config = snap["workflow_config"]
+        self.active_workflow_id = snap["active_workflow_id"]
+        self._last_workflow_mtime = snap["_last_workflow_mtime"]
+        self._last_loaded_mtime = snap["_last_loaded_mtime"]
+        self._last_custom_loaded_mtime = snap["_last_custom_loaded_mtime"]
+        self._custom_file_existed = snap["_custom_file_existed"]
+        self._last_state_loaded_mtime = snap["_last_state_loaded_mtime"]
+        self._state_file_existed = snap["_state_file_existed"]
+        self._custom_challenger_agent = snap["_custom_challenger_agent"]
+        self._custom_arbitrator_agent = snap["_custom_arbitrator_agent"]
+        self._rendered_output_constraints = snap["_rendered_output_constraints"]
+        self._config_agents = copy.deepcopy(snap["_config_agents"])
+        self._agent_sources = dict(snap["_agent_sources"])
+        self._removed_default_agents = set(snap["_removed_default_agents"])
+        self._agent_enabled_overrides = dict(snap["_agent_enabled_overrides"])
+        self._model_overrides = dict(snap["_model_overrides"])
+        self._skill_overrides = copy.deepcopy(snap["_skill_overrides"])
 
     def get_orchestration_mode(self) -> str:
         return self.orchestration_mode
@@ -1355,6 +1885,7 @@ class AgentSettingsManager:
             is_short_output=bool(self.agents_config[agent_key].get("is_short_output", False)),
             default_max_words=oc["default_max_words"],
             short_max_words=oc["short_max_words"],
+            personas_dir=self._personas_dir,
         )
         if save and not self.save():
             if snap is not None:
@@ -1375,6 +1906,7 @@ class AgentSettingsManager:
                 is_short_output=bool(cfg.get("is_short_output", False)),
                 default_max_words=default_max_w,
                 short_max_words=short_max_w,
+                personas_dir=self._personas_dir,
             )
         for sys_key, sys_cfg in self.system_agents_config.items():
             if is_dialectical_system_agent(sys_key):
@@ -1455,6 +1987,10 @@ def set_fixed_config(chain: list[str], save: bool = True) -> bool:
 
 def is_running_from_backup() -> bool:
     return settings_manager.is_running_from_backup
+
+
+def get_backup_sources() -> set[str]:
+    return settings_manager.get_backup_sources()
 
 
 def get_backup_error_reason() -> str | None:

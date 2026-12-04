@@ -158,14 +158,12 @@ async def test_fail_closed_tool_authorization():
 def test_agent_settings_lossless_save(tmp_path: Path):
     settings_file = tmp_path / "data" / "settings" / "agent_settings.json"
     backup_file = tmp_path / "data" / "backups" / "agent_settings_backup.json"
+    state_file = tmp_path / "data" / "state" / "agent_state.json"
     settings_file.parent.mkdir(parents=True, exist_ok=True)
     backup_file.parent.mkdir(parents=True, exist_ok=True)
+    state_file.parent.mkdir(parents=True, exist_ok=True)
 
-    # Seed with custom unmanaged fields
-    initial_payload = {
-        "workflow_config": "default_review_flow",
-        "custom_top_level_meta": {"version": 42, "tenant": "corp"},
-        "enabled_agents": ["agent-10001"],
+    base_payload = {
         "agents": {
             "agent-10001": {
                 "username": "Visionary",
@@ -176,25 +174,32 @@ def test_agent_settings_lossless_save(tmp_path: Path):
                 "skills": ["web_research"],
                 "unmanaged_agent_field": "preserved_value",
             }
-        },
-        "orchestrator": {
-            "fast_model": "gemini/gemini-3.8-flash",
-            "reasoning_model": "mistral/mistral-large-latest",
-        },
+        }
     }
-    settings_file.write_text(json.dumps(initial_payload, indent=2), encoding="utf-8")
+    initial_state = {
+        "workflow_config": "default_review_flow",
+        "custom_top_level_meta": {"version": 42, "tenant": "corp"},
+        "agent_enabled_overrides": {},
+        "model_overrides": {},
+    }
+    base_text = json.dumps(base_payload, indent=2)
+    settings_file.write_text(base_text, encoding="utf-8")
+    state_file.write_text(json.dumps(initial_state, indent=2), encoding="utf-8")
 
-    mgr = AgentSettingsManager(settings_file=settings_file, backup_file=backup_file, auto_load=True)
+    mgr = AgentSettingsManager(
+        settings_file=settings_file,
+        backup_file=backup_file,
+        agent_state_file=state_file,
+        auto_load=True,
+    )
 
-    # Modify an existing config property and save
-    mgr.agents_config["agent-10001"]["model"] = "gemini/gemini-3.0-ultra"
-    mgr.save()
+    # Modify an existing config property and save -> persists in agent_state.json, base untouched
+    mgr.set_agent_model("agent-10001", "gemini/gemini-3.0-ultra", save=True)
 
-    # Inspect persisted disk JSON
-    saved_data = json.loads(settings_file.read_text(encoding="utf-8"))
-    assert saved_data["custom_top_level_meta"] == {"version": 42, "tenant": "corp"}
-    assert saved_data["agents"]["agent-10001"]["unmanaged_agent_field"] == "preserved_value"
-    assert saved_data["agents"]["agent-10001"]["model"] == "gemini/gemini-3.0-ultra"
+    saved_state = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved_state["custom_top_level_meta"] == {"version": 42, "tenant": "corp"}
+    assert saved_state["model_overrides"] == {"agent-10001": "gemini/gemini-3.0-ultra"}
+    assert settings_file.read_text(encoding="utf-8") == base_text
 
 
 def test_system_and_app_settings_lossless_save(tmp_path: Path):

@@ -254,16 +254,17 @@ async def _handle_restore_from_backup(
     background_tasks: BackgroundTasks,
     view_state: dict[str, Any],
 ) -> Response | None:
+    backup_sources = sorted(settings_manager.get_backup_sources())
     success = restore_from_backup()
     logger.info(
-        f"[INTERACTIVITY] restore_from_backup invoked by user {user_id}: success={success}"
+        f"[INTERACTIVITY] restore_from_backup invoked by user {user_id}: success={success}, sources={backup_sources}"
     )
     await log_audit_event_async(
         event_type="WORKFLOW_PRESET_MUTATION",
         actor={"type": "slack_admin", "id": user_id or "unknown"},
         action="restore_from_backup",
         target="agent_settings_backup",
-        details={"success": success},
+        details={"success": success, "restored_sources": backup_sources},
         severity="WARNING" if success else "CRITICAL",
         status="SUCCESS" if success else "FAILURE",
     )

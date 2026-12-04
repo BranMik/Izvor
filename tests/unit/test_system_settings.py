@@ -220,6 +220,10 @@ def test_is_path_write_blocked_defaults(tmp_path):
     # Config files protection
     assert is_path_write_blocked("config/settings/agent_settings.json", base_dir=base_dir) is True
     assert is_path_write_blocked("agent_settings.json", base_dir=base_dir) is True
+    assert is_path_write_blocked("config/settings/agent_settings_custom.json", base_dir=base_dir) is True
+    assert is_path_write_blocked("agent_settings_custom.json", base_dir=base_dir) is True
+    assert is_path_write_blocked("data/state/agent_state.json", base_dir=base_dir) is True
+    assert is_path_write_blocked("agent_state.json", base_dir=base_dir) is True
     assert is_path_write_blocked("engine/settings/system_agent_settings.json", base_dir=base_dir) is True
     assert is_path_write_blocked("system_agent_settings.json", base_dir=base_dir) is True
     assert is_path_write_blocked("data/state/app_settings.json", base_dir=base_dir) is True

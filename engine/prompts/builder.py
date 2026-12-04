@@ -259,6 +259,7 @@ def build_agent_prompt(
     thread_ts: str | None = None,
     default_max_words: int | None = None,
     short_max_words: int | None = None,
+    personas_dir: Path | None = None,
 ) -> str:
     """
     Builds the complete system prompt for a given agent by combining
@@ -275,7 +276,7 @@ def build_agent_prompt(
         if not is_dialectical_system_agent(agent_key):
             return f"\n{persona_content}\n\n"
     else:
-        persona_file = PERSONAS_DIR / f"{agent_key}.md"
+        persona_file = (personas_dir or PERSONAS_DIR) / f"{agent_key}.md"
         persona_content = _read_prompt_file(persona_file)
 
         # Support agents with self-contained prompts driven by metadata

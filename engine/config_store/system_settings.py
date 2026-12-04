@@ -31,9 +31,11 @@ DEFAULT_PROTECTED_WRITE_PATHS: list[str] = [
     "audit",
     "data/audit",
     "config/settings/agent_settings.json",
+    "config/settings/agent_settings_custom.json",
     "config/settings/system_settings.json",
     "engine/settings/system_agent_settings.json",
     "data/state/app_settings.json",
+    "data/state/agent_state.json",
     "data/state/presidio_skill_exclusions.json",
     "data/invalid_settings",
     "data/startup_warnings.md",
@@ -697,8 +699,9 @@ class SystemSettingsManager:
             "rag": copy.deepcopy(self.rag_config),
             "_comment_workspace_write_blacklist_additional": (
                 "Automatic hardcoded protection blocks writes to .env, .git, config/settings/agent_settings.json, "
-                "data/state/app_settings.json, and config/settings/system_settings.json. Add any additional relative workspace "
-                "paths or file patterns here to prevent unauthorized modifications."
+                "config/settings/agent_settings_custom.json, data/state/agent_state.json, data/state/app_settings.json, "
+                "and config/settings/system_settings.json. Add any additional relative workspace paths or file patterns "
+                "here to prevent unauthorized modifications."
             ),
             "workspace_write_blacklist_additional": list(self.workspace_write_blacklist_additional),
             "strict_privacy_mode_enabled": self.strict_privacy_mode_enabled,
@@ -1090,7 +1093,14 @@ class SystemSettingsManager:
         if ".git" in parts_lower:
             return True
 
-        if target_name in ("agent_settings.json", "app_settings.json", "system_settings.json", "system_agent_settings.json"):
+        if target_name in (
+            "agent_settings.json",
+            "agent_settings_custom.json",
+            "agent_state.json",
+            "app_settings.json",
+            "system_settings.json",
+            "system_agent_settings.json",
+        ):
             return True
 
         if target.suffix.lower() == ".py":

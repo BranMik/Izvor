@@ -172,7 +172,9 @@ To prevent file corruption during concurrent updates:
 
 Settings are partitioned across the 3-tier architecture and backed by rolling snapshots in `data/backups/`:
 
-- **Debate Panel Settings**: [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json) → `data/backups/agent_settings_backup.json`
+- **Debate Panel Base & Overlay**: [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json) → `data/backups/agent_settings_backup.json`; `config/settings/agent_settings_custom.json` → `data/backups/agent_settings_custom_backup.json`
+
+- **Debate Panel Runtime State**: `data/state/agent_state.json` → `data/backups/agent_state_backup.json`
 
 - **Engine System Agent Settings**: [`engine/settings/system_agent_settings.json`](file:///engine/settings/system_agent_settings.json) → `data/backups/system_agent_settings_backup.json`
 

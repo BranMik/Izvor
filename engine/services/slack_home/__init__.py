@@ -41,6 +41,7 @@ def build_app_home_view(
         get_active_workflow_id,
         get_agents_config,
         get_backup_error_reason,
+        get_backup_sources,
         get_enabled_agents,
         get_fixed_config,
         get_orchestration_mode,
@@ -168,6 +169,9 @@ def build_app_home_view(
     # Emergency Backup Alert Banner if running from backup
     if is_running_from_backup():
         err_reason = get_backup_error_reason() or "Settings file unavailable."
+        backup_srcs = sorted(get_backup_sources()) or ["agent_settings.json"]
+        files_label = ", ".join(f"`{src}`" for src in backup_srcs)
+        noun_label = "settings file" if len(backup_srcs) == 1 else "settings files"
         blocks.extend(
             [
                 {
@@ -176,7 +180,7 @@ def build_app_home_view(
                         "type": "mrkdwn",
                         "text": (
                             "⚠️ *WARNING: System running in EMERGENCY BACKUP mode!*\n"
-                            f"The main settings file (`agent_settings.json`) is corrupted or unavailable ({err_reason}).\n"
+                            f"The {noun_label} ({files_label}) is corrupted or unavailable ({err_reason}).\n"
                             "Settings have been temporarily restored from backup. "
                             "Click the button to restore settings from backup into active configuration:"
                         ),

@@ -119,7 +119,9 @@ def test_agent_settings_set_agent_model(tmp_path):
     assert mgr.set_agent_model("agent-10001", "openai/gpt-6-luna") is True
     assert mgr.agents_config["agent-10001"]["model"] == "openai/gpt-6-luna"
 
-    # Reload from JSON file and verify persistence
+    # Reload from isolated agent_state.json and verify base settings_file was never touched
+    assert not test_settings_file.exists()
+    assert (tmp_path / "agent_state.json").exists()
     mgr2 = AgentSettingsManager(settings_file=test_settings_file)
     mgr2.load()
     assert mgr2.agents_config["agent-10001"]["model"] == "openai/gpt-6-luna"

@@ -27,6 +27,7 @@ class AppIntegrityValidator(ConfigIntegrityValidator):
         system_agents_config: dict[str, Any],
         skill_registry: Any,
         mcp_servers: dict[str, Any] | None = None,
+        agent_sources: dict[str, str] | None = None,
     ) -> list[str]:
         """
         Cross-checks loaded skills against agent assignments and configured MCP servers,
@@ -38,6 +39,15 @@ class AppIntegrityValidator(ConfigIntegrityValidator):
             warnings.append(msg)
             logger.warning("[INTEGRITY] %s", msg)
             startup_diagnostics.record_warning(category, msg, source=source)
+
+        def _agent_source_file(agent_key: str) -> str:
+            if agent_sources:
+                src = agent_sources.get(agent_key)
+                if src == "state_override":
+                    return "agent_state.json"
+                if src in ("custom", "custom_override"):
+                    return "agent_settings_custom.json"
+            return "agent_settings.json"
 
         for reload_msg in getattr(skill_registry, "get_last_reload_warnings", lambda: [])():
             warnings.append(reload_msg)
@@ -53,6 +63,7 @@ class AppIntegrityValidator(ConfigIntegrityValidator):
                 raw_skills = cfg.get("skills", [])
                 if not isinstance(raw_skills, list):
                     continue
+                agent_src = _agent_source_file(agent_key)
                 seen_agent_skills: set[str] = set()
                 for sk_name in raw_skills:
                     if not isinstance(sk_name, str) or not sk_name.strip():
@@ -62,7 +73,7 @@ class AppIntegrityValidator(ConfigIntegrityValidator):
                         _emit(
                             "skills",
                             f"Agent '{agent_key}' lists duplicate skill '{clean_sk}'.",
-                            source="agent_settings.json",
+                            source=agent_src,
                         )
                     else:
                         seen_agent_skills.add(clean_sk)
@@ -72,13 +83,13 @@ class AppIntegrityValidator(ConfigIntegrityValidator):
                         _emit(
                             "skills",
                             f"Agent '{agent_key}' references unknown skill '{clean_sk}'.",
-                            source="agent_settings.json",
+                            source=agent_src,
                         )
                     elif sk_def.scope != "agent":
                         _emit(
                             "skills",
                             f"Agent '{agent_key}' assigns non-agent skill '{clean_sk}' (scope='{sk_def.scope}').",
-                            source="agent_settings.json",
+                            source=agent_src,
                         )
 
         if isinstance(system_agents_config, dict):

@@ -7,6 +7,7 @@ functions that read from agent_settings.json SSOT without circular dependencies.
 """
 
 from collections.abc import Callable, Mapping
+import copy
 from datetime import timedelta, timezone, tzinfo
 import logging
 import os
@@ -18,7 +19,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from dotenv import load_dotenv
 
 from .paths import (
+    AGENT_SETTINGS_CUSTOM_FILE,
     AGENT_SETTINGS_FILE,
+    AGENT_STATE_FILE,
     PROJECT_ROOT,
     PROMPTS_DIR,
     PYPROJECT_FILE,
@@ -259,22 +262,102 @@ def _load_system_agents_from_ssot() -> dict[str, dict[str, Any]]:
     return {}
 
 
-def _load_agents_from_ssot() -> dict[str, dict[str, Any]]:
-    """Loads agents mapping directly from config/settings/agent_settings.json SSOT."""
-    settings_file = AGENT_SETTINGS_FILE
-    if not settings_file.exists():
-        return {}
+def merge_agent_catalog(
+    base_agents: Mapping[str, Any],
+    custom_data: Mapping[str, Any] | None = None,
+    state_data: Mapping[str, Any] | None = None,
+) -> tuple[dict[str, dict[str, Any]], set[str], dict[str, str]]:
+    """
+    Merges base OOB agents, optional custom overlay (removed_default_agents + agent overrides/additions),
+    and optional runtime state overrides (model_overrides, skill_overrides).
+    Returns (merged_agents, removed_default_ids, agent_sources).
+    """
+    removed_default_ids: set[str] = set()
+    if isinstance(custom_data, Mapping):
+        raw_removed = custom_data.get("removed_default_agents")
+        if isinstance(raw_removed, list):
+            for entry in raw_removed:
+                if isinstance(entry, str) and entry.strip():
+                    removed_default_ids.add(entry.strip())
+
+    merged: dict[str, dict[str, Any]] = {}
+    agent_sources: dict[str, str] = {}
+
+    for raw_id, raw_cfg in base_agents.items():
+        if not isinstance(raw_id, str) or not isinstance(raw_cfg, Mapping):
+            continue
+        aid = raw_id.strip()
+        if not aid or aid in removed_default_ids:
+            continue
+        merged[aid] = copy.deepcopy(dict(raw_cfg))
+        agent_sources[aid] = "base"
+
+    if isinstance(custom_data, Mapping):
+        raw_custom_agents = custom_data.get("agents")
+        if isinstance(raw_custom_agents, Mapping):
+            for raw_id, raw_cfg in raw_custom_agents.items():
+                if not isinstance(raw_id, str) or not isinstance(raw_cfg, Mapping):
+                    continue
+                aid = raw_id.strip()
+                if not aid or aid in removed_default_ids:
+                    continue
+                if aid in merged:
+                    for field_k, field_v in raw_cfg.items():
+                        merged[aid][str(field_k)] = copy.deepcopy(field_v)
+                    agent_sources[aid] = "custom_override"
+                else:
+                    merged[aid] = copy.deepcopy(dict(raw_cfg))
+                    agent_sources[aid] = "custom"
+
+    if isinstance(state_data, Mapping):
+        raw_model_overrides = state_data.get("model_overrides")
+        if isinstance(raw_model_overrides, Mapping):
+            for raw_id, model_val in raw_model_overrides.items():
+                if isinstance(raw_id, str) and isinstance(model_val, str) and model_val.strip():
+                    aid = raw_id.strip()
+                    if aid in merged:
+                        merged[aid]["model"] = model_val.strip()
+
+        raw_skill_overrides = state_data.get("skill_overrides")
+        if isinstance(raw_skill_overrides, Mapping):
+            for raw_id, skills_val in raw_skill_overrides.items():
+                if isinstance(raw_id, str) and isinstance(skills_val, list):
+                    aid = raw_id.strip()
+                    if aid in merged:
+                        merged[aid]["skills"] = [
+                            s.strip() for s in skills_val if isinstance(s, str) and s.strip()
+                        ]
+
+    return merged, removed_default_ids, agent_sources
+
+
+def _read_optional_json_dict(file_path: Path) -> dict[str, Any] | None:
+    if not file_path.exists():
+        return None
     try:
         import json
 
-        with open(settings_file, "r", encoding="utf-8") as f:
+        with open(file_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-        raw = data.get("agents", {})
-        if isinstance(raw, dict):
-            return {k: v for k, v in raw.items() if isinstance(v, dict)}
-    except (OSError, json.JSONDecodeError, UnicodeError, AttributeError, ValueError) as e:
-        logger.debug(f"[CONFIG] Agent settings load error: {e}")
-    return {}
+        if isinstance(data, dict):
+            return data
+    except (OSError, ValueError, UnicodeError) as e:
+        logger.debug(f"[CONFIG] Optional settings load error ({file_path.name}): {e}")
+    return None
+
+
+def _load_agents_from_ssot() -> dict[str, dict[str, Any]]:
+    """Loads agents mapping from base agent_settings.json merged with optional custom overlay and state overrides."""
+    base_data = _read_optional_json_dict(AGENT_SETTINGS_FILE)
+    if not base_data:
+        return {}
+    raw_agents = base_data.get("agents")
+    if not isinstance(raw_agents, Mapping):
+        return {}
+    custom_data = _read_optional_json_dict(AGENT_SETTINGS_CUSTOM_FILE)
+    state_data = _read_optional_json_dict(AGENT_STATE_FILE)
+    merged, _, _ = merge_agent_catalog(raw_agents, custom_data=custom_data, state_data=state_data)
+    return merged
 
 
 def _load_orchestrator_from_ssot() -> dict[str, Any]:
@@ -591,6 +674,7 @@ __all__ = [
     "AGENTS_CONFIG",
     "SYSTEM_AGENTS_CONFIG",
     "ORCHESTRATOR_CONFIG",
+    "merge_agent_catalog",
     "TOOL_INTERMEDIATE_UPDATE_DELAY_SECONDS",
     "resolve_avatar_url",
     "get_default_fast_model",

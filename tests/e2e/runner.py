@@ -269,6 +269,10 @@ def _standalone_cli_isolation() -> Iterator[None]:
         settings_manager.configure_paths(
             settings_file=temp_settings,
             backup_file=temp_backup,
+            custom_settings_file=iso / "agent_settings_custom.json",
+            custom_backup_file=iso / "agent_settings_custom_backup.json",
+            agent_state_file=iso / "agent_state.json",
+            agent_state_backup_file=iso / "agent_state_backup.json",
             system_agent_settings_file=temp_sys_ag,
             system_agent_backup_file=temp_sys_ag_bak,
             workflows_dir=temp_wf,

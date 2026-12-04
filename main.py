@@ -301,6 +301,8 @@ async def lifespan(app: FastAPI):
         )
         logger.warning("[SECURITY] %s", admin_pw_msg)
         startup_diagnostics.record_warning("security", admin_pw_msg, source=".env")
+    settings_manager.ensure_custom_settings_file()
+    settings_manager.ensure_agent_state_file()
     enabled = load_enabled_agents()
     logger.info(f"[STARTUP] Loaded {len(enabled)} enabled debate agents from persistent storage.")
     skill_registry.reload()
@@ -315,6 +317,7 @@ async def lifespan(app: FastAPI):
         system_agents_config=settings_manager.system_agents_config,
         skill_registry=skill_registry,
         mcp_servers=system_settings_manager.get_mcp_servers(),
+        agent_sources=settings_manager.get_agent_sources(),
     )
 
     audit_status = AppIntegrityValidator.check_audit_log_integrity()
