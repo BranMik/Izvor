@@ -14,6 +14,7 @@
 3. [Architecture Overview](#3-architecture-overview)
 4. [Main System Flows](#4-main-system-flows)
 5. [Quick-Start Guide](#5-quick-start-guide)
+   - [Updating an Existing Installation](#updating-an-existing-installation)
 6. [Usage Guide](#6-usage-guide)
    - [6.1 Triggering the Application](#61-triggering-the-application)
    - [6.2 Invoking & Steering Agents](#62-invoking--steering-agents)
@@ -24,7 +25,7 @@
    - [7.1 Configurable Agent Tool Skills (`config/skills/`)](#71-configurable-agent-tool-skills-configskills)
    - [7.2 Built-in Orchestrator & Prompt-Modifier Skills (`engine/skills/builtin/`)](#72-built-in-orchestrator--prompt-modifier-skills-engineskillsbuiltin)
 8. [Configuration & Customization Quick Guide](#8-configuration--customization-quick-guide)
-   - [8.1 Adding & Modifying Debate Agents (`config/settings/agent_settings.json` & `config/personas/`)](#81-adding--modifying-debate-agents-configsettingsagent_settingsjson--configpersonas)
+   - [8.1 Adding & Modifying Debate Agents (`config/settings/agent_settings_custom.json` & `config/personas/`)](#81-adding--modifying-debate-agents-configsettingsagent_settings_customjson--configpersonas)
    - [8.2 Adding & Modifying Skills (`config/skills/`)](#82-adding--modifying-skills-configskills)
    - [8.3 Connecting External MCP Servers (`mcp_servers` + `SKILL.md`)](#83-connecting-external-mcp-servers-mcp_servers--skillmd)
    - [8.4 Adding & Modifying Workflows (`config/workflows/`)](#84-adding--modifying-workflows-configworkflows)
@@ -221,6 +222,25 @@ Follow the complete [Slack App Setup Guide](docs/getting-started/slack-app-setup
    ```
 2. Restart `uvicorn main:app --host 0.0.0.0 --port 8000 --reload`, verify `curl http://localhost:8000/health`, and invite `@Izvor` to any Slack channel (`/invite @Izvor`)!
 
+### Updating an Existing Installation
+
+To update an existing deployment to the latest release without losing local configuration or thread history:
+
+1. **Pull Latest Code:** Stop the running Uvicorn server and run `git pull`. Gitignored local files—`.env`, `config/settings/agent_settings_custom.json`, `data/state/agent_state.json`, `data/state/app_settings.json`, and `data/izvor.db`—remain intact, and any new upstream OOB agents auto-enable by default unless overridden in `agent_state.json` or hidden via `"removed_default_agents"`.
+2. **Sync Dependencies & Environment:** Update Python packages and compare [`.env.example`](.env.example) against your `.env` for any newly added environment variables:
+   ```bash
+   pip install -r requirements.txt
+   # Or with uv:
+   # uv sync --frozen --no-dev
+   ```
+3. **Restart & Verify Startup:** Start `uvicorn main:app --host 0.0.0.0 --port 8000` (SQLite schema migrations, incremental RAG reconciliation, startup integrity checks, and missing runtime file scaffolding run automatically on boot). Check `data/startup_warnings.md` or `GET /api/health/ready` if any configuration warnings appear.
+
+#### Upgrading from `v0.10.x` to `v0.11.0`
+In `v0.11.0`, `workflow_config` and `enabled_agents` moved out of tracked [`config/settings/agent_settings.json`](config/settings/agent_settings.json) into gitignored `data/state/agent_state.json`, and local agent customizations belong in `config/settings/agent_settings_custom.json`:
+1. Copy any custom agent definitions or OOB agent field overrides from `config/settings/agent_settings.json` into `config/settings/agent_settings_custom.json`.
+2. Reset tracked `config/settings/agent_settings.json` (and [`data/backups/agent_settings_backup.json`](data/backups/agent_settings_backup.json) if modified) before running `git pull`.
+3. Re-apply Slack App Home ON/OFF toggles, model overrides, and active workflow once after restarting (persisted in `data/state/agent_state.json`).
+
 ---
 
 ## 6. Usage Guide
@@ -407,12 +427,7 @@ Izvor separates debate agent configuration into three layers so upstream updates
 3. **`data/state/agent_state.json` (Gitignored Runtime / Slack UI State):** Persists the active `"workflow_config"` and minimal delta overrides (`"agent_enabled_overrides"`, `"model_overrides"`, `"skill_overrides"`). New upstream OOB agents auto-enable by default (`"enabled_by_default": true` unless overridden).
 - **Persona Prompt (Required):** Create `config/personas/<agent_id>.md` (e.g., `config/personas/agent-20000.md`). Keys must follow `agent-<digits>`.
 - **Avatars & Live Edits:** Drop custom PNGs into [`config/avatars/`](config/avatars) (referenced as `"avatars/<file>.png"`), or toggle agents, models, and workflows live via **Slack App Home → Agents Tab**.
-
-#### Upgrading from `v0.10.x` to `v0.11.0`
-In `v0.11.0`, `workflow_config` and `enabled_agents` moved out of tracked `config/settings/agent_settings.json` into gitignored `data/state/agent_state.json`, and local customizations belong in `config/settings/agent_settings_custom.json`:
-1. Copy any custom agent definitions or OOB agent field overrides from `config/settings/agent_settings.json` into `config/settings/agent_settings_custom.json`.
-2. Reset tracked `config/settings/agent_settings.json` (and `data/backups/agent_settings_backup.json` if modified) before running `git pull`.
-3. Re-apply Slack App Home ON/OFF toggles, model overrides, and active workflow once (persisted in `data/state/agent_state.json`).
+- *Upgrading from `v0.10.x` to `v0.11.0`?* See [Updating an Existing Installation](#updating-an-existing-installation).
 
 ### 8.2 Adding & Modifying Skills (`config/skills/`)
 - **Create a Skill Directory:** Add `config/skills/<skill_name>/SKILL.md` with YAML frontmatter (`name`, `display_name`, `description`, `scope: agent`, `requires_admin: false|true`, `requires_human_ITL: false|true`, `tools`, and `triggers`) plus Markdown instructions. *(Never reuse built-in skill names from `engine/skills/builtin/`.)*
