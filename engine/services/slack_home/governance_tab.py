@@ -1,6 +1,8 @@
 import logging
 from typing import Any
 
+from services.slack_home.formatting import format_section_title
+
 logger = logging.getLogger(__name__)
 
 
@@ -9,7 +11,7 @@ def build_workspace_context_block(ws_ctx: str, is_admin: bool) -> dict[str, Any]
     ws_display = f"> {ws_ctx}" if ws_ctx else "_No baseline workspace context configured yet._"
     role_note = "_(✏️ Admin editable)_" if is_admin else "_(🔒 View-only: Admin managed)_"
     ws_section_text = (
-        f"*────────🌐 Workspace Baseline Context:────────*\n"
+        f"{format_section_title('🌐 Workspace Baseline Context:')}\n"
         f"{ws_display}\n\n"
         f"💡 *Scope:* Persistent across all debate agents and threads. {role_note}"
     )
@@ -79,7 +81,7 @@ def build_governance_blocks(
             "text": {
                 "type": "mrkdwn",
                 "text": (
-                    f"\n *────────🛡️ Thread Circuit Breaker (Cost Safety Limit):────────* \n"
+                    f"{format_section_title('🛡️ Thread Circuit Breaker (Cost Safety Limit):')}\n"
                     f"Status: {cb_status_str}\n"
                 ),
             },
@@ -182,14 +184,13 @@ def build_governance_blocks(
                 },
             ],
         },
-        {"type": "divider"},
         {
             "type": "section",
             "block_id": f"daily_budget_section_{daily_budget:.2f}",
             "text": {
                 "type": "mrkdwn",
                 "text": (
-                    f"\n *────────💰 Workspace Daily Budget Cap:────────* \n"
+                    f"{format_section_title('💰 Workspace Daily Budget Cap:')}\n"
                     f"{spend_line}"
                     f"Current limit: *${daily_budget:.2f} USD / day*\n"
                     f"_Global spend limit for the entire workspace (IZVOR_TIMEZONE calendar day). All turns pause when daily budget is reached._"
@@ -259,14 +260,13 @@ def build_governance_blocks(
                 },
             ],
         },
-        {"type": "divider"},
         {
             "type": "section",
             "block_id": f"scribe_toggle_section_{'on' if scribe_on else 'off'}",
             "text": {
                 "type": "mrkdwn",
                 "text": (
-                    f"\n *────────📝 Live Discussion Scribe:────────* \n"
+                    f"{format_section_title('📝 Live Discussion Scribe:')}\n"
                     f"Status: {scribe_status_str}\n"
                     f"_Generates and live-updates synthesis notes in discussion threads._"
                 ),
@@ -302,14 +302,13 @@ def build_governance_blocks(
                 },
             },
         },
-        {"type": "divider"},
         {
             "type": "section",
             "block_id": f"convergence_ff_toggle_section_{'on' if ff_on else 'off'}",
             "text": {
                 "type": "mrkdwn",
                 "text": (
-                    f"\n *────────⚡ Consensus Convergence Fast-Forward:────────* \n"
+                    f"{format_section_title('⚡ Consensus Convergence Fast-Forward:')}\n"
                     f"Status: {ff_status_str}\n"
                     f"_When ON, consecutive consensus signals trigger the Challenger → Arbitrator stress-test and fast-forward to closing if the consensus holds._"
                 ),
@@ -337,14 +336,13 @@ def build_governance_blocks(
                 },
             },
         },
-        {"type": "divider"},
         {
             "type": "section",
             "block_id": f"weekly_pricing_toggle_section_{'on' if weekly_pricing_on else 'off'}",
             "text": {
                 "type": "mrkdwn",
                 "text": (
-                    f"\n *────────🏷️ Weekly Model Pricing Updates:────────* \n"
+                    f"{format_section_title('🏷️ Weekly Model Pricing Updates:')}\n"
                     f"Status: {weekly_pricing_status_str}\n"
                     f"_Controls weekly token pricing refresh. When OFF, models with existing pricing will not update, while models without set pricing will still fetch pricing._"
                 ),
@@ -380,14 +378,13 @@ def build_governance_blocks(
                 },
             },
         },
-        {"type": "divider"},
         {
             "type": "section",
             "block_id": f"thread_skill_expiry_section_{expiry_hours:.1f}",
             "text": {
                 "type": "mrkdwn",
                 "text": (
-                    f"\n *────────⏳ Thread Global Skills Expiration Time:────────* \n"
+                    f"{format_section_title('⏳ Thread Global Skills Expiration Time:')}\n"
                     f"Current TTL: *{expiry_hours:.1f} hours*\n"
                     f"_Controls how long thread-global skills (`/grant_for_all`) remain active for agents._"
                 ),
@@ -429,14 +426,13 @@ def build_governance_blocks(
                 },
             ],
         },
-        {"type": "divider"},
         {
             "type": "section",
             "block_id": f"skill_filter_toggle_section_{'on' if skill_filter_on else 'off'}",
             "text": {
                 "type": "mrkdwn",
                 "text": (
-                    f"\n *────────🎯 Pure Skill Task Chain Filter:────────* \n"
+                    f"{format_section_title('🎯 Pure Skill Task Chain Filter:')}\n"
                     f"Status: {skill_filter_status_str}\n"
                     f"_When ON, untagged pure skill tasks filter out unauthorized agents in discussion chains and route directly to authorized agents. When OFF, authorized agents are prioritized to speak first, followed by unauthorized agents to debate findings._"
                 ),

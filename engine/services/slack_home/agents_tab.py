@@ -2,6 +2,8 @@ import logging
 from typing import Any
 
 from core.model_catalog import get_available_models
+from services.slack_home.formatting import format_agent_heading, format_section_title
+
 logger = logging.getLogger(__name__)
 
 
@@ -54,13 +56,11 @@ def build_panel_status_block(active_count: int, total_agents: int, cb_enabled: b
 def build_bulk_actions_blocks(active_count: int, total_agents: int) -> list[dict[str, Any]]:
     """Builds the bulk enable/disable actions block."""
     return [
-        {"type": "divider"},
-        {"type": "divider"},
         {
             "type": "section",
             "text": {
                 "type": "mrkdwn",
-                "text": "\n *────────👥 Agent Panel Configuration (Enabled/Disabled):────────* ",
+                "text": format_section_title("👥 Agent Panel Configuration (Enabled/Disabled):"),
             },
         },
         {
@@ -88,7 +88,6 @@ def build_bulk_actions_blocks(active_count: int, total_agents: int) -> list[dict
                 },
             ],
         },
-        {"type": "divider"},
     ]
 
 
@@ -101,9 +100,8 @@ def build_agent_roster_blocks(
 ) -> list[dict[str, Any]]:
     """Generates Block Kit elements for individual agent toggles and model selection dropdowns."""
     blocks: list[dict[str, Any]] = []
-    total_cfg = len(agents_cfg)
 
-    for i, (key, cfg) in enumerate(agents_cfg.items()):
+    for key, cfg in agents_cfg.items():
         if current_block_count + len(blocks) >= 92:
             blocks.append(
                 {
@@ -125,7 +123,7 @@ def build_agent_roster_blocks(
                 "block_id": f"agent_toggle_block_{key}_{'on' if is_on else 'off'}",
                 "text": {
                     "type": "mrkdwn",
-                    "text": f"*{username}* [{key}]\n`{model}`",
+                    "text": f"{format_agent_heading(username, key)}\n`{model}`",
                 },
                 "accessory": {
                     "type": "radio_buttons",
@@ -189,7 +187,5 @@ def build_agent_roster_blocks(
         if initial_opt:
             model_section["accessory"]["initial_option"] = initial_opt
         blocks.append(model_section)
-        if i < total_cfg - 1 and current_block_count + len(blocks) < 92:
-            blocks.append({"type": "divider"})
 
     return blocks

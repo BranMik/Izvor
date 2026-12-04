@@ -9,6 +9,7 @@ from services.slack_home.agents_tab import (
     build_bulk_actions_blocks,
     build_panel_status_block,
 )
+from services.slack_home.formatting import format_section_title
 from services.slack_home.governance_tab import (
     build_admin_required_modal,
     build_edit_workspace_context_modal,
@@ -150,20 +151,17 @@ def build_app_home_view(
 
     # Non-admin notice banner
     if user_id is not None and not is_admin:
-        blocks.extend(
-            [
-                {
-                    "type": "section",
-                    "text": {
-                        "type": "mrkdwn",
-                        "text": (
-                            "🔒 *View-Only Mode*: You are viewing this panel in read-only mode. "
-                            "Only Slack workspace administrators can modify agent states, models, and limits."
-                        ),
-                    },
+        blocks.append(
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        "🔒 *View-Only Mode*: You are viewing this panel in read-only mode. "
+                        "Only Slack workspace administrators can modify agent states, models, and limits."
+                    ),
                 },
-                {"type": "divider"},
-            ]
+            }
         )
 
     # Emergency Backup Alert Banner if running from backup
@@ -172,32 +170,29 @@ def build_app_home_view(
         backup_srcs = sorted(get_backup_sources()) or ["agent_settings.json"]
         files_label = ", ".join(f"`{src}`" for src in backup_srcs)
         noun_label = "settings file" if len(backup_srcs) == 1 else "settings files"
-        blocks.extend(
-            [
-                {
-                    "type": "section",
-                    "text": {
-                        "type": "mrkdwn",
-                        "text": (
-                            "⚠️ *WARNING: System running in EMERGENCY BACKUP mode!*\n"
-                            f"The {noun_label} ({files_label}) is corrupted or unavailable ({err_reason}).\n"
-                            "Settings have been temporarily restored from backup. "
-                            "Click the button to restore settings from backup into active configuration:"
-                        ),
-                    },
-                    "accessory": {
-                        "type": "button",
-                        "text": {
-                            "type": "plain_text",
-                            "text": "🔄 Restore from backup",
-                            "emoji": True,
-                        },
-                        "action_id": "restore_from_backup",
-                        "style": "danger",
-                    },
+        blocks.append(
+            {
+                "type": "section",
+                "text": {
+                    "type": "mrkdwn",
+                    "text": (
+                        "⚠️ *WARNING: System running in EMERGENCY BACKUP mode!*\n"
+                        f"The {noun_label} ({files_label}) is corrupted or unavailable ({err_reason}).\n"
+                        "Settings have been temporarily restored from backup. "
+                        "Click the button to restore settings from backup into active configuration:"
+                    ),
                 },
-                {"type": "divider"},
-            ]
+                "accessory": {
+                    "type": "button",
+                    "text": {
+                        "type": "plain_text",
+                        "text": "🔄 Restore from backup",
+                        "emoji": True,
+                    },
+                    "action_id": "restore_from_backup",
+                    "style": "danger",
+                },
+            }
         )
 
     ws_block = build_workspace_context_block(ws_ctx, is_admin)
@@ -208,7 +203,12 @@ def build_app_home_view(
                 "type": "header",
                 "text": {
                     "type": "plain_text",
-                    "text": "────────🤖 Izvor Multi-Agent Panel Control Hub────────\n",
+                    "text": format_section_title(
+                        "🤖 Izvor Multi-Agent Panel Control Hub",
+                        dashes=4,
+                        bold=False,
+                        leading_blank_line=False,
+                    ),
                     "emoji": True,
                 },
             },
@@ -224,9 +224,7 @@ def build_app_home_view(
                 },
             },
             build_panel_status_block(active_count, total_agents, cb_enabled, cb_threshold),
-            {"type": "divider"},
             ws_block,
-            {"type": "divider"},
         ]
     )
 

@@ -127,10 +127,11 @@ def _write_template(dest: Path, template: tuple[bytes, int, int] | None) -> None
 
 
 @pytest.fixture(scope="session")
-def _session_config_templates():
+def _session_config_templates(tmp_path_factory):
     """
     Reads immutable baseline config/state JSON files (and timestamps) once per pytest
-    worker session and restores canonical manager paths once at session teardown.
+    worker session, seeds clean OOB baseline state (ignoring local gitignored custom/state
+    overlays on disk), and restores canonical manager paths once at session teardown.
     """
     from config_store.app_settings import (
         APP_BACKUP_FILE as REAL_APP_BACKUP_FILE,
@@ -142,6 +143,7 @@ def _session_config_templates():
         SYSTEM_SETTINGS_FILE as REAL_SYS_SETTINGS_FILE,
         system_settings_manager,
     )
+    from config_store.workflow_manager import workflow_manager
     from services.pricing_service import pricing_service
 
     sys_agent_settings_tpl = _read_optional_template(REAL_SYSTEM_AGENT_SETTINGS_FILE)
@@ -168,6 +170,32 @@ def _session_config_templates():
         "system_backup": _read_optional_template(REAL_SYS_BACKUP_FILE),
         "exclusions": _read_optional_template(REAL_EXCLUSIONS_FILE),
     }
+
+    # Ensure tests always start from the clean tracked OOB catalog regardless of local custom/state files on disk.
+    baseline_dir = tmp_path_factory.mktemp("session_agent_baseline")
+    _write_template(baseline_dir / "agent_settings.json", templates["agent_settings"])
+    _write_template(baseline_dir / "agent_settings_backup.json", templates["agent_backup"])
+    _write_template(baseline_dir / "system_agent_settings.json", templates["sys_agent_settings"])
+    _write_template(baseline_dir / "system_agent_settings_backup.json", templates["sys_agent_backup"])
+    baseline_wf_dir = baseline_dir / "workflows"
+    baseline_wf_dir.mkdir(parents=True, exist_ok=True)
+    for wf_name, wf_tpl in workflow_files.items():
+        _write_template(baseline_wf_dir / wf_name, wf_tpl)
+
+    workflow_manager.configure_paths(workflows_dir=baseline_wf_dir)
+    settings_manager.configure_paths(
+        settings_file=baseline_dir / "agent_settings.json",
+        backup_file=baseline_dir / "agent_settings_backup.json",
+        custom_settings_file=baseline_dir / "agent_settings_custom.json",
+        custom_backup_file=baseline_dir / "agent_settings_custom_backup.json",
+        agent_state_file=baseline_dir / "agent_state.json",
+        agent_state_backup_file=baseline_dir / "agent_state_backup.json",
+        system_agent_settings_file=baseline_dir / "system_agent_settings.json",
+        system_agent_backup_file=baseline_dir / "system_agent_settings_backup.json",
+        workflows_dir=baseline_wf_dir,
+    )
+    settings_manager.load()
+    startup_diagnostics.begin_startup_session()
 
     yield templates
 

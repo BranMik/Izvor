@@ -187,8 +187,15 @@ class AgentSettingsManager:
 
         self.default_system_agent_settings_file = system_agent_settings_file or SYSTEM_AGENT_SETTINGS_FILE
         self._custom_system_agent_settings_file = system_agent_settings_file is not None
-        self.default_system_agent_backup_file = system_agent_backup_file or SYSTEM_AGENT_BACKUP_FILE
-        self._custom_system_agent_backup_file = system_agent_backup_file is not None
+        if system_agent_backup_file is not None:
+            self.default_system_agent_backup_file = Path(system_agent_backup_file)
+            self._custom_system_agent_backup_file = True
+        elif isolated_base:
+            self.default_system_agent_backup_file = target_dir / "system_agent_settings_backup.json"
+            self._custom_system_agent_backup_file = True
+        else:
+            self.default_system_agent_backup_file = SYSTEM_AGENT_BACKUP_FILE
+            self._custom_system_agent_backup_file = False
 
         self.backup_interval_seconds = backup_interval_seconds
         self._save_lock = threading.RLock()

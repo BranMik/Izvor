@@ -4,6 +4,7 @@ from typing import Any
 
 from core.models import OrchestrationMode, REQUIRED_DEFAULT_WORKFLOW_IDS
 from services.slack_home.agents_tab import _get_example_agent_names
+from services.slack_home.formatting import format_section_title
 
 logger = logging.getLogger(__name__)
 
@@ -95,14 +96,13 @@ def build_workflows_blocks(
 
     blocks.extend(
         [
-            {"type": "divider"},
             {
                 "type": "section",
                 "block_id": f"workflow_preset_select_block_{active_wf_id or 'none'}",
                 "text": {
                     "type": "mrkdwn",
                     "text": (
-                        f" *────────📑 Saved Workflow Presets:────────* \n"
+                        f"{format_section_title('📑 Saved Workflow Presets:')}\n"
                         f"Active preset: *{active_wf_name}*\n"
                         f"_Select a preset to load or delete from `data/workflows/`:_"
                     ),
@@ -135,15 +135,13 @@ def build_workflows_blocks(
     mode_val = orch_mode.value if isinstance(orch_mode, OrchestrationMode) else str(orch_mode)
     blocks.extend(
         [
-            {"type": "divider"},
-            {"type": "divider"},
             {
                 "type": "section",
                 "block_id": f"orchestration_mode_section_{orch_mode}",
                 "text": {
                     "type": "mrkdwn",
                     "text": (
-                        f"\n *────────🔀 Discussion Orchestration Mode:────────* \n"
+                        f"{format_section_title('🔀 Discussion Orchestration Mode:')}\n"
                         f"Current mode: *{'🥪 Sandwich Chain (Start ➔ Middle ➔ End)' if mode_val == OrchestrationMode.SANDWICH.value else ('⚡ Parallel Dialectic (Scatter-Gather)' if mode_val == OrchestrationMode.SCATTER_GATHER.value else '🎯 Fixed Sequence')}*"
                     ),
                 },

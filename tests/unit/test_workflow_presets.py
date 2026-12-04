@@ -390,7 +390,7 @@ async def test_main_interactivity_workflow_actions():
         apply_workflow("idea_architecture_feasibility_review")
 
 
-def test_agent_settings_file_structure_and_dynamic_load():
+def test_agent_settings_file_structure_and_dynamic_load(tmp_path: Path):
     """Verify config/settings/agent_settings.json only holds base agents and dynamically resolves workflow from agent_state.json."""
     settings_file = Path(__file__).resolve().parents[2] / "config" / "settings" / "agent_settings.json"
     assert settings_file.exists()
@@ -405,8 +405,10 @@ def test_agent_settings_file_structure_and_dynamic_load():
     assert "sandwich_config" not in data
     assert "fixed_config" not in data
 
-    # Loading with isolated state defaults dynamically to default_review_flow
-    mgr = AgentSettingsManager(settings_file=settings_file, auto_load=True)
+    # Copy base file into tmp_path before loading so backups/state stay isolated from repo config/settings/
+    iso_settings = tmp_path / "agent_settings.json"
+    iso_settings.write_text(settings_file.read_text(encoding="utf-8"), encoding="utf-8")
+    mgr = AgentSettingsManager(settings_file=iso_settings, auto_load=True)
     assert mgr.get_workflow_config() == "default_review_flow"
     assert mgr.get_orchestration_mode() == OrchestrationMode.FIXED.value
     assert len(mgr.fixed_chain) > 0
