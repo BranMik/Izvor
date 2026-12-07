@@ -275,15 +275,21 @@ def test_format_all_detailed_chunking_atomic_and_within_budget():
                 )
     assert "(Part 1/" in msgs[0]
     assert "/list_agents" in msgs[-1]  # usage hint on final chunk
+    # Continuation headings must appear when a section spans chunks
+    all_text = "\n".join(msgs)
+    assert "(cont.):" in all_text, "expected at least one (cont.): continuation heading when a section spans chunks"
 
 
-def test_format_char_budget_chunking_without_detailed():
-    """Even compact mode must chunk cleanly when total length exceeds MAX_CHUNK_CHARS."""
-    # Force chunking by using scope=all (largest) — if it fits in one, the test is a no-op guard
-    msgs = format_list_agents_messages(scope="all", detailed=False, channel_id="C1", thread_ts="T1")
-    for chunk in msgs:
-        assert len(chunk) <= MAX_CHUNK_CHARS
-        assert "[" not in chunk and "]" not in chunk
+def test_format_char_budget_guarantee_all_chunks_within_limit():
+    """Every emitted chunk (compact or detailed, single or multi) must be <= MAX_CHUNK_CHARS with no brackets."""
+    for scope in ("thread", "workflow", "active", "system", "all"):
+        for detailed in (False, True):
+            msgs = format_list_agents_messages(scope=scope, detailed=detailed, channel_id="C1", thread_ts="T1")
+            assert len(msgs) >= 1
+            for chunk in msgs:
+                assert len(chunk) <= MAX_CHUNK_CHARS, f"{scope} detailed={detailed}: chunk {len(chunk)} > {MAX_CHUNK_CHARS}"
+                assert "[" not in chunk and "]" not in chunk
+                assert "agent-100" not in chunk
 
 
 def test_format_detailed_shows_model_skills_objective():
@@ -341,21 +347,23 @@ def test_format_fixed_mode_filters_disabled_agents_in_thread_but_not_workflow():
 
     snap = settings_manager.snapshot_state()
     try:
-        # Switch to a fixed workflow and disable one chain member
-        settings_manager.apply_workflow("eval_case_flow", save=False) if False else None
-        # Use the active workflow; disable agent-10001 in-memory
+        # Disable agent-10001 in-memory
         settings_manager.set_agent_enabled("agent-10001", False, save=False)
         enabled = settings_manager.get_enabled_agents()
         assert "agent-10001" not in enabled
 
-        format_list_agents_messages(scope="thread", detailed=False, channel_id="C_FIX", thread_ts="T_FIX")
-        workflow_msgs = format_list_agents_messages(scope="workflow", detailed=False, channel_id="C_FIX", thread_ts="T_FIX")
-        workflow_text = "\n".join(workflow_msgs)
-
         from pipeline.entity_resolver import entity_resolver
 
         u = entity_resolver.get_username("agent-10001")
-        # In workflow scope, disabled agent SHOULD appear with OFF badge
+
+        thread_msgs = format_list_agents_messages(scope="thread", detailed=False, channel_id="C_FIX", thread_ts="T_FIX")
+        thread_text = "\n".join(thread_msgs)
+        workflow_msgs = format_list_agents_messages(scope="workflow", detailed=False, channel_id="C_FIX", thread_ts="T_FIX")
+        workflow_text = "\n".join(workflow_msgs)
+
+        # In thread scope, disabled agent must NOT appear as an operational speaker
+        assert f"`{u}`" not in thread_text, f"disabled agent {u} should be absent from thread scope"
+        # In workflow scope, it SHOULD appear with OFF badge
         assert f"`{u}`" in workflow_text, f"disabled agent should appear in workflow scope: {u}"
         assert "(OFF)" in workflow_text
     finally:
@@ -367,18 +375,23 @@ def test_format_sandwich_and_scatter_gather_topologies():
 
     snap = settings_manager.snapshot_state()
     try:
-        # Sandwich default
+        # Sandwich default — expect phase headings and human-readable workflow name
         settings_manager.apply_workflow("default_sandwich", save=False)
         msgs = format_list_agents_messages(scope="thread", detailed=False, channel_id="C_SW", thread_ts="T_SW")
         text = msgs[0]
-        # Should have phase headings or at least agents
+        header = text.split("\n")[0]
         assert "THREAD AGENTS" in text
+        assert "Workflow:" in header  # human-readable name in header
+        assert "Start Chain" in text or "Middle Pool" in text or "End Chain" in text
 
-        # Scatter-gather
+        # Scatter-gather — expect Parallel Specialists / Synthesis Agent phases
         settings_manager.apply_workflow("parallel_dialectic_flow", save=False)
         msgs2 = format_list_agents_messages(scope="thread", detailed=False, channel_id="C_SG", thread_ts="T_SG")
         text2 = msgs2[0]
+        header2 = text2.split("\n")[0]
         assert "THREAD AGENTS" in text2
+        assert "Workflow:" in header2
+        assert "Parallel Specialists" in text2 or "Synthesis Agent" in text2 or "Middle Pool" in text2
     finally:
         settings_manager.restore_state(snap)
 
@@ -396,12 +409,34 @@ def test_format_thread_granted_skills_and_provenance_in_detailed():
 
     ch, ts = "C_SKILLS", "9995.0001"
     try:
+        # Thread-wide grant
         thread_skills_manager.grant_skills(ch, ts, ["web_research"])
+        # Agent-specific grant
+        thread_skills_manager.grant_agent_skills(ch, ts, "agent-10001", ["document_reader"])
         msgs = format_list_agents_messages(scope="active", detailed=True, channel_id=ch, thread_ts=ts)
         text = "\n".join(msgs)
         assert "(thread)" in text
+        assert "web_research (thread)" in text or "document_reader (thread)" in text
     finally:
         thread_skills_manager.revoke_skills(ch, ts)
+
+
+def test_format_provenance_badges_in_detailed():
+    """Custom / Custom Override provenance badges render inside (...) in detailed mode."""
+    msgs = format_list_agents_messages(scope="all", detailed=True, channel_id="C_PROV", thread_ts="T_PROV")
+    text = "\n".join(msgs)
+    # At least the badge mechanism must not leak raw brackets; provenance appears when sources differ from base
+    assert "[" not in text and "]" not in text
+    # If any custom agents exist in the test config, their badge should render
+    from config_store.agent_settings import settings_manager
+
+    sources = settings_manager.get_agent_sources()
+    custom_keys = [k for k, v in sources.items() if v != "base"]
+    for ck in custom_keys:
+        from pipeline.entity_resolver import entity_resolver
+
+        uname = entity_resolver.get_username(ck)
+        assert f"`{uname}`" in text
 
 
 # ---------------------------------------------------------------------------
@@ -411,14 +446,23 @@ def test_format_thread_granted_skills_and_provenance_in_detailed():
 
 @pytest.mark.anyio
 async def test_run_posts_chunks_sequentially_and_halts():
+    import litellm
     from services.slack.messages import configure_post_system_message, reset_post_system_message
 
     posted: list[dict] = []
+    llm_called = False
 
     async def _capture(channel_id, thread_ts, text, **kw):
         posted.append({"channel_id": channel_id, "thread_ts": thread_ts, "text": text})
         return {"ok": True, "ts": "1.0"}
 
+    async def _llm_spy(*a, **kw):
+        nonlocal llm_called
+        llm_called = True
+        raise AssertionError("litellm.acompletion must never be called by list_agents")
+
+    original_acompletion = litellm.acompletion
+    litellm.acompletion = _llm_spy  # DI swap on module attr (not monkeypatch.setattr on singleton)
     configure_post_system_message(_capture)
     try:
         ctx = SimpleNamespace(
@@ -430,7 +474,9 @@ async def test_run_posts_chunks_sequentially_and_halts():
         for p in posted:
             assert len(p["text"]) <= MAX_CHUNK_CHARS
             assert "[" not in p["text"] and "]" not in p["text"]
+        assert llm_called is False, "list_agents must make zero LLM calls"
     finally:
+        litellm.acompletion = original_acompletion
         reset_post_system_message()
 
 

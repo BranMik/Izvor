@@ -18,7 +18,7 @@ Use this skill when the user types `/implement-agy <N>` where `<N>` is an intege
 4. **Follow the project EXECUTION_PROTOCOL** from `AGENTS.md` (active in this repo):
    - Phase 1: ambiguity check (max 3 questions), engineering critique, suggestions.
    - Phase 2: the plan file already exists (that is the artifact); confirm the bold `REFACTORING MODE` banner and proceed. If the plan is trivial (single-line fix), skip directly to implementation.
-   - Phase 3: apply code changes, synchronize all affected tests (zero stale references), create `summary_of_implementation_<N>-<slug>.md` in `system_resources/agy/implementation_plans/` (and mirror to `system_resources/mistral/implementation_plans/`), run the full regression suite non-interactively, then stage and execute `git commit -S -m "<conventional-commit> [implementation_plan_<N>-<slug>.md] ..."` with the required Mistral Vibe co-author trailer.
+   - Phase 3: apply code changes, synchronize all affected tests (zero stale references), audit new/modified tests for hollow or no-op assertions (no discarded return values, dead branches, or missing negative/boundary assertions), run a non-interactive live output smoke check for user-facing formatting/UI changes and visually inspect the rendered output, create `summary_of_implementation_<N>-<slug>.md` in `system_resources/agy/implementation_plans/` (and mirror to `system_resources/mistral/implementation_plans/`), run the full regression suite non-interactively, inspect `git status` to stage only task-relevant files (never blind `git add .` that sweeps unrelated local/harness files), and execute `git commit -S -m "<conventional-commit> [implementation_plan_<N>-<slug>.md] ..."` with the required Mistral Vibe co-author trailer.
 
 5. **Hard constraints** (from AGENTS.md, always active):
    - Never preserve backward compatibility for old unit tests — refactor tests alongside code.
@@ -26,5 +26,7 @@ Use this skill when the user types `/implement-agy <N>` where `<N>` is an intege
    - Never write to a git remote (`git push` etc.) — local operations only.
    - Route all generated `.md`/plan/summary files strictly under `system_resources/`.
    - Always sign commits with `-S`.
+   - Always run a live output check for formatting/UI changes and audit new tests for hollow assertions before committing.
+   - Always inspect `git status` before staging and never sweep unrelated local/harness files (e.g. `.vibe/`) into a feature commit.
 
 6. **Report.** After commit, give a concise summary: plan file implemented, commit hash, files changed, test results.

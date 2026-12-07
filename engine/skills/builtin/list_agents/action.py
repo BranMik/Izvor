@@ -681,17 +681,32 @@ def format_list_agents_messages(
     if body_budget < 200:
         body_budget = 200
 
-    # Pack blocks into chunks
+    # Pack blocks into chunks with heading lookahead (never orphan a heading at a chunk tail)
     chunks: list[list[tuple[str | None, list[str]]]] = []
     current: list[tuple[str | None, list[str]]] = []
     current_len = 0
     current_agents = 0
 
-    for block in blocks:
+    for block_idx, block in enumerate(blocks):
         heading, entry_lines = block
         is_heading = entry_lines[0] == heading and heading is not None
         block_text_len = sum(len(line) + 1 for line in entry_lines)
         block_agents = 0 if is_heading else 1
+
+        # Heading lookahead: if this is a heading block, check that the next entry also fits
+        if is_heading and current:
+            next_block = blocks[block_idx + 1] if block_idx + 1 < len(blocks) else None
+            next_len = sum(len(line) + 1 for line in next_block[1]) if next_block else 0
+            next_agents = 0 if (next_block and next_block[1][0] == next_block[0] and next_block[0]) else 1
+            if (
+                current_len + block_text_len + next_len > body_budget
+                or (detailed and current_agents + block_agents + next_agents > MAX_DETAILED_AGENTS_PER_MESSAGE)
+            ):
+                # Flush current chunk before the heading so the heading is not orphaned
+                chunks.append(current)
+                current = []
+                current_len = 0
+                current_agents = 0
 
         if current and (
             current_len + block_text_len > body_budget
@@ -709,29 +724,40 @@ def format_list_agents_messages(
     if current:
         chunks.append(current)
 
-    # Render chunks
+    # Render chunks — track which sections have been opened across chunks for (cont.) headings
     total = len(chunks)
     messages: list[str] = []
-    active_heading: str | None = None
+    opened_sections: set[str] = set()
 
     for idx, chunk_blocks in enumerate(chunks, start=1):
         part_label = f" (Part {idx}/{total})" if total > 1 else ""
         header = f"{header_base}{part_label}"
 
         lines: list[str] = [header, _DIVIDER]
+        chunk_headings_emitted: set[str] = set()
 
         for block_heading, entry_lines in chunk_blocks:
             if entry_lines[0] == block_heading and block_heading is not None:
-                # It's a heading block
-                # Continuation heading if we already saw this heading in a previous chunk
-                if active_heading == block_heading and idx > 1:
+                # Heading block — emit full heading (first time) or (cont.) if section already opened
+                if block_heading in opened_sections:
                     title_text = block_heading.strip("*:").rstrip(":")
                     lines.append(f"*{title_text} (cont.):*")
                 else:
                     lines.append(block_heading)
-                    active_heading = block_heading
+                    opened_sections.add(block_heading)
+                chunk_headings_emitted.add(block_heading)
                 lines.append("")
             else:
+                # Entry block — if its section was opened in a previous chunk but this chunk has no heading yet, emit (cont.)
+                if (
+                    block_heading
+                    and block_heading in opened_sections
+                    and block_heading not in chunk_headings_emitted
+                ):
+                    title_text = block_heading.strip("*:").rstrip(":")
+                    lines.append(f"*{title_text} (cont.):*")
+                    chunk_headings_emitted.add(block_heading)
+                    lines.append("")
                 lines.extend(entry_lines)
 
         if idx == total:
