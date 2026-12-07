@@ -1,6 +1,6 @@
 # Built-in Skills & Directives Reference
 
-This document provides a complete reference guide for all **23 platform skills and directives** (**4 configurable** in `config/skills/` and **19 built-in** in `engine/skills/builtin/`) supported by **Izvor**, including their tool names, slash command syntax, parameter constraints, and security privilege requirements.
+This document provides a complete reference guide for all **24 platform skills and directives** (**4 configurable** in `config/skills/` and **20 built-in** in `engine/skills/builtin/`) supported by **Izvor**, including their tool names, slash command syntax, parameter constraints, and security privilege requirements.
 
 ---
 
@@ -29,6 +29,7 @@ This document provides a complete reference guide for all **23 platform skills a
 | [`include_agents`](#include_agents) | Directive | Adds specific personas to the active debate pool (`off` requires Slack Admin). | `/include AgentA, AgentB` | `[include: AgentA, AgentB]` | Standard (`off` = **Slack Admin**) |
 | [`exclude_agents`](#exclude_agents) | Directive | Removes specific personas from the active debate pool (`off` requires Slack Admin). | `/exclude AgentA` | `[exclude: AgentA]` | Standard (`off` = **Slack Admin**) |
 | [`list_skills`](#list_skills) | Directive | Deterministically posts the thread-aware directory of skills and authorized agents directly from `SkillRegistry` (no LLM call) and halts further turns. | `/list_skills` | `[list_skills]` | **Slash Origin Only** |
+| [`list_agents`](#list_agents) | Directive | Deterministically posts the agent roster across thread/workflow/active/system/all scopes with optional `detailed` model/skills/objective breakdown (no LLM call) and halts further turns. | `/list_agents [thread\|workflow\|active\|system\|all] [detailed]` | — *(Slash Only)* | **Slash Origin Only (All Users)** |
 | [`usage_summary`](#usage_summary) | Directive | Deterministically summarizes workspace token consumption and estimated USD expenses from `spend_ledger` (and `test_spend_ledger` when > 0) for day, week, and/or month in `IZVOR_TIMEZONE` (no LLM call) and halts further turns. | `/usage [day\|week\|month] [detailed]` | — *(Slash Only)* | **Slash Origin Only (All Users)** |
 | [`forget_thread`](#forget_thread) | GDPR Purge | Permanently purges persisted SQLite records, flat histories, thread notes, downloads, and caches for the current thread. | `/forget_thread` (`/forget-thread`) | — *(Slash Only)* | **Slack Admin + Slash Origin** |
 
@@ -86,6 +87,11 @@ This document provides a complete reference guide for all **23 platform skills a
 - **Location**: [`skills/open_debate/SKILL.md`](file:///engine/skills/builtin/open_debate/SKILL.md)
 - **Triggers**: `/open_debate <Agent>`, `/open-debate <Agent>`, or `/opendebate <Agent>`
 - **Description**: Designates the specified agent as the opening speaker and bypasses fixed start/end workflow chains. All agents participate in an open dynamic debate (up to 3 rounds) where each speaker nominates the next peer.
+
+### `list_agents`
+- **Location**: [`skills/list_agents/SKILL.md`](file:///engine/skills/builtin/list_agents/SKILL.md)
+- **Triggers**: `/list_agents`, `/list-agents`, `/agents` (supports `[thread | workflow | active | system | all]` and `[detailed | detail | details]` in any order; bare `/list_agents` defaults to `thread`)
+- **Behavior & Privilege Boundary**: Runs deterministically (`auto_detect: false`, `requires_admin: false`, zero LLM calls) by reading thread state and workspace settings, formatting an agent roster per scope with inline badges (OFF, excluded/included in thread, provenance), and — with `detailed` — extracting a 1-sentence objective from each persona/system prompt file plus model/output/skills metadata. Output is chunked into multiple Slack messages (each ≤ 3,400 chars) when it exceeds a single message, then halts further agent turns.
 
 ### `usage_summary`
 - **Location**: [`skills/usage_summary/SKILL.md`](file:///engine/skills/builtin/usage_summary/SKILL.md)

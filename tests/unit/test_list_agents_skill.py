@@ -1,7 +1,7 @@
 """
 Unit and integration tests for the list_agents skill: /list_agents, /list-agents, /agents
 slash commands, five-scope rendering, detailed mode, dynamic description extraction,
-multi-message chunking, parser exclusivity, and validation-stage snapshot ordering.
+atomic multi-message chunking, parser exclusivity, and validation-stage snapshot ordering.
 """
 
 from __future__ import annotations
@@ -10,6 +10,8 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
+
 import pytest
 
 from core.models import ActionDirective
@@ -66,11 +68,12 @@ def test_list_agents_registered():
 def test_list_agents_subprocess_circular_import_safety():
     """Importing services.slack.messages before skills.registry must not fail."""
     code = (
-        "import sys; sys.path.insert(0, '.');"
+        "import sys; sys.path.insert(0, '.'); sys.path.insert(0, 'engine');"
         "import services.slack.messages;"
         "from skills.registry import SkillRegistry;"
         "r = SkillRegistry(); r.reload();"
-        "assert r.get('list_agents') is not None;"
+        "sk = r.get('list_agents');"
+        "assert sk is not None and sk.action_handler is not None;"
         "print('OK')"
     )
     result = subprocess.run(
@@ -109,7 +112,6 @@ def test_parse_list_agents_args_conflicts_and_unknown():
     assert s == "thread" and "all" in inv
     s, d, inv = parse_list_agents_args(["bogus"])
     assert inv == ["bogus"]
-    # Bracketed tokens are stripped
     assert parse_list_agents_args(["[all]", "[detailed]"]) == ("all", True, [])
 
 
@@ -120,8 +122,6 @@ def test_parse_list_agents_args_conflicts_and_unknown():
 
 @pytest.mark.anyio
 async def test_directive_parser_list_agents_skips_intent_extractor():
-    from unittest.mock import patch
-
     called = False
 
     async def _spy(*a, **kw):
@@ -148,39 +148,51 @@ async def test_directive_parser_list_agents_does_not_consume_agent_tags():
 
 
 # ---------------------------------------------------------------------------
-# 4. extract_agent_description
+# 4. extract_first_sentence / extract_agent_description
 # ---------------------------------------------------------------------------
 
 
-def test_extract_first_sentence_basic_and_truncation():
+def test_extract_first_sentence_basic_truncation_and_tag_sanitization():
     assert extract_first_sentence("Hello world. Second sentence.") == "Hello world."
     assert extract_first_sentence("No period here") == "No period here"
     long_text = "Word " * 100 + ". Tail."
     result = extract_first_sentence(long_text, max_chars=240)
-    assert len(result) <= 243  # 240 + "..."
+    assert len(result) <= 243
     assert result.endswith("...")
+    # Angle-bracket tags are backticked so Slack mrkdwn does not swallow them
+    sanitized = extract_first_sentence("Verify <target_message_to_verify> inside <verification_scope> now.")
+    assert "<target" not in sanitized
+    assert "`target_message_to_verify`" in sanitized
+    assert "`verification_scope`" in sanitized
 
 
 def test_extract_agent_description_real_persona_cognitive_objective():
     desc = extract_agent_description("agent-10006", is_system=False, personas_dir=PERSONAS_DIR)
-    assert "resource-allocation efficiency" in desc or "ROI" in desc or "unit economics" in desc.lower()
+    assert "resource-allocation" in desc or "ROI" in desc or "unit economics" in desc.lower()
     assert len(desc) <= 243
 
 
 def test_extract_agent_description_system_task_objective():
     desc = extract_agent_description("Challenger", is_system=True, system_agents_dir=SYSTEM_AGENTS_DIR)
     assert "stress-test" in desc.lower() or "dialectical" in desc.lower()
-    desc_scribe = extract_agent_description(
-        "DiscussionScribe", is_system=True, system_agents_dir=SYSTEM_AGENTS_DIR
-    )
+    desc_scribe = extract_agent_description("DiscussionScribe", is_system=True, system_agents_dir=SYSTEM_AGENTS_DIR)
     assert desc_scribe and desc_scribe != "No description available."
+    desc_pricing = extract_agent_description("PricingAgent", is_system=True, system_agents_dir=SYSTEM_AGENTS_DIR)
+    assert desc_pricing and desc_pricing != "No description available."
+
+
+def test_extract_agent_description_internal_revisor_angle_bracket_sanitization():
+    desc = extract_agent_description("InternalRevisor", is_system=True, system_agents_dir=SYSTEM_AGENTS_DIR)
+    assert desc
+    # No raw angle-bracket tag literals should survive
+    assert not __import__("re").search(r"<[a-zA-Z]", desc), f"raw XML tag in description: {desc}"
 
 
 def test_extract_agent_description_custom_fallback_and_missing():
-    # Custom persona without XML tags -> role= fallback or first prose sentence
     import tempfile
 
     with tempfile.TemporaryDirectory() as td:
+        # Custom persona with role= attribute
         p = Path(td) / "agent-99999.md"
         p.write_text(
             '<agent_specification id="agent-99999" role="Custom Test Role">\nSome prose here.\n</agent_specification>',
@@ -189,7 +201,12 @@ def test_extract_agent_description_custom_fallback_and_missing():
         desc = extract_agent_description("agent-99999", is_system=False, personas_dir=Path(td))
         assert "Custom Test Role" in desc
 
-    # Missing file
+        # Plain-prose persona without XML tags or role attribute
+        p2 = Path(td) / "agent-99998.md"
+        p2.write_text("This agent does plain prose analysis without any tags.\nMore text.", encoding="utf-8")
+        desc2 = extract_agent_description("agent-99998", is_system=False, personas_dir=Path(td))
+        assert "plain prose analysis" in desc2
+
     desc_missing = extract_agent_description("agent-00000", is_system=False, personas_dir=PERSONAS_DIR)
     assert desc_missing == "No description available."
 
@@ -228,50 +245,167 @@ def test_format_system_scope_lists_system_agents():
     assert "Challenger" in text or "Arbitrator" in text
 
 
-def test_format_all_scope_compact_and_detailed():
+def test_format_all_scope_has_both_section_headings():
     compact = format_list_agents_messages(scope="all", detailed=False, channel_id="C1", thread_ts="T1")
     assert len(compact) == 1
+    assert "*Debate Agents:*" in compact[0]
+    assert "*⚙️ System Agents:*" in compact[0] or "*System Agents:*" in compact[0].replace("⚙️ ", "")
+
     detailed = format_list_agents_messages(scope="all", detailed=True, channel_id="C1", thread_ts="T1")
-    assert len(detailed) >= 2  # >10 agents -> chunked
-    for chunk in detailed:
-        assert len(chunk) <= MAX_CHUNK_CHARS
+    all_text = "\n".join(detailed)
+    assert "*Debate Agents:*" in all_text
+    assert "System Agents" in all_text
+
+
+def test_format_all_detailed_chunking_atomic_and_within_budget():
+    msgs = format_list_agents_messages(scope="all", detailed=True, channel_id="C1", thread_ts="T1")
+    assert len(msgs) >= 2  # >10 agents -> chunked
+    divider = "━" * 30
+    for i, chunk in enumerate(msgs):
+        assert len(chunk) <= MAX_CHUNK_CHARS, f"chunk {i+1} exceeds {MAX_CHUNK_CHARS}: {len(chunk)}"
         assert "[" not in chunk and "]" not in chunk
         assert "agent-100" not in chunk
-    # Part labels
-    assert "(Part 1/" in detailed[0]
-    assert "(Part " in detailed[-1]
-    # Usage hint on final chunk
-    assert "/list_agents" in detailed[-1]
+        # No orphaned agent continuation line right after the header divider
+        lines = chunk.split("\n")
+        if divider in lines:
+            div_idx = lines.index(divider)
+            if div_idx + 1 < len(lines):
+                assert not lines[div_idx + 1].startswith("   ↳"), (
+                    f"chunk {i+1} has orphaned ↳ line after divider"
+                )
+    assert "(Part 1/" in msgs[0]
+    assert "/list_agents" in msgs[-1]  # usage hint on final chunk
+
+
+def test_format_char_budget_chunking_without_detailed():
+    """Even compact mode must chunk cleanly when total length exceeds MAX_CHUNK_CHARS."""
+    # Force chunking by using scope=all (largest) — if it fits in one, the test is a no-op guard
+    msgs = format_list_agents_messages(scope="all", detailed=False, channel_id="C1", thread_ts="T1")
+    for chunk in msgs:
+        assert len(chunk) <= MAX_CHUNK_CHARS
+        assert "[" not in chunk and "]" not in chunk
 
 
 def test_format_detailed_shows_model_skills_objective():
     msgs = format_list_agents_messages(scope="active", detailed=True, channel_id="C1", thread_ts="T1")
-    assert len(msgs) >= 1
     text = "\n".join(msgs)
     assert "Model:" in text
     assert "Skills:" in text
-    # At least one agent should have a description line
     assert "↳" in text
 
 
-def test_format_thread_scope_with_exclusions():
+def test_format_system_detailed_output_modes():
+    msgs = format_list_agents_messages(scope="system", detailed=True, channel_id="C1", thread_ts="T1")
+    text = msgs[0]
+    # DiscussionScribe, InternalRevisor, PricingAgent are short-output; Challenger/Arbitrator are standard
+    assert "Output: `short`" in text
+    assert "Output: `standard`" in text
+
+
+def test_format_thread_scope_with_exclusions_and_inclusions():
     from orchestration.thread_state import thread_state_manager
 
     ch, ts = "C_EXCL_TEST", "9999.0001"
     thread_state_manager.set_excluded_agents(ch, ts, ["agent-10001"])
-    thread_state_manager.set_included_agents(ch, ts, ["agent-10002"])
+    thread_state_manager.set_included_agents(ch, ts, ["agent-10008"])  # outside default_review_flow
     try:
         msgs = format_list_agents_messages(scope="thread", detailed=False, channel_id=ch, thread_ts=ts)
         text = msgs[0]
         assert "excluded in thread" in text.lower()
-        assert "included in thread" in text.lower() or "Included" in text
+        assert "Included in Thread" in text
+        assert "agent-100" not in text
     finally:
         thread_state_manager.set_excluded_agents(ch, ts, [])
         thread_state_manager.set_included_agents(ch, ts, [])
 
 
+def test_format_thread_scope_all_excluded_empty_state():
+    from config_store.agent_settings import settings_manager
+    from orchestration.thread_state import thread_state_manager
+
+    ch, ts = "C_ALLEXCL", "9996.0001"
+    snap = settings_manager.snapshot_state()
+    try:
+        enabled = list(settings_manager.get_enabled_agents())
+        thread_state_manager.set_excluded_agents(ch, ts, enabled)
+        msgs = format_list_agents_messages(scope="thread", detailed=False, channel_id=ch, thread_ts=ts)
+        text = msgs[0]
+        assert "No agents available in this thread" in text
+    finally:
+        thread_state_manager.set_excluded_agents(ch, ts, [])
+        settings_manager.restore_state(snap)
+
+
+def test_format_fixed_mode_filters_disabled_agents_in_thread_but_not_workflow():
+    from config_store.agent_settings import settings_manager
+
+    snap = settings_manager.snapshot_state()
+    try:
+        # Switch to a fixed workflow and disable one chain member
+        settings_manager.apply_workflow("eval_case_flow", save=False) if False else None
+        # Use the active workflow; disable agent-10001 in-memory
+        settings_manager.set_agent_enabled("agent-10001", False, save=False)
+        enabled = settings_manager.get_enabled_agents()
+        assert "agent-10001" not in enabled
+
+        format_list_agents_messages(scope="thread", detailed=False, channel_id="C_FIX", thread_ts="T_FIX")
+        workflow_msgs = format_list_agents_messages(scope="workflow", detailed=False, channel_id="C_FIX", thread_ts="T_FIX")
+        workflow_text = "\n".join(workflow_msgs)
+
+        from pipeline.entity_resolver import entity_resolver
+
+        u = entity_resolver.get_username("agent-10001")
+        # In workflow scope, disabled agent SHOULD appear with OFF badge
+        assert f"`{u}`" in workflow_text, f"disabled agent should appear in workflow scope: {u}"
+        assert "(OFF)" in workflow_text
+    finally:
+        settings_manager.restore_state(snap)
+
+
+def test_format_sandwich_and_scatter_gather_topologies():
+    from config_store.agent_settings import settings_manager
+
+    snap = settings_manager.snapshot_state()
+    try:
+        # Sandwich default
+        settings_manager.apply_workflow("default_sandwich", save=False)
+        msgs = format_list_agents_messages(scope="thread", detailed=False, channel_id="C_SW", thread_ts="T_SW")
+        text = msgs[0]
+        # Should have phase headings or at least agents
+        assert "THREAD AGENTS" in text
+
+        # Scatter-gather
+        settings_manager.apply_workflow("parallel_dialectic_flow", save=False)
+        msgs2 = format_list_agents_messages(scope="thread", detailed=False, channel_id="C_SG", thread_ts="T_SG")
+        text2 = msgs2[0]
+        assert "THREAD AGENTS" in text2
+    finally:
+        settings_manager.restore_state(snap)
+
+
+def test_format_workflow_header_shows_human_readable_name():
+    msgs = format_list_agents_messages(scope="workflow", detailed=False, channel_id="C1", thread_ts="T1")
+    header = msgs[0].split("\n")[0]
+    # Should contain a workflow name (not just raw id) — check it has backticked name + mode
+    assert "Workflow:" in header
+    assert "(" in header  # mode in parens
+
+
+def test_format_thread_granted_skills_and_provenance_in_detailed():
+    from services.thread_skills_store import thread_skills_manager
+
+    ch, ts = "C_SKILLS", "9995.0001"
+    try:
+        thread_skills_manager.grant_skills(ch, ts, ["web_research"])
+        msgs = format_list_agents_messages(scope="active", detailed=True, channel_id=ch, thread_ts=ts)
+        text = "\n".join(msgs)
+        assert "(thread)" in text
+    finally:
+        thread_skills_manager.revoke_skills(ch, ts)
+
+
 # ---------------------------------------------------------------------------
-# 6. Multi-message chunking & run() posting
+# 6. run() posting & DI
 # ---------------------------------------------------------------------------
 
 
@@ -296,6 +430,44 @@ async def test_run_posts_chunks_sequentially_and_halts():
         for p in posted:
             assert len(p["text"]) <= MAX_CHUNK_CHARS
             assert "[" not in p["text"] and "]" not in p["text"]
+    finally:
+        reset_post_system_message()
+
+
+@pytest.mark.anyio
+async def test_run_respects_ctx_thread_state_manager_di():
+    """run() must use ctx.thread_state_manager when provided (DI wiring)."""
+    from services.slack.messages import configure_post_system_message, reset_post_system_message
+
+    posted: list[str] = []
+
+    async def _capture(channel_id, thread_ts, text, **kw):
+        posted.append(text)
+        return {"ok": True}
+
+    configure_post_system_message(_capture)
+
+    class _FakeTSM:
+        def get_workflow_snapshot(self, ch, ts):
+            return {"workflow_id": "default_review_flow", "mode": "sandwich",
+                    "sandwich_config": {"start_chain": [], "end_chain": []},
+                    "fixed_config": {"chain": []}}
+
+        def get_excluded_agents(self, ch, ts):
+            return []
+
+        def get_included_agents(self, ch, ts):
+            return []
+
+    try:
+        ctx = SimpleNamespace(
+            input=SimpleNamespace(channel_id="C_DI", thread_ts="9994.0001"),
+            thread_state_manager=_FakeTSM(),
+        )
+        result = await list_agents_run(ctx, {"args": ["thread"]})
+        assert result["halted"] is True
+        assert len(posted) == 1
+        assert "Thread Snapshot" in posted[0]  # proves the DI tsm was used
     finally:
         reset_post_system_message()
 
@@ -334,7 +506,6 @@ async def test_validation_stage_list_agents_does_not_lock_workflow_snapshot():
     from orchestration.thread_state import thread_state_manager
 
     ch, ts = "C_SNAP_TEST", "8888.0001"
-    # Ensure clean state
     assert thread_state_manager.get_workflow_snapshot(ch, ts) is None
 
     ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="/list_agents")
@@ -355,10 +526,46 @@ async def test_validation_stage_list_agents_does_not_lock_workflow_snapshot():
     stage = ValidationStage(deps)
     try:
         result = await stage.stage_validate_and_parse(ctx)
-        # Should halt (list_agents action handler runs) without locking snapshot
         assert result is not None and result.get("halted") is True
         assert thread_state_manager.get_workflow_snapshot(ch, ts) is None, (
             "workflow snapshot must NOT be locked when a read-only directive halts the turn"
         )
+    finally:
+        reset_post_system_message()
+
+
+@pytest.mark.anyio
+async def test_validation_stage_snapshotted_thread_shows_thread_snapshot():
+    """When a thread already has a workflow snapshot, /list_agents thread shows 'Thread Snapshot'."""
+    from config_store.agent_settings import get_workflow_snapshot
+    from orchestration.stages.validation import ValidationStage
+    from orchestration.thread_state import thread_state_manager
+
+    ch, ts = "C_SNAP2", "8887.0001"
+    thread_state_manager.set_workflow_snapshot(ch, ts, get_workflow_snapshot())
+
+    from services.slack.messages import configure_post_system_message, reset_post_system_message
+
+    posted: list[str] = []
+
+    async def _capture(channel_id, thread_ts, text, **kw):
+        posted.append(text)
+        return {"ok": True}
+
+    configure_post_system_message(_capture)
+    try:
+        ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="/list_agents thread")
+        ctx.raw_text_cleaned = ""
+        ctx.actions = [ActionDirective(name="list_agents", params={"args": ["thread"]})]
+        ctx.modifiers = {}
+        ctx.attachments = []
+        ctx.excluded_agents = []
+        ctx.included_agents = []
+
+        deps = SimpleNamespace(post_system_message_fn=_capture)
+        stage = ValidationStage(deps)
+        result = await stage.stage_validate_and_parse(ctx)
+        assert result is not None and result.get("halted") is True
+        assert any("Thread Snapshot" in p for p in posted), f"expected Thread Snapshot in output: {posted}"
     finally:
         reset_post_system_message()

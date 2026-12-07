@@ -60,7 +60,7 @@ Managed by [workflow_manager.py](engine/config_store/workflow_manager.py) and [s
 ### 2.2 Context Engineering, Epistemic Integrity & Skills
 - **3-Tier Thread Memory**: Combines (1) *Episodic Summaries* maintained by the *Discussion Scribe* ([scribe.py](engine/pipeline/discussion_scribe/scribe.py)), (2) *Shared Round Evidence* deduplicating read-only tool outputs across turns ([evidence_store.py](engine/orchestration/state/evidence_store.py)), and (3) *Sliding-Window History* ([message_builder.py](engine/nlp/message_builder.py)).
 - **Two-Stage Internal Revisor**: After every turn, [revisor_service.py](engine/orchestration/revisor_service.py) screens the agent's claims against authoritative ground truth (`<initial_user_prompt>` and `<retrieved_evidence>`) with a fast model and confirms any flagged hallucination with a stronger reasoning model before posting a warning.
-- **Declarative Skills & Progressive Disclosure**: Loads **23 declarative skills** — **4 configurable agent tool skills** ([config/skills/](config/skills): `web_research`, `document_reader`, `document_authoring`, `knowledge_base_rag`), **19 built-in directive/control-plane skills** ([engine/skills/builtin/](engine/skills/builtin), including deterministic zero-LLM `/usage` reporting and admin GDPR erasure `/forget_thread`), and external **MCP servers** ([client_manager.py](engine/services/mcp/client_manager.py)). `SkillRegistry` uses lazy initialization (`auto_load=False` + explicit startup `reload()`); agents start with `load_skill` and unlock authorized tool schemas on demand, enforced by fail-closed `ToolPrincipal` ACLs.
+- **Declarative Skills & Progressive Disclosure**: Loads **24 declarative skills** — **4 configurable agent tool skills** ([config/skills/](config/skills): `web_research`, `document_reader`, `document_authoring`, `knowledge_base_rag`), **20 built-in directive/control-plane skills** ([engine/skills/builtin/](engine/skills/builtin), including deterministic zero-LLM `/usage` reporting, `/list_agents` roster inspection, and admin GDPR erasure `/forget_thread`), and external **MCP servers** ([client_manager.py](engine/services/mcp/client_manager.py)). `SkillRegistry` uses lazy initialization (`auto_load=False` + explicit startup `reload()`); agents start with `load_skill` and unlock authorized tool schemas on demand, enforced by fail-closed `ToolPrincipal` ACLs.
 - **Hybrid Local RAG**: Combines dense vector embeddings in LanceDB with Tantivy BM25 full-text search using Reciprocal Rank Fusion ([service.py](engine/services/rag/service.py)), kept in sync via incremental SHA-256 manifest scanning, collision-free SHA-256 `sanitize_id`, code-fence-aware Markdown parsing, shared per-document PII `token_mapping`, and `__meta__.config_hash` auto-reindexing over shared and agent-scoped documents in [config/rag_knowledge/](config/rag_knowledge) ([sync_engine.py](engine/services/rag/sync_engine.py)).
 
 ### 2.3 Security, Privacy & Spend Governance
@@ -325,9 +325,11 @@ Slash directives are parsed deterministically by [`DirectiveParser`](engine/pipe
   @Izvor /document_authoring q4_summary.md Draft an executive summary from this thread.
   ```
   *(Uploading a Slack attachment or referencing its filename in the prompt also triggers `document_reader` automatically.)*
-- **Directory Inspection, Usage Reporting & Slack Admin Directives** *(Admin commands require `SLACK_ADMIN_USER_IDS` membership **and** explicit slash syntax; `/list_skills` and `/usage` are available to all workspace users via explicit slash syntax with zero LLM cost)*:
+- **Directory Inspection, Usage Reporting & Slack Admin Directives** *(Admin commands require `SLACK_ADMIN_USER_IDS` membership **and** explicit slash syntax; `/list_skills`, `/list_agents`, and `/usage` are available to all workspace users via explicit slash syntax with zero LLM cost)*:
   ```text
   @Izvor /list_skills
+  @Izvor /list_agents
+  @Izvor /list_agents all detailed
   @Izvor /usage
   @Izvor /usage month detailed
   @Izvor /grant_skill web_research /[Visionary]
@@ -336,6 +338,7 @@ Slash directives are parsed deterministically by [`DirectiveParser`](engine/pipe
   @Izvor /revoke_constraint max_words
   @Izvor /forget_thread
   ```
+  - `/list_agents [thread|workflow|active|system|all] [detailed]` deterministically posts the agent roster for the requested scope (default `thread`) with zero LLM calls.
   - `/usage [day|week|month|all] [detailed]` deterministically summarizes Production vs. Testing (E2E & Evals, shown when non-zero) token usage and USD expenses aligned to `IZVOR_TIMEZONE`.
   - Disabling active constraints via `off` (e.g., `@Izvor /max_words off`, `@Izvor /exclude off`, `@Izvor /include off`) also requires Slack Admin privileges.
 
@@ -360,7 +363,7 @@ Instead of memorizing slash commands, users can express constraints and tool req
 > **Smart Merge & Security Boundary (`auto_detect: false`)**:
 > - **Slash Priority**: If you combine slash commands with prose (e.g., `/max_words 200` alongside *"keep it brief"*), the explicit slash value always wins.
 > - **Skill Routing Filter**: For `is_pure_skill_task` prompts, Izvor filters out unequipped personas from the active chain and routes to agents authorized for the inferred skill.
-> - **Fail-Closed Privilege Gate**: Loop-control, utility, and admin skills (`/rounds`, `/first`, `/open_debate`, `/stop`, `/list_skills`, `/usage`, `/grant_skill`, `/grant_skill_for_all`, `/revoke_skill_for_all`, `/revoke_constraint`, `/forget_thread`) have `auto_detect: false` and **cannot** be triggered via natural language, protecting against prompt-injection escalation.
+> - **Fail-Closed Privilege Gate**: Loop-control, utility, and admin skills (`/rounds`, `/first`, `/open_debate`, `/stop`, `/list_skills`, `/list_agents`, `/usage`, `/grant_skill`, `/grant_skill_for_all`, `/revoke_skill_for_all`, `/revoke_constraint`, `/forget_thread`) have `auto_detect: false` and **cannot** be triggered via natural language, protecting against prompt-injection escalation.
 
 ---
 
@@ -376,7 +379,7 @@ Instead of memorizing slash commands, users can express constraints and tool req
 
 ## 7. Skills
 
-Izvor ships with **23 declarative skills** defined via `SKILL.md` manifests: **4 configurable agent tool skills** in [`config/skills/`](config/skills) and **19 built-in orchestrator/prompt-modifier skills** in [`engine/skills/builtin/`](engine/skills/builtin).
+Izvor ships with **24 declarative skills** defined via `SKILL.md` manifests: **4 configurable agent tool skills** in [`config/skills/`](config/skills) and **20 built-in orchestrator/prompt-modifier skills** in [`engine/skills/builtin/`](engine/skills/builtin).
 
 ### 7.1 Configurable Agent Tool Skills (`config/skills/`)
 
@@ -404,6 +407,7 @@ Izvor ships with **23 declarative skills** defined via `SKILL.md` manifests: **4
 | [`open_debate`](engine/skills/builtin/open_debate/SKILL.md) | Designates the opening speaker and runs an open debate with dynamic peer nominations. | `/open_debate`, `/open-debate`, `/opendebate` | **No** (`false`) | Slash-only |
 | [`stop_discussion`](engine/skills/builtin/stop_discussion/SKILL.md) | Immediately halts the active thread debate and chained panel responses. | `/stop` | **No** (`false`) | `terminal: true` |
 | [`list_skills`](engine/skills/builtin/list_skills/SKILL.md) | Lists all available platform skills and the agents authorized for each skill. | `/list_skills`, `/list-skills`, `/skills` | **No** (`false`) | Slash-only, deterministic (no LLM) |
+| [`list_agents`](engine/skills/builtin/list_agents/SKILL.md) | Lists agents across thread/workflow/active/system/all scopes with optional detailed model/skills/objective breakdown. | `/list_agents`, `/list-agents`, `/agents` | **No** (`false`) | Slash-only (all users), deterministic (no LLM) |
 | [`usage_summary`](engine/skills/builtin/usage_summary/SKILL.md) | Summarizes workspace token consumption and estimated USD expenses across day/week/month in `IZVOR_TIMEZONE`, separating Production vs. Testing (`test_spend_ledger`). | `/usage`, `/usage_summary`, `/usage-summary`, `/spend` | **No** (`false`) | Slash-only (all users), deterministic (no LLM) |
 | [`grant_skill`](engine/skills/builtin/grant_skill/SKILL.md) | Grants a specific skill to one or more designated agents for the thread TTL. | `/grant_skill`, `/grant-skill` | **No** (`false`) | **Slack Admin** + Slash-only |
 | [`grant_skill_for_all`](engine/skills/builtin/grant_skill_for_all/SKILL.md) | Grants one or more skills to all agents in the current thread for the thread TTL. | `/grant_skill_for_all`, `/grant-skill-for-all`, `/grant_for_all`, `/grant-for-all` | **No** (`false`) | **Slack Admin** + Slash-only |
