@@ -20,7 +20,7 @@ The harness validates complex behavioral flows such as:
 
 ```mermaid
 graph TD
-    Runner["E2E Test Runner (tests/e2e/runner.py)"] --> Scenarios["Test Scenarios (tests/e2e/scenarios.py)"]
+    Runner["Test Runner (tests/e2e/runner.py)"] --> Scenarios["Test Scenarios (tests/e2e/scenarios.py)"]
     Scenarios --> ProtocolClient["Synthetic Protocol Client (protocol_client.py)"]
     
     subgraph Emulation & Interception

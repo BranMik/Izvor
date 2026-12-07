@@ -124,7 +124,7 @@ class OutboundEventBus:
                 "Live Discussion Scribe",
                 "Discussion Conclusion",
                 "Izvor Usage Analyst",
-                "E2E Test Runner",
+                "Test Runner",
                 "Panel System",
                 "Orchestrator",
             )
@@ -587,7 +587,7 @@ class SlackProtocolClient:
             res = await self.raw_slack_client.chat_postMessage(
                 channel=self.live_channel_id,
                 text=text,
-                username="E2E Test Runner",
+                username="Test Runner",
                 icon_url=resolve_avatar_url("static/image_99.png"),
             )
             if res and res.get("ok"):
@@ -661,7 +661,7 @@ class SlackProtocolClient:
                         channel=self.live_channel_id,
                         thread_ts=target_thread,
                         text=reply_text,
-                        username="E2E Test Runner",
+                        username="Test Runner",
                         icon_url=resolve_avatar_url("static/image_99.png"),
                     )
                 except Exception as e:  # noqa: BLE001 - Live Slack scenario completion card boundary
@@ -726,7 +726,7 @@ class SlackProtocolClient:
             res = await self.raw_slack_client.chat_postMessage(
                 channel=self.live_channel_id,
                 text=header_text,
-                username="E2E Test Runner",
+                username="Test Runner",
                 icon_url=resolve_avatar_url("static/image_99.png"),
             )
             if res and res.get("ok") and res.get("ts"):
@@ -737,7 +737,7 @@ class SlackProtocolClient:
                         channel=self.live_channel_id,
                         thread_ts=summary_ts,
                         text=chunk,
-                        username="E2E Test Runner",
+                        username="Test Runner",
                         icon_url=resolve_avatar_url("static/image_99.png"),
                     )
             else:
@@ -1153,7 +1153,7 @@ class SlackProtocolClient:
                         "Izvor Usage Analyst",
                         "Panel System",
                         "Orchestrator",
-                        "E2E Test Runner",
+                        "Test Runner",
                     )
                     or str(msg.get("text", ""))
                     .strip()
@@ -1302,23 +1302,27 @@ class SlackProtocolClient:
         """Simulates an app_mention event directed at the bot, integrating the prompt into the root card or follow-up."""
         target_channel = self.get_channel(channel_id)
 
+        user_msg_ts: str | None = None
         if self.live_mode and self.live_channel_id:
             if not self.current_thread_ts:
                 # First prompt of this scenario: create the top-level conversation card with prompt embedded
                 await self.start_live_scenario(prompt_text=text)
                 target_thread = self.current_thread_ts
+                user_msg_ts = target_thread
             else:
                 # Follow-up turn in an existing thread (e.g. TC-10 revocation)
                 target_thread = self.current_thread_ts
                 try:
                     live_client = self.raw_slack_client or get_slack_async_client()
-                    await live_client.chat_postMessage(
+                    live_res = await live_client.chat_postMessage(
                         channel=target_channel,
                         thread_ts=target_thread,
                         text=f"👤 *Follow-up Prompt:*\n> {text}",
                         username="Tester",
                         icon_url=resolve_avatar_url("static/image_99.png"),
                     )
+                    if live_res and live_res.get("ok") and live_res.get("ts"):
+                        user_msg_ts = str(live_res["ts"])
                 except Exception as e:  # noqa: BLE001 - Live Slack follow-up post boundary
                     logger.warning(
                         f"[LIVE SLACK] Failed to post follow-up prompt to thread: {e}"
@@ -1327,15 +1331,14 @@ class SlackProtocolClient:
             ts = self.next_ts()
             target_thread = self.get_thread_ts(thread_ts) or thread_ts or ts
             self.current_thread_ts = target_thread
+            user_msg_ts = target_thread if not thread_ts else self.next_ts()
 
         mention_text = f"<@{self.bot_user_id}> {text}"
         self.bus.posted_messages.append(
             {
                 "channel_id": target_channel,
                 "thread_ts": target_thread or "",
-                "ts": target_thread
-                if (not self.live_mode and not thread_ts)
-                else self.next_ts(),
+                "ts": user_msg_ts or self.next_ts(),
                 "text": text,
                 "role": "user",
                 "username": "Tester",

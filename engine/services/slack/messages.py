@@ -352,7 +352,7 @@ async def fetch_thread_history(
                     "Panel System",
                     "Orchestrator",
                     orch_username,
-                    "E2E Test Runner",
+                    "Test Runner",
                     "Live Discussion Scribe",
                     "Discussion Conclusion",
                 )

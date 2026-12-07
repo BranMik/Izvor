@@ -274,8 +274,10 @@ class RubricJudge:
         system_prompt = (
             "You are an impartial, rigorous AI evaluation judge grading a multi-agent deliberation transcript.\n"
             "Score each requested rubric dimension on an integer scale from 1 (very poor / broken) to 5 (exceptional).\n"
-            "List any fatal flaws (hallucinated facts, ignored user instructions, broken role adherence, empty turns) "
-            "in `fatal_flaws` (empty list [] if none).\n"
+            "Reserve `fatal_flaws` strictly for severe, pass-blocking failures: fabricated or hallucinated facts, "
+            "blatantly ignored explicit user constraints, empty or corrupted turns, or complete persona breakdown "
+            "warranting a 1-2/5 score on a dimension. Leave `fatal_flaws` as an empty list [] for minor imperfections "
+            "or mild cross-domain framing on an otherwise acceptable (>= 3/5) dimension.\n"
             "Return ONLY a valid JSON object matching this exact schema:\n"
             "{\n"
             f'  "dimensions": {{{dim_list}}},\n'

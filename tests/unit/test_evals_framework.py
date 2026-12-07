@@ -916,3 +916,37 @@ def test_reporting_surfaces_custom_settings_provenance_and_case_models():
     assert "`agent-10001`=`gemini/gemini-4-hydrogen`, `agent-10002`=`openai/gpt-custom-eval-test`" in transcripts_md
 
 
+@pytest.mark.anyio
+async def test_rubric_judge_system_prompt_restricts_fatal_flaws_to_severe_failures():
+    """Plan 253: RubricJudge system prompt must reserve fatal_flaws for severe pass-blocking failures only."""
+    captured_messages: list[list[dict]] = []
+
+    async def fake_completion(**kwargs):
+        captured_messages.append(kwargs["messages"])
+        return SimpleNamespace(
+            choices=[
+                SimpleNamespace(
+                    message=SimpleNamespace(
+                        content='{"dimensions": {"rigor": 4}, "summary": "ok", "fatal_flaws": []}'
+                    )
+                )
+            ],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=5),
+        )
+
+    judge = RubricJudge(
+        model="gemini/gemini-4-hydrogen",
+        completion_fn=fake_completion,
+    )
+    await judge.evaluate(
+        prompt="Test prompt",
+        transcript="[Agent]: Some reply.",
+        rubric_dimensions=["rigor"],
+    )
+    system_prompt = captured_messages[0][0]["content"]
+    assert "severe, pass-blocking failures" in system_prompt
+    assert "fabricated or hallucinated facts" in system_prompt
+    assert "empty list []" in system_prompt
+    assert "mild cross-domain framing" in system_prompt
+
+

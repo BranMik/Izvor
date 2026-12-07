@@ -125,7 +125,7 @@ Use the following matrix to identify real production breach alerts and critical 
 | **Production Warning** | `AUDIT_HMAC_SECRET Discrepancy (...)` | Contains `Status`, `Warning`, `Last File`, and `Last Seq` | [`main.py`](file:///main.py) (startup boot check) | **HIGH**: Key mismatch detected between historic records (`key_id`) and active keyring/environment. |
 | **Production Breach** | `Startup Audit Log Integrity Violation` | Contains `Violations` list and `Files` | [`main.py`](file:///main.py) (startup boot check) | **CRITICAL**: Immediate disk inspection and chain repair. |
 | **Synthetic Test** | `Test Security Breach` | Message: `This is an automated test alert in English.` Details: `line: 42`, `file: audit_2026_10.jsonl` | [`tests/unit/test_audit_logger.py`](file:///tests/unit/test_audit_logger.py) | None (test fixture isolated via `set_audit_hmac_keyring_override` / `configure_paths` / `IZVOR_*`). |
-| **E2E Scenario** | `E2E Test Runner` scenarios | Contains scenario markers like `E2E-101`, test persona names, and simulation tags | [`tests/e2e/test_e2e_suite.py`](file:///tests/e2e/test_e2e_suite.py) | None (automated E2E verification traffic in `#bot-testing`). |
+| **E2E Scenario** | `Test Runner` scenarios | Contains scenario markers like `E2E-101`, test persona names, and simulation tags | [`tests/e2e/test_e2e_suite.py`](file:///tests/e2e/test_e2e_suite.py) | None (automated E2E and live Eval verification traffic in `#bot-testing`). |
 
 ---
 

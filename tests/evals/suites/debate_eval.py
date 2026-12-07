@@ -153,7 +153,7 @@ def _classify_posted_message_role(
         return "hitl"
     if msg.get("is_usage_card") or username == "Izvor Usage Analyst":
         return "usage"
-    if username in ("Panel System", "Orchestrator", "E2E Test Runner"):
+    if username in ("Panel System", "Orchestrator", "Test Runner"):
         return "system"
     return "agent"
 

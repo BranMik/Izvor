@@ -115,7 +115,7 @@ def is_system_message(text: str) -> bool:
                 "automated behavioural test scenario",
                 "[panel system]",
                 "panel system:",
-                "e2e test runner",
+                "test runner",
             )
         )
     )

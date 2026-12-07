@@ -34,7 +34,7 @@ async def test_fetch_thread_history_filters_and_formats():
         {"user": "U_BOT", "text": "_:stop_button: Stopped._", "subtype": "bot_message"},
         # 4. System warnings / scribe / test cards to be ignored
         {"user": "U_BOT", "text": "📋 Scribe summary note", "username": "Live Discussion Scribe", "subtype": "bot_message"},
-        {"user": "U_BOT", "text": "🧪 E2E test card", "username": "E2E Test Runner", "subtype": "bot_message"},
+        {"user": "U_BOT", "text": "🧪 E2E test card", "username": "Test Runner", "subtype": "bot_message"},
         {"user": "U_BOT", "text": "⚠️ Warning: Spend limit close", "username": "Panel System", "subtype": "bot_message"},
         # 5. Legitimate bot assistant message
         {"user": "U_BOT", "text": "SQLite is suitable for low-write embedded environments.", "username": "agent-10008", "subtype": "bot_message"},
@@ -59,7 +59,7 @@ async def test_fetch_thread_history_filters_and_formats():
     assert not any("_⚡" in c for c in contents)
     assert not any("_🔍" in c for c in contents)
     assert not any("Live Discussion Scribe" in c for c in contents)
-    assert not any("E2E Test Runner" in c for c in contents)
+    assert not any("Test Runner" in c for c in contents)
     assert not any("Warning: Spend limit" in c for c in contents)
 
     # Remaining messages count

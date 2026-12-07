@@ -303,3 +303,59 @@ async def test_offline_mock_post_agent_response_runs_outbound_dlp_preparation():
         assert client.bus.posted_messages[-1]["text"] == blocked_res["delivered_text"]
     finally:
         await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_live_mode_uses_test_runner_username_and_real_slack_timestamps_for_user_prompts():
+    """Plan 253: live cards use username='Test Runner' and send_mention records real root/follow-up
+    Slack timestamps so _collect_case_transcript orders Tester (user) as Turn 1."""
+    from tests.evals.suites.debate_eval import _collect_case_transcript
+
+    posted_usernames: list[str] = []
+
+    async def _fake_post(**kwargs):
+        if kwargs.get("username"):
+            posted_usernames.append(str(kwargs["username"]))
+        if kwargs.get("thread_ts"):
+            return MockSlackResponse({"ok": True, "ts": "1700000105.0001"})
+        return MockSlackResponse({"ok": True, "ts": "1700000100.0001"})
+
+    raw_double = AsyncMock()
+    raw_double.chat_postMessage = AsyncMock(side_effect=_fake_post)
+    client = SlackProtocolClient(
+        live_mode=True,
+        live_channel_id="C_LIVE",
+        raw_slack_client=raw_double,
+        bot_token="xoxb-fake-live-test-token",
+    )
+
+    client.set_active_scenario("RUN-[TC-01]", "Direct Invocation")
+    client.send_event = AsyncMock(return_value={"ok": True})  # avoid dispatching real background LLM tasks
+    await client.send_mention("Hello bot", channel_id="C_LIVE", wait_for_task=False)
+    await client.send_mention("Follow-up question", channel_id="C_LIVE", wait_for_task=False)
+
+    # Live runner cards must use the unified "Test Runner" username; follow-up prompts use "Tester"
+    assert posted_usernames
+    assert "Test Runner" in posted_usernames
+    assert "Tester" in posted_usernames
+    assert "E2E Test Runner" not in posted_usernames
+
+    # The bus user records must carry real Slack timestamps (root + follow-up reply ts)
+    user_records = [m for m in client.bus.posted_messages if m.get("role") == "user"]
+    assert len(user_records) == 2
+    assert user_records[0]["ts"] == "1700000100.0001"
+    assert user_records[1]["ts"] == "1700000105.0001"
+
+    # Agent reply posted after the root must sort after the user prompt
+    client.bus.posted_messages.append({
+        "channel_id": "C_LIVE",
+        "thread_ts": "1700000100.0001",
+        "ts": "1700000102.0001",
+        "username": "Visionary",
+        "text": "Agent reply text.",
+    })
+    transcript = _collect_case_transcript(client.bus, "C_LIVE", "1700000100.0001")
+    assert transcript[0].role == "user"
+    assert transcript[0].speaker == "Tester"
+    assert transcript[0].turn == 1
+    await client.aclose()
