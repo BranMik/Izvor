@@ -8,6 +8,7 @@ Supports standalone (confirm & halt) and inline (confirm & continue) usage.
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any
 
 from pipeline.directive_parser.slash_parser import has_substantive_prompt
@@ -15,6 +16,17 @@ from pipeline.directive_parser.slash_parser import has_substantive_prompt
 logger = logging.getLogger(__name__)
 
 _RESET_TOKENS = frozenset({"off", "default", "reset", "clear", "none"})
+
+
+def _sanitize_inline_token(text: str) -> str:
+    """Neutralizes Slack mention tokens, angle-bracket tags, and backticks in user-supplied text."""
+    out = str(text or "")
+    out = out.replace("`", "")
+    out = re.sub(r"<!channel>", "@channel", out, flags=re.IGNORECASE)
+    out = re.sub(r"<!here>", "@here", out, flags=re.IGNORECASE)
+    out = re.sub(r"<!everyone>", "@everyone", out, flags=re.IGNORECASE)
+    out = re.sub(r"<([a-zA-Z0-9_:-]+)>", r"\1", out)
+    return out
 
 
 def resolve_workflow_preset(
@@ -94,7 +106,7 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
     if raw_target.lower() in _RESET_TOKENS:
         tsm.clear_workflow_snapshot(channel_id, thread_ts)
         # Also clear stale remaining_agents so the next round picks up the workspace default
-        tsm.discussion._update_fields(channel_id, thread_ts, remaining_agents=None)
+        tsm.clear_remaining_agents(channel_id, thread_ts)
         default_wid = str(settings_manager.get_active_workflow_id() or "default")
         default_name = default_wid
         dp = wm.get_workflow(default_wid)
@@ -116,7 +128,7 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
     if preset is None:
         available = ", ".join(f"`{p.id}`" for p in all_workflows) or "(none)"
         msg = (
-            f"⚠️ *Unknown workflow*: `{raw_target}`.\n"
+            f"⚠️ *Unknown workflow*: `{_sanitize_inline_token(raw_target)}`.\n"
             f"_Available: {available} • See /list_workflows_"
         )
         try:
@@ -129,7 +141,7 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
     snapshot = settings_manager.build_workflow_snapshot_for_preset(preset, source="thread_override")
     tsm.set_workflow_snapshot(channel_id, thread_ts, snapshot)
     # Clear stale remaining_agents so the new workflow chain takes effect
-    tsm.discussion._update_fields(channel_id, thread_ts, remaining_agents=None)
+    tsm.clear_remaining_agents(channel_id, thread_ts)
 
     enabled = set(settings_manager.get_enabled_agents())
     mode = str(snapshot.get("mode") or "sandwich").lower()

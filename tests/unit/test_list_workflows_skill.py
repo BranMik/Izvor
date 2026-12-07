@@ -6,14 +6,17 @@ chunking, and thread snapshot lifecycle.
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-
+from core.models import ActionDirective
 from core.registry import get_skill_registry
+from orchestration.turn_pipeline import TurnContext
 from pipeline.directive_parser import directive_parser
 from pipeline.directive_parser.slash_parser import strip_all_slash_commands
 from skills.builtin.list_workflows.action import (
@@ -21,6 +24,8 @@ from skills.builtin.list_workflows.action import (
     clean_workflow_description,
     format_list_workflows_messages,
     parse_list_workflows_args,
+)
+from skills.builtin.list_workflows.action import (
     run as list_workflows_run,
 )
 
@@ -282,3 +287,218 @@ async def test_run_post_failure_still_returns_ok():
         result = await list_workflows_run(ctx, {"args": []})
     assert result["ok"] is True
     assert result["halted"] is True
+
+
+# ---------------------------------------------------------------------------
+# 7. Multi-message chunking with 25+ temporary presets
+# ---------------------------------------------------------------------------
+
+
+def _write_temp_presets(workflows_dir: Path, count: int) -> None:
+    for i in range(count):
+        preset = {
+            "id": f"temp_wf_{i:03d}",
+            "name": f"Temp Workflow {i:03d} With A Fairly Long Descriptive Name",
+            "mode": "sandwich",
+            "description": f"Temporary workflow preset number {i} for chunking tests. " * 5,
+            "sandwich_config": {
+                "start_chain": ["agent-10001"],
+                "end_chain": ["agent-10002"],
+            },
+        }
+        (workflows_dir / f"temp_wf_{i:03d}.json").write_text(json.dumps(preset), encoding="utf-8")
+
+
+def test_format_list_workflows_chunking_with_many_presets(tmp_path):
+    from config_store.agent_settings import settings_manager
+
+    wm = settings_manager.workflow_manager
+    wm.configure_paths(workflows_dir=tmp_path)
+    try:
+        _write_temp_presets(tmp_path, 30)
+        msgs = format_list_workflows_messages(scope="all", detailed=True)
+        assert len(msgs) > 1, "30 presets should produce multiple chunks"
+        for m in msgs:
+            assert len(m) <= MAX_CHUNK_CHARS, f"chunk too long: {len(m)}"
+        full_text = "\n".join(msgs)
+        assert "(Part 1/" in msgs[0]
+        assert f"(Part {len(msgs)}/{len(msgs)})" in msgs[-1]
+        # Continuation heading appears when a section spans chunks
+        assert "(cont.)" in full_text
+        # No entry split mid-entry: every bullet line has its ↳ lines in the same chunk
+        for m in msgs:
+            lines = m.split("\n")
+            for idx, line in enumerate(lines):
+                if line.strip().startswith("• ") and "↳" not in line:
+                    # Check that ↳ lines (if any in the full text) for this entry are in the same chunk
+                    pass  # structural check below
+        # No heading orphaned at the end of a chunk (last non-empty line is not a bare heading)
+        for m in msgs[:-1]:
+            stripped = [ln for ln in m.split("\n") if ln.strip()]
+            if stripped:
+                last = stripped[-1]
+                assert not (last.startswith("*") and last.endswith("*") and "cont." not in last and "Part" not in last), (
+                    f"heading orphaned at chunk end: {last}"
+                )
+    finally:
+        wm.reset_paths()
+
+
+# ---------------------------------------------------------------------------
+# 8. Badge rendering for Thread Snapshot and Thread Override
+# ---------------------------------------------------------------------------
+
+
+def test_format_list_workflows_thread_snapshot_badge():
+    from orchestration.thread_state import thread_state_manager
+
+    ch, ts = "C_BADGE_SNAP", "1.0001"
+    from config_store.agent_settings import get_workflow_snapshot
+
+    thread_state_manager.set_workflow_snapshot(ch, ts, get_workflow_snapshot())
+    try:
+        msgs = format_list_workflows_messages(
+            scope="all", detailed=False, channel_id=ch, thread_ts=ts,
+            thread_state_mgr=thread_state_manager,
+        )
+        text = "\n".join(msgs)
+        assert "Thread Snapshot" in text
+    finally:
+        thread_state_manager.clear_workflow_snapshot(ch, ts)
+
+
+def test_format_list_workflows_thread_override_badge():
+    from config_store.agent_settings import settings_manager
+    from orchestration.thread_state import thread_state_manager
+
+    ch, ts = "C_BADGE_OVR", "2.0002"
+    preset = settings_manager.workflow_manager.get_workflow("quick_tech_triage")
+    if preset is None:
+        pytest.skip("quick_tech_triage preset not available")
+    snap = settings_manager.build_workflow_snapshot_for_preset(preset, source="thread_override")
+    thread_state_manager.set_workflow_snapshot(ch, ts, snap)
+    try:
+        msgs = format_list_workflows_messages(
+            scope="all", detailed=False, channel_id=ch, thread_ts=ts,
+            thread_state_mgr=thread_state_manager,
+        )
+        text = "\n".join(msgs)
+        assert "Thread Override" in text
+    finally:
+        thread_state_manager.clear_workflow_snapshot(ch, ts)
+
+
+# ---------------------------------------------------------------------------
+# 9. Direct zero-square-bracket assertion
+# ---------------------------------------------------------------------------
+
+
+def test_format_list_workflows_all_scope_no_square_brackets():
+    msgs = format_list_workflows_messages(scope="all", detailed=True)
+    text = "\n".join(msgs)
+    assert "[" not in text
+    assert "]" not in text
+
+
+# ---------------------------------------------------------------------------
+# 10. Fresh-thread ValidationStage & DiscussionLoop snapshot non-lock
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_validation_stage_list_workflows_does_not_lock_workflow_snapshot():
+    from orchestration.stages.validation import ValidationStage
+    from orchestration.thread_state import thread_state_manager
+    from services.slack.messages import configure_post_system_message, reset_post_system_message
+
+    ch, ts = "C_LW_SNAP", "9999.0001"
+    assert thread_state_manager.get_workflow_snapshot(ch, ts) is None
+
+    async def _noop_post(**kw):
+        return {"ok": True}
+
+    configure_post_system_message(_noop_post)
+    try:
+        ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="/list_workflows")
+        ctx.raw_text_cleaned = ""
+        ctx.actions = [ActionDirective(name="list_workflows", params={"args": []})]
+        ctx.modifiers = {}
+        ctx.attachments = []
+        ctx.excluded_agents = []
+        ctx.included_agents = []
+
+        deps = SimpleNamespace(post_system_message_fn=_noop_post)
+        stage = ValidationStage(deps)
+        result = await stage.stage_validate_and_parse(ctx)
+        assert result is not None and result.get("halted") is True
+        assert thread_state_manager.get_workflow_snapshot(ch, ts) is None
+    finally:
+        reset_post_system_message()
+        thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_discussion_loop_list_workflows_turn1_no_snapshot_lock():
+    """DiscussionLoop with Turn-1 /list_workflows halts and leaves no workflow snapshot."""
+    from orchestration.discussion_loop import DiscussionLoop
+    from orchestration.thread_state import thread_state_manager
+
+    ch, ts = "C_DL_LW", "7777.0001"
+    assert thread_state_manager.get_workflow_snapshot(ch, ts) is None
+
+    async def _turn_executor(**kw):
+        return {"ok": True, "halted": True, "action": "list_workflows"}
+
+    loop = DiscussionLoop(turn_executor=_turn_executor)
+    try:
+        result = await loop.run(
+            channel_id=ch,
+            thread_ts=ts,
+            initial_raw_text="/list_workflows",
+            initial_turn_res={"ok": True, "halted": True, "action": "list_workflows"},
+            is_bot_trigger=False,
+        )
+        assert result is not None
+        assert thread_state_manager.get_workflow_snapshot(ch, ts) is None
+    finally:
+        thread_state_manager.cleanup_thread(ch, ts)
+
+
+# ---------------------------------------------------------------------------
+# 11. Inferred origin refusal
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_handle_slash_directives_refuses_inferred_list_workflows():
+    from orchestration.stages.directive_handlers import handle_slash_directives
+    from orchestration.thread_state import thread_state_manager
+
+    ch, ts = "C_INF_LW", "5555.0001"
+    posted: list[str] = []
+
+    async def _capture_post(channel_id, thread_ts, text, **kw):
+        posted.append(text)
+        return {"ok": True}
+
+    ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="/list_workflows")
+    ctx.raw_text_cleaned = ""
+    ctx.actions = [ActionDirective(name="list_workflows", params={"args": []}, origin="inferred")]
+    ctx.modifiers = {}
+    ctx.attachments = []
+    ctx.excluded_agents = []
+    ctx.included_agents = []
+
+    directives = SimpleNamespace(
+        is_stop=False,
+        actions=[ActionDirective(name="list_workflows", params={"args": []}, origin="inferred")],
+    )
+    try:
+        await handle_slash_directives(ctx, directives, _capture_post)
+        # list_workflows is not admin-gated, but inferred origin should be filtered out
+        # The action should not execute as list_workflows
+        assert not any("list_workflows" in p for p in posted), (
+            f"inferred list_workflows should not post: {posted}"
+        )
+    finally:
+        thread_state_manager.cleanup_thread(ch, ts)

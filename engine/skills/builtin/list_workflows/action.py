@@ -208,7 +208,7 @@ def _format_workflow_entry(
 ) -> list[str]:
     """Formats one atomic workflow entry. Zero square brackets in output."""
     wid = str(getattr(preset, "id", "") or "")
-    name = str(getattr(preset, "name", "") or wid)
+    name = clean_workflow_description(str(getattr(preset, "name", "") or wid), max_chars=120)
     mode = str(getattr(preset, "mode", "") or "sandwich").lower()
     icon = _mode_icon(mode)
     label = _mode_label(mode)
