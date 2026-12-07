@@ -27,6 +27,21 @@ async def test_eval_suite(suite_name: str, request):
         if hasattr(request.config, "getoption")
         else None
     )
+    live_slack = (
+        bool(request.config.getoption("eval_live_slack"))
+        if hasattr(request.config, "getoption")
+        else False
+    )
+    live_channel = (
+        request.config.getoption("eval_channel")
+        if hasattr(request.config, "getoption")
+        else None
+    )
+    pacing = (
+        request.config.getoption("eval_pacing")
+        if hasattr(request.config, "getoption")
+        else None
+    )
     case_ids = {c.strip().upper() for c in str(raw_case).split(",") if c.strip()} if raw_case else None
 
     runner = EvalRunner(
@@ -36,9 +51,12 @@ async def test_eval_suite(suite_name: str, request):
         judge_timeout_seconds=judge_timeout,
         max_cost_usd=max_cost,
         results_dir=DEFAULT_RESULTS_DIR,
+        live_slack=live_slack,
+        live_channel_id=live_channel,
+        pacing=pacing,
     )
     report = await runner.run()
-    save_report(report, DEFAULT_RESULTS_DIR)
+    _json_path, _md_path, _transcripts_path = save_report(report, DEFAULT_RESULTS_DIR)
 
     assert not report.budget_halted, (
         f"Eval suite '{suite_name}' halted by budget cap (${max_cost:.2f})"

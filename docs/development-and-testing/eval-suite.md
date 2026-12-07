@@ -65,6 +65,10 @@ cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite rag,guardrail -
 
 # Compare current branch against saved baseline and fail CI/local gate on >5% score drop
 cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite all --compare-baseline baseline --regression-tolerance 0.05 --fail-on-regression
+
+# Stream live debate eval exchanges to the Slack testing channel (SLACK_TEST_CHANNEL_ID or --channel) at $0 extra LLM/Slack cost
+cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite debate --case DEB-01 --live-slack --max-cost-usd 0.30
+cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite debate --live-slack --channel C0123456789 --pacing 1.0
 ```
 
 ### Pytest Execution
@@ -72,12 +76,15 @@ cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite all --compare-b
 # Run all eval suites via pytest
 cmd /c .venv\Scripts\python.exe -u -m pytest tests/evals/test_evals_suite.py -v
 
-# Run targeted cases with custom spend cap
+# Run targeted cases with custom spend cap and optional live Slack mirroring
 cmd /c .venv\Scripts\python.exe -u -m pytest tests/evals/test_evals_suite.py -v --eval-case RAG-01,GRD-01 --eval-max-cost-usd 0.25
+cmd /c .venv\Scripts\python.exe -u -m pytest tests/evals/test_evals_suite.py -v --eval-case DEB-01 --eval-live-slack --eval-channel C0123456789 --eval-pacing 1.0
 ```
 
-### Reports (`tests/evals/results/`)
+### Reports (`tests/evals/results/`) & Transcripts
 Each run writes timestamped JSON and Markdown reports (`eval_<run_id>.json`, `eval_<run_id>.md`) and optional baseline snapshots (`baseline.json`) to `tests/evals/results/` (gitignored).
+
+For conversational suites (`debate`), complete chronological exchanges (user prompt, agent turns, system/Revisor notices, Scribe notes, HITL cards) are always recorded in `EvalCaseResult.transcript` inside `eval_<run_id>.json` and rendered into a linked companion Markdown file `eval_<run_id>_transcripts.md`. Passing `--live-slack` (or `--eval-live-slack`) also mirrors those turns in real time to `SLACK_TEST_CHANNEL_ID` (or `--channel`), defaulting to `1.0s` pacing (`0.0s` offline), without extra LLM calls.
 
 ---
 

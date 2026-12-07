@@ -2,10 +2,15 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import math
+import os
 import sys
 import time
+from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
+
+from dotenv import load_dotenv
 
 from tests.evals.isolation import PROJECT_ROOT
 from tests.evals.models import BudgetExceededError, EvalRunReport, SpendTracker, SuiteSummary
@@ -26,6 +31,42 @@ from tests.evals.suites import (
 )
 
 DEFAULT_RESULTS_DIR = PROJECT_ROOT / "tests" / "evals" / "results"
+_PLACEHOLDER_BOT_TOKEN = "xoxb-your-bot-user-oauth-token"
+
+
+def resolve_live_slack_config(
+    live_slack: bool,
+    channel: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[bool, str | None]:
+    """Resolves and validates live Slack channel and bot token settings when --live-slack is enabled."""
+    if not live_slack:
+        return False, None
+
+    if env is None:
+        env_file = PROJECT_ROOT / ".env"
+        if env_file.exists():
+            load_dotenv(dotenv_path=env_file)
+        else:
+            load_dotenv()
+        active_env: Mapping[str, str] = os.environ
+    else:
+        active_env = env
+
+    resolved_channel = str(channel or active_env.get("SLACK_TEST_CHANNEL_ID") or "").strip()
+    if not resolved_channel:
+        raise ValueError(
+            "Live Slack mode requires a channel ID. Provide --channel <CHANNEL_ID> "
+            "or set SLACK_TEST_CHANNEL_ID in your .env file."
+        )
+
+    bot_token = str(active_env.get("SLACK_BOT_TOKEN") or "").strip()
+    if not bot_token or bot_token == _PLACEHOLDER_BOT_TOKEN:
+        raise ValueError(
+            "Live Slack mode requires a valid SLACK_BOT_TOKEN in your environment or .env file."
+        )
+
+    return True, resolved_channel
 
 
 class EvalRunner:
@@ -41,6 +82,9 @@ class EvalRunner:
         judge_timeout_seconds: float | None = None,
         max_cost_usd: float = 1.0,
         results_dir: Path = DEFAULT_RESULTS_DIR,
+        live_slack: bool = False,
+        live_channel_id: str | None = None,
+        pacing: float | None = None,
     ) -> None:
         self.suites = [s.strip().lower() for s in suites if s.strip()]
         invalid = [s for s in self.suites if s not in ALL_SUITES]
@@ -52,6 +96,17 @@ class EvalRunner:
         self.judge_timeout_seconds = judge_timeout_seconds
         self.max_cost_usd = float(max_cost_usd)
         self.results_dir = Path(results_dir)
+        if pacing is not None:
+            parsed_pacing = float(pacing)
+            if not math.isfinite(parsed_pacing) or parsed_pacing < 0.0:
+                raise ValueError(f"Pacing must be a finite non-negative number, got {pacing!r}")
+            self.pacing: float | None = parsed_pacing
+        else:
+            self.pacing = None
+        self.live_slack, self.live_channel_id = resolve_live_slack_config(
+            live_slack,
+            channel=live_channel_id,
+        )
         self.spend_tracker = SpendTracker(max_cost_usd=self.max_cost_usd)
 
     async def run(self) -> EvalRunReport:
@@ -77,6 +132,10 @@ class EvalRunner:
                         judge=judge,
                         trials=self.trials,
                         case_ids=self.case_ids,
+                        run_id=run_id,
+                        live_slack=self.live_slack,
+                        live_channel_id=self.live_channel_id,
+                        pacing=self.pacing,
                     )
                 elif suite_name == "revisor":
                     summary = await run_revisor_suite(
@@ -206,6 +265,24 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Exit non-zero if baseline comparison detects any score regression",
     )
+    parser.add_argument(
+        "--live-slack",
+        action="store_true",
+        default=False,
+        help="Mirror live debate eval exchanges to Slack testing channel (SLACK_TEST_CHANNEL_ID or --channel)",
+    )
+    parser.add_argument(
+        "--channel",
+        type=str,
+        default=None,
+        help="Target live Slack channel ID (defaults to SLACK_TEST_CHANNEL_ID in .env)",
+    )
+    parser.add_argument(
+        "--pacing",
+        type=float,
+        default=None,
+        help="Pacing delay in seconds between Slack posts (defaults to 1.0s with --live-slack, 0.0s offline)",
+    )
 
     args = parser.parse_args(argv)
 
@@ -219,15 +296,23 @@ def main(argv: list[str] | None = None) -> int:
         else None
     )
 
-    runner = EvalRunner(
-        suites=selected_suites,
-        case_ids=selected_cases,
-        trials=args.trials,
-        judge_model=args.judge_model,
-        judge_timeout_seconds=args.judge_timeout,
-        max_cost_usd=args.max_cost_usd,
-        results_dir=args.results_dir,
-    )
+    try:
+        runner = EvalRunner(
+            suites=selected_suites,
+            case_ids=selected_cases,
+            trials=args.trials,
+            judge_model=args.judge_model,
+            judge_timeout_seconds=args.judge_timeout,
+            max_cost_usd=args.max_cost_usd,
+            results_dir=args.results_dir,
+            live_slack=args.live_slack,
+            live_channel_id=args.channel,
+            pacing=args.pacing,
+        )
+    except ValueError as exc:
+        print(f"[ERROR] {exc}", file=sys.stderr)
+        return 2
+
     report = asyncio.run(runner.run())
 
     diff = None
@@ -240,7 +325,7 @@ def main(argv: list[str] | None = None) -> int:
             regression_tolerance=args.regression_tolerance,
         )
 
-    json_path, md_path = save_report(report, args.results_dir, diff=diff)
+    json_path, md_path, transcripts_path = save_report(report, args.results_dir, diff=diff)
     if args.save_baseline:
         baseline_saved = save_baseline(report, args.results_dir, name=args.save_baseline)
         print(f"Saved baseline: {baseline_saved}")
@@ -248,6 +333,8 @@ def main(argv: list[str] | None = None) -> int:
     print(render_console_summary(report, diff=diff))
     print(f"JSON report:     {json_path}")
     print(f"Markdown report: {md_path}")
+    if transcripts_path is not None:
+        print(f"Transcripts:     {transcripts_path}")
 
     completed_cases = sum(len(s.cases) for s in report.suites.values())
     if report.budget_halted and completed_cases == 0:

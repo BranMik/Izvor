@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -61,6 +61,16 @@ class RubricJudgment(BaseModel):
         return self
 
 
+class EvalTranscriptEntry(BaseModel):
+    """Single recorded message or system event in an evaluated conversation exchange."""
+
+    turn: int
+    role: Literal["user", "agent", "system", "scribe", "hitl", "usage"] = "agent"
+    speaker: str
+    text: str
+    ts: str | None = None
+
+
 class EvalCaseResult(BaseModel):
     """Single evaluated case/trial outcome."""
 
@@ -74,6 +84,7 @@ class EvalCaseResult(BaseModel):
     metrics: dict[str, Any] = Field(default_factory=dict)
     deterministic_checks: dict[str, bool] = Field(default_factory=dict)
     rubric: RubricJudgment | None = None
+    transcript: list[EvalTranscriptEntry] = Field(default_factory=list)
     details: str = ""
     duration_seconds: float = 0.0
     prompt_tokens: int = 0

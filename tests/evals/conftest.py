@@ -62,4 +62,26 @@ def pytest_addoption(parser):
         default=None,
         help="Optional per-call timeout in seconds for LLM-as-judge",
     )
+    parser.addoption(
+        "--eval-live-slack",
+        dest="eval_live_slack",
+        action="store_true",
+        default=False,
+        help="Mirror live debate eval exchanges to Slack testing channel",
+    )
+    parser.addoption(
+        "--eval-channel",
+        dest="eval_channel",
+        action="store",
+        default=None,
+        help="Target live Slack channel ID for --eval-live-slack (defaults to SLACK_TEST_CHANNEL_ID)",
+    )
+    parser.addoption(
+        "--eval-pacing",
+        dest="eval_pacing",
+        action="store",
+        type=float,
+        default=None,
+        help="Pacing delay in seconds between Slack posts (defaults to 1.0s with --eval-live-slack, 0.0s offline)",
+    )
 

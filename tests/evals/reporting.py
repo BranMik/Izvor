@@ -94,8 +94,88 @@ def compare_against_baseline(
     )
 
 
+def _transcript_anchor(case_id: str, trial: int) -> str:
+    return f"{str(case_id).strip().lower()}-trial-{int(trial)}"
+
+
+def _has_transcripts(report: EvalRunReport) -> bool:
+    return any(bool(case.transcript) for suite in report.suites.values() for case in suite.cases)
+
+
+def render_transcripts_markdown(report: EvalRunReport) -> str:
+    """Renders complete recorded conversation exchanges for cases with transcripts."""
+    lines = [
+        f"# Izvor AI Evaluation Transcripts — `{report.run_id}`",
+        "",
+        f"- **Timestamp (UTC):** {report.timestamp_utc}",
+        f"- **Judge Model:** `{report.judge_model}`",
+        f"- **Summary Report:** [eval_{report.run_id}.md](./eval_{report.run_id}.md)",
+        "",
+    ]
+
+    for suite_name, summary in report.suites.items():
+        for case in summary.cases:
+            if not case.transcript:
+                continue
+            anchor = _transcript_anchor(case.case_id, case.trial)
+            outcome = "PASS" if case.passed else "FAIL"
+            topology = str(case.metrics.get("topology") or "").strip()
+            lines.extend([
+                f'<a id="{anchor}"></a>',
+                f"## {case.case_id} (Trial {case.trial}) — {case.title}",
+                "",
+                f"- **Suite:** `{suite_name}`",
+                f"- **Outcome:** `{outcome}`",
+                f"- **Score:** `{case.score:.4f}` (`{case.rating_5:.2f} / 5.0`)",
+            ])
+            if topology:
+                lines.append(f"- **Topology:** `{topology}`")
+            lines.extend([
+                f"- **Cost:** `${case.cost_usd:.6f}`",
+                f"- **Duration:** `{case.duration_seconds:.2f}s`",
+                "",
+            ])
+
+            for entry in case.transcript:
+                lines.extend([
+                    f"### Turn {entry.turn} — {entry.speaker} ({entry.role})",
+                    "",
+                    entry.text.strip() if entry.text.strip() else "_<empty>_",
+                    "",
+                ])
+
+            if case.rubric is not None:
+                dims_str = (
+                    ", ".join(f"{k}={v}/5" for k, v in case.rubric.dimensions.items()) or "-"
+                )
+                flaws_str = (
+                    ", ".join(case.rubric.fatal_flaws) if case.rubric.fatal_flaws else "None"
+                )
+                lines.extend([
+                    "### Judge Assessment",
+                    "",
+                    f"- **Dimensions:** {dims_str}",
+                    f"- **Fatal Flaws:** {flaws_str}",
+                    f"- **Summary:** {case.rubric.summary or '-'}",
+                    "",
+                ])
+            elif case.error:
+                lines.extend([
+                    "### Error",
+                    "",
+                    f"`{case.error}`",
+                    "",
+                ])
+
+            lines.append("---")
+            lines.append("")
+
+    return "\n".join(lines).rstrip() + "\n"
+
+
 def render_markdown_report(report: EvalRunReport, diff: BaselineDiff | None = None) -> str:
     """Renders an EvalRunReport (and optional baseline diff) as structured Markdown."""
+    has_transcripts = _has_transcripts(report)
     lines = [
         f"# Izvor AI Evaluation Report — `{report.run_id}`",
         "",
@@ -104,12 +184,18 @@ def render_markdown_report(report: EvalRunReport, diff: BaselineDiff | None = No
         f"- **Overall Score:** `{report.overall_score:.4f}` (`{report.overall_score * 5.0:.2f} / 5.0`)",
         f"- **Total Spend:** `${report.total_cost_usd:.6f}` (cap: `${report.max_cost_usd:.2f}`, halted: `{report.budget_halted}`)",
         f"- **Total Duration:** `{report.total_duration_seconds:.2f}s`",
+    ]
+    if has_transcripts:
+        lines.append(
+            f"- **Transcripts:** [eval_{report.run_id}_transcripts.md](./eval_{report.run_id}_transcripts.md)"
+        )
+    lines.extend([
         "",
         "## Suite Summary",
         "",
         "| Suite | Cases | Trials | Mean Score | Rating (/5) | Cost (USD) | Duration (s) | Key Metrics |",
         "|---|---:|---:|---:|---:|---:|---:|---|",
-    ]
+    ])
 
     for suite_name, summary in report.suites.items():
         metrics_str = ", ".join(f"{k}={v}" for k, v in summary.aggregate_metrics.items()) or "-"
@@ -145,8 +231,13 @@ def render_markdown_report(report: EvalRunReport, diff: BaselineDiff | None = No
         ])
         for case in summary.cases:
             safe_details = case.details.replace("\r\n", " ").replace("\n", " ").replace("|", "/")
+            if case.transcript:
+                anchor = _transcript_anchor(case.case_id, case.trial)
+                case_cell = f"[`{case.case_id}`](./eval_{report.run_id}_transcripts.md#{anchor})"
+            else:
+                case_cell = f"`{case.case_id}`"
             lines.append(
-                f"| `{case.case_id}` | {case.trial} | {'PASS' if case.passed else 'FAIL'} | "
+                f"| {case_cell} | {case.trial} | {'PASS' if case.passed else 'FAIL'} | "
                 f"{case.score:.4f} | {case.rating_5:.2f} | ${case.cost_usd:.6f} | "
                 f"{case.duration_seconds:.2f} | {safe_details} |"
             )
@@ -159,14 +250,20 @@ def save_report(
     report: EvalRunReport,
     results_dir: Path,
     diff: BaselineDiff | None = None,
-) -> tuple[Path, Path]:
-    """Saves timestamped JSON and Markdown evaluation reports in results_dir."""
+) -> tuple[Path, Path, Path | None]:
+    """Saves timestamped JSON, Markdown, and (when present) conversation transcript reports in results_dir."""
     results_dir.mkdir(parents=True, exist_ok=True)
     json_path = results_dir / f"eval_{report.run_id}.json"
     md_path = results_dir / f"eval_{report.run_id}.md"
     json_path.write_text(report.model_dump_json(indent=2), encoding="utf-8")
     md_path.write_text(render_markdown_report(report, diff=diff), encoding="utf-8")
-    return json_path, md_path
+
+    transcripts_path: Path | None = None
+    if _has_transcripts(report):
+        transcripts_path = results_dir / f"eval_{report.run_id}_transcripts.md"
+        transcripts_path.write_text(render_transcripts_markdown(report), encoding="utf-8")
+
+    return json_path, md_path, transcripts_path
 
 
 def render_console_summary(report: EvalRunReport, diff: BaselineDiff | None = None) -> str:

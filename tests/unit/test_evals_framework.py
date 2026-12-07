@@ -11,6 +11,7 @@ from tests.evals.models import (
     BudgetExceededError,
     EvalCaseResult,
     EvalRunReport,
+    EvalTranscriptEntry,
     RubricJudgment,
     SpendTracker,
     SuiteSummary,
@@ -21,6 +22,7 @@ from tests.evals.reporting import (
     load_report,
     render_console_summary,
     render_markdown_report,
+    render_transcripts_markdown,
     save_baseline,
     save_report,
 )
@@ -363,9 +365,10 @@ def test_reporting_save_baseline_and_regression_diff(tmp_path: Path):
     no_reg_diff = compare_against_baseline(cur_report, loaded_base, regression_tolerance=0.25)
     assert no_reg_diff.regressions == []
 
-    json_path, md_path = save_report(cur_report, tmp_path, diff=diff)
+    json_path, md_path, transcripts_path = save_report(cur_report, tmp_path, diff=diff)
     assert json_path.is_file()
     assert md_path.is_file()
+    assert transcripts_path is None
     md_text = render_markdown_report(cur_report, diff=diff)
     assert "Regressions Detected" in md_text
     console_text = render_console_summary(cur_report, diff=diff)
@@ -567,4 +570,196 @@ def test_debate_sanitize_turn_for_judge_strips_metadata_and_flags_empty():
     assert _sanitize_turn_for_judge(raw) == "Log-first architecture proposal."
     assert _sanitize_turn_for_judge("/[Innovator]\n\n{anthropic/claude-opus-5-5 : 6901/669}") == "<EMPTY TURN>"
     assert _sanitize_turn_for_judge("") == "<EMPTY TURN>"
+
+
+def test_collect_case_transcript_merges_and_orders_chronologically():
+    from tests.e2e.protocol_client import OutboundEventBus
+    from tests.evals.suites.debate_eval import _collect_case_transcript
+
+    bus = OutboundEventBus()
+    ch = "C_EVAL_LIVE"
+    th = "1700000100.0001"
+
+    bus.posted_messages.extend([
+        {
+            "channel_id": ch,
+            "thread_ts": th,
+            "ts": "1700000102.0001",
+            "username": "Visionary",
+            "text": "Frame the architecture tradeoffs.\n\n/[Sceptic]",
+        },
+        {
+            "channel_id": ch,
+            "thread_ts": th,
+            "ts": "1700000100.0001",
+            "role": "user",
+            "username": "Tester",
+            "text": "Compare Redis vs Postgres JSONB.",
+        },
+        {
+            "channel_id": ch,
+            "thread_ts": th,
+            "ts": "1700000102.0001",
+            "username": "Visionary",
+            "text": "Frame the architecture tradeoffs.\n\n/[Sceptic]",
+        },
+        {
+            "channel_id": ch,
+            "thread_ts": th,
+            "ts": "1700000104.0001",
+            "username": "Live Discussion Scribe",
+            "is_scribe_note": True,
+            "text": "Summary note of round 1.",
+        },
+        {
+            "channel_id": "C_OTHER",
+            "thread_ts": th,
+            "ts": "1700000101.0001",
+            "username": "Visionary",
+            "text": "Should be ignored (different channel).",
+        },
+        {
+            "channel_id": ch,
+            "thread_ts": "1700000999.0001",
+            "ts": "1700000999.0002",
+            "username": "Visionary",
+            "text": "Should be ignored (different thread).",
+        },
+    ])
+    bus.system_messages.append({
+        "channel_id": ch,
+        "thread_ts": th,
+        "ts": "1700000103.0001",
+        "username": "Panel System",
+        "text": "⚠️ Revisor warning: verify write throughput citation.",
+    })
+
+    transcript = _collect_case_transcript(bus, ch, th)
+    assert [e.turn for e in transcript] == [1, 2, 3, 4]
+    assert [(e.role, e.speaker) for e in transcript] == [
+        ("user", "Tester"),
+        ("agent", "Visionary"),
+        ("system", "Panel System"),
+        ("scribe", "Live Discussion Scribe"),
+    ]
+    assert transcript[0].text == "Compare Redis vs Postgres JSONB."
+    assert "/[Sceptic]" in transcript[1].text
+
+
+def test_reporting_saves_and_links_transcripts_markdown(tmp_path: Path):
+    report = EvalRunReport(
+        run_id="20261207_140000",
+        timestamp_utc="2026-12-07T14:00:00+00:00",
+        judge_model="mistral/mistral-large-latest",
+        max_cost_usd=1.0,
+        total_cost_usd=0.04,
+        total_duration_seconds=8.5,
+        overall_score=0.85,
+        suites={
+            "debate": SuiteSummary(
+                suite="debate",
+                total_cases=1,
+                trials_per_case=1,
+                mean_score=0.85,
+                mean_rating_5=4.25,
+                total_cost_usd=0.04,
+                total_duration_seconds=8.5,
+                cases=[
+                    EvalCaseResult(
+                        case_id="DEB-01",
+                        suite="debate",
+                        title="Redis vs Postgres",
+                        score=0.85,
+                        rating_5=4.25,
+                        passed=True,
+                        metrics={"topology": "sandwich"},
+                        rubric=RubricJudgment(
+                            dimensions={"dialectical_rigor": 4, "actionability": 5},
+                            summary="Strong dialectical critique.",
+                            fatal_flaws=[],
+                        ),
+                        transcript=[
+                            EvalTranscriptEntry(
+                                turn=1,
+                                role="user",
+                                speaker="Tester",
+                                text="Should we migrate to Postgres JSONB?",
+                                ts="1700000000.0001",
+                            ),
+                            EvalTranscriptEntry(
+                                turn=2,
+                                role="agent",
+                                speaker="Visionary",
+                                text="Consider write amplification before migrating.",
+                                ts="1700000001.0001",
+                            ),
+                        ],
+                        details="Strong dialectical critique.",
+                        duration_seconds=8.5,
+                        cost_usd=0.04,
+                    )
+                ],
+            )
+        },
+    )
+
+    json_path, md_path, transcripts_path = save_report(report, tmp_path)
+    assert json_path.is_file()
+    assert md_path.is_file()
+    assert transcripts_path is not None
+    assert transcripts_path.is_file()
+    assert transcripts_path.name == "eval_20261207_140000_transcripts.md"
+
+    md_text = md_path.read_text(encoding="utf-8")
+    assert "[eval_20261207_140000_transcripts.md](./eval_20261207_140000_transcripts.md)" in md_text
+    assert "[`DEB-01`](./eval_20261207_140000_transcripts.md#deb-01-trial-1)" in md_text
+
+    transcripts_md = render_transcripts_markdown(report)
+    assert '<a id="deb-01-trial-1"></a>' in transcripts_md
+    assert "### Turn 1 — Tester (user)" in transcripts_md
+    assert "### Turn 2 — Visionary (agent)" in transcripts_md
+    assert "Consider write amplification before migrating." in transcripts_md
+    assert "Strong dialectical critique." in transcripts_md
+
+    reloaded = load_report(json_path)
+    assert len(reloaded.suites["debate"].cases[0].transcript) == 2
+    assert reloaded.suites["debate"].cases[0].transcript[1].speaker == "Visionary"
+
+
+def test_resolve_live_slack_config_precedence_and_validation():
+    from tests.evals.runner import resolve_live_slack_config
+
+    assert resolve_live_slack_config(False, env={}) == (False, None)
+    assert resolve_live_slack_config(
+        True,
+        channel="C_OVERRIDE",
+        env={"SLACK_TEST_CHANNEL_ID": "C_ENV_DEFAULT", "SLACK_BOT_TOKEN": "xoxb-real-token"},
+    ) == (True, "C_OVERRIDE")
+    assert resolve_live_slack_config(
+        True,
+        channel=None,
+        env={"SLACK_TEST_CHANNEL_ID": "C_ENV_DEFAULT", "SLACK_BOT_TOKEN": "xoxb-real-token"},
+    ) == (True, "C_ENV_DEFAULT")
+
+    with pytest.raises(ValueError, match="channel"):
+        resolve_live_slack_config(True, channel=None, env={"SLACK_BOT_TOKEN": "xoxb-real-token"})
+
+    with pytest.raises(ValueError, match="SLACK_BOT_TOKEN"):
+        resolve_live_slack_config(True, channel="C_EVAL", env={"SLACK_BOT_TOKEN": ""})
+
+    with pytest.raises(ValueError, match="SLACK_BOT_TOKEN"):
+        resolve_live_slack_config(
+            True,
+            channel="C_EVAL",
+            env={"SLACK_BOT_TOKEN": "xoxb-your-bot-user-oauth-token"},
+        )
+
+
+def test_eval_runner_main_rejects_negative_pacing(capsys):
+    from tests.evals.runner import main
+
+    exit_code = main(["--suite", "debate", "--pacing", "-1"])
+    captured = capsys.readouterr()
+    assert exit_code == 2
+    assert "Pacing" in captured.err
 

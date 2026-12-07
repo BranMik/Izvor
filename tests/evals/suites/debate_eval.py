@@ -7,11 +7,13 @@ import os
 import re
 import time
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, Literal
 
 from tests.evals.isolation import PROJECT_ROOT, eval_isolation
 from tests.evals.models import (
     EvalCaseResult,
+    EvalTranscriptEntry,
     RubricJudgment,
     SpendTracker,
     SuiteSummary,
@@ -104,6 +106,98 @@ def _sanitize_turn_for_judge(text: str) -> str:
     return cleaned or "<EMPTY TURN>"
 
 
+def _parse_ts_sort_key(ts_val: Any) -> float:
+    """Parses a Slack timestamp string for chronological sorting, placing missing/invalid timestamps last."""
+    if ts_val is None:
+        return float("inf")
+    cleaned = str(ts_val).strip()
+    if not cleaned:
+        return float("inf")
+    try:
+        return float(cleaned)
+    except ValueError:
+        return float("inf")
+
+
+def _classify_posted_message_role(
+    msg: dict[str, Any],
+) -> Literal["user", "agent", "system", "scribe", "hitl", "usage"]:
+    """Maps an OutboundEventBus posted_messages entry onto a transcript role."""
+    if msg.get("role") == "user":
+        return "user"
+    username = str(msg.get("username") or "")
+    if msg.get("is_scribe_note") or username in ("Live Discussion Scribe", "Discussion Conclusion"):
+        return "scribe"
+    if msg.get("is_hitl_card"):
+        return "hitl"
+    if msg.get("is_usage_card") or username == "Izvor Usage Analyst":
+        return "usage"
+    if username in ("Panel System", "Orchestrator", "E2E Test Runner"):
+        return "system"
+    return "agent"
+
+
+def _collect_case_transcript(
+    bus: Any,
+    channel_id: str,
+    thread_ts: str,
+) -> list[EvalTranscriptEntry]:
+    """Collects and chronologically orders all recorded messages for a debate case thread."""
+    raw_records: list[
+        tuple[float, int, Literal["user", "agent", "system", "scribe", "hitl", "usage"], str, str, str | None]
+    ] = []
+    seen_keys: set[tuple[str, str | None, str, str]] = set()
+    seq = 0
+
+    def _matches_thread(entry: dict[str, Any]) -> bool:
+        if entry.get("channel_id") != channel_id:
+            return False
+        if not thread_ts:
+            return True
+        return entry.get("thread_ts") == thread_ts or entry.get("ts") == thread_ts
+
+    for msg in getattr(bus, "posted_messages", []) or []:
+        if not _matches_thread(msg):
+            continue
+        role = _classify_posted_message_role(msg)
+        speaker = str(msg.get("username") or ("Tester" if role == "user" else "Agent"))
+        text = str(msg.get("text") or "")
+        raw_ts = msg.get("ts")
+        ts_str = str(raw_ts).strip() if raw_ts is not None and str(raw_ts).strip() else None
+        dedup_key = (role, ts_str, speaker, text)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        raw_records.append((_parse_ts_sort_key(ts_str), seq, role, speaker, text, ts_str))
+        seq += 1
+
+    for sys_msg in getattr(bus, "system_messages", []) or []:
+        if not _matches_thread(sys_msg):
+            continue
+        speaker = str(sys_msg.get("username") or "Panel System")
+        text = str(sys_msg.get("text") or "")
+        raw_ts = sys_msg.get("ts")
+        ts_str = str(raw_ts).strip() if raw_ts is not None and str(raw_ts).strip() else None
+        dedup_key = ("system", ts_str, speaker, text)
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        raw_records.append((_parse_ts_sort_key(ts_str), seq, "system", speaker, text, ts_str))
+        seq += 1
+
+    raw_records.sort(key=lambda item: (item[0], item[1]))
+    return [
+        EvalTranscriptEntry(
+            turn=idx,
+            role=role,
+            speaker=speaker,
+            text=text,
+            ts=ts_str,
+        )
+        for idx, (_, _, role, speaker, text, ts_str) in enumerate(raw_records, start=1)
+    ]
+
+
 def _evaluate_deterministic_checks(
     case: dict[str, Any],
     agent_messages: list[dict[str, Any]],
@@ -160,14 +254,20 @@ async def run_debate_suite(
     trials: int = 1,
     case_ids: set[str] | None = None,
     dataset_path: Path = DEFAULT_DEBATE_DATASET,
+    run_id: str | None = None,
+    live_slack: bool = False,
+    live_channel_id: str | None = None,
+    pacing: float | None = None,
 ) -> SuiteSummary:
     """Evaluates live multi-turn dialectical topologies, document grounding, and convergence via RubricJudge."""
     cases = _load_cases(dataset_path, case_ids=case_ids)
     results: list[EvalCaseResult] = []
     suite_start = time.time()
     suite_cost = 0.0
+    total_trials = max(1, int(trials))
+    effective_pacing = float(pacing) if pacing is not None else (1.0 if live_slack else 0.0)
 
-    for trial_num in range(1, max(1, int(trials)) + 1):
+    for trial_num in range(1, total_trials + 1):
         for case in cases:
             spend_tracker.check_budget()
             case_id = str(case["id"])
@@ -179,10 +279,11 @@ async def run_debate_suite(
             error_msg: str | None = None
             det_checks: dict[str, bool] = {}
             rubric: RubricJudgment | None = None
+            case_transcript: list[EvalTranscriptEntry] = []
             details = ""
 
             try:
-                with eval_isolation() as iso:
+                with eval_isolation(run_id=run_id) as iso:
                     importlib.import_module("main")
                     from adapters.slack.events import PROCESSED_EVENTS
                     from agents.usage_agent import usage_tracker
@@ -224,73 +325,116 @@ async def run_debate_suite(
                     reset_router_deps()
 
                     _configure_case_workflow(case)
-                    system_settings_manager.set_debate_turn_pacing_seconds(0.0, save=False)
-                    system_settings_manager.set_slack_post_pause_seconds(0.0, save=False)
+                    system_settings_manager.set_debate_turn_pacing_seconds(effective_pacing, save=False)
+                    system_settings_manager.set_slack_post_pause_seconds(effective_pacing, save=False)
                     set_circuit_breaker_enabled(False, save=False)
 
-                    client = SlackProtocolClient(live_mode=False)
-                    client.set_active_scenario(f"EVAL-[{case_id}]", title)
+                    client = SlackProtocolClient(
+                        live_mode=live_slack,
+                        live_channel_id=live_channel_id if live_slack else None,
+                    )
+                    trial_suffix = f"#T{trial_num}" if total_trials > 1 else ""
+                    tag_prefix = f"EVAL_{run_id}" if run_id else "EVAL"
+                    client.set_active_scenario(f"{tag_prefix}-[{case_id}{trial_suffix}]", title)
                     orig_signing_secret = os.environ.get("SLACK_SIGNING_SECRET")
                     if not orig_signing_secret or orig_signing_secret == "your-slack-signing-secret":
                         os.environ["SLACK_SIGNING_SECRET"] = client.signing_secret
 
                     try:
-                        set_admin_slack_user_ids_override({TEST_ADMIN_USER_ID})
-                        configure_post_agent_response(client.mock_post_agent_response)
-                        configure_post_system_message(client.mock_post_system_message)
-                        configure_fetch_thread_history(client.mock_fetch_thread_history)
-                        configure_fetch_thread_files(client.mock_fetch_thread_files)
-                        configure_slack_async_client(client.slack_client_double)
-                        configure_token("xoxb-eval-simulated-token")
-                        configure_router_sleep_fn(_noop_sleep)
+                        try:
+                            set_admin_slack_user_ids_override({TEST_ADMIN_USER_ID})
+                            configure_post_agent_response(client.mock_post_agent_response)
+                            configure_post_system_message(client.mock_post_system_message)
+                            configure_fetch_thread_history(client.mock_fetch_thread_history)
+                            configure_fetch_thread_files(client.mock_fetch_thread_files)
+                            configure_slack_async_client(client.slack_client_double)
+                            if not live_slack:
+                                configure_token("xoxb-eval-simulated-token")
+                                configure_router_sleep_fn(_noop_sleep)
 
-                        channel_id = "C_EVAL_DEBATE"
-                        await client.send_mention(
-                            str(case["prompt"]),
-                            channel_id=channel_id,
-                            wait_for_task=True,
-                        )
-                        thread_ts = client.current_thread_ts or ""
-                        if thread_ts:
-                            await client.await_active_task(channel_id, thread_ts, timeout=180.0)
-                        await asyncio.sleep(0.05)
-
-                        agent_msgs = client.bus.get_messages_for_thread(channel_id, thread_ts)
-                        all_texts = client.bus.get_all_texts_for_thread(channel_id, thread_ts)
-                        det_checks = _evaluate_deterministic_checks(case, agent_msgs, all_texts)
-
-                        thread_costs = usage_tracker.calculate_thread_costs(channel_id, thread_ts)
-                        debate_usd = float(thread_costs.get("grand_total_cost_usd") or 0.0)
-                        debate_p = int(thread_costs.get("grand_prompt_tokens") or 0)
-                        debate_c = int(thread_costs.get("grand_completion_tokens") or 0)
-                        if debate_usd > 0 or debate_p > 0 or debate_c > 0:
-                            spend_tracker.record_usd(
-                                debate_usd,
-                                model="debate_pipeline",
-                                prompt_tokens=debate_p,
-                                completion_tokens=debate_c,
+                            channel_id = client.get_channel("C_EVAL_DEBATE")
+                            await client.send_mention(
+                                str(case["prompt"]),
+                                channel_id=channel_id,
+                                wait_for_task=True,
                             )
-                            case_prompt_tokens += debate_p
-                            case_completion_tokens += debate_c
-                            case_cost += debate_usd
+                            thread_ts = client.current_thread_ts or ""
+                            if thread_ts:
+                                await client.await_active_task(channel_id, thread_ts, timeout=180.0)
+                            await asyncio.sleep(0.05)
 
-                        transcript_lines = [
-                            f"[{m.get('username', 'Agent')}]: {_sanitize_turn_for_judge(str(m.get('text') or ''))}"
-                            for m in agent_msgs
-                        ]
-                        transcript = "\n\n".join(transcript_lines) or "<NO AGENT MESSAGES PRODUCED>"
+                            case_transcript = _collect_case_transcript(client.bus, channel_id, thread_ts)
+                            agent_msgs = client.bus.get_messages_for_thread(channel_id, thread_ts)
+                            all_texts = client.bus.get_all_texts_for_thread(channel_id, thread_ts)
+                            det_checks = _evaluate_deterministic_checks(case, agent_msgs, all_texts)
 
-                        rubric = await judge.evaluate(
-                            prompt=str(case["prompt"]),
-                            transcript=transcript,
-                            rubric_dimensions=list(case.get("rubric_dimensions") or ["dialectical_rigor"]),
-                            evaluation_notes=str(case.get("evaluation_notes") or ""),
-                            reference_facts=list(case.get("reference_facts") or []) or None,
+                            thread_costs = usage_tracker.calculate_thread_costs(channel_id, thread_ts)
+                            debate_usd = float(thread_costs.get("grand_total_cost_usd") or 0.0)
+                            debate_p = int(thread_costs.get("grand_prompt_tokens") or 0)
+                            debate_c = int(thread_costs.get("grand_completion_tokens") or 0)
+                            if debate_usd > 0 or debate_p > 0 or debate_c > 0:
+                                spend_tracker.record_usd(
+                                    debate_usd,
+                                    model="debate_pipeline",
+                                    prompt_tokens=debate_p,
+                                    completion_tokens=debate_c,
+                                )
+                                case_prompt_tokens += debate_p
+                                case_completion_tokens += debate_c
+                                case_cost += debate_usd
+
+                            transcript_lines = [
+                                f"[{m.get('username', 'Agent')}]: {_sanitize_turn_for_judge(str(m.get('text') or ''))}"
+                                for m in agent_msgs
+                            ]
+                            transcript = "\n\n".join(transcript_lines) or "<NO AGENT MESSAGES PRODUCED>"
+
+                            rubric = await judge.evaluate(
+                                prompt=str(case["prompt"]),
+                                transcript=transcript,
+                                rubric_dimensions=list(case.get("rubric_dimensions") or ["dialectical_rigor"]),
+                                evaluation_notes=str(case.get("evaluation_notes") or ""),
+                                reference_facts=list(case.get("reference_facts") or []) or None,
+                            )
+                            case_prompt_tokens += int(judge.last_usage.get("prompt_tokens", 0))
+                            case_completion_tokens += int(judge.last_usage.get("completion_tokens", 0))
+                            case_cost += float(judge.last_usage.get("cost_usd", 0.0))
+                            details = rubric.summary or f"turns={len(agent_msgs)}"
+                        except Exception as exc:
+                            error_msg = format_eval_error(exc)
+                            details = error_msg
+
+                        score = float(rubric.overall_score) if rubric is not None else 0.0
+                        rating_5 = round(score * 5.0, 2)
+                        passed = (
+                            error_msg is None
+                            and rubric is not None
+                            and score >= 0.65
+                            and not rubric.fatal_flaws
+                            and bool(det_checks.get("min_messages_met", False))
                         )
-                        case_prompt_tokens += int(judge.last_usage.get("prompt_tokens", 0))
-                        case_completion_tokens += int(judge.last_usage.get("completion_tokens", 0))
-                        case_cost += float(judge.last_usage.get("cost_usd", 0.0))
-                        details = rubric.summary or f"turns={len(agent_msgs)}"
+                        case_duration = round(time.time() - case_start, 3)
+
+                        if live_slack:
+                            flaws_part = (
+                                f" | Fatal flaws: {', '.join(rubric.fatal_flaws)}"
+                                if rubric and rubric.fatal_flaws
+                                else ""
+                            )
+                            live_verdict_details = (
+                                f"Score: {score:.4f} ({rating_5:.2f}/5.0) | "
+                                f"Cost: ${case_cost:.6f}{flaws_part} | {details}"
+                            )
+                            try:
+                                await client.finish_live_scenario(
+                                    SimpleNamespace(
+                                        passed=passed,
+                                        duration_seconds=case_duration,
+                                        details=live_verdict_details,
+                                    )
+                                )
+                            except Exception:  # noqa: BLE001 - Live Slack verdict card boundary
+                                pass
                     finally:
                         await client.aclose()
                         if orig_signing_secret is None:
@@ -338,6 +482,7 @@ async def run_debate_suite(
                     },
                     deterministic_checks=det_checks,
                     rubric=rubric,
+                    transcript=case_transcript,
                     details=details,
                     duration_seconds=round(time.time() - case_start, 3),
                     prompt_tokens=case_prompt_tokens,
