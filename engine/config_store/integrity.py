@@ -42,7 +42,7 @@ _REQUIRED_SYSTEM_AGENTS: tuple[str, ...] = (
     "DiscussionScribe",
     "PricingAgent",
 )
-_SYSTEM_AGENT_PROMPT_FILES: dict[str, tuple[str, ...]] = {
+SYSTEM_AGENT_PROMPT_FILES: dict[str, tuple[str, ...]] = {
     "DiscussionScribe": ("Discussion_Scribe_Live.md", "Discussion_Scribe_Conclusion.md"),
     "PricingAgent": ("Pricing_Agent.md",),
 }
@@ -473,7 +473,7 @@ class ConfigIntegrityValidator:
                     )
 
             if s_dir.is_dir():
-                expected_prompts = _SYSTEM_AGENT_PROMPT_FILES.get(sys_key, (f"{sys_key}.md",))
+                expected_prompts = SYSTEM_AGENT_PROMPT_FILES.get(sys_key, (f"{sys_key}.md",))
                 for prompt_name in expected_prompts:
                     if not (s_dir / prompt_name).is_file():
                         cls._warn(

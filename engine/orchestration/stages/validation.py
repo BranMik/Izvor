@@ -72,16 +72,17 @@ class ValidationStage:
             ctx.target_filename = directives.target_filename
             ctx.is_pure_skill_task = bool(getattr(directives, "is_pure_skill_task", False))
 
-            # Snapshot active workflow at Turn 1 for mid-thread concurrency isolation
-            if not thread_state_manager.get_workflow_snapshot(ctx.input.channel_id, ctx.input.thread_ts):
-                from config_store.agent_settings import get_workflow_snapshot
-
-                thread_state_manager.set_workflow_snapshot(ctx.input.channel_id, ctx.input.thread_ts, get_workflow_snapshot())
-
             # Process administrative slash directives and persistent constraints
             directive_res = await handle_slash_directives(ctx, directives, post_sys_msg)
             if directive_res is not None:
                 return directive_res
+
+            # Snapshot active workflow at Turn 1 for mid-thread concurrency isolation
+            # (after slash directives so read-only commands like /list_agents, /list_skills, /usage do not lock the snapshot)
+            if not thread_state_manager.get_workflow_snapshot(ctx.input.channel_id, ctx.input.thread_ts):
+                from config_store.agent_settings import get_workflow_snapshot
+
+                thread_state_manager.set_workflow_snapshot(ctx.input.channel_id, ctx.input.thread_ts, get_workflow_snapshot())
 
             # Record initial prompt once for thread flat history/notes naming, and always update active prompt/pure-skill flag for the current round
             if has_substantive_prompt(ctx.raw_text_cleaned):

@@ -18,7 +18,7 @@ from .slash_parser import (
     parse_token_list,
 )
 
-_STANDALONE_EXCLUSIVE_ACTIONS = frozenset({"list_skills", "revoke_constraint", "forget_thread", "usage_summary"})
+_STANDALONE_EXCLUSIVE_ACTIONS = frozenset({"list_skills", "list_agents", "revoke_constraint", "forget_thread", "usage_summary"})
 
 logger = logging.getLogger(__name__)
 
