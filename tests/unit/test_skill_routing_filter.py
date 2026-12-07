@@ -448,7 +448,7 @@ async def test_round2_updates_active_prompt_and_hydrates_pure_skill_for_bot_turn
     ctx_r2_t2 = TurnContext(
         channel_id=channel_id,
         thread_ts=thread_ts,
-        raw_text="Foundation 2 summary /[agent-10001]",
+        raw_text="Foundation 2 summary /[Visionary]",
         is_bot_trigger=True,
     )
     halt2 = await pipeline.validation_stage.stage_validate_and_parse(ctx_r2_t2)
@@ -533,7 +533,7 @@ async def test_execution_short_circuits_missing_skill_pure_task_with_zero_llm_ca
 
     assert "Recommended agent:" in ctx.output.final_text
     assert "/grant_skill" not in ctx.output.final_text
-    assert "/[agent-10003]" in ctx.output.final_text
+    assert "/[Sceptic]" in ctx.output.final_text
     assert res["agent_key"] == "agent-10001"
 
 
@@ -591,7 +591,7 @@ async def test_execution_uses_shared_evidence_instead_of_short_circuiting_with_t
 
     assert "_Using source extracted by Innovator._" in ctx.output.final_text
     assert "Operations Zone shifts" in ctx.output.final_text
-    assert "/[agent-10003]" in ctx.output.final_text
+    assert "/[Sceptic]" in ctx.output.final_text
 
 
 @pytest.mark.anyio

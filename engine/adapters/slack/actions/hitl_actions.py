@@ -184,6 +184,7 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
 
         async def _run_fallback() -> None:
             """Injects the executed tool result via a fresh turn (no checkpoint involved)."""
+            from pipeline.entity_resolver import format_nomination
             from services.security.guardrail import guardrail_service
 
             raw_tool_str = str(tool_result)
@@ -194,7 +195,7 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
             )
             safe_tool_result = wrap_untrusted_content(screened_str)
             resume_prompt = (
-                f"/[{agent_name}] Tool '{fn_name}' execution was approved by <@{user_id}>.\n"
+                f"{format_nomination(agent_name)} Tool '{fn_name}' execution was approved by <@{user_id}>.\n"
                 f"Tool Result:\n{safe_tool_result}\n\n"
                 f"Please analyze this result and provide your response to continue the discussion."
             )
@@ -205,6 +206,7 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
                 user_id=user_id,
                 is_bot_trigger=True,
                 was_explicit_target=True,
+                target_agent_override=agent_name,
             )
             turn_res = await pipeline.run(ctx)
             await continue_discussion_from_turn_result(
@@ -342,8 +344,10 @@ async def _resume_hitl_denial(req: Any, user_id: str) -> None:
 
         thread_state_manager.dispatch_discussion_task(channel_id, thread_ts, _run_denial_resumption())
     else:
+        from pipeline.entity_resolver import format_nomination
+
         resume_prompt = (
-            f"/[{agent_name}] Tool '{fn_name}' execution was denied by supervisor <@{user_id}>.\n"
+            f"{format_nomination(agent_name)} Tool '{fn_name}' execution was denied by supervisor <@{user_id}>.\n"
             f"Please proceed with the discussion without calling or waiting for this tool."
         )
         ctx = TurnContext(
@@ -353,6 +357,7 @@ async def _resume_hitl_denial(req: Any, user_id: str) -> None:
             user_id=user_id,
             is_bot_trigger=True,
             was_explicit_target=True,
+            target_agent_override=agent_name,
         )
 
         async def _run_denial_fallback():

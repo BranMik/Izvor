@@ -42,7 +42,7 @@ def setup_test_environment():
 
 def test_parse_explicit_bracket_tags():
     agent_key, prompt, was_explicit = parse_agent_and_prompt(
-        "<@U12345> /[agent-10001] Create a new UI flow", "C12345", "123456789.0001"
+        "<@U12345> /[Visionary] Create a new UI flow", "C12345", "123456789.0001"
     )
     assert agent_key == "agent-10001"
     assert prompt == "Create a new UI flow"
@@ -51,7 +51,7 @@ def test_parse_explicit_bracket_tags():
 
 def test_parse_mistral_techlead_tag():
     agent_key, prompt, was_explicit = parse_agent_and_prompt(
-        "/[agent-10011] Check this database query", "C12345", "123456789.0001"
+        "/[LegalAdvisor] Check this database query", "C12345", "123456789.0001"
     )
     assert agent_key == "agent-10011"
     assert prompt == "Check this database query"
@@ -60,7 +60,7 @@ def test_parse_mistral_techlead_tag():
 
 def test_parse_multiple_tags_first_invalid():
     agent_key, prompt, was_explicit = parse_agent_and_prompt(
-        "/[InvalidTag] /[agent-10011] Check this database query", "C12345", "123456789.0001"
+        "/[InvalidTag] /[LegalAdvisor] Check this database query", "C12345", "123456789.0001"
     )
     assert agent_key == "agent-10011"
     assert prompt == "/[InvalidTag]  Check this database query"
@@ -80,17 +80,17 @@ def test_parse_at_mention_persona():
 
     # Bracketed tag without slash is NOT an explicit agent tag
     agent_key_plain, prompt_plain, was_explicit_plain = parse_agent_and_prompt(
-        "<@U12345> [agent-10001] generate a concept",
+        "<@U12345> [Visionary] generate a concept",
         "C12345",
         "123456789.0002",
     )
     assert agent_key_plain in get_enabled_agents()
-    assert prompt_plain == "[agent-10001] generate a concept"
+    assert prompt_plain == "[Visionary] generate a concept"
     assert was_explicit_plain is False
 
     # Slash bracketed tag is the only recognized explicit agent tag
     agent_key_tagged, prompt_tagged, was_explicit_tagged = parse_agent_and_prompt(
-        "<@U12345> /[agent-10001] generate a concept",
+        "<@U12345> /[Visionary] generate a concept",
         "C12345",
         "123456789.0003",
     )
@@ -139,7 +139,7 @@ async def test_process_and_respond_token_appending():
     await process_and_respond(
         channel_id="C123",
         thread_ts="12345.6789",
-        raw_text="Hello /[agent-10001]",
+        raw_text="Hello /[Visionary]",
     )
 
     assert len(posted_messages) == 1
@@ -178,7 +178,7 @@ async def test_process_and_respond_model_token_footer_openai():
     await process_and_respond(
         channel_id="C123",
         thread_ts="12345.9999",
-        raw_text="Hello /[agent-10008]",
+        raw_text="Hello /[SecurityArchitect]",
     )
 
     assert len(posted_messages) == 1
@@ -210,7 +210,7 @@ async def test_scenario_1_single_agent_tagged():
 
     mock_choice = MagicMock()
     # Model attempts to nominate Sceptic even though user only wanted 1 agent
-    mock_choice.message.content = "My single vision response. /[agent-10003]"
+    mock_choice.message.content = "My single vision response. /[Sceptic]"
     mock_choice.message.tool_calls = None
 
     mock_response = MagicMock()
@@ -239,7 +239,7 @@ async def test_scenario_1_single_agent_tagged():
     await process_and_respond(
         channel_id="C123",
         thread_ts="12345.0001",
-        raw_text="/[agent-10001] Explain this concept only",
+        raw_text="/[Visionary] Explain this concept only",
         is_bot_trigger=False,
     )
 
@@ -251,8 +251,8 @@ async def test_scenario_1_single_agent_tagged():
     assert not thread_state_manager.discussion.has_remaining_agents_key(thread_key[0], thread_key[1])
     # 3. Posted message has complete nomination stripped (not just brackets, agent name is removed too)
     assert len(posted_messages) == 1
-    assert "/[agent-10003]" not in posted_messages[0]
-    assert "agent-10003" not in posted_messages[0]
+    assert "/[Sceptic]" not in posted_messages[0]
+    assert "Sceptic" not in posted_messages[0]
     assert posted_messages[0].startswith("My single vision response.")
 
 
@@ -269,9 +269,9 @@ async def test_extract_history_limit_formats():
     assert res.cleaned_prompt == "<@U12345> Tell me a joke"
 
     # 2. Bracketed format /history [3]
-    res = await directive_parser.parse("@Izvor [agent-10011] Explain rust /history [3]")
+    res = await directive_parser.parse("@Izvor [LegalAdvisor] Explain rust /history [3]")
     assert res.history_limit == 3
-    assert res.cleaned_prompt == "@Izvor [agent-10011] Explain rust"
+    assert res.cleaned_prompt == "@Izvor [LegalAdvisor] Explain rust"
 
     # 3. Explicit int format /history [2:int]
     res = await directive_parser.parse("@app_mention /history [2:int] summarize")
@@ -317,7 +317,7 @@ async def test_extract_history_limit_formats():
 
 def test_parse_agent_and_prompt_cleans_history_command():
     agent_key, prompt, was_explicit = parse_agent_and_prompt(
-        "<@U12345> /[agent-10001] What is AI? /history 4",
+        "<@U12345> /[Visionary] What is AI? /history 4",
         "C_HIST_PARSE",
         "12345.0001",
     )
@@ -361,7 +361,7 @@ async def test_process_and_respond_history_limit_initial_prompt():
     captured_messages = []
 
     mock_choice = MagicMock()
-    mock_choice.message.content = "Visionary response. /[agent-10011]"
+    mock_choice.message.content = "Visionary response. /[LegalAdvisor]"
     mock_choice.message.tool_calls = None
     mock_resp = MagicMock(choices=[mock_choice], usage=None)
 
@@ -422,7 +422,7 @@ async def test_process_and_respond_history_zero():
     captured_messages = []
 
     mock_choice = MagicMock()
-    mock_choice.message.content = "Fresh response. [agent-10011]"
+    mock_choice.message.content = "Fresh response. [LegalAdvisor]"
     mock_choice.message.tool_calls = None
     mock_resp = MagicMock(choices=[mock_choice], usage=None)
 
@@ -642,7 +642,7 @@ async def test_process_and_respond_with_max_words():
     mock_response = MagicMock()
     mock_choice = MagicMock()
     mock_choice.message = MagicMock(
-        content="Concise response under limit /[agent-10008]", tool_calls=None
+        content="Concise response under limit /[SecurityArchitect]", tool_calls=None
     )
     mock_response.choices = [mock_choice]
     mock_response.usage = MagicMock(prompt_tokens=15, completion_tokens=10)
@@ -667,7 +667,7 @@ async def test_process_and_respond_with_max_words():
     res = await process_and_respond(
         channel_id=channel_id,
         thread_ts=thread_ts,
-        raw_text="/[agent-10011] /[agent-10008] /max_words [40:int] Explain network ingress architecture",
+        raw_text="/[LegalAdvisor] /[SecurityArchitect] /max_words [40:int] Explain network ingress architecture",
         is_bot_trigger=False,
     )
 
@@ -707,7 +707,7 @@ async def test_process_and_respond_with_min_words():
     mock_response = MagicMock()
     mock_choice = MagicMock()
     mock_choice.message = MagicMock(
-        content="Detailed thorough response with at least eighty words /[agent-10008]",
+        content="Detailed thorough response with at least eighty words /[SecurityArchitect]",
         tool_calls=None,
     )
     mock_response.choices = [mock_choice]
@@ -733,7 +733,7 @@ async def test_process_and_respond_with_min_words():
     res = await process_and_respond(
         channel_id=channel_id,
         thread_ts=thread_ts,
-        raw_text="/[agent-10011] /[agent-10008] /min_words [80:int] Explain network ingress architecture",
+        raw_text="/[LegalAdvisor] /[SecurityArchitect] /min_words [80:int] Explain network ingress architecture",
         is_bot_trigger=False,
     )
 
@@ -772,7 +772,7 @@ async def test_process_and_respond_with_min_and_max_words():
     mock_response = MagicMock()
     mock_choice = MagicMock()
     mock_choice.message = MagicMock(
-        content="Response between bounds /[agent-10008]", tool_calls=None
+        content="Response between bounds /[SecurityArchitect]", tool_calls=None
     )
     mock_response.choices = [mock_choice]
     mock_response.usage = MagicMock(prompt_tokens=15, completion_tokens=60)
@@ -797,7 +797,7 @@ async def test_process_and_respond_with_min_and_max_words():
     res = await process_and_respond(
         channel_id=channel_id,
         thread_ts=thread_ts,
-        raw_text="/[agent-10011] /[agent-10008] /min_words [50:int] /max_words [150:int] Analyze database scaling",
+        raw_text="/[LegalAdvisor] /[SecurityArchitect] /min_words [50:int] /max_words [150:int] Analyze database scaling",
         is_bot_trigger=False,
     )
 
@@ -836,7 +836,7 @@ async def test_process_and_respond_with_natural_language_limits():
     mock_response = MagicMock()
     mock_choice = MagicMock()
     mock_choice.message = MagicMock(
-        content="Response under 60 words /[agent-10008]", tool_calls=None
+        content="Response under 60 words /[SecurityArchitect]", tool_calls=None
     )
     mock_response.choices = [mock_choice]
     mock_response.usage = MagicMock(prompt_tokens=15, completion_tokens=30)
@@ -863,7 +863,7 @@ async def test_process_and_respond_with_natural_language_limits():
     res = await process_and_respond(
         channel_id=channel_id,
         thread_ts=thread_ts,
-        raw_text="/[agent-10011] /[agent-10008] odgovori u maksimalno 60 riječi o mikroservisima",
+        raw_text="/[LegalAdvisor] /[SecurityArchitect] odgovori u maksimalno 60 riječi o mikroservisima",
         is_bot_trigger=False,
     )
 
@@ -896,7 +896,7 @@ async def test_process_and_respond_with_exclude_command():
     mock_response = MagicMock()
     mock_choice = MagicMock()
     mock_choice.message = MagicMock(
-        content="Reviewing without innovator /[agent-10005]", tool_calls=None
+        content="Reviewing without innovator /[ScopeOptimizer]", tool_calls=None
     )
     mock_response.choices = [mock_choice]
     mock_response.usage = MagicMock(prompt_tokens=20, completion_tokens=40)
@@ -921,7 +921,7 @@ async def test_process_and_respond_with_exclude_command():
     res = await process_and_respond(
         channel_id=channel_id,
         thread_ts=thread_ts,
-        raw_text="/[agent-10011] /[agent-10002] /[agent-10005] /exclude [agent-10002] Evaluate the refactoring",
+        raw_text="/[LegalAdvisor] /[Innovator] /[ScopeOptimizer] /exclude [Innovator] Evaluate the refactoring",
         is_bot_trigger=False,
     )
 
@@ -947,7 +947,7 @@ async def test_process_and_respond_with_multi_agent_exclude_command():
     mock_response = MagicMock()
     mock_choice = MagicMock()
     mock_choice.message = MagicMock(
-        content="Reviewing /[agent-10007]", tool_calls=None
+        content="Reviewing /[UserAdvocate]", tool_calls=None
     )
     mock_response.choices = [mock_choice]
     mock_response.usage = MagicMock(prompt_tokens=20, completion_tokens=40)
@@ -960,7 +960,7 @@ async def test_process_and_respond_with_multi_agent_exclude_command():
     res = await process_and_respond(
         channel_id=channel_id,
         thread_ts=thread_ts,
-        raw_text="/[agent-10011] /[agent-10002] /[agent-10005] /[agent-10007] /exclude [agent-10002] [agent-10005] Plan sprint",
+        raw_text="/[LegalAdvisor] /[Innovator] /[ScopeOptimizer] /[UserAdvocate] /exclude [Innovator] [ScopeOptimizer] Plan sprint",
         is_bot_trigger=False,
     )
 
@@ -980,7 +980,7 @@ async def test_process_and_respond_with_default_flow_and_exclude():
     mock_response = MagicMock()
     mock_choice = MagicMock()
     mock_choice.message = MagicMock(
-        content="Debating without techlead and innovator /[agent-10003]", tool_calls=None
+        content="Debating without techlead and innovator /[Sceptic]", tool_calls=None
     )
     mock_response.choices = [mock_choice]
     mock_response.usage = MagicMock(prompt_tokens=20, completion_tokens=40)
@@ -993,7 +993,7 @@ async def test_process_and_respond_with_default_flow_and_exclude():
     res = await process_and_respond(
         channel_id=channel_id,
         thread_ts=thread_ts,
-        raw_text="Debate this architecture /exclude [agent-10011] [agent-10002]",
+        raw_text="Debate this architecture /exclude [LegalAdvisor] [Innovator]",
         is_bot_trigger=False,
     )
 
@@ -1012,7 +1012,7 @@ async def test_process_and_respond_with_nl_exclude():
 
     mock_response = MagicMock()
     mock_choice = MagicMock()
-    mock_choice.message = MagicMock(content="Debating topic [agent-10003]", tool_calls=None)
+    mock_choice.message = MagicMock(content="Debating topic [Sceptic]", tool_calls=None)
     mock_response.choices = [mock_choice]
     mock_response.usage = MagicMock(prompt_tokens=20, completion_tokens=40)
 
@@ -1024,7 +1024,7 @@ async def test_process_and_respond_with_nl_exclude():
             return_value=ExtractedIntent(
                 actions=[
                     ActionDirective(
-                        name="exclude_agents", params={"agents": ["agent-10011"]}
+                        name="exclude_agents", params={"agents": ["LegalAdvisor"]}
                     )
                 ]
             )
@@ -1052,7 +1052,7 @@ async def test_partial_tag_routing():
     mock_response = MagicMock()
     mock_choice = MagicMock()
     mock_choice.message = MagicMock(
-        content="Visionary speaking /[agent-10011]", tool_calls=None
+        content="Visionary speaking /[LegalAdvisor]", tool_calls=None
     )
     mock_response.choices = [mock_choice]
     mock_response.usage = MagicMock(prompt_tokens=20, completion_tokens=40)
@@ -1109,7 +1109,7 @@ async def test_ambiguous_tag_system_warning_halt():
     res = await process_and_respond(
         channel_id=channel_id,
         thread_ts=thread_ts,
-        raw_text="/[a] please review this design",
+        raw_text="/[Advisor] please review this design",
         is_bot_trigger=False,
     )
 
@@ -1118,8 +1118,8 @@ async def test_ambiguous_tag_system_warning_halt():
     assert llm_called is False
     assert len(system_posts) == 1
     assert "Ambiguous Agent Reference" in system_posts[0]["text"]
-    assert "agent-10008" in system_posts[0]["text"]
-    assert "agent-10008" in system_posts[0]["text"]
+    assert "LegalAdvisor" in system_posts[0]["text"]
+    assert "SalesAdvisor" in system_posts[0]["text"]
     assert "[" not in system_posts[0]["text"]
     assert "]" not in system_posts[0]["text"]
 
@@ -1257,17 +1257,18 @@ async def test_multi_agent_nomination_syntax():
     await process_and_respond(
         channel_id=channel_id,
         thread_ts=thread_ts,
-        raw_text="/[agent-10008] /[agent-10003] /[agent-10002] Pa sad ostatak prompta.",
+        raw_text="/[SecurityArchitect] /[Sceptic] /[Innovator] Pa sad ostatak prompta.",
         is_bot_trigger=False,
     )
 
     assert len(posted_messages) == 1
     assert posted_messages[0]["username"] == "SecurityArchitect"
     assert thread_state_manager.discussion.get_remaining_agents(thread_key[0], thread_key[1]) == ["agent-10003", "agent-10002"]
-    assert "Pa sad ostatak prompta." in captured_prompt
-    assert "/[agent-10008]" not in captured_prompt
-    assert "/[agent-10003]" not in captured_prompt
-    assert "/[agent-10002]" not in captured_prompt
+    user_prompt_prefix = captured_prompt.split("\n\n", 1)[0]
+    assert "Pa sad ostatak prompta." in user_prompt_prefix
+    assert "/[SecurityArchitect]" not in user_prompt_prefix
+    assert "/[Sceptic]" not in user_prompt_prefix
+    assert "/[Innovator]" not in user_prompt_prefix
 
 
 @pytest.mark.anyio
@@ -1283,7 +1284,7 @@ async def test_process_and_respond_persists_string_valued_max_words_from_intent(
 
     mock_response = MagicMock()
     mock_choice = MagicMock()
-    mock_choice.message = MagicMock(content="Kratak odgovor /[agent-10008]", tool_calls=None)
+    mock_choice.message = MagicMock(content="Kratak odgovor /[SecurityArchitect]", tool_calls=None)
     mock_response.choices = [mock_choice]
     mock_response.usage = MagicMock(prompt_tokens=10, completion_tokens=20)
 
@@ -1315,9 +1316,12 @@ async def test_ambiguous_tag_halt_with_empty_agents_config():
 
     thread_state_manager.reset_all()
     orig_agents_cfg = copy.deepcopy(settings_manager.agents_config)
+    orig_sys_agents_cfg = copy.deepcopy(settings_manager.system_agents_config)
     settings_manager.agents_config.clear()
-    # With agents_config empty, the resolver sees only Challenger/Arbitrator, so '/[r]'
-    # is still ambiguous (substring match) while validation falls back to AGENTS_CONFIG.
+    # With agents_config empty, the resolver sees only Challenger/Arbitrator; give both
+    # a shared >=4-char word in username so '/[Dialectic]' is ambiguous while validation falls back to AGENTS_CONFIG.
+    settings_manager.system_agents_config["Challenger"]["username"] = "DialecticChallenger"
+    settings_manager.system_agents_config["Arbitrator"]["username"] = "DialecticArbitrator"
 
     channel_id = "C_AMBIG_EMPTY"
     thread_ts = "99999.0003"
@@ -1345,7 +1349,7 @@ async def test_ambiguous_tag_halt_with_empty_agents_config():
         res = await process_and_respond(
             channel_id=channel_id,
             thread_ts=thread_ts,
-            raw_text="/[r] please review this design",
+            raw_text="/[Dialectic] please review this design",
             is_bot_trigger=False,
         )
 
@@ -1357,6 +1361,8 @@ async def test_ambiguous_tag_halt_with_empty_agents_config():
         assert "Challenger" in system_posts[0]["text"]
         assert "Arbitrator" in system_posts[0]["text"]
     finally:
+        settings_manager.system_agents_config.clear()
+        settings_manager.system_agents_config.update(orig_sys_agents_cfg)
         settings_manager.agents_config.clear()
         settings_manager.agents_config.update(orig_agents_cfg)
         thread_state_manager.cleanup_thread(channel_id, thread_ts)

@@ -7,16 +7,20 @@ from services.slack_home.formatting import format_agent_heading, format_section_
 logger = logging.getLogger(__name__)
 
 
-def _get_example_agent_id(agents_cfg: dict[str, Any] | None = None) -> str:
-    """Returns an example agent ID from configured agents, or 'agent-id' as fallback."""
+def _get_example_agent_username(agents_cfg: dict[str, Any] | None = None) -> str:
+    """Returns an example agent username from configured agents, or 'AgentName' as fallback."""
     if agents_cfg is None:
         from config_store.agent_settings import get_agents_config
         cfg = get_agents_config()
     else:
         cfg = agents_cfg
-    if cfg:
-        return next(iter(cfg.keys()))
-    return "agent-id"
+    for key, entry in (cfg or {}).items():
+        if isinstance(entry, dict):
+            username = entry.get("username")
+            if isinstance(username, str) and username.strip():
+                return username.strip()
+        return str(key)
+    return "AgentName"
 
 
 def _get_example_agent_names(agents_cfg: dict[str, Any] | None = None, count: int = 2) -> str:
@@ -123,7 +127,7 @@ def build_agent_roster_blocks(
                 "block_id": f"agent_toggle_block_{key}_{'on' if is_on else 'off'}",
                 "text": {
                     "type": "mrkdwn",
-                    "text": f"{format_agent_heading(username, key)}\n`{model}`",
+                    "text": f"{format_agent_heading(username)}\n`{model}`",
                 },
                 "accessory": {
                     "type": "radio_buttons",

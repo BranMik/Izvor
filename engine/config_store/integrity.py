@@ -114,6 +114,7 @@ class ConfigIntegrityValidator:
         removed_default_agents: set[str] | None = None,
         agent_sources: dict[str, str] | None = None,
         active_workflow_id: str | None = None,
+        max_discussion_turns: int | None = None,
     ) -> dict:
         p_dir = personas_dir or _DEFAULT_PERSONAS_DIR
         w_dir = workflows_dir or _DEFAULT_WORKFLOWS_DIR
@@ -150,6 +151,7 @@ class ConfigIntegrityValidator:
             payload, rag_knowledge_dir=rag_dir, removed_default_agents=removed_default_agents
         )
         payload = cls.check_model_strings(payload, agent_sources=agent_sources)
+        payload = cls.check_agent_count_vs_max_turns(payload, max_discussion_turns=max_discussion_turns)
         return payload
 
     @classmethod
@@ -1056,6 +1058,37 @@ class ConfigIntegrityValidator:
                     source=src,
                 )
 
+        return payload
+
+    @classmethod
+    def check_agent_count_vs_max_turns(
+        cls,
+        payload: dict,
+        *,
+        max_discussion_turns: int | None = None,
+    ) -> dict:
+        if not isinstance(payload, dict):
+            return payload
+        agents = payload.get("agents")
+        if not isinstance(agents, dict) or not agents:
+            return payload
+
+        turn_cap = max_discussion_turns
+        if turn_cap is None:
+            try:
+                from config_store.system_settings import get_max_discussion_turns
+
+                turn_cap = get_max_discussion_turns()
+            except (ImportError, AttributeError, TypeError, ValueError):
+                return payload
+
+        if isinstance(turn_cap, int) and not isinstance(turn_cap, bool) and turn_cap > 0 and len(agents) > turn_cap:
+            cls._warn(
+                "agent_settings",
+                f"Configured debate agent count ({len(agents)}) exceeds max_discussion_turns ({turn_cap}); "
+                "full-panel or sandwich debates will truncate before reaching closing agents.",
+                source="system_settings.json",
+            )
         return payload
 
     @classmethod

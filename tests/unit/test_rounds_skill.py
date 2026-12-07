@@ -148,11 +148,11 @@ async def test_multi_round_execution_end_to_end():
     res_1 = await process_and_respond(
         channel_id="C_ROUNDS",
         thread_ts="100.001",
-        raw_text="/[agent-10002] /[agent-10011] Compare frameworks /rounds 2",
+        raw_text="/[Innovator] /[LegalAdvisor] Compare frameworks /rounds 2",
         is_bot_trigger=False,
     )
     assert not res_1.get("is_completed")
-    assert "/[agent-10011]" in posted_messages[0]
+    assert "/[LegalAdvisor]" in posted_messages[0]
 
     # Turn 2: LegalAdvisor at end of Round 1
     mock_choice_2 = MagicMock()
@@ -164,13 +164,13 @@ async def test_multi_round_execution_end_to_end():
     res_2 = await process_and_respond(
         channel_id="C_ROUNDS",
         thread_ts="100.001",
-        raw_text="/[agent-10011] LegalAdvisor evaluation",
+        raw_text="/[LegalAdvisor] LegalAdvisor evaluation",
         is_bot_trigger=True,
     )
     # Since rounds=2, LegalAdvisor at the end of Round 1 must NOT terminate;
     # it must nominate the first agent Innovator to start Round 2!
     assert not res_2.get("is_completed")
-    assert "/[agent-10002]" in posted_messages[1]
+    assert "/[Innovator]" in posted_messages[1]
     assert thread_state_manager.get_rounds("C_ROUNDS", "100.001") == 1
 
     # Turn 3: Innovator in Round 2
@@ -183,11 +183,11 @@ async def test_multi_round_execution_end_to_end():
     res_3 = await process_and_respond(
         channel_id="C_ROUNDS",
         thread_ts="100.001",
-        raw_text="/[agent-10002] Innovator response",
+        raw_text="/[Innovator] Innovator response",
         is_bot_trigger=True,
     )
     assert not res_3.get("is_completed")
-    assert "/[agent-10011]" in posted_messages[2]
+    assert "/[LegalAdvisor]" in posted_messages[2]
 
     # Turn 4: LegalAdvisor in Round 2 (Final round!)
     mock_choice_4 = MagicMock()
@@ -199,13 +199,13 @@ async def test_multi_round_execution_end_to_end():
     res_4 = await process_and_respond(
         channel_id="C_ROUNDS",
         thread_ts="100.001",
-        raw_text="/[agent-10011] LegalAdvisor final conclusion",
+        raw_text="/[LegalAdvisor] LegalAdvisor final conclusion",
         is_bot_trigger=True,
     )
     # Final round completes!
     assert res_4.get("is_completed")
-    assert "/[agent-10002]" not in posted_messages[3]
-    assert "/[agent-10011]" not in posted_messages[3]
+    assert "/[Innovator]" not in posted_messages[3]
+    assert "/[LegalAdvisor]" not in posted_messages[3]
 
 
 @pytest.mark.anyio
@@ -235,7 +235,7 @@ async def test_next_round_command_after_discussion_finishes():
     await process_and_respond(
         channel_id="C_NEXT",
         thread_ts="200.001",
-        raw_text="/[agent-10002] /[agent-10011] Let's discuss",
+        raw_text="/[Innovator] /[LegalAdvisor] Let's discuss",
         is_bot_trigger=False,
     )
 
@@ -248,7 +248,7 @@ async def test_next_round_command_after_discussion_finishes():
     res_finish = await process_and_respond(
         channel_id="C_NEXT",
         thread_ts="200.001",
-        raw_text="/[agent-10011] Conclusion 1",
+        raw_text="/[LegalAdvisor] Conclusion 1",
         is_bot_trigger=True,
     )
     assert res_finish.get("is_completed")
@@ -268,7 +268,7 @@ async def test_next_round_command_after_discussion_finishes():
     # Innovator (first agent) must have answered and nominated LegalAdvisor!
     assert res_next_1.get("agent_key") == "agent-10002"
     assert not res_next_1.get("is_completed")
-    assert "/[agent-10011]" in posted_messages[2]
+    assert "/[LegalAdvisor]" in posted_messages[2]
 
     # LegalAdvisor answers and completes the next round!
     mock_choice_4 = MagicMock()
@@ -279,7 +279,7 @@ async def test_next_round_command_after_discussion_finishes():
     res_next_2 = await process_and_respond(
         channel_id="C_NEXT",
         thread_ts="200.001",
-        raw_text="[agent-10011] LegalAdvisor scalability",
+        raw_text="/[LegalAdvisor] LegalAdvisor scalability",
         is_bot_trigger=True,
     )
     assert res_next_2.get("agent_key") == "agent-10011"

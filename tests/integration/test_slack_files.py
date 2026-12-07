@@ -661,32 +661,32 @@ async def test_file_context_lifecycle_in_process_and_respond():
         patch("litellm.acompletion", new_callable=AsyncMock, return_value=mock_litellm_resp),
         patch("orchestration.agent_router.asyncio.sleep", new_callable=AsyncMock),
     ):
-                        # 1. User prompts with specific tag [agent-10001] and requests file reading
+                        # 1. User prompts with specific tag /[Visionary] and requests file reading
                         res = await process_and_respond(
                             channel_id=channel_id,
                             thread_ts=thread_ts,
-                            raw_text="/[agent-10001] pročitaj fajl database.sql i provjeri tablice",
+                            raw_text="/[Visionary] pročitaj fajl database.sql i provjeri tablice",
                             is_bot_trigger=False,
                         )
                         assert res.get("ok") is True
 
-                        # Since Gemini was the only tagged agent in explicit target mode, discussion finished and cleared file context
+                        # Since Visionary was the only tagged agent in explicit target mode, discussion finished and cleared file context
                         assert thread_state_manager.get_file_context(channel_id, thread_ts) is None
 
-                        # 2. Test explicit multi-agent flow: [agent-10001] and [agent-10008]
+                        # 2. Test explicit multi-agent flow: /[Visionary] and /[SecurityArchitect]
                         res2 = await process_and_respond(
                             channel_id=channel_id,
                             thread_ts=thread_ts,
-                            raw_text="/[agent-10001] /[agent-10008] analiziraj privitak",
+                            raw_text="/[Visionary] /[SecurityArchitect] analiziraj privitak",
                             is_bot_trigger=False,
                         )
                         assert res2.get("ok") is True
-                        # During the active discussion before OpAiTerra finishes, file context was active for both tagged agents
+                        # During the active discussion before SecurityArchitect finishes, file context was active for both tagged agents
                         # Now simulate next turn with SecurityArchitect completing the flow
                         res3 = await process_and_respond(
                             channel_id=channel_id,
                             thread_ts=thread_ts,
-                            raw_text="/[agent-10008]",
+                            raw_text="/[SecurityArchitect]",
                             is_bot_trigger=True,
                         )
                         assert res3.get("ok") is True

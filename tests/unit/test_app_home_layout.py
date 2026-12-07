@@ -83,10 +83,11 @@ def test_agent_headings_use_three_dashes_without_leading_blank_line():
         assert not text.startswith("\n")
         assert not text.startswith("\u200b")
         first_line, second_line = text.split("\n", 1)
-        assert " ───* [agent-" in first_line
+        assert first_line.startswith("*─── ") and first_line.endswith(" ───*")
+        assert "[agent-" not in first_line
         assert second_line.startswith("`") and second_line.endswith("`")
 
-    assert format_agent_heading("Visionary", "agent-10001") == "*─── Visionary ───* [agent-10001]"
+    assert format_agent_heading("Visionary") == "*─── Visionary ───*"
 
 
 def _make_synthetic_agents(count: int) -> dict[str, dict[str, object]]:

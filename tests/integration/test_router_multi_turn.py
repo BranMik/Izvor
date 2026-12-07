@@ -66,10 +66,10 @@ async def test_scenario_2_multiple_agents_custom_flow():
 
     thread_key = ("C123", "12345.0002")
 
-    # Step 1: User requests 2 specific agents: [agent-10002] and [agent-10011]
+    # Step 1: User requests 2 specific agents: /[Innovator] and /[LegalAdvisor]
     mock_choice_1 = MagicMock()
     # Innovator attempts to nominate SecurityArchitect prematurely (SecurityArchitect was not in user's list)
-    mock_choice_1.message.content = "Innovative idea. [agent-10008]"
+    mock_choice_1.message.content = "Innovative idea. /[SecurityArchitect]"
     mock_choice_1.message.tool_calls = None
     mock_response_1 = MagicMock(choices=[mock_choice_1], usage=None)
 
@@ -78,18 +78,18 @@ async def test_scenario_2_multiple_agents_custom_flow():
     await process_and_respond(
         channel_id="C123",
         thread_ts="12345.0002",
-        raw_text="/[agent-10002] /[agent-10011] Debate this feature",
+        raw_text="/[Innovator] /[LegalAdvisor] Debate this feature",
         is_bot_trigger=False,
     )
 
     # Innovator's premature SecurityArchitect nomination should be corrected to LegalAdvisor
     assert thread_state_manager.discussion.is_custom_flow(thread_key[0], thread_key[1])
     assert thread_state_manager.discussion.get_remaining_agents(thread_key[0], thread_key[1]) == ["agent-10011"]
-    assert "/[agent-10011]" in posted_messages[0]
+    assert "/[LegalAdvisor]" in posted_messages[0]
 
     # Step 2: Next bot trigger for LegalAdvisor (the last custom agent)
     mock_choice_2 = MagicMock()
-    mock_choice_2.message.content = "Tech lead evaluation and conclusion. /[agent-10008]"
+    mock_choice_2.message.content = "Tech lead evaluation and conclusion. /[SecurityArchitect]"
     mock_choice_2.message.tool_calls = None
     mock_response_2 = MagicMock(choices=[mock_choice_2], usage=None)
 
@@ -103,7 +103,7 @@ async def test_scenario_2_multiple_agents_custom_flow():
     await process_and_respond(
         channel_id="C123",
         thread_ts="12345.0002",
-        raw_text="/[agent-10011] Debate this feature",
+        raw_text="/[LegalAdvisor] Debate this feature",
         is_bot_trigger=True,
     )
 
@@ -111,6 +111,7 @@ async def test_scenario_2_multiple_agents_custom_flow():
     assert "CRITICAL CONSTRAINT" in handle_turn_2.captured_user_prompt
     assert not thread_state_manager.discussion.is_custom_flow(thread_key[0], thread_key[1])
     assert not thread_state_manager.discussion.has_remaining_agents_key(thread_key[0], thread_key[1])
+    assert "/[SecurityArchitect]" not in posted_messages[1]
     assert "/[agent-10008]" not in posted_messages[1]
 
 
@@ -138,7 +139,7 @@ async def test_scenario_3_no_agent_tagged_default_flow():
 
     # Step 1: Plain user prompt (no tags)
     mock_choice_1 = MagicMock()
-    mock_choice_1.message.content = "Vision for the product. /[agent-10003]"
+    mock_choice_1.message.content = "Vision for the product. /[Sceptic]"
     mock_choice_1.message.tool_calls = None
     mock_response_1 = MagicMock(choices=[mock_choice_1], usage=None)
 
@@ -154,7 +155,7 @@ async def test_scenario_3_no_agent_tagged_default_flow():
     # Default starts with Visionary and initializes all panel agents (17 total - 1 active = 16 remaining)
     assert not thread_state_manager.discussion.is_custom_flow(thread_key[0], thread_key[1])
     assert len(thread_state_manager.discussion.get_remaining_agents(thread_key[0], thread_key[1])) == 16
-    assert "/[agent-10003]" in posted_messages[0]
+    assert "/[Sceptic]" in posted_messages[0]
 
     # Step 2: Intermediate agent (Monitoring Specialist) tries to prematurely nominate SecurityArchitect
     thread_state_manager.discussion.set_remaining_agents(
@@ -168,7 +169,7 @@ async def test_scenario_3_no_agent_tagged_default_flow():
     )
 
     mock_choice_2 = MagicMock()
-    mock_choice_2.message.content = "Monitoring review. /[agent-10002]"
+    mock_choice_2.message.content = "Monitoring review. /[Innovator]"
     mock_choice_2.message.tool_calls = None
     mock_response_2 = MagicMock(choices=[mock_choice_2], usage=None)
 
@@ -177,12 +178,12 @@ async def test_scenario_3_no_agent_tagged_default_flow():
     await process_and_respond(
         channel_id="C123",
         thread_ts="12345.0003",
-        raw_text="/[agent-10003] next",
+        raw_text="/[Sceptic] next",
         is_bot_trigger=True,
     )
 
     # Premature Innovator tag is programmatically replaced with first remaining agent (UserAdvocate)
-    assert "/[agent-10007]" in posted_messages[1]
+    assert "/[UserAdvocate]" in posted_messages[1]
     assert "agent-10007" in thread_state_manager.discussion.get_remaining_agents(thread_key[0], thread_key[1])
 
     # Step 3: Intermediate agent (UserAdvocate) speaks and nominates next remaining agent (SecurityArchitect)
@@ -198,17 +199,17 @@ async def test_scenario_3_no_agent_tagged_default_flow():
     await process_and_respond(
         channel_id="C123",
         thread_ts="12345.0003",
-        raw_text="/[agent-10007] next",
+        raw_text="/[UserAdvocate] next",
         is_bot_trigger=True,
     )
 
     # Next agent is SecurityArchitect
     assert thread_state_manager.discussion.get_remaining_agents(thread_key[0], thread_key[1]) == ["agent-10008"]
-    assert "/[agent-10008]" in posted_messages[2]
+    assert "/[SecurityArchitect]" in posted_messages[2]
 
     # Step 4: SecurityArchitect executes final summary
     mock_choice_4 = MagicMock()
-    mock_choice_4.message.content = "Final architecture summary. /[agent-10001]"
+    mock_choice_4.message.content = "Final architecture summary. /[Visionary]"
     mock_choice_4.message.tool_calls = None
     mock_response_4 = MagicMock(choices=[mock_choice_4], usage=None)
 
@@ -217,12 +218,13 @@ async def test_scenario_3_no_agent_tagged_default_flow():
     await process_and_respond(
         channel_id="C123",
         thread_ts="12345.0003",
-        raw_text="/[agent-10008] next",
+        raw_text="/[SecurityArchitect] next",
         is_bot_trigger=True,
     )
 
     # SecurityArchitect finishes, state cleaned up, tags stripped
     assert not thread_state_manager.discussion.has_remaining_agents_key(thread_key[0], thread_key[1])
+    assert "/[Visionary]" not in posted_messages[3]
     assert "/[agent-10001]" not in posted_messages[3]
 
 
@@ -288,7 +290,7 @@ async def test_thread_stop_during_llm_execution():
 
     mock_choice = MagicMock()
     # Model generates response and tries to nominate next agent
-    mock_choice.message.content = "Here is my architecture analysis. /[agent-10002]"
+    mock_choice.message.content = "Here is my architecture analysis. /[Innovator]"
     mock_choice.message.tool_calls = None
     mock_response = MagicMock(choices=[mock_choice], usage=None)
 
@@ -352,7 +354,7 @@ def test_disabled_agent_can_still_be_explicitly_tagged():
 
     # User explicitly tags the disabled agent
     agent_key, prompt, was_explicit = parse_agent_and_prompt(
-        "/[agent-10011] Direct question to disabled agent",
+        "/[LegalAdvisor] Direct question to disabled agent",
         "C_TEST",
         "123.001",
     )
@@ -406,8 +408,9 @@ def test_build_app_home_view():
     assert "cb_threshold_block_2.50" in block_ids
     assert "agent_toggle_block_agent-10011_on" in block_ids
 
-    # Agent ID in square brackets rendered
-    assert any("[agent-10011]" in b.get("text", {}).get("text", "") for b in blocks)
+    # Agent username heading rendered without internal agent ID brackets
+    assert any("Visionary" in b.get("text", {}).get("text", "") for b in blocks)
+    assert all("[agent-10011]" not in b.get("text", {}).get("text", "") for b in blocks)
 
 
 def test_settings_persistence(tmp_path):
@@ -540,7 +543,7 @@ async def test_interruption_during_llm_execution_aborts_superseded_turn():
     configure_fetch_thread_history(AsyncMock(return_value=[]))
 
     mock_choice_1 = MagicMock()
-    mock_choice_1.message.content = "Turn 1 answer to old query. /[agent-10011]"
+    mock_choice_1.message.content = "Turn 1 answer to old query. /[LegalAdvisor]"
     mock_choice_1.message.tool_calls = None
     mock_resp_1 = MagicMock(choices=[mock_choice_1], usage=None)
 
@@ -565,7 +568,7 @@ async def test_interruption_during_llm_execution_aborts_superseded_turn():
 
     # Now run Turn 2 (the new user query)
     mock_choice_2 = MagicMock()
-    mock_choice_2.message.content = "Turn 2 answer to new query. /[agent-10011]"
+    mock_choice_2.message.content = "Turn 2 answer to new query. /[LegalAdvisor]"
     mock_choice_2.message.tool_calls = None
     mock_resp_2 = MagicMock(choices=[mock_choice_2], usage=None)
 
@@ -581,7 +584,7 @@ async def test_interruption_during_llm_execution_aborts_superseded_turn():
     # Turn 2 successfully posts
     assert len(posted_messages) == 1
     assert "Turn 2 answer to new query." in posted_messages[0]["text"]
-    assert "/[agent-10011]" in posted_messages[0]["text"]
+    assert "/[LegalAdvisor]" in posted_messages[0]["text"]
 
 
 @pytest.mark.anyio
@@ -608,7 +611,7 @@ async def test_interruption_during_pacing_delay_aborts_superseded_turn():
     configure_fetch_thread_history(AsyncMock(return_value=[]))
 
     mock_choice = MagicMock()
-    mock_choice.message.content = "Turn 1 answer before sleep. /[agent-10011]"
+    mock_choice.message.content = "Turn 1 answer before sleep. /[LegalAdvisor]"
     mock_choice.message.tool_calls = None
     mock_resp = MagicMock(choices=[mock_choice], usage=None)
 
@@ -655,7 +658,7 @@ async def test_process_and_respond_history_limit_subsequent_bot_rounds():
         {"role": "user", "content": "What now?"},
         {
             "role": "assistant",
-            "content": "[Visionary]: Visionary response. /[agent-10011]",
+            "content": "[Visionary]: Visionary response. /[LegalAdvisor]",
         },
     ]
 
@@ -664,7 +667,7 @@ async def test_process_and_respond_history_limit_subsequent_bot_rounds():
     captured_messages = []
 
     mock_choice = MagicMock()
-    mock_choice.message.content = "LegalAdvisor response. /[agent-10003]"
+    mock_choice.message.content = "LegalAdvisor response. /[Sceptic]"
     mock_choice.message.tool_calls = None
     mock_resp = MagicMock(choices=[mock_choice], usage=None)
 
@@ -680,7 +683,7 @@ async def test_process_and_respond_history_limit_subsequent_bot_rounds():
     await process_and_respond(
         channel_id="C_HIST_TEST_2",
         thread_ts="12345.3001",
-        raw_text="Visionary response. /[agent-10011]",
+        raw_text="Visionary response. /[LegalAdvisor]",
         is_bot_trigger=True,
     )
 
@@ -730,7 +733,7 @@ async def test_process_and_respond_subsequent_prompt_resets_full_history():
     captured_messages = []
 
     mock_choice = MagicMock()
-    mock_choice.message.content = "Full history response. /[agent-10011]"
+    mock_choice.message.content = "Full history response. /[LegalAdvisor]"
     mock_choice.message.tool_calls = None
     mock_resp = MagicMock(choices=[mock_choice], usage=None)
 

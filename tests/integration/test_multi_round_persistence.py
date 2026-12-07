@@ -128,7 +128,7 @@ async def test_three_round_five_word_croatian_test():
         res_1 = await process_and_respond(
             channel_id=channel,
             thread_ts=thread_ts,
-            raw_text="/[agent-10002] /[agent-10011] Ovo je test, maximum 5 rijeci /max_words 5",
+            raw_text="/[Innovator] /[LegalAdvisor] Ovo je test, maximum 5 rijeci /max_words 5",
             is_bot_trigger=False,
         )
 
@@ -146,7 +146,7 @@ async def test_three_round_five_word_croatian_test():
         res_2 = await process_and_respond(
             channel_id=channel,
             thread_ts=thread_ts,
-            raw_text="/[agent-10011] LegalAdvisor potvrda",
+            raw_text="/[LegalAdvisor] LegalAdvisor potvrda",
             is_bot_trigger=True,
         )
         assert res_2.get("is_completed")
@@ -193,7 +193,7 @@ async def test_three_round_five_word_croatian_test():
         res_4 = await process_and_respond(
             channel_id=channel,
             thread_ts=thread_ts,
-            raw_text="/[agent-10011] LegalAdvisor runda dva",
+            raw_text="/[LegalAdvisor] LegalAdvisor runda dva",
             is_bot_trigger=True,
         )
         assert res_4.get("is_completed")
@@ -228,7 +228,7 @@ async def test_three_round_five_word_croatian_test():
         res_6 = await process_and_respond(
             channel_id=channel,
             thread_ts=thread_ts,
-            raw_text="/[agent-10011] LegalAdvisor runda tri",
+            raw_text="/[LegalAdvisor] LegalAdvisor runda tri",
             is_bot_trigger=True,
         )
         assert res_6.get("is_completed")
@@ -310,9 +310,9 @@ async def test_include_overrides_exclude():
     thread_state_manager.set_excluded_agents(channel, thread_ts, ["agent-10011"])
     assert thread_state_manager.get_excluded_agents(channel, thread_ts) == ["agent-10011"]
 
-    # Now apply /include [agent-10011]
+    # Now apply /include [LegalAdvisor]
     from pipeline.directive_parser import directive_parser
-    parsed = await directive_parser.parse("/include [agent-10011] [agent-10008]")
+    parsed = await directive_parser.parse("/include [LegalAdvisor] [SecurityArchitect]")
     assert parsed.included_agents == ["agent-10011", "agent-10008"]
 
     # In validation stage logic: include removes from excluded and sets included

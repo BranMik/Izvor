@@ -20,6 +20,7 @@ from config_store.system_settings import get_shared_evidence_max_chars
 from orchestration.thread_state import thread_state_manager
 from orchestration.turn_pipeline import TurnContext
 from prompts.builder import build_agent_prompt, render_prompt_template
+from pipeline.entity_resolver import entity_resolver, split_identifier_words
 from services.slack import post_agent_response
 
 logger = logging.getLogger(__name__)
@@ -49,8 +50,11 @@ _MAX_CITED_STATEMENT_CHARS = 1200
 _REVISOR_SPEAKER_NAMES: frozenset[str] = frozenset({"internal revisor", "internalrevisor"})
 
 
-def _speaker_aliases(speaker: str) -> list[str]:
-    """Builds deduplicated case-insensitive name aliases (length >= 3) for a speaker."""
+def _speaker_aliases(speaker: str, agents_config: dict[str, dict[str, Any]] | None = None) -> list[str]:
+    """
+    Builds deduplicated case-insensitive name aliases (length >= 3) for a speaker,
+    including configured displayname (preserving hyphens) and unambiguous word tokens (length >= 4).
+    """
     raw = str(speaker or "").strip()
     if not raw:
         return []
@@ -62,6 +66,60 @@ def _speaker_aliases(speaker: str) -> list[str]:
             candidates.append(base)
             if base.lower().startswith("the ") and len(base) > 4:
                 candidates.append(base[4:].strip())
+
+    # Dynamically resolve configured displayname and unambiguous word tokens
+    agents_map: dict[str, dict[str, Any]] = {}
+    if isinstance(agents_config, dict):
+        agents_map = agents_config
+    else:
+        try:
+            from config_store.agent_settings import settings_manager
+
+            agents_map = dict(settings_manager.agents_config or {})
+            for sys_k, sys_cfg in (settings_manager.system_agents_config or {}).items():
+                if sys_k not in agents_map and isinstance(sys_cfg, dict):
+                    agents_map[sys_k] = sys_cfg
+        except (ImportError, AttributeError, TypeError):
+            agents_map = {}
+
+    if agents_map:
+        word_counts: dict[str, int] = {}
+        matched_cfgs: list[tuple[str, dict[str, Any]]] = []
+        raw_lower = raw.lower()
+        raw_norm = entity_resolver.normalize(raw)
+
+        for k, cfg in agents_map.items():
+            if not isinstance(cfg, dict):
+                continue
+            uname = str(cfg.get("username") or "").strip()
+            dname = str(cfg.get("displayname") or "").strip()
+            tokens_for_agent = {
+                w.lower()
+                for w in (split_identifier_words(uname) + split_identifier_words(dname))
+                if len(w) >= 4
+            }
+            for tok in tokens_for_agent:
+                word_counts[tok] = word_counts.get(tok, 0) + 1
+
+            is_match = (
+                k.lower() == raw_lower
+                or (uname and (uname.lower() == raw_lower or entity_resolver.normalize(uname) == raw_norm))
+                or (dname and (dname.lower() == raw_lower or entity_resolver.normalize(dname) == raw_norm))
+            )
+            if is_match:
+                matched_cfgs.append((k, cfg))
+
+        for _, cfg in matched_cfgs:
+            dname = str(cfg.get("displayname") or "").strip()
+            if dname:
+                candidates.append(dname)
+                if dname.lower().startswith("the ") and len(dname) > 4:
+                    candidates.append(dname[4:].strip())
+            uname = str(cfg.get("username") or "").strip()
+            for w in split_identifier_words(uname) + split_identifier_words(dname):
+                if len(w) >= 4 and word_counts.get(w.lower(), 0) == 1:
+                    candidates.append(w)
+
     seen: set[str] = set()
     aliases: list[str] = []
     for alias in candidates:
@@ -302,9 +360,10 @@ def _collect_ground_truth_evidence(ctx: TurnContext) -> tuple[str, bool]:
                         ev_body = f"DOCUMENT ({doc_name}):\n{parsed['content']}"
                 except (json.JSONDecodeError, ValueError, TypeError):
                     pass
+            ev_speaker = entity_resolver.get_username(ev.agent_key)
             retrieved_parts.append(
                 _format_bounded_evidence(
-                    f"VERIFIED EVIDENCE [{ev.tool_name} by {ev.agent_key}]:",
+                    f"VERIFIED EVIDENCE [{ev.tool_name} by {ev_speaker}]:",
                     ev_body,
                     max_chars,
                 )

@@ -112,7 +112,8 @@ class ControlPlaneHandler:
                     "error": "rationale must be non-empty.",
                 })
             resolved_nom = entity_resolver.resolve_agent_name(nom_str) or nom_str
-            if resolved_nom == ctx.agent_key:
+            caller_canon = entity_resolver.resolve_internal_key(ctx.agent_key) or ctx.agent_key
+            if resolved_nom == caller_canon:
                 return None
             eligible = list(getattr(ctx, "eligible_remaining_agents", None) or [])
             if getattr(ctx, "force_termination", False) or not eligible:
@@ -121,7 +122,7 @@ class ControlPlaneHandler:
                     "status": "rejected",
                     "error": "No eligible remaining speakers available to nominate.",
                 })
-            eligible_canon = {entity_resolver.resolve_agent_name(a) or a for a in eligible}
+            eligible_canon = {entity_resolver.resolve_internal_key(a) or a for a in eligible}
             if resolved_nom not in eligible_canon:
                 return json.dumps({
                     "isError": True,

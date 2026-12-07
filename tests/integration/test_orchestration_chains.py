@@ -120,8 +120,8 @@ def test_deterministic_directive_in_message_builder():
         next_designated_agent="agent-10002",
     )
     last_content = msgs[-1]["content"]
-    assert "[agent-10002]" in last_content
-    assert "nominate /[agent-10002] as the next agent to speak" in last_content
+    assert "[Innovator]" in last_content
+    assert "nominate /[Innovator] as the next agent to speak" in last_content
 
     # 2. When force_termination is True
     msgs_term = build_llm_messages(
@@ -141,14 +141,14 @@ def test_deterministic_directive_in_message_builder():
 def test_enforce_valid_nomination_with_designated_next_agent():
     # LLM nominated Visionary instead of designated next agent
     corrected = enforce_valid_nomination(
-        text="Here is my technical assessment. /[agent-10001]",
+        text="Here is my technical assessment. /[Visionary]",
         current_agent_key="agent-10011",
         remaining=["agent-10002"],
         force_termination=False,
         designated_next_agent="agent-10002",
     )
-    assert "/[agent-10002]" in corrected
-    assert "/[agent-10001]" not in corrected
+    assert "/[Innovator]" in corrected
+    assert "/[Visionary]" not in corrected
 
 
 @pytest.mark.anyio
@@ -186,7 +186,7 @@ async def test_fixed_mode_end_to_end_discussion():
     assert len(posted_messages) == 1
     assert posted_messages[0]["username"] == "LegalAdvisor"
     # Deterministic nomination enforced to next agent in chain
-    assert "/[agent-10002]" in posted_messages[0]["text"]
+    assert "/[Innovator]" in posted_messages[0]["text"]
     assert thread_state_manager.discussion.get_remaining_agents(thread_key[0], thread_key[1]) == ["agent-10002", "agent-10008"]
 
     # Turn 2: Innovator
@@ -200,14 +200,14 @@ async def test_fixed_mode_end_to_end_discussion():
     res_2 = await process_and_respond(
         channel_id="C_CHAIN",
         thread_ts="99999.0001",
-        raw_text="/[agent-10002] Your turn",
+        raw_text="/[Innovator] Your turn",
         is_bot_trigger=True,
     )
 
     assert res_2.get("ok") is True
     assert len(posted_messages) == 2
     assert posted_messages[1]["username"] == "Innovator"
-    assert "/[agent-10008]" in posted_messages[1]["text"]
+    assert "/[SecurityArchitect]" in posted_messages[1]["text"]
     assert thread_state_manager.discussion.get_remaining_agents(thread_key[0], thread_key[1]) == ["agent-10008"]
 
     # Turn 3: SecurityArchitect (final in chain)
@@ -221,7 +221,7 @@ async def test_fixed_mode_end_to_end_discussion():
     res_3 = await process_and_respond(
         channel_id="C_CHAIN",
         thread_ts="99999.0001",
-        raw_text="/[agent-10008] Wrap up",
+        raw_text="/[SecurityArchitect] Wrap up",
         is_bot_trigger=True,
     )
 
@@ -269,7 +269,7 @@ async def test_sandwich_mode_end_to_end_discussion():
 
     # Turn 1: SecurityArchitect opens discussion
     mock_choice_1 = MagicMock()
-    mock_choice_1.message.content = "SecurityArchitecture proposal. /[agent-10001]"
+    mock_choice_1.message.content = "SecurityArchitecture proposal. /[Visionary]"
     mock_choice_1.message.tool_calls = None
     mock_resp_1 = MagicMock(choices=[mock_choice_1], usage=None)
 
@@ -285,14 +285,14 @@ async def test_sandwich_mode_end_to_end_discussion():
     assert res_1.get("ok") is True
     assert len(posted_messages) == 1
     assert posted_messages[0]["username"] == "SecurityArchitect"
-    assert "/[agent-10001]" in posted_messages[0]["text"]
+    assert "/[Visionary]" in posted_messages[0]["text"]
     assert thread_state_manager.discussion.get_remaining_agents(thread_key[0], thread_key[1]) == ["agent-10001", "agent-10011", "agent-10008"]
 
     # Turn 2: Visionary speaks (last of start_chain).
-    # Visionary cites [agent-10008] in text and tries to nominate /[agent-10008],
+    # Visionary cites [SecurityArchitect] in text and tries to nominate /[SecurityArchitect],
     # but LegalAdvisor is in middle_pool so SecurityArchitect (end_chain) must NOT be nominated!
     mock_choice_2 = MagicMock()
-    mock_choice_2.message.content = "I agree with [agent-10008]. Let's wrap up with /[agent-10008]"
+    mock_choice_2.message.content = "I agree with [SecurityArchitect]. Let's wrap up with /[SecurityArchitect]"
     mock_choice_2.message.tool_calls = None
     mock_resp_2 = MagicMock(choices=[mock_choice_2], usage=None)
 
@@ -301,7 +301,7 @@ async def test_sandwich_mode_end_to_end_discussion():
     res_2 = await process_and_respond(
         channel_id="C_SANDWICH",
         thread_ts="88888.0001",
-        raw_text="/[agent-10001] Your turn",
+        raw_text="/[Visionary] Your turn",
         is_bot_trigger=True,
     )
 
@@ -309,7 +309,7 @@ async def test_sandwich_mode_end_to_end_discussion():
     assert len(posted_messages) == 2
     assert posted_messages[1]["username"] == "Visionary"
     # Must have corrected nomination to LegalAdvisor (middle pool agent)
-    assert "/[agent-10011]" in posted_messages[1]["text"]
+    assert "/[LegalAdvisor]" in posted_messages[1]["text"]
     assert thread_state_manager.discussion.get_remaining_agents(thread_key[0], thread_key[1]) == ["agent-10011", "agent-10008"]
 
     # Turn 3: LegalAdvisor speaks (middle pool).
@@ -324,14 +324,14 @@ async def test_sandwich_mode_end_to_end_discussion():
     res_3 = await process_and_respond(
         channel_id="C_SANDWICH",
         thread_ts="88888.0001",
-        raw_text="/[agent-10011] Your assessment",
+        raw_text="/[LegalAdvisor] Your assessment",
         is_bot_trigger=True,
     )
 
     assert res_3.get("ok") is True
     assert len(posted_messages) == 3
     assert posted_messages[2]["username"] == "LegalAdvisor"
-    assert "/[agent-10008]" in posted_messages[2]["text"]
+    assert "/[SecurityArchitect]" in posted_messages[2]["text"]
     assert thread_state_manager.discussion.get_remaining_agents(thread_key[0], thread_key[1]) == ["agent-10008"]
 
     # Turn 4: SecurityArchitect speaks (end_chain).
@@ -346,7 +346,7 @@ async def test_sandwich_mode_end_to_end_discussion():
     res_4 = await process_and_respond(
         channel_id="C_SANDWICH",
         thread_ts="88888.0001",
-        raw_text="/[agent-10008] Please conclude",
+        raw_text="/[SecurityArchitect] Please conclude",
         is_bot_trigger=True,
     )
 

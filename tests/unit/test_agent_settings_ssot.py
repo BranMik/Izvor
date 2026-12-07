@@ -392,7 +392,7 @@ async def test_turn_pipeline_propagates_agent_avatar_icon():
     ctx = TurnContext(
         channel_id="C_TEST",
         thread_ts="12345.6789",
-        raw_text="/[agent-10001] Hello test",
+        raw_text="/[Visionary] Hello test",
         icon_url=None,
     )
     ctx.my_generation = 0

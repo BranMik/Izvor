@@ -174,14 +174,14 @@ async def test_process_and_respond_model_not_found():
     await process_and_respond(
         channel_id="C123",
         thread_ts="12345.0002",
-        raw_text="/[agent-10011] Analyze this code",
+        raw_text="/[LegalAdvisor] Analyze this code",
         is_bot_trigger=True,
     )
 
     assert len(posted) == 1
     assert posted[0]["username"] == "LegalAdvisor"
     assert "MODEL NOT FOUND" in posted[0]["text"]
-    assert "/[agent-10002]" in posted[0]["text"]
+    assert "/[Innovator]" in posted[0]["text"]
 
 
 @pytest.mark.anyio
@@ -213,7 +213,7 @@ async def test_process_and_respond_retries_and_clean_error_message():
     await process_and_respond(
         channel_id="C123",
         thread_ts="12345.9999",
-        raw_text="/[agent-10011] Analyze this code",
+        raw_text="/[LegalAdvisor] Analyze this code",
         is_bot_trigger=True,
     )
 
@@ -225,7 +225,7 @@ async def test_process_and_respond_retries_and_clean_error_message():
     assert "Error processing request - check the logs" in posted[0]["text"]
     assert "Unexpected JSON decoding crash" not in posted[0]["text"]
     # Continues thread to next agent
-    assert "/[agent-10002]" in posted[0]["text"]
+    assert "/[Innovator]" in posted[0]["text"]
 
 
 @pytest.mark.anyio
@@ -256,7 +256,7 @@ async def test_process_and_respond_rate_limits_and_retry_flow():
     await process_and_respond(
         channel_id="C123",
         thread_ts="12345.0003",
-        raw_text="/[agent-10011] Database architecture review",
+        raw_text="/[LegalAdvisor] Database architecture review",
         is_bot_trigger=True,
     )
 
@@ -265,7 +265,7 @@ async def test_process_and_respond_rate_limits_and_retry_flow():
     assert (
         "RATE LIMITS CROSSED, will retry at the end of discussion" in posted[0]["text"]
     )
-    assert "/[agent-10002]" in posted[0]["text"]
+    assert "/[Innovator]" in posted[0]["text"]
     assert "agent-10011" in thread_state_manager.retry.get_retry_queue(*thread_key)
 
     # 2. Innovator runs normally, remaining is empty -> nominates retry for LegalAdvisor!
@@ -282,13 +282,13 @@ async def test_process_and_respond_rate_limits_and_retry_flow():
     await process_and_respond(
         channel_id="C123",
         thread_ts="12345.0003",
-        raw_text="/[agent-10002] Your turn",
+        raw_text="/[Innovator] Your turn",
         is_bot_trigger=True,
     )
 
     assert len(posted) == 2
     assert posted[1]["username"] == "Innovator"
-    assert "/[agent-10011]" in posted[1]["text"]
+    assert "/[LegalAdvisor]" in posted[1]["text"]
     # Verify LegalAdvisor is now marked as already retried once
     assert thread_state_manager.retry.is_already_retried(thread_key[0], thread_key[1], "agent-10011")
 
@@ -299,7 +299,7 @@ async def test_process_and_respond_rate_limits_and_retry_flow():
     await process_and_respond(
         channel_id="C123",
         thread_ts="12345.0003",
-        raw_text="/[agent-10011] Retry turn",
+        raw_text="/[LegalAdvisor] Retry turn",
         is_bot_trigger=True,
     )
 
@@ -311,6 +311,7 @@ async def test_process_and_respond_rate_limits_and_retry_flow():
     # Should NOT be added back to RATE_LIMIT_RETRY_QUEUE
     assert "agent-10011" not in thread_state_manager.retry.get_retry_queue(*thread_key)
     # Clean termination without forced closing nomination tag
+    assert "/[SecurityArchitect]" not in posted[2]["text"]
     assert "/[agent-10008]" not in posted[2]["text"]
 
 
@@ -343,7 +344,7 @@ async def test_process_and_respond_503_high_demand_first_skip_and_random_handoff
     await process_and_respond(
         channel_id="C_503",
         thread_ts="12345.5031",
-        raw_text="/[agent-10011] Analyze backend structure",
+        raw_text="/[LegalAdvisor] Analyze backend structure",
         is_bot_trigger=True,
     )
 
@@ -364,7 +365,7 @@ async def test_process_and_respond_503_high_demand_first_skip_and_random_handoff
 
     # Verify next nomination is one of the other candidates
     nominated_tag = None
-    if "/[agent-10002]" in posted[0]["text"]:
+    if "/[Innovator]" in posted[0]["text"]:
         nominated_tag = "agent-10002"
     elif "/[DeepSeek_Challenger]" in posted[0]["text"]:
         nominated_tag = "DeepSeek_Challenger"
@@ -402,7 +403,7 @@ async def test_process_and_respond_503_high_demand_second_query_retries_and_term
     await process_and_respond(
         channel_id="C_503",
         thread_ts="12345.5032",
-        raw_text="/[agent-10011] Second attempt query",
+        raw_text="/[LegalAdvisor] Second attempt query",
         is_bot_trigger=True,
     )
 
@@ -416,6 +417,7 @@ async def test_process_and_respond_503_high_demand_second_query_retries_and_term
     # Should NOT be added back to remaining
     assert "agent-10011" not in thread_state_manager.discussion.get_remaining_agents(thread_key[0], thread_key[1])
     # Clean termination without forced closing nomination tag
+    assert "/[SecurityArchitect]" not in posted[0]["text"]
     assert "/[agent-10008]" not in posted[0]["text"]
 
 
@@ -571,7 +573,7 @@ async def test_process_and_respond_missing_key_falls_back_with_slack_footer():
     await process_and_respond(
         channel_id="C_FALLBACK",
         thread_ts="99999.0001",
-        raw_text="/[agent-10002] Evaluate microservices",
+        raw_text="/[Innovator] Evaluate microservices",
         is_bot_trigger=True,
     )
 

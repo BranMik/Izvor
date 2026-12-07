@@ -28,7 +28,7 @@ async def test_first_skill_execution_success():
     ctx = TurnContext(
         channel_id=channel_id,
         thread_ts=thread_ts,
-        raw_text="/first [agent-10001] What is our plan for this quarter?",
+        raw_text="/first [Visionary] What is our plan for this quarter?",
     )
 
     res = await pipeline.validation_stage.stage_validate_and_parse(ctx)
@@ -99,7 +99,7 @@ async def test_open_debate_skill_execution_success():
     ctx = TurnContext(
         channel_id=channel_id,
         thread_ts=thread_ts,
-        raw_text="/open_debate [agent-10002] Let's discuss freely without constraints",
+        raw_text="/open_debate [Innovator] Let's discuss freely without constraints",
     )
 
     res = await pipeline.validation_stage.stage_validate_and_parse(ctx)
@@ -173,7 +173,7 @@ async def test_direct_tag_single_agent_does_not_trigger_full_nomination_without_
     ctx = TurnContext(
         channel_id=channel_id,
         thread_ts=thread_ts,
-        raw_text="/[agent-10008] please lead the debate and nominate who speaks next",
+        raw_text="/[SecurityArchitect] please lead the debate and nominate who speaks next",
     )
 
     res = await pipeline.validation_stage.stage_validate_and_parse(ctx)

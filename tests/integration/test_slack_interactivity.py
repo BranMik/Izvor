@@ -23,16 +23,17 @@ from config_store.agent_settings import (
 
 
 def test_validate_chain_agent_keys_filters_unknown():
-    """Verifies that _validate_chain_agent_keys accepts only configured agents."""
-    raw = "agent-10001, unknown_hacker_agent, agent-10002, bad-agent-999"
+    """Verifies that _validate_chain_agent_keys accepts configured usernames and rejects unknown/raw keys."""
+    raw = "Visionary, unknown_hacker_agent, Innovator, agent-10001, bad-agent-999"
     valid, invalid = _validate_chain_agent_keys(raw)
 
     assert "agent-10001" in valid
     assert "agent-10002" in valid
     assert "unknown_hacker_agent" in invalid
+    assert "agent-10001" in invalid
     assert "bad-agent-999" in invalid
     assert len(valid) == 2
-    assert len(invalid) == 2
+    assert len(invalid) == 3
 
 
 @pytest.mark.anyio
@@ -120,7 +121,7 @@ async def test_chain_mutation_rejects_unknown_agent_keys():
                         "values": {
                             "fixed_block": {
                                 "set_fixed_chain_input": {
-                                    "value": "agent-10001, invalid_agent_xyz, agent-10002, agent-10003, agent-10014, agent-10012"
+                                    "value": "Visionary, invalid_agent_xyz, agent-10001, Innovator, Sceptic, Tactician, ProductStrategist"
                                 }
                             }
                         }
@@ -146,7 +147,7 @@ async def test_chain_mutation_rejects_unknown_agent_keys():
             input_payload = {
                 "type": "block_actions",
                 "user": {"id": "U_ADMIN"},
-                "actions": [{"action_id": "set_fixed_chain_input", "value": "agent-10001"}],
+                "actions": [{"action_id": "set_fixed_chain_input", "value": "Visionary"}],
             }
             req_input_blocked = MagicMock(spec=Request)
             req_input_blocked.body = AsyncMock(return_value=json.dumps(input_payload).encode("utf-8"))
@@ -194,6 +195,7 @@ async def test_chain_mutation_rejects_unknown_agent_keys():
             assert audit_entry.get("event_type") == "ADMIN_CONFIG_CHANGE"
             assert audit_entry.get("status", "SUCCESS") == "SUCCESS"
             assert "invalid_agent_xyz" in audit_entry.get("details", {}).get("invalid_keys", [])
+            assert "agent-10001" in audit_entry.get("details", {}).get("invalid_keys", [])
     finally:
         apply_workflow(orig_wf)
         delete_workflow(custom_wf_id)

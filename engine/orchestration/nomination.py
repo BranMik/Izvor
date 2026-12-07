@@ -46,7 +46,7 @@ def _canonical_agent_key(agent_ref: str | None) -> str | None:
     """Resolves an agent name or alias to its canonical agent key when configured."""
     if not agent_ref:
         return None
-    return entity_resolver.resolve_agent_name(agent_ref) or agent_ref
+    return entity_resolver.resolve_internal_key(agent_ref) or agent_ref
 
 
 def _remove_agent_and_aliases(channel_id: str, thread_ts: str, agent_key: str) -> None:
@@ -181,7 +181,7 @@ def parse_agent_and_prompt(
 
         match, matched_key, raw_tag = matched_item
         # Strip all matched agent tags from prompt so that multi-tag prompts like
-        # "/[Security Architect] /[agent-10003] /[agent-10002] Pa sad ostatak prompta."
+        # "/[AgentA] /[AgentB] /[AgentC] Pa sad ostatak prompta."
         # leave cleanly "Pa sad ostatak prompta."
         prompt = cleaned_text
         for m, _, _ in tag_matches:

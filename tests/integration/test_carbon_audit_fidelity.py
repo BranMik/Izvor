@@ -903,7 +903,10 @@ async def test_cb12_failed_file_no_false_missing_skill_and_entity_resolver_token
 
         resolver = EntityResolver(agents_config={"agent-10009": {"username": "Risk", "displayname": "Risk"}})
         assert resolver.resolve_candidates("Asterisk") == []
-        assert resolver.resolve_candidates("ask Risk") == ["agent-10009"]
+        assert resolver.resolve_candidates("brisk") == []
+        assert resolver.resolve_candidates("ask Risk") == []
+        assert resolver.resolve_candidates("Risk") == ["agent-10009"]
+        assert resolver.resolve_candidates("the Risk") == ["agent-10009"]
     finally:
         thread_state_manager.cleanup_thread(ch, ts)
 

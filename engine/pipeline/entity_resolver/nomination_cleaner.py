@@ -33,13 +33,21 @@ def strip_all_nominations(text: str) -> str:
 
     from pipeline.entity_resolver.resolver import NOMINATION_TAG_REGEX, entity_resolver
 
-    agents = settings_manager.agents_config or AGENTS_CONFIG
+    agents = dict(settings_manager.agents_config or AGENTS_CONFIG or {})
+    for sys_k in ("Challenger", "Arbitrator"):
+        sys_cfg = (settings_manager.system_agents_config or {}).get(sys_k)
+        if isinstance(sys_cfg, dict) and sys_k not in agents:
+            agents[sys_k] = sys_cfg
+
     agent_tokens: set[str] = set(agents.keys())
     for cfg in agents.values():
         if isinstance(cfg, dict):
             uname = cfg.get("username")
-            if uname:
-                agent_tokens.add(uname)
+            if isinstance(uname, str) and uname.strip():
+                agent_tokens.add(uname.strip())
+            dname = cfg.get("displayname")
+            if isinstance(dname, str) and dname.strip():
+                agent_tokens.add(dname.strip())
 
     for match in NOMINATION_TAG_REGEX.finditer(text):
         raw_tag = match.group(1).strip()

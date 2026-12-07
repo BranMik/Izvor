@@ -677,7 +677,11 @@ def make_mock_acompletion(agent_turn_handler=None, default_content="Response tex
             m.message.tool_calls = None
             return MagicMock(choices=[m], usage=None)
 
-        if "internalrevisor" in sys_content.lower() or "revisor" in sys_content.lower():
+        if (
+            "internalrevisor" in sys_content.lower()
+            or "internal revisor" in sys_content.lower()
+            or "factual consistency" in sys_content.lower()
+        ):
             m = MagicMock()
             m.message.content = "VERDICT: APPROVED"
             m.message.tool_calls = None

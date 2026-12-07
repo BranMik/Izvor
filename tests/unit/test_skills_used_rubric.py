@@ -37,7 +37,7 @@ async def test_post_record_with_single_skill_used():
     ctx.agent_cfg = {"username": "agent-10008", "model": "openai/gpt-4o"}
     ctx.eligible_remaining_agents = ["agent-10011"]
     ctx.remaining = ["agent-10011"]
-    ctx.output.final_text = "I reviewed the architecture.\n\n/[agent-10011]"
+    ctx.output.final_text = "I reviewed the architecture.\n\n/[LegalAdvisor]"
     ctx.output.skills_used = ["knowledge_base_rag"]
     ctx.output.total_prompt_tokens = 500
     ctx.output.total_completion_tokens = 100
@@ -46,8 +46,8 @@ async def test_post_record_with_single_skill_used():
 
     text = posted_payload["text"]
     assert "Skills used: [knowledge_base_rag]" in text
-    # Verify exact ordering: /[agent-10011] then Skills used then {model : p/c}
-    idx_nom = text.index("/[agent-10011]")
+    # Verify exact ordering: /[LegalAdvisor] then Skills used then {model : p/c}
+    idx_nom = text.index("/[LegalAdvisor]")
     idx_skill = text.index("Skills used: [knowledge_base_rag]")
     idx_footer = text.index("{openai/gpt-4o : 500/100}")
 
@@ -78,7 +78,7 @@ async def test_post_record_with_multiple_skills_used():
     ctx.agent_cfg = {"username": "agent-10011", "model": "mistral/mistral-large"}
     ctx.eligible_remaining_agents = ["agent-10001"]
     ctx.remaining = ["agent-10001"]
-    ctx.output.final_text = "Analysis complete.\n\n/[agent-10001]"
+    ctx.output.final_text = "Analysis complete.\n\n/[Visionary]"
     ctx.output.skills_used = ["document_reader", "web_research"]
     ctx.output.total_prompt_tokens = 600
     ctx.output.total_completion_tokens = 150
@@ -87,7 +87,7 @@ async def test_post_record_with_multiple_skills_used():
 
     text = posted_payload["text"]
     assert "Skills used: [document_reader], [web_research]" in text
-    idx_nom = text.index("/[agent-10001]")
+    idx_nom = text.index("/[Visionary]")
     idx_skill = text.index("Skills used: [document_reader], [web_research]")
     idx_footer = text.index("{mistral/mistral-large : 600/150}")
 
@@ -118,7 +118,7 @@ async def test_post_record_omits_skills_used_when_none():
     ctx.agent_cfg = {"username": "agent-10001", "model": "gemini/gemini-3.8-flash"}
     ctx.eligible_remaining_agents = ["agent-10003"]
     ctx.remaining = ["agent-10003"]
-    ctx.output.final_text = "Creative thought.\n\n/[agent-10003]"
+    ctx.output.final_text = "Creative thought.\n\n/[Sceptic]"
     ctx.output.skills_used = []
     ctx.output.total_prompt_tokens = 300
     ctx.output.total_completion_tokens = 50
@@ -190,7 +190,7 @@ async def test_context_prep_records_passively_injected_file_skill():
     assert not ctx.shared_round_evidence or "Sales use cases" not in ctx.shared_round_evidence
 
     # Execute Stage 5 Post & Record to ensure rubric renders
-    ctx.output.final_text = "Analysis from playbook.\n\n/[agent-10003]"
+    ctx.output.final_text = "Analysis from playbook.\n\n/[Sceptic]"
     ctx.output.total_prompt_tokens = 7000
     ctx.output.total_completion_tokens = 500
 

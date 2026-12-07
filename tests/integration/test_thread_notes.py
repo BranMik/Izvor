@@ -254,7 +254,7 @@ async def test_router_invokes_trigger_thread_notes_update():
     configure_llm_completion_fn(
         AsyncMock(
             return_value=MagicMock(
-                choices=[MagicMock(message=MagicMock(content="Hello world [agent-10003]", tool_calls=None))],
+                choices=[MagicMock(message=MagicMock(content="Hello world /[Sceptic]", tool_calls=None))],
                 usage=MagicMock(prompt_tokens=10, completion_tokens=10, total_tokens=20),
             )
         )
@@ -284,7 +284,7 @@ async def test_router_invokes_trigger_thread_notes_update():
     await agent_router.process_and_respond(
         channel_id="C_ROUTER_TEST_2",
         thread_ts="1700000000.888",
-        raw_text="/[agent-10001] only you answer",
+        raw_text="/[Visionary] only you answer",
         bot_user_id="U_BOT",
     )
 

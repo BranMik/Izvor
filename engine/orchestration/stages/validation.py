@@ -32,7 +32,7 @@ if TYPE_CHECKING:
     from orchestration.turn_pipeline import TurnContext
 
 from orchestration.stages.directive_handlers import (
-    get_example_agent_keys as _get_example_agent_keys,
+    get_example_agent_usernames as _get_example_agent_usernames,
     handle_slash_directives,
 )
 
@@ -137,11 +137,17 @@ class ValidationStage:
                 for tag_str, candidates in ambiguous_tags:
                     clean_tag = tag_str.strip("/[](){}:,; \t*~_")
                     lines.append(f"Tag '{clean_tag}' matches multiple candidates:")
-                    for cand in candidates:
+                    first_suggestion = clean_tag
+                    for idx, cand in enumerate(candidates):
                         cfg = (settings_manager.agents_config or AGENTS_CONFIG).get(cand, {})
-                        cand_username = cfg.get("username", cand)
-                        lines.append(f"• {cand} ({cand_username})")
-                    first_suggestion = candidates[0] if candidates else clean_tag
+                        cand_username = entity_resolver.get_username(cand)
+                        cand_displayname = cfg.get("displayname", "") if isinstance(cfg, dict) else ""
+                        if idx == 0:
+                            first_suggestion = cand_username
+                        if cand_displayname and cand_displayname != cand_username:
+                            lines.append(f"• {cand_username} ({cand_displayname})")
+                        else:
+                            lines.append(f"• {cand_username}")
                     lines.append(f"\nPlease specify the exact agent name (e.g. '{first_suggestion}') to proceed.")
                 warning_msg = "\n".join(lines)
 
@@ -166,8 +172,8 @@ class ValidationStage:
                 for tag_str in unrecognized_tags:
                     clean_tag = tag_str.strip("/[](){}:,; \t*~_")
                     lines.append(f"Tag '{clean_tag}' could not be matched to any active agent.")
-                example_keys = _get_example_agent_keys(3)
-                lines.append(f"\nPlease check the agent name or tag a valid agent (e.g. {example_keys}) to proceed.")
+                example_usernames = _get_example_agent_usernames(3)
+                lines.append(f"\nPlease check the agent name or tag a valid agent (e.g. {example_usernames}) to proceed.")
                 warning_msg = "\n".join(lines)
 
                 await post_sys_msg(
@@ -192,7 +198,7 @@ class ValidationStage:
                 thread_state_manager.clear_remaining_agents(ctx.input.channel_id, ctx.input.thread_ts)
 
             if getattr(ctx, "target_agent_override", None):
-                agent_key = ctx.target_agent_override
+                agent_key = entity_resolver.resolve_internal_key(ctx.target_agent_override) or ctx.target_agent_override
                 prompt = ctx.raw_text_cleaned
                 was_explicit_target = True
             else:
@@ -204,12 +210,12 @@ class ValidationStage:
             ctx.was_explicit_target = was_explicit_target
 
             effective_excluded = {
-                entity_resolver.resolve_agent_name(str(a)) or str(a)
+                entity_resolver.resolve_internal_key(str(a)) or str(a)
                 for a in thread_state_manager.get_excluded_agents(ctx.input.channel_id, ctx.input.thread_ts)
             }
             effective_included = list(
                 dict.fromkeys(
-                    entity_resolver.resolve_agent_name(str(a)) or str(a)
+                    entity_resolver.resolve_internal_key(str(a)) or str(a)
                     for a in thread_state_manager.get_included_agents(ctx.input.channel_id, ctx.input.thread_ts)
                 )
             )
@@ -225,14 +231,19 @@ class ValidationStage:
                     await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
                     return {"ok": True, "halted": True, "action": "first"}
 
-                resolved_first = entity_resolver.resolve_agent_name(target_name)
+                resolved_first = (
+                    None
+                    if first_act.params.get("unresolved")
+                    else entity_resolver.resolve_internal_key(target_name)
+                )
                 if not resolved_first:
                     msg = f"⚠️ *Unrecognized Agent*: Agent '{target_name}' could not be matched to any active agent.\n_Please check the agent name or use a valid agent._"
                     await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
                     return {"ok": False, "halted": True, "reason": "unrecognized_agent", "action": "first"}
 
                 if resolved_first in effective_excluded:
-                    msg = f"⚠️ *Agent Excluded*: Agent '{resolved_first}' is excluded from this thread and cannot start the debate."
+                    excluded_display = entity_resolver.get_username(resolved_first)
+                    msg = f"⚠️ *Agent Excluded*: Agent '{excluded_display}' is excluded from this thread and cannot start the debate."
                     await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
                     return {"ok": True, "halted": True, "reason": "agent_excluded", "action": "first"}
 
@@ -257,14 +268,19 @@ class ValidationStage:
                     await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
                     return {"ok": True, "halted": True, "action": "open_debate"}
 
-                resolved_open = entity_resolver.resolve_agent_name(target_name)
+                resolved_open = (
+                    None
+                    if open_debate_act.params.get("unresolved")
+                    else entity_resolver.resolve_internal_key(target_name)
+                )
                 if not resolved_open:
                     msg = f"⚠️ *Unrecognized Agent*: Agent '{target_name}' could not be matched to any active agent.\n_Please check the agent name or use a valid agent._"
                     await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
                     return {"ok": False, "halted": True, "reason": "unrecognized_agent", "action": "open_debate"}
 
                 if resolved_open in effective_excluded:
-                    msg = f"⚠️ *Agent Excluded*: Agent '{resolved_open}' is excluded from this thread and cannot start the debate."
+                    excluded_display = entity_resolver.get_username(resolved_open)
+                    msg = f"⚠️ *Agent Excluded*: Agent '{excluded_display}' is excluded from this thread and cannot start the debate."
                     await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
                     return {"ok": True, "halted": True, "reason": "agent_excluded", "action": "open_debate"}
 
@@ -350,7 +366,8 @@ class ValidationStage:
                         logger.warning(
                             f"[ROUTER] Agent '{ctx.agent_key}' and all remaining agents in thread {ctx.thread_key} are excluded. Halting turn."
                         )
-                        warning_msg = f"⚠️ *Agent Excluded*: Agent '{ctx.agent_key}' was excluded and no other agents are available to continue."
+                        excluded_display = entity_resolver.get_username(ctx.agent_key)
+                        warning_msg = f"⚠️ *Agent Excluded*: Agent '{excluded_display}' was excluded and no other agents are available to continue."
                         await post_sys_msg(
                             channel_id=ctx.input.channel_id,
                             thread_ts=ctx.input.thread_ts,
@@ -658,18 +675,19 @@ class ValidationStage:
             ctx.raw_text_cleaned = ctx.input.raw_text
             target_override = getattr(ctx, "target_agent_override", None)
             excluded = thread_state_manager.get_excluded_agents(ctx.input.channel_id, ctx.input.thread_ts)
+            resolved_override = entity_resolver.resolve_internal_key(target_override) if target_override else None
 
-            if target_override and target_override not in excluded:
-                ctx.agent_key = entity_resolver.resolve_agent_name(target_override) or target_override
+            if resolved_override and resolved_override not in excluded:
+                ctx.agent_key = resolved_override
                 ctx.prompt = ctx.input.raw_text
                 ctx.was_explicit_target = True
                 if not getattr(ctx.input, "isolated_branch", False):
                     for rem_item in list(thread_state_manager.get_remaining_agents(ctx.input.channel_id, ctx.input.thread_ts)):
-                        if rem_item == ctx.agent_key or (entity_resolver.resolve_agent_name(rem_item) or rem_item) == ctx.agent_key:
+                        if rem_item == ctx.agent_key or (entity_resolver.resolve_internal_key(rem_item) or rem_item) == ctx.agent_key:
                             thread_state_manager.remove_remaining_agent(ctx.input.channel_id, ctx.input.thread_ts, rem_item)
             elif getattr(ctx.input, "isolated_branch", False):
                 resolved_fallback = (
-                    entity_resolver.resolve_agent_name(target_override) or target_override
+                    resolved_override or target_override
                     if target_override
                     else None
                 )

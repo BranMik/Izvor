@@ -19,24 +19,31 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
-def get_example_agent_display(default: str = "Agent") -> str:
-    """Returns an example agent display/username from configured agents."""
+def get_example_agent_display(default: str = "AgentName") -> str:
+    """Returns an example agent username (preferring username so unbracketed slash examples work verbatim)."""
     agents = get_agents_config()
     for cfg in agents.values():
         if isinstance(cfg, dict):
-            name = cfg.get("displayname") or cfg.get("username")
+            name = cfg.get("username") or cfg.get("displayname")
             if name:
                 return name
     return default
 
 
-def get_example_agent_keys(count: int = 3) -> str:
-    """Returns comma-separated quoted example agent IDs."""
+def get_example_agent_usernames(count: int = 3) -> str:
+    """Returns comma-separated quoted example agent usernames."""
     agents = get_agents_config()
-    keys = list(agents.keys())[:count]
-    if not keys:
-        return "'agent-id'"
-    return ", ".join(f"'{k}'" for k in keys)
+    usernames: list[str] = []
+    for k, cfg in agents.items():
+        if isinstance(cfg, dict) and cfg.get("username"):
+            usernames.append(str(cfg["username"]))
+        else:
+            usernames.append(str(k))
+        if len(usernames) >= count:
+            break
+    if not usernames:
+        return "'AgentName'"
+    return ", ".join(f"'{u}'" for u in usernames)
 
 
 async def require_directive_admin(
@@ -303,7 +310,7 @@ async def handle_slash_directives(
         if not requested_skill and grant_skill_act.params.get("skills"):
             requested_skill = grant_skill_act.params["skills"][0]
 
-        example_ag = get_example_agent_display("Security Architect")
+        example_ag = get_example_agent_display("AgentName")
         if not requested_skill and not requested_agents:
             msg = (
                 "⚠️ *Missing Parameters*: Please specify a skill and at least one agent.\n"
@@ -348,7 +355,9 @@ async def handle_slash_directives(
 
         if unresolved_agents:
             registered_agents = list(entity_resolver._get_agents_map().keys())
-            avail_ag = ", ".join(f"`{a}`" for a in sorted(registered_agents))
+            avail_ag = ", ".join(
+                f"`{u}`" for u in sorted(entity_resolver.get_username(a) for a in registered_agents)
+            )
             lines.append(
                 f"⚠️ *Unknown agent(s)*: {', '.join(f'`{a}`' for a in unresolved_agents)}.\n_Available agents: {avail_ag}_"
             )
@@ -356,7 +365,7 @@ async def handle_slash_directives(
         if is_valid_skill and resolved_agents:
             thread_skills_manager.grant_agent_skills(ctx.input.channel_id, ctx.input.thread_ts, requested_skill, resolved_agents)
             ttl_hours = app_settings_manager.get_thread_skill_expiration_time()
-            agents_str = ", ".join(f"`{a}`" for a in resolved_agents)
+            agents_str = ", ".join(f"`{entity_resolver.get_username(a)}`" for a in resolved_agents)
             lines.append(
                 f"🎯 *Agent Skill Granted*\n"
                 f"Granted `{requested_skill}` to {agents_str} in this thread for *{ttl_hours:.1f} hours*."
@@ -554,7 +563,7 @@ async def handle_slash_directives(
 
         normalized: list[str] = []
         for ag in raw_agents:
-            canon = entity_resolver.resolve_agent_name(str(ag))
+            canon = entity_resolver.resolve_internal_key(str(ag))
             if canon and canon not in normalized:
                 normalized.append(canon)
         return normalized

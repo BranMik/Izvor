@@ -49,15 +49,15 @@ def test_enforce_valid_nomination_with_control_plane_override():
     base_text = "Here are my final thoughts on the migration."
     remaining = ["agent-10002", "agent-10003"]
 
-    # When control plane explicitly nominates agent-10002
+    # When control plane explicitly nominates Innovator
     result = enforce_valid_nomination(
         text=base_text,
         current_agent_key="agent-10001",
         remaining=remaining,
         force_termination=False,
-        control_plane_nomination="agent-10002",
+        control_plane_nomination="Innovator",
     )
-    assert "/[agent-10002]" in result or "[agent-10002]" in result
+    assert "/[Innovator]" in result
 
 
 def test_arbitrator_persona_and_standby_topology():
@@ -177,21 +177,23 @@ async def test_control_plane_rejects_self_nomination_and_enforces_strip():
 
     # Inline stale self-tag must not survive alongside valid peer nomination or empty remaining
     enforced_peer = enforce_valid_nomination(
-        text="Pass to /[agent-10008] and then /[agent-10002]",
+        text="Pass to /[SecurityArchitect] and then /[Innovator]",
         current_agent_key="agent-10008",
         remaining=["agent-10002", "agent-10008"],
         force_termination=False,
-        control_plane_nomination="agent-10008",
+        control_plane_nomination="SecurityArchitect",
     )
+    assert "/[SecurityArchitect]" not in enforced_peer
     assert "/[agent-10008]" not in enforced_peer
-    assert enforced_peer.endswith("/[agent-10002]")
+    assert enforced_peer.endswith("/[Innovator]")
 
     enforced_self_only = enforce_valid_nomination(
-        text="Assessment complete. /[agent-10008]",
+        text="Assessment complete. /[SecurityArchitect]",
         current_agent_key="agent-10008",
         remaining=["agent-10008"],
         force_termination=False,
     )
+    assert "/[SecurityArchitect]" not in enforced_self_only
     assert "/[agent-10008]" not in enforced_self_only
 
 

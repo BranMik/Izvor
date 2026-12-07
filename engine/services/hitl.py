@@ -349,6 +349,9 @@ async def post_hitl_approval_card(
     fn_args: dict[str, Any],
 ) -> None:
     """Posts an interactive Slack HITL approval card for an already-registered request."""
+    from pipeline.entity_resolver import entity_resolver
+
+    agent_display = entity_resolver.get_username(req.agent_name)
     args_str = str(fn_args).replace("```", "'''")[:1000]
     initiator_note = f"\n*Initiator:* <@{req.initiator_user_id}>" if req.initiator_user_id else ""
     blocks = [
@@ -358,7 +361,7 @@ async def post_hitl_approval_card(
                 "type": "mrkdwn",
                 "text": (
                     f"⚠️ *Action Required: Human-in-the-Loop Approval*\n"
-                    f"Agent *{req.agent_name}* wants to execute a destructive tool.\n"
+                    f"Agent *{agent_display}* wants to execute a destructive tool.\n"
                     f"*Skill:* `{req.skill_name}`\n"
                     f"*Tool:* `{req.fn_name}`{initiator_note}\n"
                     f"*Arguments:* ```{args_str}```"

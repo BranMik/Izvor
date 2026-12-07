@@ -2,6 +2,7 @@ import logging
 import re
 from typing import Any
 
+from pipeline.entity_resolver import entity_resolver
 from prompts.builder import render_prompt_template
 
 logger = logging.getLogger(__name__)
@@ -357,13 +358,14 @@ def build_llm_messages(
             "turn_directives", "orchestration_force_termination"
         )
     elif next_designated_agent:
+        designated_username = entity_resolver.get_username(next_designated_agent)
         orchestration_block = render_prompt_template(
             "turn_directives",
             "orchestration_designated_next",
-            next_designated_agent=next_designated_agent,
+            next_designated_agent=designated_username,
         )
     elif remaining_agents:
-        formatted_agents = ", ".join(f"/[{a}]" for a in remaining_agents)
+        formatted_agents = ", ".join(f"/[{entity_resolver.get_username(a)}]" for a in remaining_agents)
         orchestration_block = render_prompt_template(
             "turn_directives",
             "orchestration_available_agents",

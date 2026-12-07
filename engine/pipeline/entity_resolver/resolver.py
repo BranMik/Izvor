@@ -7,11 +7,22 @@ logger = logging.getLogger(__name__)
 # Canonical unicode-safe tag regex: matches /[TagName] with unicode support
 NOMINATION_TAG_REGEX = re.compile(r"/\[\s*([^\]\r\n]+?)\s*\]", re.UNICODE)
 
+MIN_WORD_PREFIX_LENGTH = 4
+MIN_ACRONYM_LENGTH = 3
+
+
+def split_identifier_words(value: str) -> list[str]:
+    """Splits CamelCase/PascalCase identifiers while keeping uppercase acronyms intact (e.g. 'ROIStrategist' -> ['ROI', 'Strategist'])."""
+    if not value:
+        return []
+    return re.findall(r"[A-Z]+(?=[A-Z][a-z]|$)|[A-Z]?[a-z0-9]+", value)
+
 
 def format_nomination(agent_key: str) -> str:
-    """Formats an agent key into canonical nomination tag format: /[AGENT_KEY]."""
+    """Formats an agent key into canonical user-facing nomination tag format: /[Username]."""
     clean = agent_key.strip().strip("/[]")
-    return f"/[{clean}]"
+    username = entity_resolver.get_username(clean)
+    return f"/[{username}]"
 
 
 class EntityResolver:
@@ -52,9 +63,46 @@ class EntityResolver:
         """Removes whitespace, underscores, and hyphens and lowercases string."""
         return re.sub(r"[\s_\-]+", "", s).lower()
 
-    def resolve_candidates(self, name_str: str) -> list[str]:
+    def get_username(self, agent_key: str) -> str:
+        """Returns the configured username for an internal agent_key, falling back to agent_key."""
+        if not agent_key:
+            return agent_key
+        agents = self._get_agents_map()
+        cfg = agents.get(agent_key)
+        if not isinstance(cfg, dict):
+            key_lower = agent_key.lower()
+            for k, candidate_cfg in agents.items():
+                if k.lower() == key_lower and isinstance(candidate_cfg, dict):
+                    cfg = candidate_cfg
+                    break
+        if isinstance(cfg, dict):
+            username = cfg.get("username")
+            if isinstance(username, str) and username.strip():
+                return username.strip()
+        return agent_key
+
+    def resolve_internal_key(self, ref: str | None) -> str | None:
         """
-        Resolves a name, tag, or username to all matching registered agent keys.
+        Resolves an internal agent key OR external username/displayname reference to its canonical key.
+        Intended strictly for internal orchestration state/queue canonicalization, never external tag parsing.
+        """
+        if not ref:
+            return None
+        cleaned = str(ref).strip().strip("/[](){}:,; \t*~_").strip()
+        if not cleaned:
+            return None
+        agents = self._get_agents_map()
+        cleaned_lower = cleaned.lower()
+        for key in agents:
+            if key.lower() == cleaned_lower:
+                return key
+        return self.resolve_agent_name(ref, strict=False)
+
+    def resolve_candidates(self, name_str: str, *, strict: bool = False) -> list[str]:
+        """
+        Resolves an external name, tag, or username to all matching registered internal agent keys.
+        Raw internal agent keys (e.g. 'agent-10001') are never matched externally.
+        When strict=True (unbracketed slash args), only exact case-insensitive username matches are accepted.
         Returns:
           - [canonical_key] if exactly 1 match is found.
           - [candidate1, candidate2, ...] if ambiguous.
@@ -68,85 +116,83 @@ class EntityResolver:
         if not cleaned:
             return []
 
-        # 1. Exact key match (case-insensitive)
-        for key in agents:
-            if cleaned.lower() == key.lower():
-                return [key]
+        if strict:
+            cleaned_lower = cleaned.lower()
+            for key, cfg in agents.items():
+                if not isinstance(cfg, dict):
+                    continue
+                username = cfg.get("username", "")
+                if isinstance(username, str) and username.strip() and cleaned_lower == username.strip().lower():
+                    return [key]
+            return []
 
-        # 2. Normalized key / username match
+        # 1. Strip leading "the " only when followed by whitespace (never from "there"/"their"/"they")
+        stripped_the = re.sub(r"^the\s+", "", cleaned, flags=re.IGNORECASE).strip()
+        if not stripped_the or stripped_the.lower() == cleaned.lower():
+            stripped_the = ""
+
         norm_cleaned = self.normalize(cleaned)
         if not norm_cleaned:
             return []
+        norm_stripped = self.normalize(stripped_the) if stripped_the else ""
 
-        norm_stripped = (
-            norm_cleaned[3:]
-            if norm_cleaned.startswith("the") and len(norm_cleaned) > 3
-            else None
-        )
-
+        # 2. Exact normalized match against username or displayname
         for key, cfg in agents.items():
-            norm_k = self.normalize(key)
-            if norm_cleaned == norm_k or (norm_stripped and norm_stripped == norm_k):
-                return [key]
+            if not isinstance(cfg, dict):
+                continue
             username = cfg.get("username", "")
-            if username:
+            if isinstance(username, str) and username:
                 norm_u = self.normalize(username)
                 if norm_cleaned == norm_u or (norm_stripped and norm_stripped == norm_u):
                     return [key]
             displayname = cfg.get("displayname", "")
-            if displayname:
+            if isinstance(displayname, str) and displayname:
                 norm_d = self.normalize(displayname)
                 if norm_cleaned == norm_d or (norm_stripped and norm_stripped == norm_d):
                     return [key]
 
-        # 3. Word-level prefix match (e.g. "Vis" -> "agent-10001", "Arch" -> "Security Architect" & "Security Architect")
-        word_matches = []
+        # 3. Exact case-insensitive whole-word match against CamelCase/PascalCase words of username
+        whole_word_matches: list[str] = []
+        cand_forms = [c for c in (norm_cleaned, norm_stripped) if c]
         for key, cfg in agents.items():
-            words = re.findall(r"[A-Z]?[a-z0-9]+", key)
+            if not isinstance(cfg, dict):
+                continue
             username = cfg.get("username")
-            if username:
-                words.extend(re.findall(r"[A-Z]?[a-z0-9]+", username))
-            displayname = cfg.get("displayname")
-            if displayname:
-                words.extend(re.findall(r"[A-Z]?[a-z0-9]+", displayname))
-            if any(w.lower().startswith(norm_cleaned) or (norm_stripped and w.lower().startswith(norm_stripped)) for w in words if w):
-                word_matches.append(key)
-        if word_matches:
-            return list(dict.fromkeys(word_matches))
+            if not isinstance(username, str) or not username:
+                continue
+            words = [
+                w
+                for w in split_identifier_words(username)
+                if len(w) >= MIN_WORD_PREFIX_LENGTH or (w.isupper() and len(w) >= MIN_ACRONYM_LENGTH)
+            ]
+            if any(cand == w.lower() for w in words for cand in cand_forms):
+                whole_word_matches.append(key)
+        if whole_word_matches:
+            return list(dict.fromkeys(whole_word_matches))
 
-        # 4. Substring/role match against key or username
-        cleaned_tokens = set(re.findall(r"[a-z0-9]+", cleaned.lower()))
-        stripped_cleaned = (
-            cleaned[3:].strip() if cleaned.lower().startswith("the") and len(cleaned) > 3 else None
-        )
-        stripped_tokens = set(re.findall(r"[a-z0-9]+", stripped_cleaned.lower())) if stripped_cleaned else set()
-        matches = []
+        # 4. Word-level prefix match (>= MIN_WORD_PREFIX_LENGTH computed after "the " stripping)
+        prefix_candidates = [c for c in (norm_cleaned, norm_stripped) if len(c) >= MIN_WORD_PREFIX_LENGTH]
+        if not prefix_candidates:
+            return []
+
+        word_matches: list[str] = []
         for key, cfg in agents.items():
-            target_strs = [self.normalize(key)]
-            if cfg.get("displayname"):
-                target_strs.append(self.normalize(cfg["displayname"]))
-            if cfg.get("username"):
-                target_strs.append(self.normalize(cfg["username"]))
-            for ts in target_strs:
-                reverse_match = len(ts) >= 4 and (
-                    ts in cleaned_tokens or ts in stripped_tokens
-                )
-                if (
-                    norm_cleaned in ts
-                    or reverse_match
-                    or (norm_stripped and norm_stripped in ts)
-                ):
-                    matches.append(key)
-                    break
+            if not isinstance(cfg, dict):
+                continue
+            username = cfg.get("username")
+            if not isinstance(username, str) or not username:
+                continue
+            words = split_identifier_words(username)
+            if any(w.lower().startswith(cand) for w in words if w for cand in prefix_candidates):
+                word_matches.append(key)
+        return list(dict.fromkeys(word_matches))
 
-        return list(dict.fromkeys(matches))
-
-    def resolve_agent_name(self, name_str: str) -> str | None:
+    def resolve_agent_name(self, name_str: str, *, strict: bool = False) -> str | None:
         """
         Resolves an agent name or tag to its canonical key if unambiguous.
         Returns None if unresolved or ambiguous.
         """
-        candidates = self.resolve_candidates(name_str)
+        candidates = self.resolve_candidates(name_str, strict=strict)
         if len(candidates) == 1:
             return candidates[0]
         return None
@@ -228,7 +274,7 @@ class EntityResolver:
     def sanitize_agent_tags(self, text: str, agent_keys: list[str] | set[str]) -> str:
         """
         Removes slash and square brackets from agent tags to prevent re-triggering nominations.
-        E.g., `/[Security Architect]` -> `Security Architect`.
+        E.g., `/[AgentName]` -> `AgentName`.
         """
         sanitized = text
         for key in agent_keys:

@@ -785,7 +785,7 @@ async def test_revisor_hydrates_passive_file_evidence_across_turns():
         for prompt_text in user_prompts:
             assert "<retrieved_evidence>" in prompt_text
             assert "5000 rps" in prompt_text
-            assert "VERIFIED EVIDENCE [document_reader by agent-10001]:" in prompt_text
+            assert "VERIFIED EVIDENCE [document_reader by Visionary]:" in prompt_text
     finally:
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
@@ -1108,4 +1108,28 @@ def test_revisor_does_not_skip_concise_shared_evidence_turn_and_strips_source_fo
     cleaned = _clean_candidate_message(ctx.output.final_text)
     assert "_Using source extracted by" not in cleaned
     assert "Operations Zone moves from notes to connected workflows" in cleaned
+
+
+def test_plan249_revisor_speaker_aliases_hyphenated_and_unambiguous_tokens():
+    """Plan 249: _speaker_aliases includes hyphenated displaynames and unambiguous >=4-char tokens only."""
+    from orchestration.revisor_service import _speaker_aliases
+
+    sample_agents = {
+        "agent-10001": {"username": "PhilosopherAgent", "displayname": "Jean-Paul Sartre"},
+        "agent-10011": {"username": "LegalAdvisor", "displayname": "Legal Advisor"},
+        "agent-10010": {"username": "SalesAdvisor", "displayname": "Sales Advisor"},
+    }
+    aliases = _speaker_aliases("PhilosopherAgent", agents_config=sample_agents)
+    lowered = {a.lower() for a in aliases}
+    assert "philosopheragent" in lowered
+    assert "jean-paul sartre" in lowered
+    assert "sartre" in lowered
+
+    legal_aliases = _speaker_aliases("LegalAdvisor", agents_config=sample_agents)
+    legal_lowered = {a.lower() for a in legal_aliases}
+    assert "legaladvisor" in legal_lowered
+    assert "legal advisor" in legal_lowered
+    assert "legal" in legal_lowered
+    # "advisor" is shared across LegalAdvisor & SalesAdvisor -> excluded
+    assert "advisor" not in legal_lowered
 

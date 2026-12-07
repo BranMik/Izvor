@@ -27,53 +27,53 @@ def stub_intent_extractor_for_grant_tests():
 
 @pytest.mark.anyio
 async def test_directive_parser_grant_skill_basic():
-    raw = "/grant_skill web_research agent-10008"
+    raw = "/grant_skill web_research SecurityArchitect"
     parsed = await directive_parser.parse(raw)
     act = next((a for a in parsed.actions if a.name == "grant_skill"), None)
     assert act is not None
     assert act.params.get("skill") == "web_research"
-    assert act.params.get("agents") == ["agent-10008"]
+    assert act.params.get("agents") == ["SecurityArchitect"]
 
 
 @pytest.mark.anyio
 async def test_directive_parser_grant_skill_bracketed():
-    raw = "/grant_skill [web_research] [agent-10008]"
+    raw = "/grant_skill [web_research] [SecurityArchitect]"
     parsed = await directive_parser.parse(raw)
     act = next((a for a in parsed.actions if a.name == "grant_skill"), None)
     assert act is not None
     assert act.params.get("skill") == "web_research"
-    assert act.params.get("agents") == ["agent-10008"]
+    assert act.params.get("agents") == ["SecurityArchitect"]
 
 
 @pytest.mark.anyio
 async def test_directive_parser_grant_skill_multiple_agents():
-    raw = "/grant_skill [web_research] [agent-10008] [agent-10001]"
+    raw = "/grant_skill [web_research] [SecurityArchitect] [Visionary]"
     parsed = await directive_parser.parse(raw)
     act = next((a for a in parsed.actions if a.name == "grant_skill"), None)
     assert act is not None
     assert act.params.get("skill") == "web_research"
-    assert "agent-10008" in act.params.get("agents", [])
-    assert "agent-10001" in act.params.get("agents", [])
+    assert "SecurityArchitect" in act.params.get("agents", [])
+    assert "Visionary" in act.params.get("agents", [])
 
 
 @pytest.mark.anyio
 async def test_directive_parser_grant_skill_alias():
-    raw = "/grant-skill web_research agent-10008"
+    raw = "/grant-skill web_research SecurityArchitect"
     parsed = await directive_parser.parse(raw)
     act = next((a for a in parsed.actions if a.name == "grant_skill"), None)
     assert act is not None
     assert act.params.get("skill") == "web_research"
-    assert act.params.get("agents") == ["agent-10008"]
+    assert act.params.get("agents") == ["SecurityArchitect"]
 
 
 @pytest.mark.anyio
 async def test_directive_parser_grant_skill_trailing_text_ignored():
-    raw = "/grant_skill web_research agent-10008 and please tell me about python"
+    raw = "/grant_skill web_research SecurityArchitect and please tell me about python"
     parsed = await directive_parser.parse(raw)
     act = next((a for a in parsed.actions if a.name == "grant_skill"), None)
     assert act is not None
     assert act.params.get("skill") == "web_research"
-    assert act.params.get("agents") == ["agent-10008"]
+    assert act.params.get("agents") == ["SecurityArchitect"]
 
 
 # ---------------------------------------------------------------------------

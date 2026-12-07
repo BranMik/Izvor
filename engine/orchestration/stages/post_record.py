@@ -30,6 +30,7 @@ from orchestration.protocols import PipelineDeps, WorkspaceAdapter, create_defau
 from orchestration.thread_state import thread_state_manager
 from pipeline.entity_resolver import (
     entity_resolver,
+    format_nomination,
 )
 from services.flat_history_recorder import (
     async_record_flat_history,
@@ -47,7 +48,7 @@ logger = logging.getLogger(__name__)
 def _extract_resolved_nomination_keys(text: str) -> list[str]:
     """
     Extracts all bracketed nomination tags from text and resolves each tag to its
-    canonical agent key (e.g. 'The Visionary' -> 'agent-10003').
+    canonical agent key (e.g. 'Visionary' -> 'agent-10001').
     """
     raw_tags = re.findall(r"/\[\s*([^\]\r\n]+?)\s*\]", text)
     resolved: list[str] = []
@@ -61,7 +62,7 @@ def apply_mechanical_word_limit(text: str, max_words: int, grace_buffer: int | N
     """
     Mechanically truncates response text to (max_words + grace_buffer) words if it exceeds that threshold.
     When grace_buffer is None and max_words < 20, uses a 0-word grace buffer so strict short limits hold.
-    Preserves trailing nomination tags (e.g. [agent-10007]) so the debate chain is not disrupted.
+    Preserves trailing nomination tags (e.g. [AgentUsername]) so the debate chain is not disrupted.
     """
     if not text:
         return text
@@ -72,7 +73,7 @@ def apply_mechanical_word_limit(text: str, max_words: int, grace_buffer: int | N
     else:
         buffer_val = get_word_limit_grace_buffer()
     cutoff = max_words + buffer_val
-    # Match any trailing nomination tag at the end: e.g. "... /[agent-10007]" or "... /[agent-10007] next"
+    # Match any trailing nomination tag at the end: e.g. "... /[AgentUsername]" or "... /[AgentUsername] next"
     trailing_tag_pattern = re.compile(
         r"(?:\n+|\s+)\s*(/\[\s*[^\]\r\n]+?\s*\](?:\s+next)?\s*[.!?]?)\s*$",
         re.IGNORECASE | re.UNICODE,
@@ -287,17 +288,17 @@ class PostRecordStage:
                 if ctx.next_designated_agent:
                     next_tag = ctx.next_designated_agent
                     ctx.output.final_text = (
-                        f"(No text response generated) /[{next_tag}] next"
+                        f"(No text response generated) {format_nomination(next_tag)} next"
                     )
                 elif ctx.eligible_remaining_agents:
                     next_tag = ctx.eligible_remaining_agents[0]
                     ctx.output.final_text = (
-                        f"(No text response generated) /[{next_tag}] next"
+                        f"(No text response generated) {format_nomination(next_tag)} next"
                     )
                 elif retries:
                     next_tag = retries[0]
                     ctx.output.final_text = (
-                        f"(No text response generated) /[{next_tag}] next"
+                        f"(No text response generated) {format_nomination(next_tag)} next"
                     )
                 else:
                     ctx.output.final_text = "(No text response generated)"
@@ -522,19 +523,19 @@ class PostRecordStage:
                     ctx.input.channel_id, ctx.input.thread_ts
                 )
             )
-            canon_current = entity_resolver.resolve_agent_name(ctx.agent_key) or ctx.agent_key
-            canon_retries = {entity_resolver.resolve_agent_name(r) or r for r in retries_set}
+            canon_current = entity_resolver.resolve_internal_key(ctx.agent_key) or ctx.agent_key
+            canon_retries = {entity_resolver.resolve_internal_key(r) or r for r in retries_set}
             non_self_remaining = [
                 a
                 for a in (ctx.remaining or [])
-                if (entity_resolver.resolve_agent_name(a) or a) != canon_current
+                if (entity_resolver.resolve_internal_key(a) or a) != canon_current
                 or canon_current in canon_retries
             ]
             if not ctx.input.isolated_branch and canon_current not in canon_retries:
                 for rem_item in list(
                     thread_state_manager.get_remaining_agents(ctx.input.channel_id, ctx.input.thread_ts)
                 ):
-                    if rem_item != canon_current and (entity_resolver.resolve_agent_name(rem_item) or rem_item) == canon_current:
+                    if rem_item != canon_current and (entity_resolver.resolve_internal_key(rem_item) or rem_item) == canon_current:
                         thread_state_manager.remove_remaining_agent(
                             ctx.input.channel_id, ctx.input.thread_ts, rem_item
                         )
@@ -711,14 +712,14 @@ class PostRecordStage:
                         next_agent = other_candidates[0]
                     else:
                         next_agent = random.choice(other_candidates)
-                    next_nomination = f"/[{next_agent}]"
+                    next_nomination = format_nomination(next_agent)
                 elif [a for a in ctx.remaining if a not in standby_exclusions]:
                     eligible_remaining = [a for a in ctx.remaining if a not in standby_exclusions]
                     next_agent = eligible_remaining[0]
-                    next_nomination = f"/[{next_agent}]"
+                    next_nomination = format_nomination(next_agent)
             elif ctx.remaining:
                 next_agent = ctx.remaining[0]
-                next_nomination = f"/[{next_agent}]"
+                next_nomination = format_nomination(next_agent)
             else:
                 next_agent = thread_state_manager.pop_retry_agent(
                     ctx.input.channel_id, ctx.input.thread_ts
@@ -727,7 +728,7 @@ class PostRecordStage:
                     thread_state_manager.mark_already_retried(
                         ctx.input.channel_id, ctx.input.thread_ts, next_agent
                     )
-                    next_nomination = f"/[{next_agent}]"
+                    next_nomination = format_nomination(next_agent)
 
         if next_nomination:
             error_post_text = f"{error_sentence}\n\n{next_nomination}"

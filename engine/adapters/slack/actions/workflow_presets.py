@@ -38,8 +38,9 @@ logger = logging.getLogger("IzvorBackend.SlackInteractivity.WorkflowPresets")
 
 def _validate_chain_agent_keys(raw_value: str) -> tuple[list[str], list[str]]:
     """
-    Parses comma-separated agent keys or names and validates them against known configured agents.
-    Returns (valid_keys, invalid_keys).
+    Parses comma-separated external agent usernames/display names from Slack UI input
+    and validates them strictly via EntityResolver (rejecting raw internal agent-100XX IDs).
+    Returns (valid_keys, invalid_tokens).
     """
     from pipeline.entity_resolver import entity_resolver
 
@@ -48,14 +49,11 @@ def _validate_chain_agent_keys(raw_value: str) -> tuple[list[str], list[str]]:
     valid: list[str] = []
     invalid: list[str] = []
     for token in tokens:
-        if token in known_keys:
-            valid.append(token)
+        resolved = entity_resolver.resolve_agent_name(token)
+        if resolved and resolved in known_keys:
+            valid.append(resolved)
         else:
-            resolved = entity_resolver.resolve_agent_name(token)
-            if resolved and resolved in known_keys:
-                valid.append(resolved)
-            else:
-                invalid.append(token)
+            invalid.append(token)
     return valid, invalid
 
 

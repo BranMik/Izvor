@@ -1006,3 +1006,27 @@ class TestSkillAndCrossReferenceIntegrity:
         assert "disabled MCP server 'disabled_srv'" in joined
 
 
+class TestAgentCountVsMaxTurns:
+    def test_warns_when_agents_exceed_max_discussion_turns(self, caplog):
+        startup_diagnostics.begin_startup_session()
+        payload = _make_payload("agent-10001", "agent-10002", "agent-10003")
+        with caplog.at_level("WARNING"):
+            AppIntegrityValidator.check_agent_count_vs_max_turns(payload, max_discussion_turns=2)
+        assert "exceeds max_discussion_turns" in caplog.text
+        assert any(
+            w["category"] == "agent_settings" and "exceeds max_discussion_turns" in w["message"]
+            for w in startup_diagnostics.get_session_warnings()
+        )
+
+    def test_no_warning_when_within_max_discussion_turns(self, caplog):
+        startup_diagnostics.begin_startup_session()
+        payload = _make_payload("agent-10001", "agent-10002")
+        with caplog.at_level("WARNING"):
+            AppIntegrityValidator.check_agent_count_vs_max_turns(payload, max_discussion_turns=5)
+        assert "exceeds max_discussion_turns" not in caplog.text
+        assert not any(
+            w["category"] == "agent_settings" and "exceeds max_discussion_turns" in w["message"]
+            for w in startup_diagnostics.get_session_warnings()
+        )
+
+

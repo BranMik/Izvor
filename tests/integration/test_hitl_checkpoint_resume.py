@@ -459,7 +459,7 @@ async def test_resume_from_checkpoint_unlocks_skills_control_plane_and_claims_at
     tc_nom = MagicMock()
     tc_nom.id = "c_nom"
     tc_nom.function.name = "nominate_next_speaker"
-    tc_nom.function.arguments = json.dumps({"agent_name": "agent-10002", "rationale": "Architecture handoff"})
+    tc_nom.function.arguments = json.dumps({"agent_name": "Innovator", "rationale": "Architecture handoff"})
     msg2 = MagicMock(content="", tool_calls=[tc_nom])
     msg2.model_dump.return_value = {
         "role": "assistant",
@@ -492,7 +492,7 @@ async def test_resume_from_checkpoint_unlocks_skills_control_plane_and_claims_at
     successes = [r for r in (res1, res2) if r.get("reason") != "checkpoint_already_claimed"]
     assert len(successes) == 1
     assert successes[0].get("ok") is True
-    assert "[agent-10002]" in successes[0].get("final_text", "")
+    assert "/[Innovator]" in successes[0].get("final_text", "")
 
 
 @pytest.mark.anyio

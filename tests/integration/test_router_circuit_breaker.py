@@ -143,7 +143,7 @@ async def test_circuit_breaker_allows_normal_response_when_below_threshold():
     configure_calculate_thread_costs(lambda ch, ts: {"grand_total_cost_usd": 0.20})
 
     mock_choice = MagicMock()
-    mock_choice.message.content = "Normal agent response [agent-10008]"
+    mock_choice.message.content = "Normal agent response /[SecurityArchitect]"
     mock_choice.message.tool_calls = None
 
     mock_response = MagicMock()
@@ -167,7 +167,7 @@ async def test_circuit_breaker_allows_normal_response_when_below_threshold():
     res = await process_and_respond(
         channel_id=channel_id,
         thread_ts=thread_ts,
-        raw_text="[agent-10001] Normal query",
+        raw_text="/[Visionary] Normal query",
         is_bot_trigger=False,
     )
 
@@ -215,7 +215,7 @@ async def test_circuit_breaker_allows_normal_response_when_disabled():
         res = await process_and_respond(
             channel_id=channel_id,
             thread_ts=thread_ts,
-            raw_text="[agent-10001] Normal query",
+            raw_text="/[Visionary] Normal query",
             is_bot_trigger=False,
         )
 
@@ -632,6 +632,7 @@ async def test_mid_turn_tool_loop_circuit_breaker_renders_blocks_suspends_and_sk
         assert res["halted"] is True
         assert res["is_completed"] is False
         assert len(posted) == 1
+        assert "/[Innovator]" not in posted[0]["text"]
         assert "/[agent-10002]" not in posted[0]["text"]
         assert "blocks" in posted[0]
         btn_actions = [

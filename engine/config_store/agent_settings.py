@@ -1035,6 +1035,7 @@ class AgentSettingsManager:
             removed_default_agents=removed_ids,
             agent_sources=agent_sources,
             active_workflow_id=wf_ref,
+            max_discussion_turns=self.system_settings.get_max_discussion_turns(),
         )
 
         checked_agents = checked_payload.get("agents", {})

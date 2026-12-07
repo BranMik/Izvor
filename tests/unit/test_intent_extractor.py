@@ -23,8 +23,8 @@ def test_should_skip_intent_extractor_rules():
     assert intent_extractor.should_skip("/file: test.py /max_words 50 /history 2") is False
     assert intent_extractor.should_skip("/max_words 50 /history 2") is False
     assert intent_extractor.should_skip("explain how this works in 50 words") is False
-    assert intent_extractor.should_skip("/exclude [agent-10011] debate this topic in 50 words") is False
-    assert intent_extractor.should_skip("/exclude [agent-10011] /max_words 50 /history 2") is False
+    assert intent_extractor.should_skip("/exclude [LegalAdvisor] debate this topic in 50 words") is False
+    assert intent_extractor.should_skip("/exclude [LegalAdvisor] /max_words 50 /history 2") is False
     assert intent_extractor.should_skip("<@U0BR4EH6XMY> Test /max_words 5, exclude Visionary") is False
     assert intent_extractor.should_skip("<@U0BR4EH6XMY> Test /max_words 50 /history 2, exclude Visionary") is False
     assert intent_extractor.should_skip("Rasprava /max_words 10, bez Visionary") is False
@@ -69,7 +69,7 @@ async def test_extract_user_intent_success():
                         },
                         "actions": [
                             {"name": "document_reader", "params": {"target_file": "schema.sql"}},
-                            {"name": "exclude_agents", "params": {"agents": ["agent-10011", "agent-10002"]}},
+                            {"name": "exclude_agents", "params": {"agents": ["LegalAdvisor", "Innovator"]}},
                         ],
                     }
                 )
@@ -188,7 +188,7 @@ async def test_directive_parser_uses_intent_extractor_for_all_directives():
                         },
                         "actions": [
                             {"name": "document_reader", "params": {"target_file": "schema.sql"}},
-                            {"name": "exclude_agents", "params": {"agents": ["agent-10011"]}},
+                            {"name": "exclude_agents", "params": {"agents": ["LegalAdvisor"]}},
                         ],
                     }
                 )
@@ -265,7 +265,7 @@ async def test_sandwich_exclusion_and_bot_turn_not_stopped():
                 content=json.dumps(
                     {
                         "modifiers": {"max_words": 5},
-                        "actions": [{"name": "exclude_agents", "params": {"agents": ["agent-10001"]}}],
+                        "actions": [{"name": "exclude_agents", "params": {"agents": ["Visionary"]}}],
                     }
                 )
             )
@@ -273,7 +273,7 @@ async def test_sandwich_exclusion_and_bot_turn_not_stopped():
     ]
 
     mock_choice_1 = MagicMock()
-    mock_choice_1.message.content = "Cut scope ruthlessly. /[agent-10001]"
+    mock_choice_1.message.content = "Cut scope ruthlessly. /[Visionary]"
     mock_choice_1.message.tool_calls = None
     mock_llm_1 = MagicMock(choices=[mock_choice_1], usage=None)
 
@@ -302,6 +302,7 @@ async def test_sandwich_exclusion_and_bot_turn_not_stopped():
     assert len(posted_messages) == 1
     assert posted_messages[0]["username"] == "ScopeOptimizer"
     # Visionary was excluded so remaining sequence corrected nomination to next eligible (LegalAdvisor / SecurityArchitect)
+    assert "/[Visionary]" not in posted_messages[0]["text"]
     assert "/[agent-10001]" not in posted_messages[0]["text"]
     remaining = thread_state_manager.get_remaining_agents(thread_key[0], thread_key[1])
     assert "agent-10001" not in remaining

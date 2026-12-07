@@ -19,7 +19,7 @@ def build_control_plane_tool_schemas(
             "agent_name": {
                 "type": "string",
                 "description": (
-                    "The username, display name, or key of the next agent from the active panel."
+                    "The username or display name of the next agent from the active panel."
                 ),
             },
             "rationale": {
@@ -39,7 +39,7 @@ def build_control_plane_tool_schemas(
                 "name": "nominate_next_speaker",
                 "description": (
                     "Explicitly nominates the next agent to speak in the multi-agent panel, "
-                    "specifying their agent key or username and a concrete rationale/question."
+                    "specifying their username or display name and a concrete rationale/question."
                 ),
                 "parameters": nominate_params,
             },
@@ -101,8 +101,24 @@ TOOL_SCHEMAS: list[dict[str, Any]] = build_control_plane_tool_schemas()
 
 
 
-def _resolve_canonical_agent_key(raw_name: str) -> str:
-    """Resolves a username, display name, or key to its canonical agent key when available."""
+def _resolve_internal_caller_key(raw_name: str) -> str:
+    """Resolves an internal caller reference (key or username) to its canonical agent key."""
+    cleaned = str(raw_name or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        from pipeline.entity_resolver import entity_resolver
+
+        resolved = entity_resolver.resolve_internal_key(cleaned)
+        if resolved:
+            return resolved
+    except (ImportError, AttributeError, KeyError, TypeError, ValueError):
+        return cleaned
+    return cleaned
+
+
+def _resolve_external_agent_key(raw_name: str) -> str:
+    """Resolves an external username or display name to its canonical agent key when available."""
     cleaned = str(raw_name or "").strip()
     if not cleaned:
         return ""
@@ -138,12 +154,18 @@ def handle_nominate_next_speaker(
             "error": "rationale must be non-empty.",
         })
 
-    caller_key = _resolve_canonical_agent_key(agent_name)
-    target_key = _resolve_canonical_agent_key(nominated_raw)
+    caller_key = _resolve_internal_caller_key(agent_name)
+    target_key = _resolve_external_agent_key(nominated_raw)
     if caller_key and target_key and caller_key == target_key:
+        try:
+            from pipeline.entity_resolver import entity_resolver
+
+            caller_display = entity_resolver.get_username(caller_key)
+        except (ImportError, AttributeError, KeyError, TypeError, ValueError):
+            caller_display = caller_key
         return json.dumps({
             "error": (
-                f"Self-nomination is not permitted: '{caller_key}' cannot nominate itself "
+                f"Self-nomination is not permitted: '{caller_display}' cannot nominate itself "
                 f"as the next speaker. Nominate a peer specialist from the remaining panel."
             ),
             "status": "rejected",

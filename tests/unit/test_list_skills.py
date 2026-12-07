@@ -73,8 +73,9 @@ def test_format_skills_directory_markdown():
     assert "`document_reader`" in md
     assert "`web_research`" in md
     assert "*Authorized*:" in md
-    assert "agent-10011" in md
-    assert "agent-10008" in md
+    assert "SecurityArchitect" in md
+    assert "LegalAdvisor" in md
+    assert "agent-100" not in md
 
 
 @pytest.mark.anyio
@@ -91,14 +92,14 @@ async def test_directive_parser_slash_list_skills():
     assert d2.cleaned_prompt == ""
 
     # 3. With tagged agent
-    d3 = await directive_parser.parse("/list_skills [agent-10008]")
+    d3 = await directive_parser.parse("/list_skills [SecurityArchitect]")
     assert any(a.name == "list_skills" for a in d3.actions)
-    assert "[agent-10008]" in d3.cleaned_prompt
+    assert "[SecurityArchitect]" in d3.cleaned_prompt
 
     # 4. Agent first, slash command second
-    d4 = await directive_parser.parse("[agent-10001] /list_skills please explain")
+    d4 = await directive_parser.parse("[Visionary] /list_skills please explain")
     assert any(a.name == "list_skills" for a in d4.actions)
-    assert "[agent-10001]" in d4.cleaned_prompt
+    assert "[Visionary]" in d4.cleaned_prompt
     assert "please explain" in d4.cleaned_prompt
 
 
@@ -155,7 +156,7 @@ async def test_action_run_with_named_agent_halts_exclusively():
     ctx = TurnContext(
         channel_id="C12345",
         thread_ts="1234567.89",
-        raw_text="/list_skills [agent-10008]",
+        raw_text="/list_skills [SecurityArchitect]",
     )
     mock_post = AsyncMock()
     configure_post_system_message(mock_post)
@@ -205,8 +206,10 @@ def test_all_agents_see_skills_in_prompt():
     assert "`document_reader`" in sceptic_prompt
     assert "`document_authoring`" in sceptic_prompt
     assert "`web_research`" in sceptic_prompt
-    assert "agent-10011" in sceptic_prompt
-    assert "agent-10008" in sceptic_prompt
+    assert "LegalAdvisor" in sceptic_prompt
+    assert "SecurityArchitect" in sceptic_prompt
+    skills_section = sceptic_prompt.split("APPLICATION SKILLS DIRECTORY", 1)[1]
+    assert "agent-100" not in skills_section
     # Sceptic must NOT have load_skill tool catalog (0 tool overhead)
     assert "AVAILABLE SKILLS (ON DEMAND VIA `load_skill`)" not in sceptic_prompt
 
@@ -352,7 +355,8 @@ def test_skills_directory_prompt_agent_thread_active():
     thread_skills_manager.grant_agent_skills(channel_id, thread_ts, "document_reader", ["agent-10001"])
 
     dir_prompt = skill_registry.get_skills_directory_prompt(channel_id=channel_id, thread_ts=thread_ts)
-    assert "agent-10001 (Thread Active)" in dir_prompt
+    assert "Visionary (Thread Active)" in dir_prompt
+    assert "agent-10001" not in dir_prompt
 
 
 def test_build_agent_prompt_with_thread_context():
@@ -439,5 +443,28 @@ def test_list_skills_action_survives_slack_messages_first_import():
     )
     proc = subprocess.run([sys.executable, "-u", "-c", code], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, f"Circular import broke list_skills handler:\n{proc.stdout}\n{proc.stderr}"
+
+
+def test_plan249_skills_directory_prompt_summarizes_all_debate_agents(tmp_path):
+    """Plan 249: When every debate agent holds a skill, get_skills_directory_prompt summarizes as All Debate Agents (N)."""
+    from skills.registry import SkillRegistry
+
+    skill_dir = tmp_path / "custom" / "universal_skill"
+    skill_dir.mkdir(parents=True)
+    (skill_dir / "SKILL.md").write_text(
+        "---\nname: universal_skill\ndisplay_name: Universal\ndescription: shared\n"
+        "scope: agent\nrequires_human_ITL: false\nrequires_admin: false\n---\nInstructions.\n",
+        encoding="utf-8",
+    )
+    sample_agents = {
+        "agent-10001": {"username": "Visionary", "skills": ["universal_skill"]},
+        "agent-10002": {"username": "Innovator", "skills": ["universal_skill"]},
+    }
+    reg = SkillRegistry(root_dir=[tmp_path / "custom"], auto_load=True)
+    prompt = reg.get_skills_directory_prompt(agents_cfg=sample_agents)
+
+    assert "All Debate Agents (2)" in prompt
+    assert "agent-10001" not in prompt
+    assert "agent-10002" not in prompt
 
 

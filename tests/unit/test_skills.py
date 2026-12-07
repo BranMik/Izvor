@@ -28,13 +28,18 @@ def mock_agents_config():
 def test_entity_resolver_exact_and_partial(mock_agents_config):
     resolver = EntityResolver(agents_config=mock_agents_config)
 
-    # Exact match
-    assert resolver.resolve_agent_name("agent-10001") == "agent-10001"
-    assert resolver.resolve_agent_name("[agent-10008]") == "agent-10008"
+    # Option A: raw internal IDs are rejected externally
+    assert resolver.resolve_agent_name("agent-10001") is None
+    assert resolver.resolve_agent_name("[agent-10008]") is None
 
-    # Partial / abbreviation match
+    # Exact username / normalized displayname match
+    assert resolver.resolve_agent_name("Visionary") == "agent-10001"
+    assert resolver.resolve_agent_name("[Security Architect]") == "agent-10008"
+
+    # Partial / >=4-char word-prefix match
     assert resolver.resolve_agent_name("Legal") == "agent-10011"
-    assert resolver.resolve_agent_name("[Sec]") == "agent-10008"
+    assert resolver.resolve_agent_name("[Secu]") == "agent-10008"
+    assert resolver.resolve_agent_name("[Sec]") is None
 
     # Ambiguity detection — "Advisor" matches both Legal Advisor and Sales Advisor
     candidates = resolver.resolve_candidates("Advisor")
@@ -65,12 +70,12 @@ def test_entity_resolver_ambiguous_and_unrecognized(mock_agents_config):
 
 def test_entity_resolver_extract_tags(mock_agents_config):
     resolver = EntityResolver(agents_config=mock_agents_config)
-    text = "First /[agent-10001], then /[agent-10011], and finally /[agent-10008]."
+    text = "First /[Visionary], then /[Legal Advisor], and finally /[Security Architect]."
     tagged = resolver.extract_tagged_agents(text)
     assert tagged == ["agent-10001", "agent-10011", "agent-10008"]
 
-    # Plain brackets are ignored and not extracted as tagged agents
-    plain_text = "First [agent-10001], then [agent-10011], and finally [agent-10008]."
+    # Plain brackets and raw agent-100XX IDs are ignored and not extracted as tagged agents
+    plain_text = "First [Visionary], then [Legal Advisor], and finally /[agent-10008]."
     assert resolver.extract_tagged_agents(plain_text) == []
 
 
@@ -85,7 +90,7 @@ async def test_directive_parser_slash_commands():
 
     configure_intent_extractor(noop_intent_extractor)
     parser = DirectiveParser()
-    raw = "/max_words 40 /history 5 /exclude [agent-10011] What is our roadmap?"
+    raw = "/max_words 40 /history 5 /exclude [LegalAdvisor] What is our roadmap?"
     directives = await parser.parse(raw)
 
     assert directives.max_words == 40

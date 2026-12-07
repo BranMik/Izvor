@@ -131,14 +131,14 @@ class ParsedDirectives:
     @property
     def first_agent(self) -> str | None:
         for a in self.actions:
-            if a.name == "first":
+            if a.name == "first" and not a.params.get("unresolved"):
                 return a.params.get("first_agent")
         return None
 
     @property
     def open_debate_agent(self) -> str | None:
         for a in self.actions:
-            if a.name == "open_debate":
+            if a.name == "open_debate" and not a.params.get("unresolved"):
                 return a.params.get("first_agent")
         return None
 
@@ -294,13 +294,20 @@ class DirectiveParser:
                             excluded = list(agents_list)
 
                 elif arg_type == "agent_token":
-                    matched, agent_target, text_cleaned = parse_single_agent_directive(slash_cmd, text_cleaned)
+                    matched, agent_target, is_resolved, text_cleaned = parse_single_agent_directive(
+                        slash_cmd, text_cleaned
+                    )
                     if matched:
                         p_name = param_name or "first_agent"
+                        params_dict: dict[str, Any] = {}
+                        if agent_target:
+                            params_dict[p_name] = agent_target
+                            if not is_resolved:
+                                params_dict["unresolved"] = True
                         actions.append(
                             ActionDirective(
                                 name=skill_def.name,
-                                params={p_name: agent_target} if agent_target else {},
+                                params=params_dict,
                             )
                         )
 
@@ -495,7 +502,7 @@ class DirectiveParser:
             def _resolve_non_tagged_agents(raw_agents: Any) -> list[str]:
                 resolved: list[str] = []
                 for ag in raw_agents or []:
-                    canon = entity_resolver.resolve_agent_name(str(ag))
+                    canon = entity_resolver.resolve_internal_key(str(ag))
                     if canon and canon not in tagged_in_prompt and canon not in resolved:
                         resolved.append(canon)
                 return resolved

@@ -24,8 +24,8 @@ def format_section_title(
     return line
 
 
-def format_agent_heading(username: str, agent_key: str) -> str:
+def format_agent_heading(username: str) -> str:
     """Formats a debate agent roster heading surrounded by three dashes (no blank line)."""
     bar = "─" * AGENT_DASH_COUNT
-    return f"*{bar} {username} {bar}* [{agent_key}]"
+    return f"*{bar} {username} {bar}*"
 

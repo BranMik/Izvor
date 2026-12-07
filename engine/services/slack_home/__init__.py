@@ -3,7 +3,7 @@ from typing import Any
 
 from core.config import is_slack_admin
 from services.slack_home.agents_tab import (
-    _get_example_agent_id,
+    _get_example_agent_username,
     _get_example_agent_names,
     build_agent_roster_blocks,
     build_bulk_actions_blocks,
@@ -219,7 +219,7 @@ def build_app_home_view(
                     "text": (
                         "*Welcome to Izvor Control Hub!*\n"
                         "Manage debate agents and spend limits (circuit-breaker) here.\n\n"
-                        f"💡 *Note:* Disabled agents can still be directly invoked by tagging (e.g. `[{_get_example_agent_id(agents_cfg)}]`)."
+                        f"💡 *Note:* Disabled agents can still be directly invoked by tagging (e.g. `/[{_get_example_agent_username(agents_cfg)}]`)."
                     ),
                 },
             },
@@ -311,7 +311,7 @@ __all__ = [
     "build_admin_required_modal",
     "build_app_home_view",
     "build_edit_workspace_context_modal",
-    "_get_example_agent_id",
+    "_get_example_agent_username",
     "_get_example_agent_names",
     "build_agent_roster_blocks",
     "build_bulk_actions_blocks",

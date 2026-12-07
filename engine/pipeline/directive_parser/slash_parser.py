@@ -166,13 +166,16 @@ def parse_agent_list(slash_cmd: str, text: str) -> tuple[bool, list[str], bool, 
 
             token = t_match.group(1)
             clean_token = token.strip("/[]")
-            resolved = entity_resolver.resolve_agent_name(clean_token) or entity_resolver.resolve_agent_name(token)
+            is_bracketed = (token.startswith("[") and token.endswith("]")) or (
+                token.startswith("/[") and token.endswith("]")
+            )
+            resolved = entity_resolver.resolve_agent_name(clean_token, strict=not is_bracketed)
             if resolved:
                 if resolved not in agents:
                     agents.append(resolved)
                 offset += ws_len + t_match.end()
                 matched_tokens_span_end = curr_idx + offset
-            elif (token.startswith("[") and token.endswith("]")) or (token.startswith("/[") and token.endswith("]")):
+            elif is_bracketed:
                 offset += ws_len + t_match.end()
                 matched_tokens_span_end = curr_idx + offset
             else:
@@ -233,18 +236,19 @@ def parse_token(slash_cmd: str, text: str) -> tuple[bool, str | None, str]:
     return False, None, text
 
 
-def parse_single_agent_directive(slash_cmd: str, text: str) -> tuple[bool, str | None, str]:
+def parse_single_agent_directive(slash_cmd: str, text: str) -> tuple[bool, str | None, bool, str]:
     """
     Extracts a single agent target for commands like /first [Agent] or /open_debate [Agent].
     Supports /cmd [Agent], /cmd /[Agent], /cmd: [Agent], /cmd: Agent, /cmd Agent.
-    Returns (matched: bool, agent: str | None, cleaned_text: str).
+    Unbracketed targets require strict exact username matching; bracketed targets allow aliases/prefixes.
+    Returns (matched: bool, agent: str | None, is_resolved: bool, cleaned_text: str).
     """
     if not text:
-        return False, None, ""
+        return False, None, False, ""
 
     cmd_match = re.search(rf"(?:^|[\r\n\s]){re.escape(slash_cmd)}(?=[\s:=]|$)", text, re.IGNORECASE)
     if not cmd_match:
-        return False, None, text
+        return False, None, False, text
 
     start_idx = cmd_match.start()
     curr_idx = cmd_match.end()
@@ -262,7 +266,7 @@ def parse_single_agent_directive(slash_cmd: str, text: str) -> tuple[bool, str |
 
     if not t_match:
         cleaned_text = remove_command_span(text, start_idx, curr_idx)
-        return True, None, cleaned_text
+        return True, None, False, cleaned_text
 
     raw_token = t_match.group(1)
     clean_token = raw_token.strip("/[]@<> \t")
@@ -270,17 +274,17 @@ def parse_single_agent_directive(slash_cmd: str, text: str) -> tuple[bool, str |
         (raw_token.startswith("[") or raw_token.startswith("/[")) and raw_token.endswith("]")
     ) or raw_token.startswith(("@", "<@"))
 
-    resolved = entity_resolver.resolve_agent_name(clean_token) or entity_resolver.resolve_agent_name(raw_token)
+    resolved = entity_resolver.resolve_agent_name(clean_token, strict=not is_bracketed)
 
     if resolved or is_bracketed or has_explicit_delim:
         matched_span_end = curr_idx + t_match.end()
         target = resolved or clean_token
         cleaned_text = remove_command_span(text, start_idx, matched_span_end)
-        return True, target, cleaned_text
+        return True, target, bool(resolved), cleaned_text
 
     # The token is an ordinary word not intended as an agent target
     cleaned_text = remove_command_span(text, start_idx, cmd_match.end())
-    return True, None, cleaned_text
+    return True, None, False, cleaned_text
 
 
 def parse_grant_skill(slash_cmd: str, text: str) -> tuple[bool, str, list[str], str]:
@@ -338,7 +342,7 @@ def parse_grant_skill(slash_cmd: str, text: str) -> tuple[bool, str, list[str], 
             offset += ws_len + t_match.end()
             matched_tokens_span_end = curr_idx + offset
         else:
-            is_agent = bool(entity_resolver.resolve_agent_name(token_clean))
+            is_agent = bool(entity_resolver.resolve_agent_name(token_clean, strict=not is_bracketed))
             is_first_agent = len(tokens) == 1 and token_clean.lower() not in ("and", "&", "to", "for", "with", "please")
             if is_bracketed or is_agent or is_first_agent:
                 tokens.append(token_clean)
@@ -472,10 +476,10 @@ def parse_token_list(
         if not clean_token:
             break
 
-        # Do not swallow agent tags (e.g., `/usage [agent-10008]`) as invalid command flags
+        # Do not swallow agent tags (e.g., `/usage [AgentUsername]`) as invalid command flags
         is_known_allowed = bool(normalized_allowed and clean_token in normalized_allowed)
         if not is_known_allowed:
-            if is_bracketed or entity_resolver.resolve_agent_name(clean_token):
+            if is_bracketed or entity_resolver.resolve_agent_name(clean_token, strict=True):
                 break
 
         tokens.append(clean_token)
@@ -514,7 +518,7 @@ def strip_all_slash_commands(text: str) -> str:
         elif arg_type == "agent_list":
             _, _, _, cleaned = parse_agent_list(trigger, cleaned)
         elif arg_type in ("agent_token", "agent"):
-            _, _, cleaned = parse_single_agent_directive(trigger, cleaned)
+            _, _, _, cleaned = parse_single_agent_directive(trigger, cleaned)
         elif arg_type in ("file_target", "file"):
             _, _, cleaned = parse_file_target(trigger, cleaned)
         elif arg_type in ("terminal_flag", "flag", "none", None) or skill_def.is_terminal:

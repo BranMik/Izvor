@@ -60,7 +60,11 @@ async def test_internal_loop_multi_agent_custom_flow():
             m.message.tool_calls = None
             return MagicMock(choices=[m], usage=None)
 
-        if "internalrevisor" in sys_content.lower() or "revisor" in sys_content.lower():
+        if (
+            "internalrevisor" in sys_content.lower()
+            or "internal revisor" in sys_content.lower()
+            or "factual consistency" in sys_content.lower()
+        ):
             m = MagicMock()
             m.message.content = "VERDICT: APPROVED"
             m.message.tool_calls = None
@@ -72,9 +76,9 @@ async def test_internal_loop_multi_agent_custom_flow():
 
         mock_choice = MagicMock()
         if turn_counter == 1:
-            mock_choice.message.content = "Innovator response proposing a new idea. /[agent-10011]"
+            mock_choice.message.content = "Innovator response proposing a new idea. /[LegalAdvisor]"
         else:
-            mock_choice.message.content = "LegalAdvisor evaluation and conclusion. /[agent-10008]"
+            mock_choice.message.content = "LegalAdvisor evaluation and conclusion. /[SecurityArchitect]"
         mock_choice.message.tool_calls = None
         mock_response = MagicMock(choices=[mock_choice], usage=None)
         return mock_response
@@ -85,7 +89,7 @@ async def test_internal_loop_multi_agent_custom_flow():
     await orchestrate_discussion(
         channel_id=channel_id,
         thread_ts=thread_ts,
-        raw_text="/[agent-10002] /[agent-10011] What is the best architecture for our caching layer?",
+        raw_text="/[Innovator] /[LegalAdvisor] What is the best architecture for our caching layer?",
     )
 
     # 1. Verify two turns executed
@@ -94,10 +98,11 @@ async def test_internal_loop_multi_agent_custom_flow():
 
     # 2. Verify turn 1 was Innovator, turn 2 was LegalAdvisor
     assert posted_messages[0]["username"] == "Innovator"
-    assert "/[agent-10011]" in posted_messages[0]["text"]
+    assert "/[LegalAdvisor]" in posted_messages[0]["text"]
 
     assert posted_messages[1]["username"] == "LegalAdvisor"
     # LegalAdvisor was the last agent in custom flow, so premature SecurityArchitect tag is stripped
+    assert "/[SecurityArchitect]" not in posted_messages[1]["text"]
     assert "/[agent-10008]" not in posted_messages[1]["text"]
 
     # 3. Verify in-memory history: turn 2 messages contained turn 1 Innovator post
@@ -150,7 +155,11 @@ async def test_internal_loop_user_stop_interruption():
             m.message.tool_calls = None
             return MagicMock(choices=[m], usage=None)
 
-        if "internalrevisor" in sys_content.lower() or "revisor" in sys_content.lower():
+        if (
+            "internalrevisor" in sys_content.lower()
+            or "internal revisor" in sys_content.lower()
+            or "factual consistency" in sys_content.lower()
+        ):
             m = MagicMock()
             m.message.content = "VERDICT: APPROVED"
             m.message.tool_calls = None
@@ -159,7 +168,7 @@ async def test_internal_loop_user_stop_interruption():
         nonlocal turn_counter
         turn_counter += 1
         mock_choice = MagicMock()
-        mock_choice.message.content = f"Turn {turn_counter} completed. /[agent-10011]"
+        mock_choice.message.content = f"Turn {turn_counter} completed. /[LegalAdvisor]"
         mock_choice.message.tool_calls = None
         # Simulate user typing 'stop' right after Turn 1 LLM finishes
         if turn_counter == 1:
@@ -171,7 +180,7 @@ async def test_internal_loop_user_stop_interruption():
     await orchestrate_discussion(
         channel_id=channel_id,
         thread_ts=thread_ts,
-        raw_text="/[agent-10002] /[agent-10011] Discuss caching",
+        raw_text="/[Innovator] /[LegalAdvisor] Discuss caching",
     )
 
     # Verify only Turn 1 LLM ran (then superseded without posting), Turn 2 did not execute

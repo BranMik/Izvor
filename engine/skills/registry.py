@@ -512,17 +512,22 @@ class SkillRegistry:
         return "\n".join(lines) + "\n"
 
     def get_skill_agent_mapping(
-        self, channel_id: str | None = None, thread_ts: str | None = None
+        self,
+        channel_id: str | None = None,
+        thread_ts: str | None = None,
+        *,
+        agents_cfg: dict[str, Any] | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Returns a dictionary mapping each registered skill name to its metadata and authorized agents."""
-        from core.config import AGENTS_CONFIG
+        if agents_cfg is None:
+            from core.config import AGENTS_CONFIG
 
-        try:
-            from config_store.agent_settings import settings_manager
+            try:
+                from config_store.agent_settings import settings_manager
 
-            agents_cfg = settings_manager.agents_config or AGENTS_CONFIG
-        except (ImportError, AttributeError, TypeError):
-            agents_cfg = AGENTS_CONFIG
+                agents_cfg = settings_manager.agents_config or AGENTS_CONFIG
+            except (ImportError, AttributeError, TypeError):
+                agents_cfg = AGENTS_CONFIG
 
         thread_skills: list[str] = []
         thread_agent_skills: dict[str, list[str]] = {}
@@ -571,8 +576,55 @@ class SkillRegistry:
             }
         return mapping
 
+    @staticmethod
+    def _format_authorized_agents_display(
+        raw_agents: list[str],
+        *,
+        agents_cfg: dict[str, Any],
+        summarize_all_debate: bool = False,
+        scope: str = "agent",
+    ) -> str:
+        """Formats authorized agent entries for human/LLM display using usernames (never raw agent-100XX IDs)."""
+        if not raw_agents:
+            return ""
+        if summarize_all_debate and scope == "agent" and agents_cfg:
+            thread_active_suffix = " (Thread Active)"
+            covered_keys = {
+                entry[: -len(thread_active_suffix)] if entry.endswith(thread_active_suffix) else entry
+                for entry in raw_agents
+            }
+            debate_keys = {k for k, v in agents_cfg.items() if isinstance(v, dict)}
+            if debate_keys and debate_keys.issubset(covered_keys):
+                return f"All Debate Agents ({len(debate_keys)})"
+
+        thread_active_suffix = " (Thread Active)"
+        formatted: list[str] = []
+        for entry in raw_agents:
+            if not isinstance(entry, str):
+                formatted.append(str(entry))
+                continue
+            if entry.endswith(thread_active_suffix):
+                base_key = entry[: -len(thread_active_suffix)]
+                cfg = agents_cfg.get(base_key)
+                uname = cfg.get("username", base_key) if isinstance(cfg, dict) else base_key
+                formatted.append(f"{uname}{thread_active_suffix}")
+            elif entry in agents_cfg and isinstance(agents_cfg[entry], dict):
+                formatted.append(str(agents_cfg[entry].get("username") or entry))
+            else:
+                formatted.append(entry)
+        return ", ".join(formatted)
+
     def format_skills_directory_markdown(self, channel_id: str | None = None, thread_ts: str | None = None) -> str:
         """Formats the full platform skills directory into clean Slack markdown."""
+        from core.config import AGENTS_CONFIG
+
+        try:
+            from config_store.agent_settings import settings_manager
+
+            agents_cfg = settings_manager.agents_config or AGENTS_CONFIG
+        except (ImportError, AttributeError, TypeError):
+            agents_cfg = AGENTS_CONFIG
+
         mapping = self.get_skill_agent_mapping(channel_id=channel_id, thread_ts=thread_ts)
         lines = ["*Application Skills & Capabilities Directory*:\n"]
 
@@ -581,7 +633,12 @@ class SkillRegistry:
         modifier_skills = []
 
         for name, info in sorted(mapping.items()):
-            agents_str = ", ".join(info["authorized_agents"])
+            agents_str = self._format_authorized_agents_display(
+                info["authorized_agents"],
+                agents_cfg=agents_cfg,
+                summarize_all_debate=False,
+                scope=info.get("scope", "agent"),
+            )
             desc = info["description"] or "No description provided."
             admin_badge = " (🔒 *Admin Only*)" if info.get("requires_admin") else ""
             entry = f"• `{name}`{admin_badge}: {desc}\n   ↳ *Authorized*: {agents_str}"
@@ -660,16 +717,37 @@ class SkillRegistry:
         )
 
     def get_skills_directory_prompt(
-        self, channel_id: str | None = None, thread_ts: str | None = None
+        self,
+        channel_id: str | None = None,
+        thread_ts: str | None = None,
+        *,
+        agents_cfg: dict[str, Any] | None = None,
     ) -> str:
         """Generates the comprehensive application skills directory for injection into agent system prompts."""
-        mapping = self.get_skill_agent_mapping(channel_id=channel_id, thread_ts=thread_ts)
+        if agents_cfg is None:
+            from core.config import AGENTS_CONFIG
+
+            try:
+                from config_store.agent_settings import settings_manager
+
+                agents_cfg = settings_manager.agents_config or AGENTS_CONFIG
+            except (ImportError, AttributeError, TypeError):
+                agents_cfg = AGENTS_CONFIG
+
+        mapping = self.get_skill_agent_mapping(
+            channel_id=channel_id, thread_ts=thread_ts, agents_cfg=agents_cfg
+        )
         lines = [
             "### APPLICATION SKILLS DIRECTORY",
             "The platform provides the following skills. Beside each skill is the list of agents authorized to use it:",
         ]
         for name, info in sorted(mapping.items()):
-            agents_str = ", ".join(info["authorized_agents"])
+            agents_str = self._format_authorized_agents_display(
+                info["authorized_agents"],
+                agents_cfg=agents_cfg,
+                summarize_all_debate=True,
+                scope=info.get("scope", "agent"),
+            )
             lines.append(f"- `{name}`: {info['description']} (Authorized: {agents_str})")
 
         lines.extend(

@@ -459,7 +459,7 @@ class PIIMasker:
         self._exclusions_data = {}
         self.refresh_allowlist()
 
-    def refresh_allowlist(self) -> None:
+    def refresh_allowlist(self, *, agents_config: dict[str, Any] | None = None) -> None:
         """
         Reconstructs in-memory frozenset allowlists by combining:
         1. Static technical & directive vocabularies
@@ -471,38 +471,43 @@ class PIIMasker:
         sentence_terms: set[str] = set(_STATIC_SENTENCE_START_ALLOWLIST_LOWER)
         manual_excludes: set[str] = set()
 
-        # 1. Agent names from config
-        try:
-            from core.config import AGENTS_CONFIG
-
-            for k, v in AGENTS_CONFIG.items():
-                global_terms.add(k.lower())
+        # 1. Agent names from config (injected or configured)
+        if agents_config is not None:
+            for k, v in agents_config.items():
+                global_terms.add(str(k).lower())
                 if isinstance(v, dict):
                     if v.get("username"):
-                        global_terms.add(v["username"].lower())
+                        global_terms.add(str(v["username"]).lower())
                     if v.get("displayname"):
-                        global_terms.add(v["displayname"].lower())
-                        for word in v["displayname"].lower().split():
-                            global_terms.add(word)
-        except (ImportError, AttributeError, KeyError, TypeError) as e:
-            logger.debug(f"[PII Masker] Skipping AGENTS_CONFIG allowlist load: {e}")
+                        global_terms.add(str(v["displayname"]).lower())
+        else:
+            try:
+                from core.config import AGENTS_CONFIG
 
-        try:
-            from config_store.agent_settings import settings_manager
-
-            cfg = settings_manager.get_agents_config()
-            if cfg:
-                for k, v in cfg.items():
+                for k, v in AGENTS_CONFIG.items():
                     global_terms.add(k.lower())
                     if isinstance(v, dict):
                         if v.get("username"):
                             global_terms.add(v["username"].lower())
                         if v.get("displayname"):
                             global_terms.add(v["displayname"].lower())
-                            for word in v["displayname"].lower().split():
-                                global_terms.add(word)
-        except (ImportError, AttributeError, KeyError, TypeError) as e:
-            logger.debug(f"[PII Masker] Skipping settings_manager allowlist load: {e}")
+            except (ImportError, AttributeError, KeyError, TypeError) as e:
+                logger.debug(f"[PII Masker] Skipping AGENTS_CONFIG allowlist load: {e}")
+
+            try:
+                from config_store.agent_settings import settings_manager
+
+                cfg = settings_manager.get_agents_config()
+                if cfg:
+                    for k, v in cfg.items():
+                        global_terms.add(k.lower())
+                        if isinstance(v, dict):
+                            if v.get("username"):
+                                global_terms.add(v["username"].lower())
+                            if v.get("displayname"):
+                                global_terms.add(v["displayname"].lower())
+            except (ImportError, AttributeError, KeyError, TypeError) as e:
+                logger.debug(f"[PII Masker] Skipping settings_manager allowlist load: {e}")
 
         # 2. Skill terms from exclusions registry
         ex_file = self.active_exclusions_file

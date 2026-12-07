@@ -110,18 +110,18 @@ async def test_stage_post_and_record_mechanical_truncation():
         ctx.eligible_remaining_agents = ["agent-10011"]
         ctx.remaining = ["agent-10011"]
 
-        # 120 words followed by /[agent-10011] tag
+        # 120 words followed by /[LegalAdvisor] tag
         words = [f"word{i}" for i in range(1, 121)]
-        ctx.output.final_text = " ".join(words) + "\n\n/[agent-10011]"
+        ctx.output.final_text = " ".join(words) + "\n\n/[LegalAdvisor]"
 
         res = await pipeline.post_record_stage.stage_post_and_record(ctx)
         assert res is None or res.get("ok", True)
 
         posted_text = posted_payload.get("text", "")
-        # Must retain /[agent-10011] nomination tag
-        assert "/[agent-10011]" in posted_text
+        # Must retain /[LegalAdvisor] nomination tag
+        assert "/[LegalAdvisor]" in posted_text
         # Extract body (excluding token footer {model : p/c} and nomination tag)
-        clean_body = posted_text.split("/[agent-10011]")[0].strip()
+        clean_body = posted_text.split("/[LegalAdvisor]")[0].strip()
         assert len(clean_body.split()) == 100
         assert clean_body.split()[-1] == "word100"
     finally:
@@ -159,12 +159,12 @@ async def test_stage_post_and_record_no_truncation_when_within_limit():
 
         words = [f"word{i}" for i in range(1, 60)]
         original_content = " ".join(words)
-        ctx.output.final_text = original_content + "\n\n/[agent-10011]"
+        ctx.output.final_text = original_content + "\n\n/[LegalAdvisor]"
 
         await pipeline.post_record_stage.stage_post_and_record(ctx)
 
         posted_text = posted_payload.get("text", "")
-        clean_body = posted_text.split("/[agent-10011]")[0].strip()
+        clean_body = posted_text.split("/[LegalAdvisor]")[0].strip()
         assert len(clean_body.split()) == 59
     finally:
         thread_state_manager.clear_max_words(channel, thread_ts)

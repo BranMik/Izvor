@@ -602,3 +602,17 @@ def test_pii_masker_skips_two_letter_uppercase_acronyms_and_keeps_short_names():
     assert "Rome" not in masked
     assert "Ana" not in masked
     assert "Oslo" not in masked
+
+
+def test_pii_masker_does_not_allowlist_split_displayname_words():
+    """Plan 249: Split words from multi-word agent displaynames must not leak into _global_allowlist."""
+    masker = PIIMasker(enable_ner=False)
+    sample_agents = {
+        "agent-10999": {"username": "JohnDoeAdvisor", "displayname": "John Smith"}
+    }
+    masker.refresh_allowlist(agents_config=sample_agents)
+
+    assert "johndoeadvisor" in masker._global_allowlist
+    assert "john smith" in masker._global_allowlist
+    assert "john" not in masker._global_allowlist
+    assert "smith" not in masker._global_allowlist

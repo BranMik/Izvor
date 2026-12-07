@@ -306,41 +306,44 @@ def test_nomination_and_entity_resolver():
     assert isinstance(initial, list)
     assert initial == ["agent-10001", "agent-10002", "agent-10003", "agent-10017", "agent-10012"]
 
-    # Tag extraction with exact and partial tags
-    tags = entity_resolver.extract_tagged_agents("Hello /[agent-10002] and /[agent-10011]")
+    # Tag extraction with exact and partial tags (Option A: external tags use usernames, never agent-100XX)
+    tags = entity_resolver.extract_tagged_agents("Hello /[Innovator] and /[LegalAdvisor]")
     assert tags == ["agent-10002", "agent-10011"]
+    assert entity_resolver.extract_tagged_agents("Hello /[agent-10002] and /[agent-10011]") == []
 
-    partial_tags = entity_resolver.extract_tagged_agents("Hello /[Vis] and /[agent-10011] and /[Inn]")
+    partial_tags = entity_resolver.extract_tagged_agents("Hello /[Visi] and /[LegalAdvisor] and /[Inno]")
     assert partial_tags == ["agent-10001", "agent-10011", "agent-10002"]
 
     # Plain brackets are NOT extracted as agent tags
-    assert entity_resolver.extract_tagged_agents("Hello [agent-10002] and [agent-10011]") == []
+    assert entity_resolver.extract_tagged_agents("Hello [Innovator] and [LegalAdvisor]") == []
 
     # Ambiguous tags should not be extracted as single valid agent tags
     ambig_tags = entity_resolver.extract_tagged_agents("Hello /[Arch] and /[Strategist]")
     assert ambig_tags == ["agent-10008"]
 
     # Detect ambiguous tags
-    detected_ambig = entity_resolver.detect_ambiguous_tags("Hello /[S] and /[Vis]")
+    detected_ambig = entity_resolver.detect_ambiguous_tags("Hello /[Stra] and /[Visi]")
     assert len(detected_ambig) == 1
-    assert detected_ambig[0][0] == "S"
-    assert "agent-10008" in detected_ambig[0][1]
-    assert "agent-10008" in detected_ambig[0][1]
+    assert detected_ambig[0][0] == "Stra"
+    assert "agent-10006" in detected_ambig[0][1]
+    assert "agent-10012" in detected_ambig[0][1]
 
     # Plain brackets do NOT trigger ambiguous tags
-    assert entity_resolver.detect_ambiguous_tags("Hello [Arch] and [Vis]") == []
+    assert entity_resolver.detect_ambiguous_tags("Hello [Arch] and [Visi]") == []
 
-    # Detect unrecognized tags
-    unrecognized = entity_resolver.detect_unrecognized_tags("Hello /[NonExistentAgent] and /[Vis] and [Link](http://a.com)")
-    assert unrecognized == ["NonExistentAgent"]
+    # Detect unrecognized tags (raw agent-100XX is also unrecognized externally)
+    unrecognized = entity_resolver.detect_unrecognized_tags(
+        "Hello /[NonExistentAgent] and /[agent-10001] and /[Visi] and [Link](http://a.com)"
+    )
+    assert unrecognized == ["NonExistentAgent", "agent-10001"]
 
     # Plain brackets do NOT trigger unrecognized tags
-    assert entity_resolver.detect_unrecognized_tags("Hello [NonExistentAgent] and [Vis] and [Link](http://a.com)") == []
+    assert entity_resolver.detect_unrecognized_tags("Hello [NonExistentAgent] and [Visi] and [Link](http://a.com)") == []
 
     # Parse agent and prompt with partial tag
-    agent, prompt, explicit = parse_agent_and_prompt("what do you think /[Inn]", "C1", "T1")
+    agent, prompt, explicit = parse_agent_and_prompt("what do you think /[Inno]", "C1", "T1")
     assert agent == "agent-10002"
-    assert "/[Inn]" not in prompt
+    assert "/[Inno]" not in prompt
     assert prompt == "what do you think"
     assert explicit is True
 
@@ -350,33 +353,33 @@ def test_nomination_and_entity_resolver():
     set_orchestration_mode("sandwich", save=False)
     set_sandwich_config([], [], save=False)
     multi_agent, multi_prompt, multi_explicit = parse_agent_and_prompt(
-        "/[agent-10008] /[agent-10003] /[agent-10002] Pa sad ostatak prompta.", "C1", "T2"
+        "/[SecurityArchitect] /[Sceptic] /[Innovator] Pa sad ostatak prompta.", "C1", "T2"
     )
     assert multi_agent == "agent-10008"
     assert multi_prompt == "Pa sad ostatak prompta."
     assert multi_explicit is True
 
-    # Nomination enforcement
+    # Nomination enforcement emits /[Username]
     res = enforce_valid_nomination(
         text="My thoughts on this architecture.",
         current_agent_key="agent-10001",
         remaining=["agent-10002"],
         force_termination=False,
     )
-    assert "/[agent-10002]" in res
+    assert "/[Innovator]" in res
 
-    # Nomination enforcement recognizing partial nomination
+    # Nomination enforcement recognizing valid nomination (username or alias)
     res_partial_nom = enforce_valid_nomination(
-        text="Over to you /[agent-10002] for your review.",
+        text="Over to you /[Innovator] for your review.",
         current_agent_key="agent-10001",
         remaining=["agent-10002"],
         force_termination=False,
     )
-    assert "/[agent-10002]" in res_partial_nom
+    assert "/[Innovator]" in res_partial_nom
 
     # Complete nomination removal when blocked from nominating (force_termination=True)
     res_term_inline = enforce_valid_nomination(
-        text="My single vision response. /[agent-10003]",
+        text="My single vision response. /[Sceptic]",
         current_agent_key="agent-10001",
         remaining=[],
         force_termination=True,
@@ -384,7 +387,7 @@ def test_nomination_and_entity_resolver():
     assert res_term_inline == "My single vision response."
 
     res_term_leadin = enforce_valid_nomination(
-        text="My single vision response.\n\nNext: /[agent-10003]",
+        text="My single vision response.\n\nNext: /[Sceptic]",
         current_agent_key="agent-10001",
         remaining=[],
         force_termination=True,
@@ -392,7 +395,7 @@ def test_nomination_and_entity_resolver():
     assert res_term_leadin == "My single vision response."
 
     res_term_nom_label = enforce_valid_nomination(
-        text="My single vision response.\n\nNomination: /[agent-10003]",
+        text="My single vision response.\n\nNomination: /[Sceptic]",
         current_agent_key="agent-10001",
         remaining=[],
         force_termination=True,
@@ -400,7 +403,7 @@ def test_nomination_and_entity_resolver():
     assert res_term_nom_label == "My single vision response."
 
     res_term_over_to = enforce_valid_nomination(
-        text="My single vision response. Over to you, /[agent-10003].",
+        text="My single vision response. Over to you, /[Sceptic].",
         current_agent_key="agent-10001",
         remaining=[],
         force_termination=True,
@@ -408,16 +411,16 @@ def test_nomination_and_entity_resolver():
     assert res_term_over_to == "My single vision response."
 
     res_term_intext_mention = enforce_valid_nomination(
-        text="As [agent-10008] noted, we agree with the design. /[agent-10003]",
+        text="As [SecurityArchitect] noted, we agree with the design. /[Sceptic]",
         current_agent_key="agent-10001",
         remaining=[],
         force_termination=True,
     )
-    assert res_term_intext_mention == "As [agent-10008] noted, we agree with the design."
+    assert res_term_intext_mention == "As [SecurityArchitect] noted, we agree with the design."
 
     # Complete nomination removal when no agents remain (natural end of panel)
     res_end_of_panel = enforce_valid_nomination(
-        text="Final conclusions and recommendations.\n\nNext up: /[agent-10002]",
+        text="Final conclusions and recommendations.\n\nNext up: /[Innovator]",
         current_agent_key="agent-10008",
         remaining=[],
         force_termination=False,

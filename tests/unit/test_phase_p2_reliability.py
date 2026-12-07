@@ -120,9 +120,9 @@ async def test_resolution_fallback_all_missing_halts():
 
 
 def test_nomination_unicode_and_format_helpers():
-    """N10: Verify consolidated regex handles unicode and canonical format helper works."""
-    assert format_nomination("agent-10002") == "/[agent-10002]"
-    assert format_nomination("/[agent-10002]") == "/[agent-10002]"
+    """N10: Verify consolidated regex handles unicode and canonical format helper emits /[Username]."""
+    assert format_nomination("agent-10002") == "/[Innovator]"
+    assert format_nomination("/[agent-10002]") == "/[Innovator]"
     assert format_nomination(" [Inženjer] ") == "/[Inženjer]"
 
     # Unicode diacritics matching
@@ -130,14 +130,14 @@ def test_nomination_unicode_and_format_helpers():
     matches = NOMINATION_TAG_REGEX.findall(sample_text)
     assert matches == ["R&D Inženjer", "Agent-Češ"]
 
-    # enforce_valid_nomination uses format_nomination
+    # enforce_valid_nomination uses format_nomination -> /[Username]
     corrected = enforce_valid_nomination(
         text="My report is ready.",
         current_agent_key="agent-10001",
         remaining=["agent-10003"],
         force_termination=False,
     )
-    assert corrected.endswith("\n\n/[agent-10003]")
+    assert corrected.endswith("\n\n/[Sceptic]")
 
 
 def test_mechanical_word_limit_with_unicode_tag():
