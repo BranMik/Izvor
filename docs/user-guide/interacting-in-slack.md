@@ -20,7 +20,7 @@ Trigger a deliberation by mentioning the bot and stating a question, design dile
 @Izvor We are considering migrating our session store from Redis to Postgres row-level JSONB. What are the engineering tradeoffs, security considerations, and cost impacts?
 ```
 Once mentioned:
-1. Izvor's Orchestrator snapshots the active workflow preset configured in [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json) (e.g., `default_review_flow` in `fixed` mode, `default_sandwich` starting with *Scope Optimizer*, *Visionary*, and *User Advocate*, or `parallel_dialectic_flow` in `scatter_gather` mode).
+1. Izvor's Orchestrator snapshots the active workflow preset configured in Slack App Home (`data/state/agent_state.json`, e.g., `default_review_flow` in `fixed` mode, `default_sandwich` starting with *Scope Optimizer*, *Visionary*, and *User Advocate*, or `parallel_dialectic_flow` in `scatter_gather` mode).
 2. Participating personas enter the thread according to the workflow topology.
 3. Each persona posts using its dedicated avatar and display name, appending used skills and token usage footers (`{model : prompt/completion}`).
 

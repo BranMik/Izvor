@@ -94,13 +94,13 @@ To prevent unauthorized workspace members from tampering with agent settings, mo
 
 
 
-The App Home dashboard organizes controls into structured blocks (strictly capped at <100 blocks to comply with Slack Block Kit limits):
+The App Home dashboard omits Block Kit `divider` blocks and instead uses inline dashed headings via [`services/slack_home/formatting.py`](file:///engine/services/slack_home/formatting.py) (supporting up to ~32–34 debate agents within Slack's `<100` block cap):
 
 
 
 ### 1. Active Personas Roster (`agents_tab.py`)
 
-- **Enable / Disable Toggles**: Enable or disable any of the **17 debate personas**.
+- **Enable / Disable Toggles**: Enable or disable any configured debate persona (headings display `{username}` without internal `[agent-100XX]` IDs).
 
 - **Model Overrides & Custom Prompts**: Assign custom LLM models and edit system instructions per persona.
 

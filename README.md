@@ -268,7 +268,7 @@ Defined in [`engine/adapters/slack/events.py`](engine/adapters/slack/events.py),
 
 ### 6.2 Invoking & Steering Agents
 
-Izvor resolves persona keys, usernames, and display names flexibly (e.g., `SecurityArchitect`, `Security Architect`, or `agent-10008` from [`config/settings/agent_settings.json`](config/settings/agent_settings.json)):
+Izvor resolves agent `username`s and `displayname`s cleanly while keeping internal `agent-100XX` IDs hidden from external surfaces (raw `agent-100XX` keys are not accepted in tags, slash commands, or nominations). Unbracketed slash arguments (`/first`, `/open_debate`, `/exclude`, `/include`, `/grant_skill`) require an **exact case-insensitive `username`** (e.g., `SecurityArchitect`), while `/[...]` bracketed tags accept exact `username`, exact `displayname` (e.g., `Security Architect`), or unambiguous `>=4`-character word/prefix matches (`>=3`-character uppercase acronyms such as `ROI`), with no arbitrary substring matching:
 
 - **Default Multi-Agent Panel Debate** — runs the active workflow preset configured in Slack App Home (`data/state/agent_state.json`):
   ```text

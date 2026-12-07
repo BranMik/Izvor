@@ -101,8 +101,8 @@ Could /[Tactician] or /[Product Strategist] evaluate the migration effort?
 ```
 
 ### Extraction & Resolution
-- **Canonical Regex**: `NOMINATION_TAG_REGEX` (aliased as `NOMINATION_TAG_RE` in [`pipeline/entity_resolver/resolver.py`](file:///engine/pipeline/entity_resolver/resolver.py)) matches `/[\s*([^\]\r\n]+?)\s*\]` compiled with `re.UNICODE`, safely recognizing international characters and diacritics (e.g., `č`, `ć`, `š`, `ž`).
-- **Formatting Helper**: `format_nomination(agent_key)` formats any raw agent key into canonical tag syntax (e.g., `/[agent_key]`).
+- **Canonical Regex**: `NOMINATION_TAG_REGEX` in [`pipeline/entity_resolver/resolver.py`](file:///engine/pipeline/entity_resolver/resolver.py) matches `/[\s*([^\]\r\n]+?)\s*\]` compiled with `re.UNICODE`, safely recognizing international characters and diacritics (e.g., `č`, `ć`, `š`, `ž`).
+- **Formatting Helper**: `format_nomination(agent_key)` resolves the persona's external `username` via `get_username()` and formats it into canonical tag syntax (e.g., `/[SecurityArchitect]`), keeping internal `agent-100XX` keys out of external messages.
 - **Candidate Filtering**:
   - The currently speaking persona cannot nominate itself.
   - Personas that have already spoken in the current round are deprioritized to prevent circular echo chambers.
@@ -118,15 +118,24 @@ To prevent unhandled `KeyError` crashes when an agent accidentally nominates a n
 
 ## 🎯 Entity Resolution Engine
 
-Users and agents may refer to personas by nick-names, partial titles, or informal roles. The [`EntityResolver`](file:///engine/pipeline/entity_resolver/resolver.py) maps informal mentions to canonical persona identifiers:
+[`EntityResolver`](file:///engine/pipeline/entity_resolver/resolver.py) enforces strict internal/external identity separation and boundary-safe matching:
 
-| Input Mention | Resolved Persona | Matching Rule |
-|---|---|---|
-| `/[Legal]` | `LegalAdvisor` | Prefix / partial token match |
-| `/[Security]` | `Security Architect` | Substring match |
-| `/[architect]` | `Security Architect` | Role keyword match |
-| `/[visionary]` | `Visionary` | Case-insensitive exact match |
-| `/[summarizer]` | `Scribe` | Semantic alias match |
+- **No External Internal IDs**: Raw internal keys (`agent-100XX`) are never matched externally by `resolve_candidates()` or `resolve_agent_name()` (`resolve_internal_key()` is strictly for internal orchestration state/queue canonicalization).
+- **Strict Unbracketed Slash Arguments (`strict=True`)**: Unbracketed targets passed to `/first`, `/open_debate`, `/exclude`, `/include`, and `/grant_skill` require an **exact case-insensitive `username`** match.
+- **Bracketed Tag Resolution (`/[...]`)**: Strips leading `the ` (`^the\s+` only), rejects arbitrary substrings, and resolves unambiguously in priority order:
+  1. Exact normalized `username` or `displayname` (case-insensitive, ignoring whitespace/underscores/hyphens)
+  2. Exact whole-word match against CamelCase/PascalCase tokens of `username` (`>=4` characters, or `>=3`-character uppercase acronyms such as `ROI`)
+  3. Word-level prefix match against `username` tokens (`>=4` characters)
+
+| Input Mention | Context | Resolved Persona | Matching Rule |
+|---|---|---|---|
+| `/[visionary]` | Bracketed tag | `Visionary` | Exact normalized `username` match |
+| `/[Security Architect]` | Bracketed tag | `SecurityArchitect` | Exact normalized `displayname` match |
+| `/[ROI]` | Bracketed tag | `ROIStrategist` | Uppercase acronym whole-word match (`>=3` chars) |
+| `/[Legal]` | Bracketed tag | `LegalAdvisor` | Whole-word `username` token match (`>=4` chars) |
+| `/[Secu]` | Bracketed tag | `SecurityArchitect` | Word-level `username` prefix match (`>=4` chars) |
+| `/[agent-10008]` / `/[Sec]` | Bracketed tag | *Unresolved (`None`)* | Internal IDs and `<4`-char non-acronym prefixes rejected |
+| `/first Visionary` | Unbracketed slash arg (`strict=True`) | `Visionary` | Exact case-insensitive `username` match |
 
 ---
 
