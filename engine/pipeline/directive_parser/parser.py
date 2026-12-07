@@ -16,9 +16,17 @@ from .slash_parser import (
     parse_terminal_flag,
     parse_token,
     parse_token_list,
+    parse_workflow_target,
 )
 
-_STANDALONE_EXCLUSIVE_ACTIONS = frozenset({"list_skills", "list_agents", "revoke_constraint", "forget_thread", "usage_summary"})
+_STANDALONE_EXCLUSIVE_ACTIONS = frozenset({
+    "list_skills",
+    "list_agents",
+    "list_workflows",
+    "revoke_constraint",
+    "forget_thread",
+    "usage_summary",
+})
 
 logger = logging.getLogger(__name__)
 
@@ -376,6 +384,26 @@ class DirectiveParser:
                     if matched:
                         p_name = param_name or "args"
                         actions.append(ActionDirective(name=skill_def.name, params={p_name: tokens_list}))
+
+                elif arg_type == "workflow_target":
+                    known_wfs = None
+                    try:
+                        from config_store.agent_settings import settings_manager
+
+                        known_wfs = settings_manager.workflow_manager.list_workflows()
+                    except Exception:  # noqa: BLE001
+                        known_wfs = None
+                    matched, target, text_cleaned = parse_workflow_target(
+                        slash_cmd, text_cleaned, known_workflows=known_wfs
+                    )
+                    if matched:
+                        p_name = param_name or "workflow"
+                        actions.append(
+                            ActionDirective(
+                                name=skill_def.name,
+                                params={p_name: target} if target else {},
+                            )
+                        )
 
                 elif arg_type in ("none", "flag"):
                     matched, text_cleaned = parse_terminal_flag(slash_cmd, text_cleaned)

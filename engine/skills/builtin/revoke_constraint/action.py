@@ -30,7 +30,7 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any] 
     msg = ""
     if not target or target in ("all", "everything"):
         thread_state_manager.revoke_all(channel_id, thread_ts)
-        msg = "🗑️ *Revoked all thread constraints* (word limits, language lock, inclusions, and exclusions) for this thread."
+        msg = "🗑️ *Revoked all thread constraints* (word limits, language lock, inclusions, exclusions, and workflow override) for this thread."
     elif target in ("max_words", "max-words", "maxwords"):
         thread_state_manager.clear_max_words(channel_id, thread_ts)
         msg = "🗑️ *Revoked constraint*: `max_words` cleared for this thread."
@@ -55,9 +55,12 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any] 
     elif target in ("modifiers", "modifier"):
         thread_state_manager.clear_format_modifiers(channel_id, thread_ts)
         msg = "🗑️ *Revoked constraint*: `format_modifiers` cleared for this thread."
+    elif target in ("workflow", "workflows", "select_workflow", "select-workflow"):
+        thread_state_manager.clear_workflow_snapshot(channel_id, thread_ts)
+        msg = "🗑️ *Revoked constraint*: Thread workflow override cleared. Reverted to workspace default."
     else:
         logger.warning(f"[REVOKE CONSTRAINT ACTION] Unknown revoke target '{target}' for thread {channel_id}:{thread_ts}")
-        msg = f"⚠️ *Unknown Revoke Target*: `{target}`. Available: `max_words`, `min_words`, `scribe_max_words`, `scribe_min_words`, `exclude`, `include`, `language`, `modifiers`, `all`."
+        msg = f"⚠️ *Unknown Revoke Target*: `{target}`. Available: `max_words`, `min_words`, `scribe_max_words`, `scribe_min_words`, `exclude`, `include`, `language`, `modifiers`, `workflow`, `all`."
 
     if channel_id and thread_ts and msg:
         try:

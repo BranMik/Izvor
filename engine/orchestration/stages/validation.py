@@ -78,7 +78,7 @@ class ValidationStage:
                 return directive_res
 
             # Snapshot active workflow at Turn 1 for mid-thread concurrency isolation
-            # (after slash directives so read-only commands like /list_agents, /list_skills, /usage do not lock the snapshot)
+            # (after slash directives so read-only commands like /list_workflows, /list_agents, /list_skills, /usage do not lock the snapshot)
             if not thread_state_manager.get_workflow_snapshot(ctx.input.channel_id, ctx.input.thread_ts):
                 from config_store.agent_settings import get_workflow_snapshot
 

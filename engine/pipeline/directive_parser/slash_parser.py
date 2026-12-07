@@ -490,6 +490,98 @@ def parse_token_list(
     return True, tokens, cleaned
 
 
+def parse_workflow_target(
+    slash_cmd: str,
+    text: str,
+    known_workflows: list[Any] | None = None,
+) -> tuple[bool, str | None, str]:
+    """
+    Extracts a workflow target (slug, ID, or display name) from a slash command.
+    Supports bracketed [Name], quoted "Name"/'Name', and unbracketed known workflow
+    display names (longest-first, case-insensitive) followed by an optional inline prompt.
+    Returns (matched: bool, target: str | None, cleaned_text: str).
+    """
+    if not text:
+        return False, None, ""
+
+    cmd_match = re.search(
+        rf"(?:^|[\r\n\s]){re.escape(slash_cmd)}(?![a-zA-Z0-9_-])",
+        text,
+        re.IGNORECASE,
+    )
+    if not cmd_match:
+        return False, None, text
+
+    start_idx = cmd_match.start()
+    curr_idx = cmd_match.end()
+
+    # Consume optional same-line delimiter (never crossing newlines)
+    delim_match = re.match(r"[ \t]*[:=]?[ \t]*", text[curr_idx:])
+    if delim_match:
+        curr_idx += delim_match.end()
+
+    remainder = text[curr_idx:]
+
+    # 1. Empty, newline, slash command, or mention → no target
+    if not remainder or remainder[0] in ("\r", "\n", "/") or remainder.startswith("<@"):
+        cleaned = remove_command_span(text, start_idx, curr_idx)
+        return True, None, cleaned
+
+    # 2. Bracketed [Name]
+    bracket_match = re.match(r"^\[([^\]\r\n]+)\]", remainder)
+    if bracket_match:
+        target = bracket_match.group(1).strip()
+        end = curr_idx + bracket_match.end()
+        cleaned = remove_command_span(text, start_idx, end)
+        return True, target, cleaned
+
+    # 3. Quoted "Name" or 'Name'
+    quote_match = re.match(r'^"([^"\r\n]+)"', remainder) or re.match(r"^'([^'\r\n]+)'", remainder)
+    if quote_match:
+        target = quote_match.group(1).strip()
+        end = curr_idx + quote_match.end()
+        cleaned = remove_command_span(text, start_idx, end)
+        return True, target, cleaned
+
+    # 4. Unbracketed known workflow name/id longest-first match
+    if known_workflows:
+        candidates: list[tuple[str, str]] = []
+        for wf in known_workflows:
+            wf_id = str(getattr(wf, "id", "") or "")
+            wf_name = str(getattr(wf, "name", "") or "")
+            if wf_id:
+                candidates.append((wf_id, wf_id))
+            if wf_name and wf_name != wf_id:
+                candidates.append((wf_name, wf_name))
+        # Sort by length descending for longest-first match
+        candidates.sort(key=lambda c: len(c[0]), reverse=True)
+        for cand_match, cand_orig in candidates:
+            if not cand_match:
+                continue
+            pattern = re.compile(
+                rf"^{re.escape(cand_match)}(?=$|[\s,;.!?])",
+                re.IGNORECASE,
+            )
+            m = pattern.match(remainder)
+            if m:
+                target = cand_orig
+                end = curr_idx + m.end()
+                cleaned = remove_command_span(text, start_idx, end)
+                return True, target, cleaned
+
+    # 5. Single-token fallback (slug, reset token, or unknown slug)
+    token_match = re.match(r"^([a-zA-Z0-9_-]+)", remainder)
+    if token_match:
+        target = token_match.group(1)
+        end = curr_idx + token_match.end()
+        cleaned = remove_command_span(text, start_idx, end)
+        return True, target, cleaned
+
+    # No recognizable target — strip just the command
+    cleaned = remove_command_span(text, start_idx, curr_idx)
+    return True, None, cleaned
+
+
 def strip_all_slash_commands(text: str) -> str:
     """
     Dynamically strips all registered slash commands and their arguments
@@ -530,6 +622,15 @@ def strip_all_slash_commands(text: str) -> str:
             allowed_set = {str(t).strip().lower() for t in raw_allowed} if isinstance(raw_allowed, list) else None
             max_toks = int(trg_cfg.get("max_tokens", 2))
             _, _, cleaned = parse_token_list(trigger, cleaned, allowed_tokens=allowed_set, max_tokens=max_toks)
+        elif arg_type == "workflow_target":
+            known_wfs = None
+            try:
+                from config_store.workflow_manager import workflow_manager
+
+                known_wfs = workflow_manager.list_workflows()
+            except Exception:  # noqa: BLE001
+                known_wfs = None
+            _, _, cleaned = parse_workflow_target(trigger, cleaned, known_workflows=known_wfs)
         elif arg_type == "list":
             _, _, cleaned = parse_list(trigger, cleaned)
         else:

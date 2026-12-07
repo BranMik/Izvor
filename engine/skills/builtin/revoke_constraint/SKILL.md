@@ -17,4 +17,4 @@ requires_admin: true
 
 ### REVOKE CONSTRAINT
 Revokes a specific active thread constraint or all constraints.
-Usage: `/revoke_constraint [max_words | min_words | scribe_max_words | scribe_min_words | exclude | include | language | modifiers | all]`
+Usage: `/revoke_constraint [max_words | min_words | scribe_max_words | scribe_min_words | exclude | include | language | modifiers | workflow | all]`

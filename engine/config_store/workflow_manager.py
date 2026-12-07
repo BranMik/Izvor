@@ -6,6 +6,7 @@ import os
 import re
 import tempfile
 from pathlib import Path
+from typing import Literal
 
 from core.models import (
     REQUIRED_DEFAULT_WORKFLOW_IDS,
@@ -131,6 +132,17 @@ class WorkflowManager:
         if engine_path.exists():
             return engine_path
         return None
+
+    def get_workflow_tier(self, workflow_id: str) -> Literal["system", "custom"]:
+        """Returns whether a workflow ID resolves to the system (engine) or custom tier."""
+        clean_id = slugify(workflow_id)
+        if clean_id in REQUIRED_DEFAULT_WORKFLOW_IDS:
+            return "system"
+        engine_exists = (self.engine_workflows_dir / f"{clean_id}.json").exists()
+        custom_exists = (self.workflows_dir / f"{clean_id}.json").exists()
+        if engine_exists and not custom_exists:
+            return "system"
+        return "custom"
 
     def get_workflow(self, workflow_id: str) -> WorkflowPreset | None:
         """Retrieves a workflow preset by its unique ID (checking custom then engine)."""

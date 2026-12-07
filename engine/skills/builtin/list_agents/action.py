@@ -168,13 +168,15 @@ def _resolve_workflow(
     thread_ts: str,
     thread_state_mgr: Any = None,
 ) -> tuple[dict[str, Any], str]:
-    """Returns (workflow_config_dict, source_label). Thread snapshot takes priority."""
+    """Returns (workflow_config_dict, source_label). Thread override > thread snapshot > workspace default."""
     from config_store.agent_settings import settings_manager
 
     tsm = thread_state_mgr or _registry_thread_state_mgr()
     if tsm is not None:
         snap = tsm.get_workflow_snapshot(channel_id, thread_ts)
         if snap:
+            if snap.get("source") == "thread_override":
+                return dict(snap), "Thread Override"
             return dict(snap), "Thread Snapshot"
     return settings_manager.get_workflow_snapshot(), "Workspace Default"
 

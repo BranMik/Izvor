@@ -1,6 +1,6 @@
 # Built-in Skills & Directives Reference
 
-This document provides a complete reference guide for all **24 platform skills and directives** (**4 configurable** in `config/skills/` and **20 built-in** in `engine/skills/builtin/`) supported by **Izvor**, including their tool names, slash command syntax, parameter constraints, and security privilege requirements.
+This document provides a complete reference guide for all **26 platform skills and directives** (**4 configurable** in `config/skills/` and **22 built-in** in `engine/skills/builtin/`) supported by **Izvor**, including their tool names, slash command syntax, parameter constraints, and security privilege requirements.
 
 ---
 
@@ -30,6 +30,8 @@ This document provides a complete reference guide for all **24 platform skills a
 | [`exclude_agents`](#exclude_agents) | Directive | Removes specific personas from the active debate pool (`off` requires Slack Admin). | `/exclude AgentA` | `[exclude: AgentA]` | Standard (`off` = **Slack Admin**) |
 | [`list_skills`](#list_skills) | Directive | Deterministically posts the thread-aware directory of skills and authorized agents directly from `SkillRegistry` (no LLM call) and halts further turns. | `/list_skills` | `[list_skills]` | **Slash Origin Only** |
 | [`list_agents`](#list_agents) | Directive | Deterministically posts the agent roster across thread/workflow/active/system/all scopes with optional `detailed` model/skills/objective breakdown (no LLM call) and halts further turns. | `/list_agents [thread\|workflow\|active\|system\|all] [detailed]` | — *(Slash Only)* | **Slash Origin Only (All Users)** |
+| [`list_workflows`](#list_workflows) | Directive | Deterministically posts built-in and custom workflow presets with active thread override status and optional `detailed` chain breakdown (no LLM call) and halts further turns. | `/list_workflows [all\|active\|system\|custom] [detailed]` | — *(Slash Only)* | **Slash Origin Only (All Users)** |
+| [`select_workflow`](#select_workflow) | Directive | Applies a workflow preset strictly to the current Slack thread (never mutates App Home); supports inline prompt continuation and `off` reset. | `/select_workflow <id\|name\|off> [prompt]` | — *(Slash Only)* | **Slack Admin + Slash Origin** |
 | [`usage_summary`](#usage_summary) | Directive | Deterministically summarizes workspace token consumption and estimated USD expenses from `spend_ledger` (and `test_spend_ledger` when > 0) for day, week, and/or month in `IZVOR_TIMEZONE` (no LLM call) and halts further turns. | `/usage [day\|week\|month] [detailed]` | — *(Slash Only)* | **Slash Origin Only (All Users)** |
 | [`forget_thread`](#forget_thread) | GDPR Purge | Permanently purges persisted SQLite records, flat histories, thread notes, downloads, and caches for the current thread. | `/forget_thread` (`/forget-thread`) | — *(Slash Only)* | **Slack Admin + Slash Origin** |
 

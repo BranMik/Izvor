@@ -22,7 +22,7 @@ from core.config import (
     SYSTEM_AGENTS_CONFIG,
     merge_agent_catalog,
 )
-from core.models import OrchestrationMode, REQUIRED_DEFAULT_WORKFLOW_IDS, is_dialectical_system_agent
+from core.models import OrchestrationMode, REQUIRED_DEFAULT_WORKFLOW_IDS, WorkflowPreset, is_dialectical_system_agent
 from core.paths import (
     AGENT_BACKUP_FILE as BACKUP_FILE,
     AGENT_CUSTOM_BACKUP_FILE,
@@ -1825,6 +1825,54 @@ class AgentSettingsManager:
         logger.info(f"[SETTINGS] Successfully applied workflow preset '{preset.name}' ({preset.id})")
         return True
 
+    def build_workflow_snapshot_for_preset(
+        self,
+        preset: WorkflowPreset,
+        *,
+        source: str = "thread_override",
+    ) -> dict[str, Any]:
+        """
+        Builds a read-only workflow snapshot dict for a given preset without mutating
+        any attribute on self or persisting to disk.
+        """
+        mode_normalized = str(preset.mode or "").strip().lower()
+        if mode_normalized not in (
+            OrchestrationMode.FIXED.value,
+            OrchestrationMode.SCATTER_GATHER.value,
+            OrchestrationMode.SANDWICH.value,
+        ):
+            mode_normalized = OrchestrationMode.SANDWICH.value
+
+        agents = self.agents_config
+        if mode_normalized == OrchestrationMode.FIXED.value:
+            raw_chain = preset.fixed_config.get("chain", [])
+            chain = [
+                k for k in raw_chain if isinstance(k, str) and (not agents or k in agents)
+            ] if isinstance(raw_chain, list) else []
+            return {
+                "workflow_id": preset.id,
+                "mode": mode_normalized,
+                "sandwich_config": {"start_chain": [], "end_chain": []},
+                "fixed_config": {"chain": chain},
+                "source": source,
+            }
+
+        raw_start = preset.sandwich_config.get("start_chain", [])
+        raw_end = preset.sandwich_config.get("end_chain", [])
+        start_chain = [
+            k for k in raw_start if isinstance(k, str) and (not agents or k in agents)
+        ] if isinstance(raw_start, list) else []
+        end_chain = [
+            k for k in raw_end if isinstance(k, str) and (not agents or k in agents)
+        ] if isinstance(raw_end, list) else []
+        return {
+            "workflow_id": preset.id,
+            "mode": mode_normalized,
+            "sandwich_config": {"start_chain": start_chain, "end_chain": end_chain},
+            "fixed_config": {"chain": []},
+            "source": source,
+        }
+
     def get_workflow_snapshot(self) -> dict[str, Any]:
         """Returns a snapshot of the currently active workflow settings."""
         return {
@@ -1832,6 +1880,7 @@ class AgentSettingsManager:
             "mode": self.get_orchestration_mode(),
             "sandwich_config": self.get_sandwich_config(),
             "fixed_config": self.get_fixed_config(),
+            "source": "thread_snapshot",
         }
 
     def reset(self, save: bool = True) -> bool:

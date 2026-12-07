@@ -12,6 +12,7 @@ from orchestration.state import (
     ThreadContextStore,
     TurnRetryStateStore,
 )
+from orchestration.state.discussion_store import is_workflow_override
 
 logger = logging.getLogger(__name__)
 
@@ -250,6 +251,12 @@ class ThreadStateManager:
     def revoke_all(self, channel_id: str, thread_ts: str) -> None:
         self._touch(channel_id, thread_ts)
         self.context.revoke_all(channel_id, thread_ts)
+        self.clear_workflow_snapshot(channel_id, thread_ts)
+
+    def is_workflow_override(self, channel_id: str, thread_ts: str) -> bool:
+        """Returns True if the thread has an explicit admin-set thread_override workflow snapshot."""
+        snap = self.get_workflow_snapshot(channel_id, thread_ts)
+        return is_workflow_override(snap)
 
     def get_file_context(self, channel_id: str, thread_ts: str) -> dict[str, Any] | None:
         return self.context.get_file_context(channel_id, thread_ts)
@@ -498,6 +505,10 @@ class ThreadStateManager:
                 f"[THREAD STATE] Interrupting discussion for thread {(channel_id, thread_ts)}. New generation: {new_gen}"
             )
             self._invalidate_thread_pauses(channel_id, thread_ts)
+            snap_updates: dict[str, Any] = {}
+            existing_snap = self.discussion.get_workflow_snapshot(channel_id, thread_ts)
+            if not is_workflow_override(existing_snap):
+                snap_updates["workflow_snapshot"] = None
             self.discussion._update_fields(
                 channel_id,
                 thread_ts,
@@ -507,10 +518,10 @@ class ThreadStateManager:
                 open_debate=0,
                 stop_requested=0,
                 rounds=0,
-                workflow_snapshot=None,
                 is_pure_skill_task=0,
                 consensus_reached=0,
                 convergence_speakers="[]",
+                **snap_updates,
             )
             self.context._update_fields(
                 channel_id,
@@ -549,6 +560,10 @@ class ThreadStateManager:
         with get_db_transaction(immediate=True) as conn:
             new_gen = self.retry.increment_generation(channel_id, thread_ts)
             self._invalidate_thread_pauses(channel_id, thread_ts)
+            snap_updates: dict[str, Any] = {}
+            existing_snap = self.discussion.get_workflow_snapshot(channel_id, thread_ts)
+            if not is_workflow_override(existing_snap):
+                snap_updates["workflow_snapshot"] = None
             self.discussion._update_fields(
                 channel_id,
                 thread_ts,
@@ -558,10 +573,10 @@ class ThreadStateManager:
                 custom_flow=0,
                 open_debate=0,
                 rounds=0,
-                workflow_snapshot=None,
                 is_pure_skill_task=0,
                 consensus_reached=0,
                 convergence_speakers="[]",
+                **snap_updates,
             )
             self.context._update_fields(
                 channel_id,
@@ -628,6 +643,10 @@ class ThreadStateManager:
         """
         self._touch(channel_id, thread_ts)
         self._invalidate_thread_pauses(channel_id, thread_ts)
+        snap_updates: dict[str, Any] = {}
+        existing_snap = self.discussion.get_workflow_snapshot(channel_id, thread_ts)
+        if not is_workflow_override(existing_snap):
+            snap_updates["workflow_snapshot"] = None
         self.discussion._update_fields(
             channel_id,
             thread_ts,
@@ -637,10 +656,10 @@ class ThreadStateManager:
             open_debate=0,
             stop_requested=0,
             rounds=0,
-            workflow_snapshot=None,
             is_pure_skill_task=0,
             consensus_reached=0,
             convergence_speakers="[]",
+            **snap_updates,
         )
         self.retry.clear_retry_queue(channel_id, thread_ts)
         self.retry.clear_already_retried(channel_id, thread_ts)

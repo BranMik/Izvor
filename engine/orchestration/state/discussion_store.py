@@ -13,6 +13,11 @@ logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
 
 
+def is_workflow_override(snapshot: dict[str, Any] | None) -> bool:
+    """Returns True if the snapshot was explicitly set via /select_workflow (thread_override)."""
+    return isinstance(snapshot, dict) and snapshot.get("source") == "thread_override"
+
+
 class DiscussionStateStore:
     """Manages active discussion tasks, remaining agent queues, custom flow tags, and stop requests per Slack thread using pure SQLite state."""
 

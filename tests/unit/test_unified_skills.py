@@ -260,6 +260,7 @@ def test_declarative_requires_admin_all_skills():
         "grant_skill_for_all",
         "revoke_skill_for_all",
         "revoke_constraint",
+        "select_workflow",
     }
     assert admin_names == expected_admins
     for s in admin_skills:

@@ -124,11 +124,15 @@ class DiscussionLoop:
                 ):
                     accumulated_history.append({"role": "user", "content": initial_raw_text})
 
-                # Snapshot active workflow at Turn 1 for mid-thread concurrency isolation
+                # Snapshot active workflow at Turn 1 for mid-thread concurrency isolation.
+                # Capture locally first; only persist after the turn if it did not halt,
+                # so read-only commands (/list_workflows, /list_agents, /list_skills, /usage)
+                # on Turn 1 never lock a workspace-default snapshot prematurely.
+                pre_turn_snapshot: dict[str, Any] | None = None
                 if not thread_state_manager.get_workflow_snapshot(channel_id, thread_ts):
                     from config_store.agent_settings import get_workflow_snapshot
 
-                    thread_state_manager.set_workflow_snapshot(channel_id, thread_ts, get_workflow_snapshot())
+                    pre_turn_snapshot = get_workflow_snapshot()
 
                 # 2. Run first turn with user prompt
                 turn_kwargs: dict[str, Any] = {
@@ -202,6 +206,13 @@ class DiscussionLoop:
                 ):
                     logger.info(f"[ORCHESTRATOR] Turn 1 completed or ended discussion for thread {thread_key}.")
                     return turn_res
+
+                # Persist the Turn-1 workflow snapshot only now (after halt checks passed)
+                # so read-only Turn-1 commands do not prematurely lock the workspace default.
+                if pre_turn_snapshot is not None and not thread_state_manager.get_workflow_snapshot(
+                    channel_id, thread_ts
+                ):
+                    thread_state_manager.set_workflow_snapshot(channel_id, thread_ts, pre_turn_snapshot)
 
                 # Scatter-Gather Topology Check
                 wf_snap = thread_state_manager.get_workflow_snapshot(channel_id, thread_ts)
