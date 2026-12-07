@@ -109,7 +109,7 @@ cmd /c .venv\Scripts\python.exe -u -m tests.e2e.runner --case TC-01
 ```
 
 ### 3. Running Live AI Evaluation & Rating Suite
-The live evaluation suite measures graded debate quality (1–5 LLM-as-judge), InternalRevisor precision/recall/F1, RAG Recall@K/MRR/scope isolation, and Guardrail holdout accuracy against real models (see [AI Evaluation & Rating Suite](eval-suite.md)):
+The live evaluation suite measures graded debate quality (1–5 LLM-as-judge), InternalRevisor precision/recall/F1, RAG Recall@K/MRR/scope isolation, and Guardrail holdout accuracy against real models. By default it loads your active `config/settings/agent_settings_custom.json` overlay in an isolated temp directory (pass `--base-settings-only` for tracked OOB defaults only) and persists full debate transcripts to `tests/evals/results/eval_<run_id>_transcripts.md` (see [AI Evaluation & Rating Suite](eval-suite.md)):
 
 ```bash
 # CLI runner across all 4 suites with $1.00 spend cap and baseline snapshot
@@ -118,8 +118,11 @@ cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite all --max-cost-
 # Targeted low-cost smoke run
 cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite rag,guardrail --case RAG-01,GRD-01 --max-cost-usd 0.25
 
-# Compare against saved baseline and fail on >5% score regression
-cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite all --compare-baseline baseline --regression-tolerance 0.05 --fail-on-regression
+# Stream live debate eval turns to SLACK_TEST_CHANNEL_ID (zero extra LLM/Slack cost)
+cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite debate --case DEB-01 --live-slack --max-cost-usd 0.30
+
+# Evaluate strictly against base agent_settings.json defaults and compare against baseline
+cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite all --base-settings-only --compare-baseline baseline --regression-tolerance 0.05 --fail-on-regression
 
 # Via pytest:
 cmd /c .venv\Scripts\python.exe -u -m pytest tests/evals/test_evals_suite.py -v

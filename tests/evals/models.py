@@ -118,6 +118,9 @@ class EvalRunReport(BaseModel):
     total_cost_usd: float = 0.0
     total_duration_seconds: float = 0.0
     overall_score: float = 0.0
+    custom_settings_enabled: bool = True
+    custom_settings_applied: bool = False
+    custom_agent_models: dict[str, str] = Field(default_factory=dict)
     suites: dict[str, SuiteSummary] = Field(default_factory=dict)
 
 

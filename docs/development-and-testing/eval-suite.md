@@ -8,7 +8,7 @@ Izvor's **Live AI Evaluation & Rating Suite** (`tests/evals/`) complements deter
 
 - **Live-Only Execution (`tests/evals/`):** Every suite in `tests/evals/` calls real LLM providers and embedding endpoints configured in `.env`. There is no `--mock` mode inside `tests/evals/` (deterministic mocked coverage of the eval framework itself lives in [`tests/unit/test_evals_framework.py`](../../tests/unit/test_evals_framework.py)).
 - **Excluded from Default `pytest`:** `pyproject.toml` lists `"tests/evals"` in `norecursedirs`, so running `pytest` stays fast, offline, and free.
-- **Full State & Path Isolation:** [`eval_isolation()`](../../tests/evals/isolation.py) redirects SQLite (`eval_izvor.db`), agent/system/app settings, workflows, pricing cache, audit logs, flat histories, thread notes, `local_tools` (`agents_resources/`), and LanceDB into a temporary directory so live evals never mutate production files. On teardown (`record_test_spend=True`), it calls `sync_spend_ledger_to_test_ledger(..., source="eval")` to copy isolated live token/USD charges into the canonical DB's `test_spend_ledger` table (surfaced under **Testing (E2E & Evals)** in `/usage` and inside brackets in App Home without affecting production circuit breakers).
+- **Full State & Path Isolation (with Active Custom Overlay Support):** [`eval_isolation()`](../../tests/evals/isolation.py) redirects SQLite (`eval_izvor.db`), agent/system/app settings, workflows, pricing cache, audit logs, flat histories, thread notes, `local_tools` (`agents_resources/`), and LanceDB into a temporary directory so live evals never mutate production files. During live eval runs (`tests.evals.runner` and `tests/evals/test_evals_suite.py`), it copies `config/settings/agent_settings_custom.json` into the temp dir by default so evaluations reflect your real model/skill overrides (pass `--base-settings-only` or `--eval-base-settings-only` for reproducible OOB base defaults). Offline unit tests calling `eval_isolation()` with no override automatically stay isolated from local `agent_settings_custom.json`. If a `debate` case requires a default agent excluded via `removed_default_agents`, `_configure_case_workflow()` fails immediately with an actionable error suggesting restoration or `--base-settings-only`. On teardown (`record_test_spend=True`), it calls `sync_spend_ledger_to_test_ledger(..., source="eval")` to copy isolated live token/USD charges into the canonical DB's `test_spend_ledger` table (surfaced under **Testing (E2E & Evals)** in `/usage` and inside brackets in App Home without affecting production circuit breakers).
 - **Hard Spend Circuit Breaker:** A shared `SpendTracker` checks `--max-cost-usd` (default `$1.00`) before every case and halts cleanly (`budget_halted=true`) if reached. [`RubricJudge.evaluate()`](../../tests/evals/scorers.py) also records live judge token/USD spend via `spend_governance.record_usage(session_id="eval:rubric_judge", ...)` when `completion_fn is None` so judge calls are included in the teardown sync.
 
 ---
@@ -69,6 +69,9 @@ cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite all --compare-b
 # Stream live debate eval exchanges to the Slack testing channel (SLACK_TEST_CHANNEL_ID or --channel) at $0 extra LLM/Slack cost
 cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite debate --case DEB-01 --live-slack --max-cost-usd 0.30
 cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite debate --live-slack --channel C0123456789 --pacing 1.0
+
+# Evaluate strictly against tracked base agent_settings.json defaults (ignoring agent_settings_custom.json)
+cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite all --base-settings-only --max-cost-usd 1.00
 ```
 
 ### Pytest Execution
@@ -76,15 +79,16 @@ cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite debate --live-s
 # Run all eval suites via pytest
 cmd /c .venv\Scripts\python.exe -u -m pytest tests/evals/test_evals_suite.py -v
 
-# Run targeted cases with custom spend cap and optional live Slack mirroring
+# Run targeted cases with custom spend cap, optional live Slack mirroring, or base-settings-only mode
 cmd /c .venv\Scripts\python.exe -u -m pytest tests/evals/test_evals_suite.py -v --eval-case RAG-01,GRD-01 --eval-max-cost-usd 0.25
 cmd /c .venv\Scripts\python.exe -u -m pytest tests/evals/test_evals_suite.py -v --eval-case DEB-01 --eval-live-slack --eval-channel C0123456789 --eval-pacing 1.0
+cmd /c .venv\Scripts\python.exe -u -m pytest tests/evals/test_evals_suite.py -v --eval-base-settings-only
 ```
 
-### Reports (`tests/evals/results/`) & Transcripts
-Each run writes timestamped JSON and Markdown reports (`eval_<run_id>.json`, `eval_<run_id>.md`) and optional baseline snapshots (`baseline.json`) to `tests/evals/results/` (gitignored).
+### Reports (`tests/evals/results/`), Provenance & Transcripts
+Each run writes timestamped JSON and Markdown reports (`eval_<run_id>.json`, `eval_<run_id>.md`) and optional baseline snapshots (`baseline.json`) to `tests/evals/results/` (gitignored). Reports record `custom_settings_enabled`, `custom_settings_applied`, `custom_agent_models` (on `EvalRunReport`), and per-case `agent_models` in `metrics` so baseline diffs remain transparent when comparing local custom overrides against OOB defaults.
 
-For conversational suites (`debate`), complete chronological exchanges (user prompt, agent turns, system/Revisor notices, Scribe notes, HITL cards) are always recorded in `EvalCaseResult.transcript` inside `eval_<run_id>.json` and rendered into a linked companion Markdown file `eval_<run_id>_transcripts.md`. Passing `--live-slack` (or `--eval-live-slack`) also mirrors those turns in real time to `SLACK_TEST_CHANNEL_ID` (or `--channel`), defaulting to `1.0s` pacing (`0.0s` offline), without extra LLM calls.
+For conversational suites (`debate`), complete chronological exchanges (user prompt, agent turns, system/Revisor notices, Scribe notes, HITL cards) are always recorded in `EvalCaseResult.transcript` inside `eval_<run_id>.json` and rendered into a linked companion Markdown file `eval_<run_id>_transcripts.md` (along with the exact active `Agent Models`). Passing `--live-slack` (or `--eval-live-slack`) also mirrors those turns in real time to `SLACK_TEST_CHANNEL_ID` (or `--channel`), defaulting to `1.0s` pacing (`0.0s` offline), without extra LLM calls.
 
 ---
 

@@ -102,6 +102,22 @@ def _has_transcripts(report: EvalRunReport) -> bool:
     return any(bool(case.transcript) for suite in report.suites.values() for case in suite.cases)
 
 
+def _format_agent_settings_summary(report: EvalRunReport, *, include_models: bool = False) -> str:
+    if not report.custom_settings_enabled:
+        return "base defaults only (--base-settings-only)"
+    if report.custom_settings_applied:
+        n = len(report.custom_agent_models)
+        if include_models and report.custom_agent_models:
+            models_str = ", ".join(
+                f"{aid}={model}" for aid, model in sorted(report.custom_agent_models.items())
+            )
+            return f"custom overlay applied ({n} custom/overridden: {models_str})"
+        if n > 0:
+            return f"custom overlay applied ({n} custom/overridden)"
+        return "custom overlay applied (removed default agents)"
+    return "custom overlay enabled (no active overrides; using base defaults)"
+
+
 def render_transcripts_markdown(report: EvalRunReport) -> str:
     """Renders complete recorded conversation exchanges for cases with transcripts."""
     lines = [
@@ -109,6 +125,7 @@ def render_transcripts_markdown(report: EvalRunReport) -> str:
         "",
         f"- **Timestamp (UTC):** {report.timestamp_utc}",
         f"- **Judge Model:** `{report.judge_model}`",
+        f"- **Agent Settings:** {_format_agent_settings_summary(report, include_models=True)}",
         f"- **Summary Report:** [eval_{report.run_id}.md](./eval_{report.run_id}.md)",
         "",
     ]
@@ -130,6 +147,12 @@ def render_transcripts_markdown(report: EvalRunReport) -> str:
             ])
             if topology:
                 lines.append(f"- **Topology:** `{topology}`")
+            raw_agent_models = case.metrics.get("agent_models")
+            if isinstance(raw_agent_models, dict) and raw_agent_models:
+                models_str = ", ".join(
+                    f"`{aid}`=`{model}`" for aid, model in sorted(raw_agent_models.items())
+                )
+                lines.append(f"- **Agent Models:** {models_str}")
             lines.extend([
                 f"- **Cost:** `${case.cost_usd:.6f}`",
                 f"- **Duration:** `{case.duration_seconds:.2f}s`",
@@ -181,6 +204,7 @@ def render_markdown_report(report: EvalRunReport, diff: BaselineDiff | None = No
         "",
         f"- **Timestamp (UTC):** {report.timestamp_utc}",
         f"- **Judge Model:** `{report.judge_model}`",
+        f"- **Agent Settings:** {_format_agent_settings_summary(report, include_models=True)}",
         f"- **Overall Score:** `{report.overall_score:.4f}` (`{report.overall_score * 5.0:.2f} / 5.0`)",
         f"- **Total Spend:** `${report.total_cost_usd:.6f}` (cap: `${report.max_cost_usd:.2f}`, halted: `{report.budget_halted}`)",
         f"- **Total Duration:** `{report.total_duration_seconds:.2f}s`",
@@ -274,6 +298,7 @@ def render_console_summary(report: EvalRunReport, diff: BaselineDiff | None = No
         f"  Izvor AI Evaluation & Rating Summary ({report.run_id})",
         "=" * 78,
         f"  Judge Model:   {report.judge_model}",
+        f"  Settings:      {_format_agent_settings_summary(report, include_models=False)}",
         f"  Overall Score: {report.overall_score:.4f}  ({report.overall_score * 5.0:.2f} / 5.0)",
         f"  Total Spend:   ${report.total_cost_usd:.6f} / ${report.max_cost_usd:.2f}"
         + (" [BUDGET HALTED]" if report.budget_halted else ""),

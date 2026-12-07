@@ -45,6 +45,27 @@ def _configure_case_workflow(case: dict[str, Any]) -> None:
     from config_store.agent_settings import settings_manager
     from config_store.system_settings import system_settings_manager
 
+    required_agents: set[str] = set()
+    for field_name in ("enabled_agents", "start_chain", "end_chain", "fixed_chain"):
+        for aid in case.get(field_name) or []:
+            cleaned = str(aid).strip()
+            if cleaned:
+                required_agents.add(cleaned)
+
+    missing = sorted(aid for aid in required_agents if aid not in settings_manager.agents_config)
+    if missing:
+        removed = settings_manager.get_removed_default_agents()
+        removed_missing = [aid for aid in missing if aid in removed]
+        if removed_missing:
+            raise RuntimeError(
+                f"Eval case {case.get('id', 'case')} requires agent(s) {removed_missing}, "
+                "which are excluded by 'removed_default_agents' in agent_settings_custom.json. "
+                "Restore them or re-run with --base-settings-only."
+            )
+        raise RuntimeError(
+            f"Eval case {case.get('id', 'case')} requires unregistered agent(s): {missing}."
+        )
+
     if case.get("enabled_agents"):
         settings_manager.enabled_agents.clear()
         settings_manager.enabled_agents.update(str(a) for a in case["enabled_agents"])
@@ -258,6 +279,7 @@ async def run_debate_suite(
     live_slack: bool = False,
     live_channel_id: str | None = None,
     pacing: float | None = None,
+    include_custom_settings: bool = True,
 ) -> SuiteSummary:
     """Evaluates live multi-turn dialectical topologies, document grounding, and convergence via RubricJudge."""
     cases = _load_cases(dataset_path, case_ids=case_ids)
@@ -280,13 +302,19 @@ async def run_debate_suite(
             det_checks: dict[str, bool] = {}
             rubric: RubricJudgment | None = None
             case_transcript: list[EvalTranscriptEntry] = []
+            case_custom_settings_applied = False
+            case_agent_models: dict[str, str] = {}
             details = ""
 
             try:
-                with eval_isolation(run_id=run_id) as iso:
+                with eval_isolation(
+                    run_id=run_id,
+                    include_custom_settings=include_custom_settings,
+                ) as iso:
                     importlib.import_module("main")
                     from adapters.slack.events import PROCESSED_EVENTS
                     from agents.usage_agent import usage_tracker
+                    from config_store.agent_settings import settings_manager
                     from config_store.app_settings import set_circuit_breaker_enabled
                     from config_store.system_settings import system_settings_manager
                     from core.config import configure_token, reset_token, set_admin_slack_user_ids_override
@@ -325,6 +353,12 @@ async def run_debate_suite(
                     reset_router_deps()
 
                     _configure_case_workflow(case)
+                    case_custom_settings_applied = iso.custom_settings_applied
+                    case_agent_models = {
+                        aid: str(settings_manager.agents_config[aid].get("model") or "")
+                        for aid in sorted(settings_manager.enabled_agents)
+                        if aid in settings_manager.agents_config
+                    }
                     system_settings_manager.set_debate_turn_pacing_seconds(effective_pacing, save=False)
                     system_settings_manager.set_slack_post_pause_seconds(effective_pacing, save=False)
                     set_circuit_breaker_enabled(False, save=False)
@@ -479,6 +513,8 @@ async def run_debate_suite(
                         "topology": str(case.get("topology", "")),
                         "dimensions": rubric.dimensions if rubric else {},
                         "fatal_flaws": rubric.fatal_flaws if rubric else [],
+                        "custom_settings_applied": case_custom_settings_applied,
+                        "agent_models": case_agent_models,
                     },
                     deterministic_checks=det_checks,
                     rubric=rubric,

@@ -763,3 +763,156 @@ def test_eval_runner_main_rejects_negative_pacing(capsys):
     assert exit_code == 2
     assert "Pacing" in captured.err
 
+
+def test_eval_isolation_custom_settings_overlay_and_pytest_default(tmp_path: Path):
+    from config_store.agent_settings import settings_manager
+    from tests.evals.isolation import eval_isolation, inspect_eval_custom_settings
+
+    custom_file = tmp_path / "agent_settings_custom.json"
+    custom_file.write_text(
+        json.dumps(
+            {
+                "removed_default_agents": [],
+                "agents": {
+                    "agent-10002": {
+                        "model": "openai/gpt-custom-eval-test",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with eval_isolation(record_test_spend=False) as default_iso:
+        assert default_iso.custom_settings_applied is False
+        assert default_iso.custom_agent_models == {}
+        base_model = settings_manager.agents_config["agent-10002"]["model"]
+        assert base_model != "openai/gpt-custom-eval-test"
+
+    with eval_isolation(
+        record_test_spend=False,
+        include_custom_settings=True,
+        custom_settings_source=custom_file,
+    ) as custom_iso:
+        assert custom_iso.custom_settings_applied is True
+        assert custom_iso.custom_agent_models == {"agent-10002": "openai/gpt-custom-eval-test"}
+        assert settings_manager.agents_config["agent-10002"]["model"] == "openai/gpt-custom-eval-test"
+
+    empty_custom = tmp_path / "empty_custom.json"
+    empty_custom.write_text(
+        json.dumps({"removed_default_agents": [], "agents": {}}),
+        encoding="utf-8",
+    )
+    with eval_isolation(
+        record_test_spend=False,
+        include_custom_settings=True,
+        custom_settings_source=empty_custom,
+    ) as empty_iso:
+        assert empty_iso.custom_settings_applied is False
+        assert empty_iso.custom_agent_models == {}
+
+    assert inspect_eval_custom_settings(include_custom_settings=False, custom_settings_source=custom_file) == (
+        False,
+        {},
+    )
+    assert inspect_eval_custom_settings(include_custom_settings=True, custom_settings_source=custom_file) == (
+        True,
+        {"agent-10002": "openai/gpt-custom-eval-test"},
+    )
+
+
+def test_debate_configure_case_workflow_rejects_removed_default_agent(tmp_path: Path):
+    from tests.evals.isolation import eval_isolation
+    from tests.evals.suites.debate_eval import _configure_case_workflow
+
+    custom_file = tmp_path / "removed_custom.json"
+    custom_file.write_text(
+        json.dumps({"removed_default_agents": ["agent-10001"], "agents": {}}),
+        encoding="utf-8",
+    )
+
+    case = {
+        "id": "DEB-01",
+        "topology": "sandwich",
+        "enabled_agents": ["agent-10001", "agent-10008"],
+        "start_chain": ["agent-10001"],
+        "end_chain": ["agent-10008"],
+    }
+
+    with eval_isolation(
+        record_test_spend=False,
+        include_custom_settings=True,
+        custom_settings_source=custom_file,
+    ):
+        with pytest.raises(RuntimeError, match="removed_default_agents") as exc_info:
+            _configure_case_workflow(case)
+        assert "--base-settings-only" in str(exc_info.value)
+
+
+def test_reporting_surfaces_custom_settings_provenance_and_case_models():
+    base_report = EvalRunReport(
+        run_id="20261207_150000",
+        timestamp_utc="2026-12-07T15:00:00+00:00",
+        judge_model="mistral/mistral-large-latest",
+        max_cost_usd=1.0,
+        custom_settings_enabled=False,
+        custom_settings_applied=False,
+    )
+    assert "base defaults only (--base-settings-only)" in render_markdown_report(base_report)
+    assert "base defaults only (--base-settings-only)" in render_console_summary(base_report)
+
+    custom_report = EvalRunReport(
+        run_id="20261207_150500",
+        timestamp_utc="2026-12-07T15:05:00+00:00",
+        judge_model="mistral/mistral-large-latest",
+        max_cost_usd=1.0,
+        custom_settings_enabled=True,
+        custom_settings_applied=True,
+        custom_agent_models={"agent-10002": "openai/gpt-custom-eval-test"},
+        suites={
+            "debate": SuiteSummary(
+                suite="debate",
+                total_cases=1,
+                trials_per_case=1,
+                mean_score=0.9,
+                mean_rating_5=4.5,
+                cases=[
+                    EvalCaseResult(
+                        case_id="DEB-01",
+                        suite="debate",
+                        title="Custom Model Debate",
+                        score=0.9,
+                        rating_5=4.5,
+                        passed=True,
+                        metrics={
+                            "topology": "sandwich",
+                            "agent_models": {
+                                "agent-10001": "gemini/gemini-4-hydrogen",
+                                "agent-10002": "openai/gpt-custom-eval-test",
+                            },
+                        },
+                        transcript=[
+                            EvalTranscriptEntry(
+                                turn=1,
+                                role="agent",
+                                speaker="Innovator",
+                                text="Proposal using custom model.",
+                            )
+                        ],
+                    )
+                ],
+            )
+        },
+    )
+
+    md = render_markdown_report(custom_report)
+    assert "custom overlay applied (1 custom/overridden: agent-10002=openai/gpt-custom-eval-test)" in md
+
+    console = render_console_summary(custom_report)
+    assert "custom overlay applied (1 custom/overridden)" in console
+
+    transcripts_md = render_transcripts_markdown(custom_report)
+    assert "custom overlay applied (1 custom/overridden: agent-10002=openai/gpt-custom-eval-test)" in transcripts_md
+    assert "`agent-10001`=`gemini/gemini-4-hydrogen`, `agent-10002`=`openai/gpt-custom-eval-test`" in transcripts_md
+
+

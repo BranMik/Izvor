@@ -42,6 +42,11 @@ async def test_eval_suite(suite_name: str, request):
         if hasattr(request.config, "getoption")
         else None
     )
+    base_settings_only = (
+        bool(request.config.getoption("eval_base_settings_only"))
+        if hasattr(request.config, "getoption")
+        else False
+    )
     case_ids = {c.strip().upper() for c in str(raw_case).split(",") if c.strip()} if raw_case else None
 
     runner = EvalRunner(
@@ -54,6 +59,7 @@ async def test_eval_suite(suite_name: str, request):
         live_slack=live_slack,
         live_channel_id=live_channel,
         pacing=pacing,
+        include_custom_settings=not base_settings_only,
     )
     report = await runner.run()
     _json_path, _md_path, _transcripts_path = save_report(report, DEFAULT_RESULTS_DIR)

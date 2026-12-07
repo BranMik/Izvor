@@ -6,7 +6,7 @@ import sys
 import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -28,6 +28,8 @@ class EvalIsolationPaths:
     lancedb_dir: Path
     agents_resources_dir: Path
     guardrail_seeded: bool
+    custom_settings_applied: bool = False
+    custom_agent_models: dict[str, str] = field(default_factory=dict)
 
 
 @contextmanager
@@ -37,6 +39,8 @@ def eval_isolation(
     record_test_spend: bool = True,
     run_id: str | None = None,
     test_spend_target_db: Path | None = None,
+    include_custom_settings: bool | None = None,
+    custom_settings_source: Path | None = None,
 ) -> Iterator[EvalIsolationPaths]:
     """
     Isolates all mutable Izvor singletons (SQLite DB, settings, backups, audit logs,
@@ -69,7 +73,12 @@ def eval_isolation(
     from core.database import db_manager
     from core.llm_utils import reset_default_llm_guard, reset_llm_completion_fn
     from core.model_catalog import reset_env_provider
-    from core.paths import PRESIDIO_SKILL_EXCLUSIONS_FILE, WORKFLOWS_DIR as REAL_WORKFLOWS_DIR
+    from core.paths import (
+        AGENT_CUSTOM_BACKUP_FILE as REAL_CUSTOM_BACKUP_FILE,
+        AGENT_SETTINGS_CUSTOM_FILE as REAL_CUSTOM_SETTINGS_FILE,
+        PRESIDIO_SKILL_EXCLUSIONS_FILE,
+        WORKFLOWS_DIR as REAL_WORKFLOWS_DIR,
+    )
     from services.audit_logger import audit_logger
     from services.flat_history_recorder import (
         configure_paths as configure_flat_paths,
@@ -98,6 +107,9 @@ def eval_isolation(
     EmbeddingService.reset_embeddings_fn()
 
     in_pytest = bool(os.getenv("PYTEST_CURRENT_TEST"))
+    effective_include_custom = (
+        (not in_pytest) if include_custom_settings is None else bool(include_custom_settings)
+    )
     prev_db_path = db_manager.db_path
     prev_audit_dir = audit_logger.audit_dir
     prev_pricing_cache = pricing_service.active_cache_file
@@ -136,12 +148,24 @@ def eval_isolation(
 
         temp_settings = iso / "agent_settings.json"
         temp_backup = iso / "agent_settings_backup.json"
+        temp_custom = iso / "agent_settings_custom.json"
+        temp_custom_bak = iso / "agent_settings_custom_backup.json"
         temp_sys_ag = iso / "system_agent_settings.json"
         temp_sys_ag_bak = iso / "system_agent_settings_backup.json"
         if REAL_SETTINGS_FILE.exists():
             shutil.copy2(REAL_SETTINGS_FILE, temp_settings)
         if REAL_BACKUP_FILE.exists():
             shutil.copy2(REAL_BACKUP_FILE, temp_backup)
+        if effective_include_custom:
+            src_custom = (
+                Path(custom_settings_source)
+                if custom_settings_source is not None
+                else REAL_CUSTOM_SETTINGS_FILE
+            )
+            if src_custom.exists():
+                shutil.copy2(src_custom, temp_custom)
+            if custom_settings_source is None and REAL_CUSTOM_BACKUP_FILE.exists():
+                shutil.copy2(REAL_CUSTOM_BACKUP_FILE, temp_custom_bak)
         if REAL_SYS_AGENT_SETTINGS_FILE.exists():
             shutil.copy2(REAL_SYS_AGENT_SETTINGS_FILE, temp_sys_ag)
         if REAL_SYS_AGENT_BACKUP_FILE.exists():
@@ -188,8 +212,8 @@ def eval_isolation(
         settings_manager.configure_paths(
             settings_file=temp_settings,
             backup_file=temp_backup,
-            custom_settings_file=iso / "agent_settings_custom.json",
-            custom_backup_file=iso / "agent_settings_custom_backup.json",
+            custom_settings_file=temp_custom,
+            custom_backup_file=temp_custom_bak,
             agent_state_file=iso / "agent_state.json",
             agent_state_backup_file=iso / "agent_state_backup.json",
             system_agent_settings_file=temp_sys_ag,
@@ -197,6 +221,15 @@ def eval_isolation(
             workflows_dir=temp_wf,
         )
         settings_manager.load()
+        agent_sources = settings_manager.get_agent_sources()
+        removed_defaults = settings_manager.get_removed_default_agents()
+        custom_agent_models = {
+            aid: str(settings_manager.agents_config[aid].get("model") or "")
+            for aid in sorted(agent_sources)
+            if agent_sources[aid] in ("custom", "custom_override")
+            and aid in settings_manager.agents_config
+        }
+        custom_settings_applied = bool(removed_defaults) or bool(custom_agent_models)
         app_settings_manager.configure_paths(settings_file=temp_app, backup_file=temp_app_bak)
         app_settings_manager.load()
         system_settings_manager.configure_paths(settings_file=temp_sys, backup_file=temp_sys_bak)
@@ -215,6 +248,8 @@ def eval_isolation(
                 lancedb_dir=temp_lancedb,
                 agents_resources_dir=temp_res,
                 guardrail_seeded=guardrail_seeded,
+                custom_settings_applied=custom_settings_applied,
+                custom_agent_models=custom_agent_models,
             )
         finally:
             guardrail_service.clear_cache()
@@ -273,4 +308,19 @@ def eval_isolation(
                 pricing_service.reset_paths()
                 audit_logger.reset_paths()
             db_manager.close_all_connections()
+
+
+def inspect_eval_custom_settings(
+    include_custom_settings: bool = True,
+    custom_settings_source: Path | None = None,
+) -> tuple[bool, dict[str, str]]:
+    """Probes effective custom overlay application and agent model overrides in an isolated temp dir."""
+    if not include_custom_settings:
+        return False, {}
+    with eval_isolation(
+        record_test_spend=False,
+        include_custom_settings=True,
+        custom_settings_source=custom_settings_source,
+    ) as iso:
+        return iso.custom_settings_applied, dict(iso.custom_agent_models)
 

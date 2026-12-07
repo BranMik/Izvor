@@ -12,7 +12,7 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 
-from tests.evals.isolation import PROJECT_ROOT
+from tests.evals.isolation import PROJECT_ROOT, inspect_eval_custom_settings
 from tests.evals.models import BudgetExceededError, EvalRunReport, SpendTracker, SuiteSummary
 from tests.evals.reporting import (
     compare_against_baseline,
@@ -85,6 +85,7 @@ class EvalRunner:
         live_slack: bool = False,
         live_channel_id: str | None = None,
         pacing: float | None = None,
+        include_custom_settings: bool = True,
     ) -> None:
         self.suites = [s.strip().lower() for s in suites if s.strip()]
         invalid = [s for s in self.suites if s not in ALL_SUITES]
@@ -96,6 +97,7 @@ class EvalRunner:
         self.judge_timeout_seconds = judge_timeout_seconds
         self.max_cost_usd = float(max_cost_usd)
         self.results_dir = Path(results_dir)
+        self.include_custom_settings = bool(include_custom_settings)
         if pacing is not None:
             parsed_pacing = float(pacing)
             if not math.isfinite(parsed_pacing) or parsed_pacing < 0.0:
@@ -121,6 +123,9 @@ class EvalRunner:
         )
 
         run_start = time.time()
+        custom_settings_applied, custom_agent_models = inspect_eval_custom_settings(
+            include_custom_settings=self.include_custom_settings
+        )
         suite_summaries: dict[str, SuiteSummary] = {}
         budget_halted = False
 
@@ -136,24 +141,28 @@ class EvalRunner:
                         live_slack=self.live_slack,
                         live_channel_id=self.live_channel_id,
                         pacing=self.pacing,
+                        include_custom_settings=self.include_custom_settings,
                     )
                 elif suite_name == "revisor":
                     summary = await run_revisor_suite(
                         spend_tracker=self.spend_tracker,
                         trials=self.trials,
                         case_ids=self.case_ids,
+                        include_custom_settings=self.include_custom_settings,
                     )
                 elif suite_name == "rag":
                     summary = await run_rag_suite(
                         spend_tracker=self.spend_tracker,
                         trials=self.trials,
                         case_ids=self.case_ids,
+                        include_custom_settings=self.include_custom_settings,
                     )
                 elif suite_name == "guardrail":
                     summary = await run_guardrail_suite(
                         spend_tracker=self.spend_tracker,
                         trials=self.trials,
                         case_ids=self.case_ids,
+                        include_custom_settings=self.include_custom_settings,
                     )
                 else:
                     raise ValueError(f"Unsupported suite: {suite_name}")
@@ -178,6 +187,9 @@ class EvalRunner:
             total_cost_usd=round(self.spend_tracker.total_cost_usd, 6),
             total_duration_seconds=round(time.time() - run_start, 3),
             overall_score=overall_score,
+            custom_settings_enabled=self.include_custom_settings,
+            custom_settings_applied=custom_settings_applied,
+            custom_agent_models=custom_agent_models,
             suites=suite_summaries,
         )
 
@@ -283,6 +295,12 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Pacing delay in seconds between Slack posts (defaults to 1.0s with --live-slack, 0.0s offline)",
     )
+    parser.add_argument(
+        "--base-settings-only",
+        action="store_true",
+        default=False,
+        help="Ignore config/settings/agent_settings_custom.json and evaluate against base agent_settings.json defaults only",
+    )
 
     args = parser.parse_args(argv)
 
@@ -308,6 +326,7 @@ def main(argv: list[str] | None = None) -> int:
             live_slack=args.live_slack,
             live_channel_id=args.channel,
             pacing=args.pacing,
+            include_custom_settings=not args.base_settings_only,
         )
     except ValueError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)

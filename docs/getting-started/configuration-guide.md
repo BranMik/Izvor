@@ -59,7 +59,7 @@ Izvor enforces a strict **3-Pillar separation** ([`engine/core/paths.py`](file:/
 
 Debate panel personas use a 3-layer architecture so upstream updates (`git pull`) and Slack App Home clicks never overwrite each other:
 1. [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json) — Tracked OOB default catalog (read-only at runtime).
-2. `config/settings/agent_settings_custom.json` — Gitignored implementer & Slack UI overlay (auto-scaffolded on startup if missing) supporting `removed_default_agents`, OOB field overrides (including Slack App Home model/skill edits), and custom `agent-20000+` definitions.
+2. `config/settings/agent_settings_custom.json` — Gitignored implementer & Slack UI overlay (auto-scaffolded on startup if missing) supporting `removed_default_agents`, OOB field overrides (including Slack App Home model/skill edits), and custom `agent-20000+` definitions. Live AI evaluations (`tests/evals/`) also copy and apply this overlay by default (pass `--base-settings-only` to evaluate against tracked OOB defaults only), while offline `pytest` unit/integration runs remain isolated on base defaults.
 3. `data/state/agent_state.json` — Gitignored runtime/Slack UI toggle state storing `"workflow_config"` and delta `"agent_enabled_overrides"`.
 
 Paired with Markdown persona prompts in [`config/personas/`](file:///config/personas) and avatar icons in [`config/avatars/`](file:///config/avatars).

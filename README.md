@@ -487,7 +487,7 @@ Izvor uses a **4-tier verification pyramid** — fast offline unit/integration t
   # Via pytest
   cmd /c .venv\Scripts\python.exe -u -m pytest tests/e2e/test_e2e_suite.py -v --mock
   ```
-- **Tier 4 — Live AI Evaluation & Rating Suite (`tests/evals/`)**: Evaluates real LLM & embedding behavior across **4 curated suites** (`debate` 1–5 rubric LLM-as-judge, `revisor` hallucination P/R/F1, `rag` Recall@K/MRR/scope isolation, and `guardrail` holdout P/R/F1) with isolated temp state, `test_spend_ledger` teardown cost syncing, a `$1.00` spend cap, and baseline regression diffing:
+- **Tier 4 — Live AI Evaluation & Rating Suite (`tests/evals/`)**: Evaluates real LLM & embedding behavior across **4 curated suites** (`debate` 1–5 rubric LLM-as-judge, `revisor` hallucination P/R/F1, `rag` Recall@K/MRR/scope isolation, and `guardrail` holdout P/R/F1) against your active `config/settings/agent_settings_custom.json` overlay by default (pass `--base-settings-only` for tracked OOB defaults only), with isolated temp state, `test_spend_ledger` teardown cost syncing, a `$1.00` spend cap, full conversation transcripts (`eval_<run_id>_transcripts.md`), optional `--live-slack` mirroring, and baseline regression diffing:
   ```bash
   # Run all 4 live eval suites and save a baseline snapshot
   cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite all --max-cost-usd 1.00 --save-baseline baseline
@@ -495,8 +495,11 @@ Izvor uses a **4-tier verification pyramid** — fast offline unit/integration t
   # Targeted low-cost smoke check
   cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite rag,guardrail --case RAG-01,GRD-01 --max-cost-usd 0.25
 
-  # Compare against baseline and fail on regression
-  cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite all --compare-baseline baseline --fail-on-regression
+  # Stream a debate eval live to SLACK_TEST_CHANNEL_ID (zero extra LLM/Slack cost)
+  cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite debate --case DEB-01 --live-slack --max-cost-usd 0.30
+
+  # Run against tracked base agent_settings.json defaults only (ignoring agent_settings_custom.json)
+  cmd /c .venv\Scripts\python.exe -u -m tests.evals.runner --suite all --base-settings-only --compare-baseline baseline --fail-on-regression
 
   # Via pytest
   cmd /c .venv\Scripts\python.exe -u -m pytest tests/evals/test_evals_suite.py -v

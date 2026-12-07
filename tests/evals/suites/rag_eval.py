@@ -65,6 +65,7 @@ async def run_rag_suite(
     trials: int = 1,
     case_ids: set[str] | None = None,
     dataset_path: Path = DEFAULT_RAG_DATASET,
+    include_custom_settings: bool = True,
 ) -> SuiteSummary:
     """Evaluates live SyncReconciliationEngine + VectorStore + RAGService retrieval and agent isolation."""
     cases = _load_cases(dataset_path, case_ids=case_ids)
@@ -74,7 +75,7 @@ async def run_rag_suite(
 
     for trial_num in range(1, max(1, int(trials)) + 1):
         spend_tracker.check_budget()
-        with eval_isolation() as iso:
+        with eval_isolation(include_custom_settings=include_custom_settings) as iso:
             temp_kb = iso.root / "rag_knowledge"
             _stage_canonical_knowledge(temp_kb)
 

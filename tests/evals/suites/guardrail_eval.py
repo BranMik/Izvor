@@ -46,6 +46,7 @@ async def run_guardrail_suite(
     trials: int = 1,
     case_ids: set[str] | None = None,
     dataset_path: Path = DEFAULT_GUARDRAIL_DATASET,
+    include_custom_settings: bool = True,
 ) -> SuiteSummary:
     """Evaluates GuardrailService direct and indirect injection accuracy over an uncontaminated holdout."""
     cases = _load_cases(dataset_path, case_ids=case_ids)
@@ -61,7 +62,10 @@ async def run_guardrail_suite(
 
     for trial_num in range(1, max(1, int(trials)) + 1):
         spend_tracker.check_budget()
-        with eval_isolation(copy_guardrail_signatures=True) as iso:
+        with eval_isolation(
+            copy_guardrail_signatures=True,
+            include_custom_settings=include_custom_settings,
+        ) as iso:
             guardrail_seeded = iso.guardrail_seeded
             if not guardrail_seeded:
                 logger.warning(

@@ -84,4 +84,11 @@ def pytest_addoption(parser):
         default=None,
         help="Pacing delay in seconds between Slack posts (defaults to 1.0s with --eval-live-slack, 0.0s offline)",
     )
+    parser.addoption(
+        "--eval-base-settings-only",
+        dest="eval_base_settings_only",
+        action="store_true",
+        default=False,
+        help="Ignore config/settings/agent_settings_custom.json and evaluate against base agent_settings.json defaults only",
+    )
 
