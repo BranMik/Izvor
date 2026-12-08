@@ -1,6 +1,6 @@
 # Skills Framework & Dynamic Registration
 
-This document details the architecture of **Izvor**'s dynamic skills system across all **26 platform skills** (**4 configurable** in `config/skills/` and **22 built-in** in `engine/skills/builtin/`), explaining how capabilities are lazily discovered, registered, granted, revoked, persisted in SQLite, and safely executed by personas.
+This document details the architecture of **Izvor**'s dynamic skills system across all **27 platform skills** (**4 configurable** in `config/skills/` and **23 built-in** in `engine/skills/builtin/`), explaining how capabilities are lazily discovered, registered, granted, revoked, persisted in SQLite, and safely executed by personas.
 
 ## Table of Contents
 

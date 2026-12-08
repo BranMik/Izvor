@@ -248,13 +248,14 @@ def test_declarative_requires_admin_all_skills():
     """Verifies that all 21 skills in the registry define a boolean requires_admin,
     and get_admin_skills() returns exactly the expected administrative directives."""
     all_skills = skill_registry.list_skills()
-    assert len(all_skills) >= 21
+    assert len(all_skills) >= 27
     for s in all_skills:
         assert isinstance(s.requires_admin, bool), f"Skill {s.name} requires_admin is not bool: {s.requires_admin}"
 
     admin_skills = skill_registry.get_admin_skills()
     admin_names = {s.name for s in admin_skills}
     expected_admins = {
+        "create_workflow_fixed",
         "forget_thread",
         "grant_skill",
         "grant_skill_for_all",

@@ -1,6 +1,6 @@
 # Built-in Skills & Directives Reference
 
-This document provides a complete reference guide for all **26 platform skills and directives** (**4 configurable** in `config/skills/` and **22 built-in** in `engine/skills/builtin/`) supported by **Izvor**, including their tool names, slash command syntax, parameter constraints, and security privilege requirements.
+This document provides a complete reference guide for all **27 platform skills and directives** (**4 configurable** in `config/skills/` and **23 built-in** in `engine/skills/builtin/`) supported by **Izvor**, including their tool names, slash command syntax, parameter constraints, and security privilege requirements.
 
 ---
 
@@ -32,6 +32,7 @@ This document provides a complete reference guide for all **26 platform skills a
 | [`list_agents`](#list_agents) | Directive | Deterministically posts the agent roster across thread/workflow/active/system/all scopes with optional `detailed` model/skills/objective breakdown (no LLM call) and halts further turns. | `/list_agents [thread\|workflow\|active\|system\|all] [detailed]` | — *(Slash Only)* | **Slash Origin Only (All Users)** |
 | [`list_workflows`](#list_workflows) | Directive | Deterministically posts built-in and custom workflow presets with active thread override status and optional `detailed` chain breakdown (no LLM call) and halts further turns. | `/list_workflows [all\|active\|system\|custom] [detailed]` | — *(Slash Only)* | **Slash Origin Only (All Users)** |
 | [`select_workflow`](#select_workflow) | Directive | Applies a workflow preset strictly to the current Slack thread (never mutates App Home); supports inline prompt continuation and `off` reset. | `/select_workflow <id\|name\|off> [prompt]` | — *(Slash Only)* | **Slack Admin + Slash Origin** |
+| [`create_workflow_fixed`](#create_workflow_fixed) | Directive | Creates a named custom fixed-mode workflow preset, sets it as the workspace-wide default, and activates it immediately without restart; strictly command-only (no trailing prompt). | `/create_workflow_fixed <name> <Ag1> <Ag2> ...` | — *(Slash Only)* | **Slack Admin + Slash Origin** |
 | [`usage_summary`](#usage_summary) | Directive | Deterministically summarizes workspace token consumption and estimated USD expenses from `spend_ledger` (and `test_spend_ledger` when > 0) for day, week, and/or month in `IZVOR_TIMEZONE` (no LLM call) and halts further turns. | `/usage [day\|week\|month] [detailed]` | — *(Slash Only)* | **Slash Origin Only (All Users)** |
 | [`forget_thread`](#forget_thread) | GDPR Purge | Permanently purges persisted SQLite records, flat histories, thread notes, downloads, and caches for the current thread. | `/forget_thread` (`/forget-thread`) | — *(Slash Only)* | **Slack Admin + Slash Origin** |
 
@@ -104,6 +105,11 @@ This document provides a complete reference guide for all **26 platform skills a
 - **Location**: [`skills/select_workflow/SKILL.md`](file:///engine/skills/builtin/select_workflow/SKILL.md)
 - **Triggers**: `/select_workflow`, `/select-workflow`, `/workflow`
 - **Behavior & Privilege Boundary**: Applies a workflow preset strictly to the current Slack thread via a `thread_override` snapshot (never mutating App Home / `agent_settings` / `agent_state.json`). Supports standalone (confirm & halt) and inline (confirm & continue) usage, plus reset via `off|default|reset|clear|none`. Requires both `origin: "slash"` and **Slack Workspace Admin** membership.
+
+### `create_workflow_fixed`
+- **Location**: [`skills/create_workflow_fixed/SKILL.md`](file:///engine/skills/builtin/create_workflow_fixed/SKILL.md)
+- **Triggers**: `/create_workflow_fixed`, `/create-workflow-fixed`
+- **Behavior & Privilege Boundary**: Creates a named custom `fixed`-mode workflow preset, persists it to `config/workflows/<slug>.json`, sets it as the workspace-wide default (`agent_state.json` + in-memory settings), and activates it immediately without restart. Strictly command-only — any trailing prompt text, extra directives, or unrecognized tokens abort with zero mutations. Requires both `origin: "slash"` and **Slack Workspace Admin** membership (`requires_admin: true`, `auto_detect: false`, zero LLM calls).
 
 ### `usage_summary`
 - **Location**: [`skills/usage_summary/SKILL.md`](file:///engine/skills/builtin/usage_summary/SKILL.md)

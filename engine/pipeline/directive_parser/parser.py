@@ -8,6 +8,7 @@ from core.models import INT_MODIFIER_BOUNDS, ActionDirective, ExtractedIntent, M
 from .slash_parser import (
     has_substantive_prompt,
     parse_agent_list,
+    parse_create_workflow_fixed,
     parse_file_target,
     parse_grant_skill,
     parse_int_or_off,
@@ -26,6 +27,7 @@ _STANDALONE_EXCLUSIVE_ACTIONS = frozenset({
     "revoke_constraint",
     "forget_thread",
     "usage_summary",
+    "create_workflow_fixed",
 })
 
 logger = logging.getLogger(__name__)
@@ -402,6 +404,17 @@ class DirectiveParser:
                             ActionDirective(
                                 name=skill_def.name,
                                 params={p_name: target} if target else {},
+                            )
+                        )
+
+                elif arg_type == "workflow_fixed_def":
+                    matched, wf_def, text_cleaned = parse_create_workflow_fixed(slash_cmd, text_cleaned)
+                    if matched:
+                        p_name = param_name or "workflow_def"
+                        actions.append(
+                            ActionDirective(
+                                name=skill_def.name,
+                                params={p_name: wf_def} if wf_def else {},
                             )
                         )
 

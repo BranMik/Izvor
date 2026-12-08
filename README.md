@@ -60,7 +60,7 @@ Managed by [workflow_manager.py](engine/config_store/workflow_manager.py) and [s
 ### 2.2 Context Engineering, Epistemic Integrity & Skills
 - **3-Tier Thread Memory**: Combines (1) *Episodic Summaries* maintained by the *Discussion Scribe* ([scribe.py](engine/pipeline/discussion_scribe/scribe.py)), (2) *Shared Round Evidence* deduplicating read-only tool outputs across turns ([evidence_store.py](engine/orchestration/state/evidence_store.py)), and (3) *Sliding-Window History* ([message_builder.py](engine/nlp/message_builder.py)).
 - **Two-Stage Internal Revisor**: After every turn, [revisor_service.py](engine/orchestration/revisor_service.py) screens the agent's claims against authoritative ground truth (`<initial_user_prompt>` and `<retrieved_evidence>`) with a fast model and confirms any flagged hallucination with a stronger reasoning model before posting a warning.
-- **Declarative Skills & Progressive Disclosure**: Loads **26 declarative skills** — **4 configurable agent tool skills** ([config/skills/](config/skills): `web_research`, `document_reader`, `document_authoring`, `knowledge_base_rag`), **22 built-in directive/control-plane skills** ([engine/skills/builtin/](engine/skills/builtin), including deterministic zero-LLM `/usage` reporting, `/list_agents` roster inspection, `/list_workflows` preset catalog, and admin GDPR erasure `/forget_thread`), and external **MCP servers** ([client_manager.py](engine/services/mcp/client_manager.py)). `SkillRegistry` uses lazy initialization (`auto_load=False` + explicit startup `reload()`); agents start with `load_skill` and unlock authorized tool schemas on demand, enforced by fail-closed `ToolPrincipal` ACLs.
+- **Declarative Skills & Progressive Disclosure**: Loads **27 declarative skills** — **4 configurable agent tool skills** ([config/skills/](config/skills): `web_research`, `document_reader`, `document_authoring`, `knowledge_base_rag`), **23 built-in directive/control-plane skills** ([engine/skills/builtin/](engine/skills/builtin), including deterministic zero-LLM `/usage` reporting, `/list_agents` roster inspection, `/list_workflows` preset catalog, admin `/create_workflow_fixed` preset creation, and admin GDPR erasure `/forget_thread`), and external **MCP servers** ([client_manager.py](engine/services/mcp/client_manager.py)). `SkillRegistry` uses lazy initialization (`auto_load=False` + explicit startup `reload()`); agents start with `load_skill` and unlock authorized tool schemas on demand, enforced by fail-closed `ToolPrincipal` ACLs.
 - **Hybrid Local RAG**: Combines dense vector embeddings in LanceDB with Tantivy BM25 full-text search using Reciprocal Rank Fusion ([service.py](engine/services/rag/service.py)), kept in sync via incremental SHA-256 manifest scanning, collision-free SHA-256 `sanitize_id`, code-fence-aware Markdown parsing, shared per-document PII `token_mapping`, and `__meta__.config_hash` auto-reindexing over shared and agent-scoped documents in [config/rag_knowledge/](config/rag_knowledge) ([sync_engine.py](engine/services/rag/sync_engine.py)).
 
 ### 2.3 Security, Privacy & Spend Governance
@@ -334,6 +334,7 @@ Slash directives are parsed deterministically by [`DirectiveParser`](engine/pipe
   @Izvor /list_workflows detailed
   @Izvor /select_workflow quick_tech_triage
   @Izvor /select_workflow off
+  @Izvor /create_workflow_fixed quick_security_review Visionary Sceptic
   @Izvor /usage
   @Izvor /usage month detailed
   @Izvor /grant_skill web_research /[Visionary]
@@ -345,6 +346,7 @@ Slash directives are parsed deterministically by [`DirectiveParser`](engine/pipe
   - `/list_agents [thread|workflow|active|system|all] [detailed]` deterministically posts the agent roster for the requested scope (default `thread`) with zero LLM calls.
   - `/list_workflows [all|active|system|custom] [detailed]` deterministically posts the workflow preset catalog with zero LLM calls.
   - `/select_workflow <id|name|off> [prompt]` applies (or clears) a workflow preset strictly to the current thread (requires Slack Admin); never mutates App Home.
+  - `/create_workflow_fixed <name> <Ag1> <Ag2> ...` creates a named custom fixed-mode workflow preset, sets it as the workspace-wide default, and activates it immediately without restart (requires Slack Admin, strictly command-only — no trailing prompt text).
   - `/usage [day|week|month|all] [detailed]` deterministically summarizes Production vs. Testing (E2E & Evals, shown when non-zero) token usage and USD expenses aligned to `IZVOR_TIMEZONE`.
   - Disabling active constraints via `off` (e.g., `@Izvor /max_words off`, `@Izvor /exclude off`, `@Izvor /include off`) also requires Slack Admin privileges.
 
@@ -369,7 +371,7 @@ Instead of memorizing slash commands, users can express constraints and tool req
 > **Smart Merge & Security Boundary (`auto_detect: false`)**:
 > - **Slash Priority**: If you combine slash commands with prose (e.g., `/max_words 200` alongside *"keep it brief"*), the explicit slash value always wins.
 > - **Skill Routing Filter**: For `is_pure_skill_task` prompts, Izvor filters out unequipped personas from the active chain and routes to agents authorized for the inferred skill.
-> - **Fail-Closed Privilege Gate**: Loop-control, utility, and admin skills (`/rounds`, `/first`, `/open_debate`, `/stop`, `/list_skills`, `/list_agents`, `/list_workflows`, `/usage`, `/grant_skill`, `/grant_skill_for_all`, `/revoke_skill_for_all`, `/revoke_constraint`, `/forget_thread`, `/select_workflow`) have `auto_detect: false` and **cannot** be triggered via natural language, protecting against prompt-injection escalation.
+> - **Fail-Closed Privilege Gate**: Loop-control, utility, and admin skills (`/rounds`, `/first`, `/open_debate`, `/stop`, `/list_skills`, `/list_agents`, `/list_workflows`, `/usage`, `/grant_skill`, `/grant_skill_for_all`, `/revoke_skill_for_all`, `/revoke_constraint`, `/forget_thread`, `/select_workflow`, `/create_workflow_fixed`) have `auto_detect: false` and **cannot** be triggered via natural language, protecting against prompt-injection escalation.
 
 ---
 
@@ -385,7 +387,7 @@ Instead of memorizing slash commands, users can express constraints and tool req
 
 ## 7. Skills
 
-Izvor ships with **26 declarative skills** defined via `SKILL.md` manifests: **4 configurable agent tool skills** in [`config/skills/`](config/skills) and **22 built-in orchestrator/prompt-modifier skills** in [`engine/skills/builtin/`](engine/skills/builtin).
+Izvor ships with **27 declarative skills** defined via `SKILL.md` manifests: **4 configurable agent tool skills** in [`config/skills/`](config/skills) and **23 built-in orchestrator/prompt-modifier skills** in [`engine/skills/builtin/`](engine/skills/builtin).
 
 ### 7.1 Configurable Agent Tool Skills (`config/skills/`)
 
@@ -416,6 +418,7 @@ Izvor ships with **26 declarative skills** defined via `SKILL.md` manifests: **4
 | [`list_agents`](engine/skills/builtin/list_agents/SKILL.md) | Lists agents across thread/workflow/active/system/all scopes with optional detailed model/skills/objective breakdown. | `/list_agents`, `/list-agents`, `/agents` | **No** (`false`) | Slash-only (all users), deterministic (no LLM) |
 | [`list_workflows`](engine/skills/builtin/list_workflows/SKILL.md) | Lists built-in and custom workflow presets with active thread override status and optional detailed chain breakdown. | `/list_workflows`, `/list-workflows`, `/workflows` | **No** (`false`) | Slash-only (all users), deterministic (no LLM) |
 | [`select_workflow`](engine/skills/builtin/select_workflow/SKILL.md) | Applies a workflow preset strictly to the current Slack thread (never mutates App Home). | `/select_workflow`, `/select-workflow`, `/workflow` | **No** (`false`) | **Slack Admin** + Slash-only |
+| [`create_workflow_fixed`](engine/skills/builtin/create_workflow_fixed/SKILL.md) | Creates a named custom fixed-mode workflow preset, sets it as the workspace-wide default, and activates it immediately without restart. | `/create_workflow_fixed`, `/create-workflow-fixed` | **No** (`false`) | **Slack Admin** + Slash-only, command-only (no prompt) |
 | [`usage_summary`](engine/skills/builtin/usage_summary/SKILL.md) | Summarizes workspace token consumption and estimated USD expenses across day/week/month in `IZVOR_TIMEZONE`, separating Production vs. Testing (`test_spend_ledger`). | `/usage`, `/usage_summary`, `/usage-summary`, `/spend` | **No** (`false`) | Slash-only (all users), deterministic (no LLM) |
 | [`grant_skill`](engine/skills/builtin/grant_skill/SKILL.md) | Grants a specific skill to one or more designated agents for the thread TTL. | `/grant_skill`, `/grant-skill` | **No** (`false`) | **Slack Admin** + Slash-only |
 | [`grant_skill_for_all`](engine/skills/builtin/grant_skill_for_all/SKILL.md) | Grants one or more skills to all agents in the current thread for the thread TTL. | `/grant_skill_for_all`, `/grant-skill-for-all`, `/grant_for_all`, `/grant-for-all` | **No** (`false`) | **Slack Admin** + Slash-only |
@@ -453,7 +456,7 @@ Izvor separates debate agent configuration into three layers so upstream updates
 
 ### 8.4 Adding & Modifying Workflows (`config/workflows/`)
 - **Create or Edit a Preset JSON:** Add `config/workflows/<workflow_id>.json` using `"mode": "fixed"` (`fixed_config.chain`), `"mode": "sandwich"` (`sandwich_config.start_chain` / `end_chain`), or `"mode": "scatter_gather"` (Turn 1 framing + parallel branches + `end_chain`). *(Avoid reserved default IDs: `default_review_flow`, `default_sandwich`, `parallel_dialectic_flow`.)*
-- **Activate:** Load/create/modify presets live via **Slack App Home → Workflows Tab** (persisted in `data/state/agent_state.json` under `"workflow_config"`). Use `@Izvor /list_workflows` to inspect presets in Slack and admin `@Izvor /select_workflow <id|off>` for thread-only switching.
+- **Activate:** Load/create/modify presets live via **Slack App Home → Workflows Tab** (persisted in `data/state/agent_state.json` under `"workflow_config"`). Use `@Izvor /list_workflows` to inspect presets in Slack, admin `@Izvor /select_workflow <id|off>` for thread-only switching, and admin `@Izvor /create_workflow_fixed <name> <Ag1> <Ag2> ...` to create and immediately activate a new fixed-chain preset as the workspace-wide default.
 
 ### 8.5 Adding & Updating RAG Knowledge Documents (`config/rag_knowledge/`)
 - **Folder Scoping:** Put organization-wide docs in [`config/rag_knowledge/shared/`](config/rag_knowledge/shared) (`scope="all"`), and persona-specific docs in `config/rag_knowledge/<agent_id>/` (e.g., [`config/rag_knowledge/agent-10008/`](config/rag_knowledge/agent-10008)) for `scope="self"` and `scope="all"`. Supported formats: `.md`, `.markdown`, `.txt`, `.pdf`.

@@ -582,6 +582,161 @@ def parse_workflow_target(
     return True, None, cleaned
 
 
+_SMART_QUOTES = {"“": '"', "”": '"', "‘": "'", "’": "'"}
+
+
+def parse_create_workflow_fixed(slash_cmd: str, text: str) -> tuple[bool, dict[str, Any] | None, str]:
+    """
+    Parses a /create_workflow_fixed command line into a structured definition.
+
+    Syntax: /create_workflow_fixed <name> <Ag1> <Ag2> ...
+    - <name>: single token, quoted ("Name", 'Name', “Name”, ‘Name’), or bracketed [Name].
+    - <Agents>: whitespace- and/or comma-separated tokens, optionally bracketed [Ag] or /[Ag].
+
+    Returns (matched, definition_dict | None, cleaned_text).
+    The definition dict has keys: name, raw_agents, parse_error.
+    Only the same line as the command is consumed; any text before the command
+    (other than <@U...> mentions) or on subsequent lines remains in cleaned_text.
+    """
+    if not text:
+        return False, None, ""
+
+    cmd_match = re.search(
+        rf"(?:^|[\r\n\s]){re.escape(slash_cmd)}(?![a-zA-Z0-9_-])",
+        text,
+        re.IGNORECASE,
+    )
+    if not cmd_match:
+        return False, None, text
+
+    start_idx = cmd_match.start()
+    curr_idx = cmd_match.end()
+
+    # Consume optional same-line delimiter (never crossing newlines)
+    delim_match = re.match(r"[ \t]*[:=]?[ \t]*", text[curr_idx:])
+    if delim_match:
+        curr_idx += delim_match.end()
+
+    # Everything remaining on this line only
+    line_end = curr_idx
+    while line_end < len(text) and text[line_end] not in ("\r", "\n"):
+        line_end += 1
+    line_remainder = text[curr_idx:line_end]
+
+    definition: dict[str, Any] = {
+        "name": None,
+        "raw_agents": [],
+        "parse_error": None,
+    }
+
+    # Parse the name (first token on the line)
+    remainder = line_remainder.lstrip(" \t")
+    if not remainder:
+        cleaned = remove_command_span(text, start_idx, line_end)
+        return True, definition, cleaned
+
+    # Normalize smart quotes to ASCII for matching
+    normalized = remainder
+    for smart, ascii_q in _SMART_QUOTES.items():
+        normalized = normalized.replace(smart, ascii_q)
+
+    name: str | None = None
+    consumed = 0
+
+    # Bracketed [Name]
+    bracket_match = re.match(r"^\[([^\]\r\n]+)\]", normalized)
+    if bracket_match:
+        name = bracket_match.group(1).strip()
+        consumed = bracket_match.end()
+    else:
+        # Quoted "Name" or 'Name'
+        quote_match = re.match(r'^"([^"\r\n]+)"', normalized) or re.match(r"^'([^'\r\n]+)'", normalized)
+        if quote_match:
+            name = quote_match.group(1).strip()
+            consumed = quote_match.end()
+        else:
+            # Check for unterminated quote
+            first_char = normalized[0]
+            if first_char in ('"', "'"):
+                # Find if there's a closing quote later
+                closing = normalized.find(first_char, 1)
+                if closing == -1:
+                    definition["parse_error"] = "unterminated_quote"
+                    cleaned = remove_command_span(text, start_idx, line_end)
+                    return True, definition, cleaned
+            # Unclosed bracket check
+            if first_char == "[" and "]" not in normalized:
+                definition["parse_error"] = "unclosed_bracket"
+                cleaned = remove_command_span(text, start_idx, line_end)
+                return True, definition, cleaned
+            # Single unquoted token
+            token_match = re.match(r"^([^\s,]+)", normalized)
+            if token_match:
+                name = token_match.group(1).strip()
+                consumed = token_match.end()
+
+    definition["name"] = name
+
+    # Parse agents from the rest of the line
+    rest = normalized[consumed:] if consumed else normalized
+    raw_agents: list[dict[str, Any]] = []
+    # Tokenize respecting bracketed spans: /[Multi Word Agent] stays as one token
+    agent_tokens: list[str] = []
+    i = 0
+    rest_stripped = rest.lstrip(" \t")
+    while i < len(rest_stripped):
+        if rest_stripped[i] in (" ", "\t", ","):
+            i += 1
+            continue
+        # Check for bracketed token (possibly with leading /)
+        bracket_start = i
+        if rest_stripped[i] == "/" and i + 1 < len(rest_stripped) and rest_stripped[i + 1] == "[":
+            bracket_start = i
+            close_idx = rest_stripped.find("]", i + 2)
+            if close_idx != -1:
+                agent_tokens.append(rest_stripped[bracket_start : close_idx + 1])
+                i = close_idx + 1
+                continue
+        elif rest_stripped[i] == "[":
+            close_idx = rest_stripped.find("]", i + 1)
+            if close_idx != -1:
+                agent_tokens.append(rest_stripped[i : close_idx + 1])
+                i = close_idx + 1
+                continue
+        # Plain token: read until whitespace, comma, or bracket start
+        j = i
+        while j < len(rest_stripped) and rest_stripped[j] not in (" ", "\t", ",", "[") and not (
+            rest_stripped[j] == "/" and j + 1 < len(rest_stripped) and rest_stripped[j + 1] == "["
+        ):
+            j += 1
+        if j > i:
+            agent_tokens.append(rest_stripped[i:j])
+        i = j
+
+    for tok in agent_tokens:
+        if not tok:
+            continue
+        is_slack_token = tok.startswith("<@") and tok.endswith(">")
+        bracketed = False
+        clean = tok
+        bracket_m = re.match(r"^/?\[([^\]\r\n]+)\]$", tok)
+        if bracket_m:
+            clean = bracket_m.group(1).strip()
+            bracketed = True
+        else:
+            clean = tok.strip("/")
+        raw_agents.append({
+            "raw": tok,
+            "clean": clean,
+            "bracketed": bracketed,
+            "is_slack_token": is_slack_token,
+        })
+    definition["raw_agents"] = raw_agents
+
+    cleaned = remove_command_span(text, start_idx, line_end)
+    return True, definition, cleaned
+
+
 def strip_all_slash_commands(text: str) -> str:
     """
     Dynamically strips all registered slash commands and their arguments
@@ -633,6 +788,8 @@ def strip_all_slash_commands(text: str) -> str:
             _, _, cleaned = parse_workflow_target(trigger, cleaned, known_workflows=known_wfs)
         elif arg_type == "list":
             _, _, cleaned = parse_list(trigger, cleaned)
+        elif arg_type == "workflow_fixed_def":
+            _, _, cleaned = parse_create_workflow_fixed(trigger, cleaned)
         else:
             pattern = re.compile(
                 rf"(?:^|[\r\n\s]){re.escape(trigger)}(?=[\s:=]|$)(?:\s*[:=]?\s*[^\s/]+)?",
