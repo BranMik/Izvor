@@ -19,6 +19,7 @@ from nlp.intent_extractor import configure_intent_extractor, reset_intent_extrac
 from orchestration.turn_pipeline import TurnContext
 from pipeline.directive_parser import directive_parser
 from pipeline.directive_parser.slash_parser import (
+    has_substantive_prompt,
     parse_create_workflow_fixed,
     strip_all_slash_commands,
 )
@@ -207,7 +208,8 @@ def test_parse_leading_slack_mention():
     )
     assert matched is True
     assert d["name"] == "my_flow"
-    # The <@U_BOT> mention remains in cleaned text (action.py checks has_substantive_prompt which ignores mentions)
+    assert not has_substantive_prompt(cleaned)
+    assert [a["clean"] for a in d["raw_agents"]] == ["Visionary"]
 
 
 def test_parse_trailing_prompt_remains_in_cleaned():
@@ -712,7 +714,8 @@ async def test_name_validation_failures(tmp_path, bad_name, expected_reason):
 
 
 @pytest.mark.anyio
-async def test_existing_custom_workflow_collision(tmp_path):
+@pytest.mark.parametrize("colliding_name", ["Existing Flow", "existing flow", "Existing-Flow"])
+async def test_existing_custom_workflow_collision(tmp_path, colliding_name):
     from config_store.agent_settings import settings_manager
 
     settings_manager.configure_paths(
@@ -731,11 +734,11 @@ async def test_existing_custom_workflow_collision(tmp_path):
         (tmp_path / "workflows").mkdir(parents=True, exist_ok=True)
         (tmp_path / "workflows" / "existing_flow.json").write_text(_json.dumps(existing), encoding="utf-8")
 
-        ch, ts = "C_COLLISION", "9.0009"
+        ch, ts = f"C_COLLISION_{abs(hash(colliding_name)) % 10000}", "9.0009"
         posted: list[str] = []
         configure_post_system_message(await _capture_post(posted))
         wf_def = {
-            "name": "Existing Flow",  # same display name, case-insensitive collision
+            "name": colliding_name,
             "raw_agents": [
                 {"raw": "Visionary", "clean": "Visionary", "bracketed": False, "is_slack_token": False},
             ],
@@ -749,6 +752,7 @@ async def test_existing_custom_workflow_collision(tmp_path):
             reset_post_system_message()
         assert result["ok"] is False
         assert result["reason"] == "workflow_already_exists"
+        assert posted
         # Existing file untouched
         data = _json.loads((tmp_path / "workflows" / "existing_flow.json").read_text(encoding="utf-8"))
         assert data["name"] == "Existing Flow"
@@ -790,6 +794,14 @@ async def test_agent_validation_failures(tmp_path, agent_raw, expected_bucket):
             reset_post_system_message()
         assert result["ok"] is False
         assert result["reason"] == "invalid_agents"
+        assert posted
+        body = "\n".join(posted)
+        if expected_bucket == "unknown":
+            assert "Unrecognized" in body
+            assert "System agents not allowed" not in body
+        elif expected_bucket == "system":
+            assert "System agents not allowed" in body
+            assert "Unrecognized" not in body
         assert list((tmp_path / "workflows").glob("*.json")) == []
     finally:
         settings_manager.reset_paths()
@@ -1019,9 +1031,20 @@ def test_sanitize_inline_token_strips_brackets():
 
 
 def test_sanitize_inline_token_neutralizes_broadcast_mentions():
-    for inp in ("<!channel> hello", "<!channel|channel>", "<!here>", "<!everyone>", "@channel", "@here", "@everyone"):
-        out = _sanitize_inline_token(inp)
-        assert "<!" not in out and ">" not in out, f"broadcast mention not neutralized for input: {inp!r} -> {out!r}"
+    pairs = [
+        ("<!channel> hello", "@channel hello"),
+        ("<!channel|channel>", "@channel"),
+        ("<!here>", "@here"),
+        ("<!everyone>", "@everyone"),
+        ("<!subteam^S12345|@eng>", "@subteam^S12345"),
+        ("@channel", "@channel"),
+        ("@here", "@here"),
+        ("@everyone", "@everyone"),
+    ]
+    for raw_input, expected in pairs:
+        out = _sanitize_inline_token(raw_input)
+        assert out == expected, f"expected {expected!r}, got {out!r} for input {raw_input!r}"
+        assert "<!" not in out and "<" not in out and ">" not in out
 
 
 def test_sanitize_inline_token_strips_links():
@@ -1064,7 +1087,11 @@ def test_parse_unclosed_slash_bracket_in_agent_list():
 
 
 @pytest.mark.anyio
-async def test_action_unclosed_bracket_in_agent_list_no_hang(tmp_path):
+@pytest.mark.parametrize("raw_cmd", [
+    "/create_workflow_fixed my_flow [Visionary",
+    "/create_workflow_fixed my_flow /[Visionary",
+])
+async def test_action_unclosed_bracket_in_agent_list_no_hang(tmp_path, raw_cmd):
     from config_store.agent_settings import settings_manager
 
     settings_manager.configure_paths(
@@ -1076,8 +1103,10 @@ async def test_action_unclosed_bracket_in_agent_list_no_hang(tmp_path):
         ch, ts = "C_UNCLOSED_AGENT", "16.0016"
         posted: list[str] = []
         configure_post_system_message(await _capture_post(posted))
-        wf_def = {"name": "my_flow", "raw_agents": [], "parse_error": "unclosed_bracket"}
-        ctx = _make_ctx(ch, ts, raw_text_cleaned="")
+        matched, wf_def, cleaned = parse_create_workflow_fixed("/create_workflow_fixed", raw_cmd)
+        assert matched is True
+        assert wf_def["parse_error"] == "unclosed_bracket"
+        ctx = _make_ctx(ch, ts, raw_text_cleaned=cleaned)
         ctx.actions = [ActionDirective(name="create_workflow_fixed", params={"workflow_def": wf_def}, origin="slash")]
         try:
             result = await create_workflow_fixed_run(ctx, {"workflow_def": wf_def})
@@ -1085,6 +1114,7 @@ async def test_action_unclosed_bracket_in_agent_list_no_hang(tmp_path):
             reset_post_system_message()
         assert result["ok"] is False
         assert result["reason"] == "syntax_error"
+        assert posted
         assert list((tmp_path / "workflows").glob("*.json")) == []
     finally:
         settings_manager.reset_paths()
@@ -1119,14 +1149,14 @@ async def test_action_empty_name_returns_missing_name(tmp_path, name_input):
         ch, ts = f"C_EMPTY_NAME_{abs(hash(name_input)) % 10000}", "17.0017"
         posted: list[str] = []
         configure_post_system_message(await _capture_post(posted))
-        wf_def = {
-            "name": "",
-            "raw_agents": [
-                {"raw": "Visionary", "clean": "Visionary", "bracketed": False, "is_slack_token": False},
-            ],
-            "parse_error": None,
-        }
-        ctx = _make_ctx(ch, ts, raw_text_cleaned="")
+        matched, wf_def, cleaned = parse_create_workflow_fixed(
+            "/create_workflow_fixed", f"/create_workflow_fixed {name_input} Visionary"
+        )
+        assert matched is True
+        assert wf_def is not None
+        assert wf_def["name"] == ""
+        assert wf_def["parse_error"] is None
+        ctx = _make_ctx(ch, ts, raw_text_cleaned=cleaned)
         ctx.actions = [ActionDirective(name="create_workflow_fixed", params={"workflow_def": wf_def}, origin="slash")]
         try:
             result = await create_workflow_fixed_run(ctx, {"workflow_def": wf_def})
@@ -1134,6 +1164,7 @@ async def test_action_empty_name_returns_missing_name(tmp_path, name_input):
             reset_post_system_message()
         assert result["ok"] is False
         assert result["reason"] == "missing_name"
+        assert posted
         assert list((tmp_path / "workflows").glob("*.json")) == []
     finally:
         settings_manager.reset_paths()
@@ -1167,14 +1198,13 @@ async def test_action_atomic_slack_token_rejected_and_sanitized(tmp_path):
         ch, ts = "C_SLACK_TOKEN", "18.0018"
         posted: list[str] = []
         configure_post_system_message(await _capture_post(posted))
-        wf_def = {
-            "name": "Slack Token Flow",
-            "raw_agents": [
-                {"raw": "<http://evil.com|click here>", "clean": "http://evil.com|click here", "bracketed": False, "is_slack_token": True},
-            ],
-            "parse_error": None,
-        }
-        ctx = _make_ctx(ch, ts, raw_text_cleaned="")
+        matched, wf_def, cleaned = parse_create_workflow_fixed(
+            "/create_workflow_fixed", "/create_workflow_fixed SlackTokenFlow <http://evil.com|click here>"
+        )
+        assert matched is True
+        assert len(wf_def["raw_agents"]) == 1
+        assert wf_def["raw_agents"][0]["is_slack_token"] is True
+        ctx = _make_ctx(ch, ts, raw_text_cleaned=cleaned)
         ctx.actions = [ActionDirective(name="create_workflow_fixed", params={"workflow_def": wf_def}, origin="slash")]
         try:
             result = await create_workflow_fixed_run(ctx, {"workflow_def": wf_def})
@@ -1182,8 +1212,10 @@ async def test_action_atomic_slack_token_rejected_and_sanitized(tmp_path):
             reset_post_system_message()
         assert result["ok"] is False
         assert result["reason"] == "invalid_agents"
+        assert posted
         for p in posted:
             assert "<" not in p and ">" not in p, f"sanitization failed: {p}"
+        assert "click here" in "\n".join(posted)
         assert list((tmp_path / "workflows").glob("*.json")) == []
     finally:
         settings_manager.reset_paths()
@@ -1392,14 +1424,15 @@ async def test_command_only_rejects_text_before_command(tmp_path):
         assert len(acts) == 1
         wf_def = acts[0].params.get("workflow_def", {})
 
-        ctx = _make_ctx(ch, ts, raw_text_cleaned="Please do this")
-        ctx.actions = [ActionDirective(name="create_workflow_fixed", params={"workflow_def": wf_def}, origin="slash")]
+        assert "Please do this" in d.cleaned_prompt
+        ctx = _make_ctx(ch, ts, raw_text_cleaned=d.cleaned_prompt, actions=d.actions, modifiers=d.modifiers)
         try:
             result = await create_workflow_fixed_run(ctx, {"workflow_def": wf_def})
         finally:
             reset_post_system_message()
         assert result["ok"] is False
         assert result["reason"] == "extra_prompt_text"
+        assert posted
         assert list((tmp_path / "workflows").glob("*.json")) == []
     finally:
         settings_manager.reset_paths()
@@ -1424,14 +1457,15 @@ async def test_command_only_rejects_trailing_prompt_on_line2(tmp_path):
         assert len(acts) == 1
         wf_def = acts[0].params.get("workflow_def", {})
 
-        ctx = _make_ctx(ch, ts, raw_text_cleaned="Review this API")
-        ctx.actions = [ActionDirective(name="create_workflow_fixed", params={"workflow_def": wf_def}, origin="slash")]
+        assert "Review this API" in d.cleaned_prompt
+        ctx = _make_ctx(ch, ts, raw_text_cleaned=d.cleaned_prompt, actions=d.actions, modifiers=d.modifiers)
         try:
             result = await create_workflow_fixed_run(ctx, {"workflow_def": wf_def})
         finally:
             reset_post_system_message()
         assert result["ok"] is False
         assert result["reason"] == "extra_prompt_text"
+        assert posted
         assert list((tmp_path / "workflows").glob("*.json")) == []
     finally:
         settings_manager.reset_paths()
@@ -1509,6 +1543,7 @@ async def test_rendered_confirmation_has_no_brackets_or_internal_ids(tmp_path):
             reset_post_system_message()
 
         assert result["ok"] is True
+        assert posted
         for p in posted:
             assert "[" not in p and "]" not in p, f"square bracket leak in message: {p}"
             assert "agent-100" not in p, f"internal agent ID leak in message: {p}"
@@ -1553,10 +1588,15 @@ async def test_disabled_agent_warning_has_no_brackets_or_internal_ids(tmp_path):
             settings_manager.set_agent_enabled("agent-10003", True, save=False)
 
         assert result["ok"] is True
+        assert posted
+        warning_msgs = [p for p in posted if "Warning" in p or "OFF" in p]
+        assert warning_msgs
+        for p in warning_msgs:
+            assert "[" not in p and "]" not in p, f"square bracket leak in warning: {p}"
+            assert "agent-100" not in p, f"internal agent ID leak in warning: {p}"
         for p in posted:
-            if "Warning" in p or "OFF" in p:
-                assert "[" not in p and "]" not in p, f"square bracket leak in warning: {p}"
-                assert "agent-100" not in p, f"internal agent ID leak in warning: {p}"
+            assert "[" not in p and "]" not in p, f"square bracket leak in message: {p}"
+            assert "agent-100" not in p, f"internal agent ID leak in message: {p}"
         thread_state_manager.cleanup_thread(ch, ts)
     finally:
         settings_manager.reset_paths()
