@@ -11,6 +11,7 @@ import logging
 import re
 from typing import Any
 
+from core.slack_security import sanitize_slack_broadcast_mentions
 from pipeline.directive_parser.slash_parser import has_substantive_prompt
 
 logger = logging.getLogger(__name__)
@@ -19,13 +20,12 @@ _RESET_TOKENS = frozenset({"off", "default", "reset", "clear", "none"})
 
 
 def _sanitize_inline_token(text: str) -> str:
-    """Neutralizes Slack mention tokens, angle-bracket tags, and backticks in user-supplied text."""
-    out = str(text or "")
+    """Neutralizes Slack broadcast mentions, link tokens, angle brackets, and backticks."""
+    out = sanitize_slack_broadcast_mentions(str(text or ""))
     out = out.replace("`", "")
-    out = re.sub(r"<!channel>", "@channel", out, flags=re.IGNORECASE)
-    out = re.sub(r"<!here>", "@here", out, flags=re.IGNORECASE)
-    out = re.sub(r"<!everyone>", "@everyone", out, flags=re.IGNORECASE)
-    out = re.sub(r"<([a-zA-Z0-9_:-]+)>", r"\1", out)
+    out = re.sub(r"<([^<>|]+)\|([^<>]+)>", r"\2", out)
+    out = out.replace("<", "").replace(">", "")
+    out = re.sub(r"\s+", " ", out).strip()
     return out
 
 
@@ -105,15 +105,17 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
     # Reset token
     if raw_target.lower() in _RESET_TOKENS:
         tsm.clear_workflow_snapshot(channel_id, thread_ts)
-        # Also clear stale remaining_agents so the next round picks up the workspace default
+        # Also clear stale remaining_agents and round_sequence so the next round picks up the workspace default
         tsm.clear_remaining_agents(channel_id, thread_ts)
+        tsm.clear_round_sequence(channel_id, thread_ts)
         default_wid = str(settings_manager.get_active_workflow_id() or "default")
         default_name = default_wid
         dp = wm.get_workflow(default_wid)
         if dp and dp.name:
             default_name = dp.name
+        safe_default_name = _sanitize_inline_token(default_name).replace("*", "")
         msg = (
-            f"🔄 *Thread workflow override cleared.* Reverted to workspace default: *{default_name}* (`{default_wid}`).\n"
+            f"🔄 *Thread workflow override cleared.* Reverted to workspace default: *{safe_default_name}* (`{default_wid}`).\n"
             "_App Home settings unchanged._"
         )
         try:
@@ -140,8 +142,9 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
     # Build & persist thread override snapshot
     snapshot = settings_manager.build_workflow_snapshot_for_preset(preset, source="thread_override")
     tsm.set_workflow_snapshot(channel_id, thread_ts, snapshot)
-    # Clear stale remaining_agents so the new workflow chain takes effect
+    # Clear stale remaining_agents and round_sequence so the new workflow chain takes effect
     tsm.clear_remaining_agents(channel_id, thread_ts)
+    tsm.clear_round_sequence(channel_id, thread_ts)
 
     enabled = set(settings_manager.get_enabled_agents())
     mode = str(snapshot.get("mode") or "sandwich").lower()
@@ -159,8 +162,9 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
         disabled_str = ", ".join(f"`{_username_of(a)}`" for a in disabled)
         warning_line = f"\n⚠️ *Warning*: The following chain agent(s) are currently OFF in App Home: {disabled_str}."
 
+    safe_name = _sanitize_inline_token(preset.name).replace("*", "")
     msg = (
-        f"🔒 *Thread workflow override set*: *{preset.name}* (`{preset.id}`) — mode: `{mode}`.\n"
+        f"🔒 *Thread workflow override set*: *{safe_name}* (`{preset.id}`) — mode: `{mode}`.\n"
         f"Chain: {chain_str}{warning_line}\n"
         "_Applies to this thread only. App Home / agent_settings / agent_state.json unchanged._"
     )

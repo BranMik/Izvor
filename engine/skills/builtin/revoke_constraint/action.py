@@ -57,6 +57,8 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any] 
         msg = "🗑️ *Revoked constraint*: `format_modifiers` cleared for this thread."
     elif target in ("workflow", "workflows", "select_workflow", "select-workflow"):
         thread_state_manager.clear_workflow_snapshot(channel_id, thread_ts)
+        thread_state_manager.clear_remaining_agents(channel_id, thread_ts)
+        thread_state_manager.clear_round_sequence(channel_id, thread_ts)
         msg = "🗑️ *Revoked constraint*: Thread workflow override cleared. Reverted to workspace default."
     else:
         logger.warning(f"[REVOKE CONSTRAINT ACTION] Unknown revoke target '{target}' for thread {channel_id}:{thread_ts}")

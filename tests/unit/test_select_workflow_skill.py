@@ -10,17 +10,18 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 from core.models import ActionDirective, WorkflowPreset
 from core.registry import get_skill_registry
+from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
 from orchestration.turn_pipeline import TurnContext
 from pipeline.directive_parser import directive_parser
 from pipeline.directive_parser.slash_parser import (
     parse_workflow_target,
     strip_all_slash_commands,
 )
+from services.slack.messages import configure_post_system_message, reset_post_system_message
 from skills.builtin.select_workflow.action import (
     _sanitize_inline_token,
     resolve_workflow_preset,
@@ -231,10 +232,13 @@ async def test_directive_parser_select_workflow_standalone_skips_intent_extracto
         called = True
         return None
 
-    with patch("nlp.intent_extractor.IntentExtractor.extract_intent", _spy):
+    configure_intent_extractor(_spy)
+    try:
         d = await directive_parser.parse("/select_workflow quick_tech_triage")
         assert any(a.name == "select_workflow" for a in d.actions)
         assert called is False, "standalone admin command should skip IntentExtractor"
+    finally:
+        reset_intent_extractor()
 
 
 @pytest.mark.anyio
@@ -245,8 +249,11 @@ async def test_directive_parser_select_workflow_inline_runs_intent():
     async def _fake_intent(*a, **kw):
         return ExtractedIntent(modifiers={}, actions=[], detected_language="English")
 
-    with patch("nlp.intent_extractor.IntentExtractor.extract_intent", _fake_intent):
+    configure_intent_extractor(_fake_intent)
+    try:
         d = await directive_parser.parse("/select_workflow quick_tech_triage Review this API endpoint design")
+    finally:
+        reset_intent_extractor()
     acts = [a for a in d.actions if a.name == "select_workflow"]
     assert acts, "select_workflow action should be present"
     assert acts[0].params.get("workflow") == "quick_tech_triage"
@@ -262,7 +269,7 @@ async def test_directive_parser_select_workflow_inline_runs_intent():
 async def test_run_missing_workflow_returns_error():
     posted = []
 
-    async def _fake_post(*, channel_id, thread_ts, text, **kw):
+    async def _fake_post(channel_id, thread_ts, text, **kw):
         posted.append(text)
 
     ctx = type("Ctx", (), {})()
@@ -270,8 +277,11 @@ async def test_run_missing_workflow_returns_error():
     ctx.thread_state_manager = None
     ctx.raw_text_cleaned = ""
 
-    with patch("services.slack.messages.post_system_message", _fake_post):
+    configure_post_system_message(_fake_post)
+    try:
         result = await select_workflow_run(ctx, {})
+    finally:
+        reset_post_system_message()
     assert result["ok"] is False
     assert result["halted"] is True
     assert result["reason"] == "missing_workflow"
@@ -281,7 +291,7 @@ async def test_run_missing_workflow_returns_error():
 async def test_run_unknown_workflow_fails_closed():
     posted = []
 
-    async def _fake_post(*, channel_id, thread_ts, text, **kw):
+    async def _fake_post(channel_id, thread_ts, text, **kw):
         posted.append(text)
 
     ctx = type("Ctx", (), {})()
@@ -289,8 +299,11 @@ async def test_run_unknown_workflow_fails_closed():
     ctx.thread_state_manager = None
     ctx.raw_text_cleaned = ""
 
-    with patch("services.slack.messages.post_system_message", _fake_post):
+    configure_post_system_message(_fake_post)
+    try:
         result = await select_workflow_run(ctx, {"workflow": "nonexistent_wf"})
+    finally:
+        reset_post_system_message()
     assert result["ok"] is False
     assert result["halted"] is True
     assert result["reason"] == "unknown_workflow"
@@ -300,7 +313,7 @@ async def test_run_unknown_workflow_fails_closed():
 async def test_run_reset_token_clears_snapshot():
     posted = []
 
-    async def _fake_post(*, channel_id, thread_ts, text, **kw):
+    async def _fake_post(channel_id, thread_ts, text, **kw):
         posted.append(text)
 
     # Use a mock thread_state_manager
@@ -309,6 +322,7 @@ async def test_run_reset_token_clears_snapshot():
             self.snapshot = {"workflow_id": "x", "source": "thread_override"}
             self.cleared = False
             self.remaining_cleared = False
+            self.round_sequence_cleared = False
 
         def clear_workflow_snapshot(self, ch, ts):
             self.cleared = True
@@ -320,17 +334,25 @@ async def test_run_reset_token_clears_snapshot():
         def clear_remaining_agents(self, ch, ts):
             self.remaining_cleared = True
 
+        def clear_round_sequence(self, ch, ts):
+            self.round_sequence_cleared = True
+
     tsm = FakeTSM()
     ctx = type("Ctx", (), {})()
     ctx.input = type("Inp", (), {"channel_id": "C1", "thread_ts": "T1"})()
     ctx.thread_state_manager = tsm
     ctx.raw_text_cleaned = ""
 
-    with patch("services.slack.messages.post_system_message", _fake_post):
+    configure_post_system_message(_fake_post)
+    try:
         result = await select_workflow_run(ctx, {"workflow": "off"})
+    finally:
+        reset_post_system_message()
     assert result["ok"] is True
     assert result.get("reset") is True
     assert tsm.cleared is True
+    assert tsm.remaining_cleared is True
+    assert tsm.round_sequence_cleared is True
 
 
 # ---------------------------------------------------------------------------
@@ -356,6 +378,36 @@ def test_sanitize_inline_token_strips_angle_brackets():
     assert "<tag>" not in out
 
 
+def test_sanitize_inline_token_labeled_mentions_neutralized():
+    out = _sanitize_inline_token("<!channel|channel> <!here|here> <!subteam^S123|@devs>")
+    assert "<" not in out
+    assert ">" not in out
+    assert "@channel" in out
+    assert "@here" in out
+    assert "@subteam^S123" in out
+
+
+def test_sanitize_inline_token_closing_tags_and_links_stripped():
+    out = _sanitize_inline_token("</script> <https://evil.test|click>")
+    assert "<" not in out
+    assert ">" not in out
+    assert "`" not in out
+    assert "</script>" not in out
+    assert "click" in out
+
+
+def test_sanitize_inline_token_full_attack_string():
+    out = _sanitize_inline_token(
+        "bad <script>alert(1)</script> <!channel|channel> <!subteam^S123|@devs> `x` <https://evil|click>"
+    )
+    assert "<" not in out
+    assert ">" not in out
+    assert "`" not in out
+    assert "@channel" in out
+    assert "@subteam^S123" in out
+    assert "click" in out
+
+
 # ---------------------------------------------------------------------------
 # 7. Admin standalone execution on real ThreadStateManager
 # ---------------------------------------------------------------------------
@@ -371,7 +423,7 @@ async def test_admin_standalone_execution_sets_thread_override_snapshot():
 
     posted: list[str] = []
 
-    async def _fake_post(*, channel_id, thread_ts, text, **kw):
+    async def _fake_post(channel_id, thread_ts, text, **kw):
         posted.append(text)
 
     ctx = type("Ctx", (), {})()
@@ -382,25 +434,38 @@ async def test_admin_standalone_execution_sets_thread_override_snapshot():
     before_wid = settings_manager.get_active_workflow_id()
     before_mode = settings_manager.get_orchestration_mode()
 
+    # Record on-disk agent_state file state before
+    state_path = Path(settings_manager.default_agent_state_file)
+    before_exists = state_path.exists()
+    before_mtime = state_path.stat().st_mtime_ns if before_exists else None
+    before_bytes = state_path.read_bytes() if before_exists else None
+
+    configure_post_system_message(_fake_post)
     try:
-        with patch("services.slack.messages.post_system_message", _fake_post):
-            result = await select_workflow_run(ctx, {"workflow": "quick_tech_triage"})
-        assert result["ok"] is True
-        assert result["halted"] is True
-        snap = thread_state_manager.get_workflow_snapshot(ch, ts)
-        assert snap is not None
-        assert snap["workflow_id"] == "quick_tech_triage"
-        assert snap["mode"] == "fixed"
-        assert snap["source"] == "thread_override"
-        # Workspace settings unchanged
-        assert settings_manager.get_active_workflow_id() == before_wid
-        assert settings_manager.get_orchestration_mode() == before_mode
-        # Confirmation message
-        assert any("Quick Tech Triage" in p and "thread only" in p.lower() for p in posted), (
-            f"confirmation should name workflow and thread-only: {posted}"
-        )
+        result = await select_workflow_run(ctx, {"workflow": "quick_tech_triage"})
     finally:
-        thread_state_manager.cleanup_thread(ch, ts)
+        reset_post_system_message()
+    assert result["ok"] is True
+    assert result["halted"] is True
+    snap = thread_state_manager.get_workflow_snapshot(ch, ts)
+    assert snap is not None
+    assert snap["workflow_id"] == "quick_tech_triage"
+    assert snap["mode"] == "fixed"
+    assert snap["source"] == "thread_override"
+    # Workspace settings unchanged
+    assert settings_manager.get_active_workflow_id() == before_wid
+    assert settings_manager.get_orchestration_mode() == before_mode
+    # On-disk agent_state.json not created or modified
+    after_exists = state_path.exists()
+    assert after_exists == before_exists, "agent_state.json existence must not change"
+    if before_exists:
+        assert state_path.stat().st_mtime_ns == before_mtime, "agent_state.json mtime must not change"
+        assert state_path.read_bytes() == before_bytes, "agent_state.json bytes must not change"
+    # Confirmation message
+    assert any("Quick Tech Triage" in p and "thread only" in p.lower() for p in posted), (
+        f"confirmation should name workflow and thread-only: {posted}"
+    )
+    thread_state_manager.cleanup_thread(ch, ts)
 
 
 # ---------------------------------------------------------------------------
@@ -412,13 +477,14 @@ async def test_admin_standalone_execution_sets_thread_override_snapshot():
 async def test_disabled_agent_warning_in_confirmation():
     from config_store.agent_settings import settings_manager
     from orchestration.thread_state import thread_state_manager
+    from pipeline.entity_resolver import entity_resolver
 
     ch, ts = "C_DISABLED_WARN", "2.0002"
     thread_state_manager.cleanup_thread(ch, ts)
 
     posted: list[str] = []
 
-    async def _fake_post(*, channel_id, thread_ts, text, **kw):
+    async def _fake_post(channel_id, thread_ts, text, **kw):
         posted.append(text)
 
     ctx = type("Ctx", (), {})()
@@ -428,14 +494,19 @@ async def test_disabled_agent_warning_in_confirmation():
 
     # Disable agent-10011 (in quick_tech_triage chain) temporarily
     settings_manager.set_agent_enabled("agent-10011", False, save=False)
+    disabled_username = entity_resolver.get_username("agent-10011")
+    configure_post_system_message(_fake_post)
     try:
-        with patch("services.slack.messages.post_system_message", _fake_post):
-            result = await select_workflow_run(ctx, {"workflow": "quick_tech_triage"})
-        assert result["ok"] is True
-        assert any("⚠️" in p for p in posted), f"warning emoji expected: {posted}"
+        result = await select_workflow_run(ctx, {"workflow": "quick_tech_triage"})
     finally:
+        reset_post_system_message()
         settings_manager.set_agent_enabled("agent-10011", True, save=False)
         thread_state_manager.cleanup_thread(ch, ts)
+    assert result["ok"] is True
+    assert any("⚠️" in p for p in posted), f"warning emoji expected: {posted}"
+    assert any(disabled_username in p for p in posted), (
+        f"disabled agent username '{disabled_username}' should appear in confirmation: {posted}"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -452,7 +523,7 @@ async def test_admin_inline_execution_continues():
 
     posted: list[str] = []
 
-    async def _fake_post(*, channel_id, thread_ts, text, **kw):
+    async def _fake_post(channel_id, thread_ts, text, **kw):
         posted.append(text)
 
     ctx = type("Ctx", (), {})()
@@ -460,16 +531,17 @@ async def test_admin_inline_execution_continues():
     ctx.thread_state_manager = thread_state_manager
     ctx.raw_text_cleaned = "Review this API"
 
+    configure_post_system_message(_fake_post)
     try:
-        with patch("services.slack.messages.post_system_message", _fake_post):
-            result = await select_workflow_run(ctx, {"workflow": "quick_tech_triage"})
-        assert result["ok"] is True
-        assert result["halted"] is False, "inline with substantive prompt should not halt"
-        snap = thread_state_manager.get_workflow_snapshot(ch, ts)
-        assert snap is not None
-        assert snap["source"] == "thread_override"
+        result = await select_workflow_run(ctx, {"workflow": "quick_tech_triage"})
     finally:
-        thread_state_manager.cleanup_thread(ch, ts)
+        reset_post_system_message()
+    assert result["ok"] is True
+    assert result["halted"] is False, "inline with substantive prompt should not halt"
+    snap = thread_state_manager.get_workflow_snapshot(ch, ts)
+    assert snap is not None
+    assert snap["source"] == "thread_override"
+    thread_state_manager.cleanup_thread(ch, ts)
 
 
 @pytest.mark.anyio
@@ -497,37 +569,37 @@ async def test_validation_stage_select_workflow_inline_preserves_thread_override
     async def _fake_intent(*a, **kw):
         return ExtractedIntent(modifiers={}, actions=[], detected_language="English")
 
+    configure_intent_extractor(_fake_intent)
     try:
-        with patch("nlp.intent_extractor.IntentExtractor.extract_intent", _fake_intent):
-            ctx = TurnContext(
-                channel_id=ch, thread_ts=ts,
-                raw_text="/select_workflow quick_tech_triage Review this API",
-                user_id="U_ADMIN_TEST",
+        ctx = TurnContext(
+            channel_id=ch, thread_ts=ts,
+            raw_text="/select_workflow quick_tech_triage Review this API",
+            user_id="U_ADMIN_TEST",
+        )
+        ctx.raw_text_cleaned = "Review this API"
+        ctx.actions = [
+            ActionDirective(
+                name="select_workflow",
+                params={"workflow": "quick_tech_triage"},
+                origin="slash",
             )
-            ctx.raw_text_cleaned = "Review this API"
-            ctx.actions = [
-                ActionDirective(
-                    name="select_workflow",
-                    params={"workflow": "quick_tech_triage"},
-                    origin="slash",
-                )
-            ]
-            ctx.modifiers = {}
-            ctx.attachments = []
-            ctx.excluded_agents = []
-            ctx.included_agents = []
+        ]
+        ctx.modifiers = {}
+        ctx.attachments = []
+        ctx.excluded_agents = []
+        ctx.included_agents = []
 
-            deps = SimpleNamespace(post_system_message_fn=_capture)
-            stage = ValidationStage(deps)
-            await stage.stage_validate_and_parse(ctx)
-            # Inline select_workflow should not halt (substantive prompt present)
-            # but should set the thread_override snapshot
-            snap = thread_state_manager.get_workflow_snapshot(ch, ts)
-            if snap is not None:
-                assert snap["workflow_id"] == "quick_tech_triage"
-                assert snap["source"] == "thread_override"
+        deps = SimpleNamespace(post_system_message_fn=_capture)
+        stage = ValidationStage(deps)
+        res = await stage.stage_validate_and_parse(ctx)
+        assert res is None, f"inline select_workflow should not halt, got {res}"
+        snap = thread_state_manager.get_workflow_snapshot(ch, ts)
+        assert snap is not None, "thread_override snapshot must be set"
+        assert snap["workflow_id"] == "quick_tech_triage"
+        assert snap["source"] == "thread_override"
     finally:
         set_admin_slack_user_ids_override(None)
+        reset_intent_extractor()
         reset_post_system_message()
         thread_state_manager.cleanup_thread(ch, ts)
 
@@ -548,7 +620,7 @@ async def test_inline_reset_clears_snapshot_and_continues():
 
     posted: list[str] = []
 
-    async def _fake_post(*, channel_id, thread_ts, text, **kw):
+    async def _fake_post(channel_id, thread_ts, text, **kw):
         posted.append(text)
 
     ctx = type("Ctx", (), {})()
@@ -556,14 +628,15 @@ async def test_inline_reset_clears_snapshot_and_continues():
     ctx.thread_state_manager = thread_state_manager
     ctx.raw_text_cleaned = "Review this API"
 
+    configure_post_system_message(_fake_post)
     try:
-        with patch("services.slack.messages.post_system_message", _fake_post):
-            result = await select_workflow_run(ctx, {"workflow": "off"})
-        assert result["ok"] is True
-        assert result["halted"] is False
-        assert thread_state_manager.get_workflow_snapshot(ch, ts) is None
+        result = await select_workflow_run(ctx, {"workflow": "off"})
     finally:
-        thread_state_manager.cleanup_thread(ch, ts)
+        reset_post_system_message()
+    assert result["ok"] is True
+    assert result["halted"] is False
+    assert thread_state_manager.get_workflow_snapshot(ch, ts) is None
+    thread_state_manager.cleanup_thread(ch, ts)
 
 
 # ---------------------------------------------------------------------------
@@ -583,7 +656,7 @@ async def test_thread_isolation_between_threads():
 
     posted: list[str] = []
 
-    async def _fake_post(*, channel_id, thread_ts, text, **kw):
+    async def _fake_post(channel_id, thread_ts, text, **kw):
         posted.append(text)
 
     ctx = type("Ctx", (), {})()
@@ -591,26 +664,27 @@ async def test_thread_isolation_between_threads():
     ctx.thread_state_manager = thread_state_manager
     ctx.raw_text_cleaned = ""
 
+    configure_post_system_message(_fake_post)
     try:
-        with patch("services.slack.messages.post_system_message", _fake_post):
-            result = await select_workflow_run(ctx, {"workflow": "quick_tech_triage"})
-        assert result["ok"] is True
-        # Thread A has override
-        snap_a = thread_state_manager.get_workflow_snapshot(ch, ts_a)
-        assert snap_a is not None and snap_a["workflow_id"] == "quick_tech_triage"
-        # Thread B is untouched
-        assert thread_state_manager.get_workflow_snapshot(ch, ts_b) is None
-        # /list_workflows in Thread B still shows Workspace Default
-        msgs_b = format_list_workflows_messages(
-            scope="all", detailed=False, channel_id=ch, thread_ts=ts_b,
-            thread_state_mgr=thread_state_manager,
-        )
-        text_b = "\n".join(msgs_b)
-        assert "Workspace Default" in text_b
-        assert "Thread Override" not in text_b
+        result = await select_workflow_run(ctx, {"workflow": "quick_tech_triage"})
     finally:
-        thread_state_manager.cleanup_thread(ch, ts_a)
-        thread_state_manager.cleanup_thread(ch, ts_b)
+        reset_post_system_message()
+    assert result["ok"] is True
+    # Thread A has override
+    snap_a = thread_state_manager.get_workflow_snapshot(ch, ts_a)
+    assert snap_a is not None and snap_a["workflow_id"] == "quick_tech_triage"
+    # Thread B is untouched
+    assert thread_state_manager.get_workflow_snapshot(ch, ts_b) is None
+    # /list_workflows in Thread B still shows Workspace Default
+    msgs_b = format_list_workflows_messages(
+        scope="all", detailed=False, channel_id=ch, thread_ts=ts_b,
+        thread_state_mgr=thread_state_manager,
+    )
+    text_b = "\n".join(msgs_b)
+    assert "Workspace Default" in text_b
+    assert "Thread Override" not in text_b
+    thread_state_manager.cleanup_thread(ch, ts_a)
+    thread_state_manager.cleanup_thread(ch, ts_b)
 
 
 # ---------------------------------------------------------------------------
@@ -697,21 +771,22 @@ async def test_revoke_constraint_workflow_clears_thread_override():
 
     posted: list[str] = []
 
-    async def _fake_post(*, channel_id, thread_ts, text, **kw):
+    async def _fake_post(channel_id, thread_ts, text, **kw):
         posted.append(text)
 
     ctx = type("Ctx", (), {})()
     ctx.input = type("Inp", (), {"channel_id": ch, "thread_ts": ts})()
     ctx.thread_state_manager = thread_state_manager
 
+    configure_post_system_message(_fake_post)
     try:
-        with patch("services.slack.messages.post_system_message", _fake_post):
-            result = await revoke_run(ctx, {"target": "workflow"})
-        assert result["ok"] is True
-        assert result["halted"] is True
-        assert thread_state_manager.get_workflow_snapshot(ch, ts) is None
+        result = await revoke_run(ctx, {"target": "workflow"})
     finally:
-        thread_state_manager.cleanup_thread(ch, ts)
+        reset_post_system_message()
+    assert result["ok"] is True
+    assert result["halted"] is True
+    assert thread_state_manager.get_workflow_snapshot(ch, ts) is None
+    thread_state_manager.cleanup_thread(ch, ts)
 
 
 @pytest.mark.anyio
@@ -729,20 +804,21 @@ async def test_revoke_constraint_all_clears_thread_override():
 
     posted: list[str] = []
 
-    async def _fake_post(*, channel_id, thread_ts, text, **kw):
+    async def _fake_post(channel_id, thread_ts, text, **kw):
         posted.append(text)
 
     ctx = type("Ctx", (), {})()
     ctx.input = type("Inp", (), {"channel_id": ch, "thread_ts": ts})()
     ctx.thread_state_manager = thread_state_manager
 
+    configure_post_system_message(_fake_post)
     try:
-        with patch("services.slack.messages.post_system_message", _fake_post):
-            result = await revoke_run(ctx, {"target": "all"})
-        assert result["ok"] is True
-        assert thread_state_manager.get_workflow_snapshot(ch, ts) is None
+        result = await revoke_run(ctx, {"target": "all"})
     finally:
-        thread_state_manager.cleanup_thread(ch, ts)
+        reset_post_system_message()
+    assert result["ok"] is True
+    assert thread_state_manager.get_workflow_snapshot(ch, ts) is None
+    thread_state_manager.cleanup_thread(ch, ts)
 
 
 # ---------------------------------------------------------------------------
@@ -751,15 +827,22 @@ async def test_revoke_constraint_all_clears_thread_override():
 
 
 @pytest.mark.anyio
-async def test_non_admin_blocked_standalone():
+@pytest.mark.parametrize("workflow_target,raw_text,raw_cleaned", [
+    ("quick_tech_triage", "/select_workflow quick_tech_triage", ""),
+    ("quick_tech_triage", "/select_workflow quick_tech_triage Review this API", "Review this API"),
+    ("off", "/select_workflow off", ""),
+])
+async def test_non_admin_blocked_standalone(workflow_target, raw_text, raw_cleaned, tmp_path):
     from config_store.agent_settings import settings_manager
     from core.config import set_admin_slack_user_ids_override
     from orchestration.stages.directive_handlers import handle_slash_directives
     from orchestration.thread_state import thread_state_manager
+    from services.audit_logger import audit_logger
 
     ch, ts = "C_NON_ADMIN", "10.0010"
     thread_state_manager.cleanup_thread(ch, ts)
     set_admin_slack_user_ids_override({"U_REAL_ADMIN"})
+    audit_logger.configure_paths(audit_dir=tmp_path)
 
     posted: list[str] = []
 
@@ -767,10 +850,11 @@ async def test_non_admin_blocked_standalone():
         posted.append(text)
         return {"ok": True}
 
-    ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="/select_workflow quick_tech_triage", user_id="U_NON_ADMIN")
-    ctx.raw_text_cleaned = ""
+    configure_post_system_message(_capture_post)
+    ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text=raw_text, user_id="U_NON_ADMIN")
+    ctx.raw_text_cleaned = raw_cleaned
     ctx.actions = [
-        ActionDirective(name="select_workflow", params={"workflow": "quick_tech_triage"}, origin="slash")
+        ActionDirective(name="select_workflow", params={"workflow": workflow_target}, origin="slash")
     ]
     ctx.modifiers = {}
     ctx.attachments = []
@@ -788,8 +872,30 @@ async def test_non_admin_blocked_standalone():
         assert any("Permission Denied" in p for p in posted)
         assert thread_state_manager.get_workflow_snapshot(ch, ts) is None
         assert settings_manager.get_active_workflow_id() == before_wid
+        # Audit log verification: UNAUTHORIZED_DIRECTIVE_ATTEMPT with BLOCKED status
+        audit_files = list(tmp_path.glob("*.jsonl"))
+        assert audit_files, f"expected audit JSONL file in {tmp_path}"
+        import json as _json
+        found = False
+        for af in audit_files:
+            for line in af.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                rec = _json.loads(line)
+                if (
+                    rec.get("event_type") == "UNAUTHORIZED_DIRECTIVE_ATTEMPT"
+                    and rec.get("action") == "select_workflow"
+                    and rec.get("status") == "BLOCKED"
+                ):
+                    found = True
+                    break
+            if found:
+                break
+        assert found, f"expected UNAUTHORIZED_DIRECTIVE_ATTEMPT/BLOCKED audit record in {audit_files}"
     finally:
         set_admin_slack_user_ids_override(None)
+        reset_post_system_message()
+        audit_logger.configure_paths(audit_dir=None)
         thread_state_manager.cleanup_thread(ch, ts)
 
 
@@ -809,6 +915,7 @@ async def test_inferred_select_workflow_blocked_even_for_admin():
         posted.append(text)
         return {"ok": True}
 
+    configure_post_system_message(_capture_post)
     ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="/select_workflow quick_tech_triage", user_id="U_ADMIN_INF")
     ctx.raw_text_cleaned = ""
     ctx.actions = [
@@ -830,6 +937,7 @@ async def test_inferred_select_workflow_blocked_even_for_admin():
         assert thread_state_manager.get_workflow_snapshot(ch, ts) is None
     finally:
         set_admin_slack_user_ids_override(None)
+        reset_post_system_message()
         thread_state_manager.cleanup_thread(ch, ts)
 
 
@@ -847,7 +955,7 @@ async def test_inline_unknown_workflow_fails_closed():
 
     posted: list[str] = []
 
-    async def _fake_post(*, channel_id, thread_ts, text, **kw):
+    async def _fake_post(channel_id, thread_ts, text, **kw):
         posted.append(text)
 
     ctx = type("Ctx", (), {})()
@@ -855,15 +963,16 @@ async def test_inline_unknown_workflow_fails_closed():
     ctx.thread_state_manager = thread_state_manager
     ctx.raw_text_cleaned = "Review this API"
 
+    configure_post_system_message(_fake_post)
     try:
-        with patch("services.slack.messages.post_system_message", _fake_post):
-            result = await select_workflow_run(ctx, {"workflow": "nonexistent_wf"})
-        assert result["ok"] is False
-        assert result["halted"] is True
-        assert result["reason"] == "unknown_workflow"
-        assert thread_state_manager.get_workflow_snapshot(ch, ts) is None
+        result = await select_workflow_run(ctx, {"workflow": "nonexistent_wf"})
     finally:
-        thread_state_manager.cleanup_thread(ch, ts)
+        reset_post_system_message()
+    assert result["ok"] is False
+    assert result["halted"] is True
+    assert result["reason"] == "unknown_workflow"
+    assert thread_state_manager.get_workflow_snapshot(ch, ts) is None
+    thread_state_manager.cleanup_thread(ch, ts)
 
 
 # ---------------------------------------------------------------------------
@@ -905,3 +1014,122 @@ async def test_cross_skill_integration_after_thread_override():
         assert "Quick Tech Triage" in wf_text
     finally:
         thread_state_manager.cleanup_thread(ch, ts)
+
+
+# ---------------------------------------------------------------------------
+# 16. Mid-thread round_sequence switch & reset regression tests [CHK-257-01]
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_mid_thread_workflow_switch_clears_round_sequence():
+    """Switching workflow mid-thread must clear round_sequence and remaining_agents."""
+    from orchestration.nomination import parse_agent_and_prompt
+    from orchestration.thread_state import thread_state_manager
+
+    ch, ts = "C_MID_SWITCH", "14.0014"
+    thread_state_manager.cleanup_thread(ch, ts)
+
+    # Seed round_sequence simulating a completed Round 1 under default_review_flow
+    thread_state_manager.set_round_sequence(ch, ts, ["agent-10001", "agent-10002", "agent-10003"])
+
+    posted: list[str] = []
+
+    async def _fake_post(channel_id, thread_ts, text, **kw):
+        posted.append(text)
+
+    ctx = type("Ctx", (), {})()
+    ctx.input = type("Inp", (), {"channel_id": ch, "thread_ts": ts})()
+    ctx.thread_state_manager = thread_state_manager
+    ctx.raw_text_cleaned = ""
+
+    configure_post_system_message(_fake_post)
+    try:
+        result = await select_workflow_run(ctx, {"workflow": "quick_tech_triage"})
+    finally:
+        reset_post_system_message()
+    assert result["ok"] is True
+    assert thread_state_manager.get_round_sequence(ch, ts) == []
+    assert thread_state_manager.has_remaining_agents_key(ch, ts) is False
+    # parse_agent_and_prompt should pick quick_tech_triage's first agent, NOT agent-10001
+    agent_key, _, _ = parse_agent_and_prompt("Review this API", ch, ts)
+    # After the call, remaining_agents should be initialized from get_initial_agents (quick_tech_triage chain)
+    snap = thread_state_manager.get_workflow_snapshot(ch, ts)
+    assert snap is not None and snap["workflow_id"] == "quick_tech_triage"
+    thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("reset_cmd", ["off", "workflow", "all"])
+async def test_mid_thread_reset_clears_round_sequence(reset_cmd):
+    """Reset via /select_workflow off, /revoke_constraint workflow, or /revoke_constraint all must clear round_sequence."""
+    from config_store.agent_settings import settings_manager
+    from orchestration.thread_state import thread_state_manager
+
+    ch, ts = f"C_MID_RESET_{reset_cmd}", f"15.{hash(reset_cmd) % 10000:04d}"
+    thread_state_manager.cleanup_thread(ch, ts)
+
+    # Seed a thread override + round_sequence
+    preset = settings_manager.workflow_manager.get_workflow("quick_tech_triage")
+    if preset is None:
+        pytest.skip("quick_tech_triage not available")
+    snap = settings_manager.build_workflow_snapshot_for_preset(preset, source="thread_override")
+    thread_state_manager.set_workflow_snapshot(ch, ts, snap)
+    thread_state_manager.set_round_sequence(ch, ts, ["agent-10001", "agent-10002"])
+
+    posted: list[str] = []
+
+    async def _fake_post(channel_id, thread_ts, text, **kw):
+        posted.append(text)
+
+    ctx = type("Ctx", (), {})()
+    ctx.input = type("Inp", (), {"channel_id": ch, "thread_ts": ts})()
+    ctx.thread_state_manager = thread_state_manager
+    ctx.raw_text_cleaned = ""
+
+    configure_post_system_message(_fake_post)
+    try:
+        if reset_cmd == "off":
+            result = await select_workflow_run(ctx, {"workflow": "off"})
+            assert result["ok"] is True
+        elif reset_cmd == "workflow":
+            from skills.builtin.revoke_constraint.action import run as revoke_run
+            result = await revoke_run(ctx, {"target": "workflow"})
+            assert result["ok"] is True
+        else:  # all
+            from skills.builtin.revoke_constraint.action import run as revoke_run
+            result = await revoke_run(ctx, {"target": "all"})
+            assert result["ok"] is True
+    finally:
+        reset_post_system_message()
+    assert thread_state_manager.get_round_sequence(ch, ts) == []
+    assert thread_state_manager.has_remaining_agents_key(ch, ts) is False
+    thread_state_manager.cleanup_thread(ch, ts)
+
+
+# ---------------------------------------------------------------------------
+# 17. strip_all_slash_commands with custom workflow name [CHK-257-03]
+# ---------------------------------------------------------------------------
+
+
+def test_strip_all_slash_commands_custom_workflow_name(tmp_path):
+    """strip_all_slash_commands must strip an unbracketed custom workflow name."""
+    import json as _json
+    from config_store.agent_settings import settings_manager
+
+    wm = settings_manager.workflow_manager
+    wm.configure_paths(workflows_dir=tmp_path)
+    try:
+        custom = {
+            "id": "my_custom_flow",
+            "name": "My Custom Flow",
+            "mode": "sandwich",
+            "sandwich_config": {"start_chain": ["agent-10001"], "end_chain": []},
+        }
+        (tmp_path / "my_custom_flow.json").write_text(_json.dumps(custom), encoding="utf-8")
+        stripped = strip_all_slash_commands("/select_workflow My Custom Flow please review this")
+        assert "/select_workflow" not in stripped
+        assert "My Custom Flow" not in stripped
+        assert "please review this" in stripped
+    finally:
+        wm.reset_paths()

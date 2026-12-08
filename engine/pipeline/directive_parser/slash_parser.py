@@ -625,9 +625,9 @@ def strip_all_slash_commands(text: str) -> str:
         elif arg_type == "workflow_target":
             known_wfs = None
             try:
-                from config_store.workflow_manager import workflow_manager
+                from config_store.agent_settings import settings_manager
 
-                known_wfs = workflow_manager.list_workflows()
+                known_wfs = settings_manager.workflow_manager.list_workflows()
             except Exception:  # noqa: BLE001
                 known_wfs = None
             _, _, cleaned = parse_workflow_target(trigger, cleaned, known_workflows=known_wfs)

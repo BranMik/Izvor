@@ -252,6 +252,8 @@ class ThreadStateManager:
         self._touch(channel_id, thread_ts)
         self.context.revoke_all(channel_id, thread_ts)
         self.clear_workflow_snapshot(channel_id, thread_ts)
+        self.clear_remaining_agents(channel_id, thread_ts)
+        self.clear_round_sequence(channel_id, thread_ts)
 
     def is_workflow_override(self, channel_id: str, thread_ts: str) -> bool:
         """Returns True if the thread has an explicit admin-set thread_override workflow snapshot."""

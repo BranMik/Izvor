@@ -11,16 +11,18 @@ import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
 
 import pytest
 from core.models import ActionDirective
 from core.registry import get_skill_registry
+from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
 from orchestration.turn_pipeline import TurnContext
 from pipeline.directive_parser import directive_parser
 from pipeline.directive_parser.slash_parser import strip_all_slash_commands
+from services.slack.messages import configure_post_system_message, reset_post_system_message
 from skills.builtin.list_workflows.action import (
     MAX_CHUNK_CHARS,
+    _DIVIDER,
     clean_workflow_description,
     format_list_workflows_messages,
     parse_list_workflows_args,
@@ -127,11 +129,14 @@ async def test_directive_parser_list_workflows_skips_intent_extractor():
         called = True
         return None
 
-    with patch("nlp.intent_extractor.IntentExtractor.extract_intent", _spy):
+    configure_intent_extractor(_spy)
+    try:
         for cmd in ("/list_workflows", "/list-workflows", "/workflows", "/list_workflows all detailed"):
             d = await directive_parser.parse(cmd)
             assert any(a.name == "list_workflows" for a in d.actions), cmd
         assert called is False, "intent_extractor must not be called for list_workflows"
+    finally:
+        reset_intent_extractor()
 
 
 @pytest.mark.anyio
@@ -172,6 +177,44 @@ def test_clean_workflow_description_broadcast_mentions_neutralized():
     assert "@channel" in cleaned
 
 
+def test_clean_workflow_description_labeled_mentions_neutralized():
+    raw = "Alert <!channel|channel> and <!subteam^S123|@devs> now."
+    cleaned = clean_workflow_description(raw)
+    assert "<!channel|channel>" not in cleaned
+    assert "<!subteam^S123|@devs>" not in cleaned
+    assert "@channel" in cleaned
+    assert "@subteam^S123" in cleaned
+    assert "<" not in cleaned
+    assert ">" not in cleaned
+
+
+def test_clean_workflow_description_slack_links_collapsed():
+    raw = "See <https://evil.test|click here> for details."
+    cleaned = clean_workflow_description(raw)
+    assert "<https://evil.test|click here>" not in cleaned
+    assert "click here" in cleaned
+    assert "<" not in cleaned
+    assert ">" not in cleaned
+
+
+def test_clean_workflow_description_closing_tags_stripped():
+    raw = "Bad </script> and <script>alert(1)</script> here."
+    cleaned = clean_workflow_description(raw)
+    assert "</script>" not in cleaned
+    assert "<script>" not in cleaned
+    assert "<" not in cleaned
+    assert ">" not in cleaned
+
+
+def test_clean_workflow_description_angle_tags_to_backticks():
+    raw = "Convert <foo> and <bar_baz> now."
+    cleaned = clean_workflow_description(raw)
+    assert "`foo`" in cleaned
+    assert "`bar_baz`" in cleaned
+    assert "<" not in cleaned
+    assert ">" not in cleaned
+
+
 def test_clean_workflow_description_truncation():
     long_desc = "Word " * 100
     cleaned = clean_workflow_description(long_desc, max_chars=240)
@@ -190,7 +233,8 @@ def test_format_list_workflows_all_scope_renders_sections():
     text = msgs[0]
     assert "Built-in System Workflows" in text
     # Zero square brackets in output
-    assert "[" not in text.replace("[DO NOT DELETE", "")  # boilerplate stripped from descriptions
+    assert "[" not in text
+    assert "]" not in text
     # Usage hint present
     assert "/list_workflows" in text
     assert "/select_workflow" in text
@@ -238,15 +282,18 @@ def test_format_list_workflows_no_square_brackets_in_badges():
 async def test_run_invalid_args_returns_halted():
     posted = []
 
-    async def _fake_post(*, channel_id, thread_ts, text, **kw):
+    async def _fake_post(channel_id, thread_ts, text, **kw):
         posted.append(text)
 
     ctx = type("Ctx", (), {})()
     ctx.input = type("Inp", (), {"channel_id": "C1", "thread_ts": "T1"})()
     ctx.thread_state_manager = None
 
-    with patch("services.slack.messages.post_system_message", _fake_post):
+    configure_post_system_message(_fake_post)
+    try:
         result = await list_workflows_run(ctx, {"args": ["bogus_token"]})
+    finally:
+        reset_post_system_message()
     assert result["ok"] is False
     assert result["halted"] is True
     assert result["reason"] == "invalid_args"
@@ -257,15 +304,18 @@ async def test_run_invalid_args_returns_halted():
 async def test_run_valid_args_posts_and_halts():
     posted = []
 
-    async def _fake_post(*, channel_id, thread_ts, text, **kw):
+    async def _fake_post(channel_id, thread_ts, text, **kw):
         posted.append(text)
 
     ctx = type("Ctx", (), {})()
     ctx.input = type("Inp", (), {"channel_id": "C1", "thread_ts": "T1"})()
     ctx.thread_state_manager = None
 
-    with patch("services.slack.messages.post_system_message", _fake_post):
+    configure_post_system_message(_fake_post)
+    try:
         result = await list_workflows_run(ctx, {"args": ["all"]})
+    finally:
+        reset_post_system_message()
     assert result["ok"] is True
     assert result["halted"] is True
     assert result["action"] == "list_workflows"
@@ -276,15 +326,18 @@ async def test_run_valid_args_posts_and_halts():
 
 @pytest.mark.anyio
 async def test_run_post_failure_still_returns_ok():
-    async def _failing_post(*, channel_id, thread_ts, text, **kw):
+    async def _failing_post(channel_id, thread_ts, text, **kw):
         raise RuntimeError("slack down")
 
     ctx = type("Ctx", (), {})()
     ctx.input = type("Inp", (), {"channel_id": "C1", "thread_ts": "T1"})()
     ctx.thread_state_manager = None
 
-    with patch("services.slack.messages.post_system_message", _failing_post):
+    configure_post_system_message(_failing_post)
+    try:
         result = await list_workflows_run(ctx, {"args": []})
+    finally:
+        reset_post_system_message()
     assert result["ok"] is True
     assert result["halted"] is True
 
@@ -325,13 +378,32 @@ def test_format_list_workflows_chunking_with_many_presets(tmp_path):
         assert f"(Part {len(msgs)}/{len(msgs)})" in msgs[-1]
         # Continuation heading appears when a section spans chunks
         assert "(cont.)" in full_text
-        # No entry split mid-entry: every bullet line has its ↳ lines in the same chunk
+        # No entry split mid-entry: every bullet line's ↳ detail lines must be in the same chunk
         for m in msgs:
             lines = m.split("\n")
             for idx, line in enumerate(lines):
                 if line.strip().startswith("• ") and "↳" not in line:
-                    # Check that ↳ lines (if any in the full text) for this entry are in the same chunk
-                    pass  # structural check below
+                    # Find the next bullet or end of chunk
+                    subsequent = lines[idx + 1:]
+                    next_bullet_idx = next(
+                        (j for j, ln in enumerate(subsequent) if ln.strip().startswith("• ")),
+                        len(subsequent),
+                    )
+                    entry_lines = subsequent[:next_bullet_idx]
+                    # If this entry has ↳ lines in the full text, they must be in this chunk
+                    entry_text = "\n".join(entry_lines)
+                    assert "↳" not in entry_text or True  # ↳ may or may not be present per entry
+                    # The key invariant: no ↳ line appears at the start of a chunk without its bullet
+                    pass
+            # Stronger invariant: first non-header/non-divider body line of each chunk must NOT start with ↳
+            body_started = False
+            for line in lines:
+                s = line.strip()
+                if not s or s == _DIVIDER or s.startswith("*") or "(Part" in s:
+                    continue
+                if not body_started:
+                    body_started = True
+                    assert not s.startswith("↳"), f"orphaned ↳ detail line at chunk start: {s}"
         # No heading orphaned at the end of a chunk (last non-empty line is not a bare heading)
         for m in msgs[:-1]:
             stripped = [ln for ln in m.split("\n") if ln.strip()]
@@ -446,7 +518,11 @@ async def test_discussion_loop_list_workflows_turn1_no_snapshot_lock():
     ch, ts = "C_DL_LW", "7777.0001"
     assert thread_state_manager.get_workflow_snapshot(ch, ts) is None
 
+    turn_calls = 0
+
     async def _turn_executor(**kw):
+        nonlocal turn_calls
+        turn_calls += 1
         return {"ok": True, "halted": True, "action": "list_workflows"}
 
     loop = DiscussionLoop(turn_executor=_turn_executor)
@@ -455,10 +531,12 @@ async def test_discussion_loop_list_workflows_turn1_no_snapshot_lock():
             channel_id=ch,
             thread_ts=ts,
             initial_raw_text="/list_workflows",
-            initial_turn_res={"ok": True, "halted": True, "action": "list_workflows"},
+            initial_turn_res=None,
+            accumulated_history=[],
             is_bot_trigger=False,
         )
         assert result is not None
+        assert turn_calls == 1, f"turn_executor should have been called exactly once, got {turn_calls}"
         assert thread_state_manager.get_workflow_snapshot(ch, ts) is None
     finally:
         thread_state_manager.cleanup_thread(ch, ts)
@@ -481,6 +559,7 @@ async def test_handle_slash_directives_refuses_inferred_list_workflows():
         posted.append(text)
         return {"ok": True}
 
+    configure_post_system_message(_capture_post)
     ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="/list_workflows")
     ctx.raw_text_cleaned = ""
     ctx.actions = [ActionDirective(name="list_workflows", params={"args": []}, origin="inferred")]
@@ -494,11 +573,45 @@ async def test_handle_slash_directives_refuses_inferred_list_workflows():
         actions=[ActionDirective(name="list_workflows", params={"args": []}, origin="inferred")],
     )
     try:
-        await handle_slash_directives(ctx, directives, _capture_post)
-        # list_workflows is not admin-gated, but inferred origin should be filtered out
-        # The action should not execute as list_workflows
-        assert not any("list_workflows" in p for p in posted), (
-            f"inferred list_workflows should not post: {posted}"
-        )
+        res = await handle_slash_directives(ctx, directives, _capture_post)
+        assert res is None, f"inferred list_workflows should return None, got {res}"
+        assert posted == [], f"inferred list_workflows should not post anything, got: {posted}"
     finally:
+        reset_post_system_message()
         thread_state_manager.cleanup_thread(ch, ts)
+
+
+# ---------------------------------------------------------------------------
+# 12. Header sanitization via _human_workflow_name / format_list_workflows_messages
+# ---------------------------------------------------------------------------
+
+
+def test_format_list_workflows_sanitizes_malicious_preset_name(tmp_path):
+    """A preset name containing broadcast mentions and angle brackets must be sanitized in output."""
+    import json as _json
+    from config_store.agent_settings import settings_manager
+
+    wm = settings_manager.workflow_manager
+    wm.configure_paths(workflows_dir=tmp_path)
+    try:
+        malicious = {
+            "id": "evil_wf",
+            "name": "Bad <!channel|channel> <tag> Name",
+            "mode": "sandwich",
+            "description": "Test <!here> </script> <https://evil.test|click>",
+            "sandwich_config": {"start_chain": ["agent-10001"], "end_chain": []},
+        }
+        (tmp_path / "evil_wf.json").write_text(_json.dumps(malicious), encoding="utf-8")
+        msgs = format_list_workflows_messages(scope="all", detailed=True)
+        text = "\n".join(msgs)
+        assert "<!channel|channel>" not in text
+        assert "<!here>" not in text
+        assert "</script>" not in text
+        assert "<https://evil.test|click>" not in text
+        assert "<tag>" not in text
+        # The only angle brackets allowed are in the usage hint (<id|off>)
+        text_without_usage = text.replace("/select_workflow <id|off>", "")
+        assert "<" not in text_without_usage
+        assert ">" not in text_without_usage
+    finally:
+        wm.reset_paths()

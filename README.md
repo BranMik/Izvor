@@ -325,11 +325,15 @@ Slash directives are parsed deterministically by [`DirectiveParser`](engine/pipe
   @Izvor /document_authoring q4_summary.md Draft an executive summary from this thread.
   ```
   *(Uploading a Slack attachment or referencing its filename in the prompt also triggers `document_reader` automatically.)*
-- **Directory Inspection, Usage Reporting & Slack Admin Directives** *(Admin commands require `SLACK_ADMIN_USER_IDS` membership **and** explicit slash syntax; `/list_skills`, `/list_agents`, and `/usage` are available to all workspace users via explicit slash syntax with zero LLM cost)*:
+- **Directory Inspection, Usage Reporting & Slack Admin Directives** *(Admin commands require `SLACK_ADMIN_USER_IDS` membership **and** explicit slash syntax; `/list_skills`, `/list_agents`, `/list_workflows`, and `/usage` are available to all workspace users via explicit slash syntax with zero LLM cost)*:
   ```text
   @Izvor /list_skills
   @Izvor /list_agents
   @Izvor /list_agents all detailed
+  @Izvor /list_workflows
+  @Izvor /list_workflows detailed
+  @Izvor /select_workflow quick_tech_triage
+  @Izvor /select_workflow off
   @Izvor /usage
   @Izvor /usage month detailed
   @Izvor /grant_skill web_research /[Visionary]
@@ -339,6 +343,8 @@ Slash directives are parsed deterministically by [`DirectiveParser`](engine/pipe
   @Izvor /forget_thread
   ```
   - `/list_agents [thread|workflow|active|system|all] [detailed]` deterministically posts the agent roster for the requested scope (default `thread`) with zero LLM calls.
+  - `/list_workflows [all|active|system|custom] [detailed]` deterministically posts the workflow preset catalog with zero LLM calls.
+  - `/select_workflow <id|name|off> [prompt]` applies (or clears) a workflow preset strictly to the current thread (requires Slack Admin); never mutates App Home.
   - `/usage [day|week|month|all] [detailed]` deterministically summarizes Production vs. Testing (E2E & Evals, shown when non-zero) token usage and USD expenses aligned to `IZVOR_TIMEZONE`.
   - Disabling active constraints via `off` (e.g., `@Izvor /max_words off`, `@Izvor /exclude off`, `@Izvor /include off`) also requires Slack Admin privileges.
 
@@ -447,7 +453,7 @@ Izvor separates debate agent configuration into three layers so upstream updates
 
 ### 8.4 Adding & Modifying Workflows (`config/workflows/`)
 - **Create or Edit a Preset JSON:** Add `config/workflows/<workflow_id>.json` using `"mode": "fixed"` (`fixed_config.chain`), `"mode": "sandwich"` (`sandwich_config.start_chain` / `end_chain`), or `"mode": "scatter_gather"` (Turn 1 framing + parallel branches + `end_chain`). *(Avoid reserved default IDs: `default_review_flow`, `default_sandwich`, `parallel_dialectic_flow`.)*
-- **Activate:** Load/create/modify presets live via **Slack App Home → Workflows Tab** (persisted in `data/state/agent_state.json` under `"workflow_config"`).
+- **Activate:** Load/create/modify presets live via **Slack App Home → Workflows Tab** (persisted in `data/state/agent_state.json` under `"workflow_config"`). Use `@Izvor /list_workflows` to inspect presets in Slack and admin `@Izvor /select_workflow <id|off>` for thread-only switching.
 
 ### 8.5 Adding & Updating RAG Knowledge Documents (`config/rag_knowledge/`)
 - **Folder Scoping:** Put organization-wide docs in [`config/rag_knowledge/shared/`](config/rag_knowledge/shared) (`scope="all"`), and persona-specific docs in `config/rag_knowledge/<agent_id>/` (e.g., [`config/rag_knowledge/agent-10008/`](config/rag_knowledge/agent-10008)) for `scope="self"` and `scope="all"`. Supported formats: `.md`, `.markdown`, `.txt`, `.pdf`.

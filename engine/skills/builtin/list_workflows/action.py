@@ -12,6 +12,8 @@ import logging
 import re
 from typing import Any, Literal
 
+from core.slack_security import sanitize_slack_broadcast_mentions
+
 logger = logging.getLogger(__name__)
 
 WorkflowScope = Literal["all", "active", "system", "custom"]
@@ -60,18 +62,21 @@ def parse_list_workflows_args(
 
 def clean_workflow_description(raw_desc: str, max_chars: int = 240) -> str:
     """
-    Strips internal system boilerplate, sanitizes angle-bracket literals into backticks,
-    neutralizes broadcast mentions, collapses whitespace, and truncates cleanly.
+    Strips internal system boilerplate, neutralizes broadcast mentions and Slack link tokens,
+    converts angle-bracket tags to backticks, strips stray angle brackets, collapses whitespace,
+    and truncates cleanly.
     """
     desc = str(raw_desc or "")
     # Strip internal system boilerplate prefix
     desc = re.sub(r"^\s*\[DO NOT DELETE OR MODIFY[^\]]*\]\s*", "", desc, flags=re.IGNORECASE)
-    # Sanitize angle-bracket literals: <tag> -> `tag`
+    # Neutralize broadcast mentions FIRST (covers labeled forms like <!channel|channel>)
+    desc = sanitize_slack_broadcast_mentions(desc)
+    # Collapse Slack link tokens <url|label> to plain label text
+    desc = re.sub(r"<([^<>|]+)\|([^<>]+)>", r"\2", desc)
+    # Convert simple angle-bracket tags <tag> -> `tag`
     desc = re.sub(r"<([a-zA-Z0-9_:-]+)>", r"`\1`", desc)
-    # Neutralize broadcast mentions
-    desc = re.sub(r"<!channel>", "`@channel`", desc, flags=re.IGNORECASE)
-    desc = re.sub(r"<!here>", "`@here`", desc, flags=re.IGNORECASE)
-    desc = re.sub(r"<!everyone>", "`@everyone`", desc, flags=re.IGNORECASE)
+    # Strip any remaining stray < and > so closing tags never survive raw
+    desc = desc.replace("<", "").replace(">", "")
     # Collapse whitespace
     desc = re.sub(r"\s+", " ", desc).strip()
     if len(desc) > max_chars:
@@ -183,7 +188,7 @@ def _human_workflow_name(workflow_id: str | None) -> str:
 
         preset = settings_manager.workflow_manager.get_workflow(workflow_id)
         if preset and preset.name:
-            return preset.name
+            return clean_workflow_description(preset.name, max_chars=120)
     except Exception as exc:  # noqa: BLE001
         logger.debug(f"[LIST WORKFLOWS] Failed to resolve workflow name for '{workflow_id}': {exc}")
     return str(workflow_id)
@@ -390,7 +395,7 @@ def format_list_workflows_messages(
 
     # Multi-message atomic packer
     part_suffix_example = " (Part 99/99)"
-    overhead = len(header_base) + len(part_suffix_example) + len("\n" + _DIVIDER + "\n") * 2 + len(_USAGE_HINT) + 10
+    overhead = len(header_base) + len(part_suffix_example) + len("\n" + _DIVIDER + "\n") * 2 + len(_USAGE_HINT) + 80
     body_budget = MAX_CHUNK_CHARS - overhead
     if body_budget < 200:
         body_budget = 200
@@ -463,6 +468,11 @@ def format_list_workflows_messages(
 
         text = "\n".join(lines)
         if len(text) > MAX_CHUNK_CHARS:
+            if idx == total:
+                # Strip trailing divider/usage hint before slicing, re-attach only on final chunk
+                while lines and lines[-1] in (_USAGE_HINT, _DIVIDER, ""):
+                    lines.pop()
+                text = "\n".join(lines)
             text = text[: MAX_CHUNK_CHARS - len(_USAGE_HINT) - 5].rstrip() + "\n" + _USAGE_HINT
         messages.append(text)
 

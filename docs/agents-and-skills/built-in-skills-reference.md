@@ -25,7 +25,7 @@ This document provides a complete reference guide for all **26 platform skills a
 | [`grant_skill`](#grant_skill) | Directive | Grants a specific skill or tool to a single designated persona. | `/grant_skill skill to Agent` | `[grant: skill to Agent]` | **Slack Admin + Slash Origin** |
 | [`grant_skill_for_all`](#grant_skill_for_all) | Directive | Grants a skill or tool to all participating personas in the thread. | `/grant_skill_for_all skill` | `[grant_all: skill]` | **Slack Admin + Slash Origin** |
 | [`revoke_skill_for_all`](#revoke_skill_for_all) | Directive | Revokes a skill or tool from all participating personas in the thread. | `/revoke_skill_for_all skill` | `[revoke_all: skill]` | **Slack Admin + Slash Origin** |
-| [`revoke_constraint`](#revoke_constraint) | Directive | Clears active word count, round limit, or include/exclude constraints. | `/revoke_constraint name` | `[revoke_constraint: name]` | **Slack Admin + Slash Origin** |
+| [`revoke_constraint`](#revoke_constraint) | Directive | Clears active word count, round limit, include/exclude, language, modifiers, or workflow override constraints. | `/revoke_constraint name` | `[revoke_constraint: name]` | **Slack Admin + Slash Origin** |
 | [`include_agents`](#include_agents) | Directive | Adds specific personas to the active debate pool (`off` requires Slack Admin). | `/include AgentA, AgentB` | `[include: AgentA, AgentB]` | Standard (`off` = **Slack Admin**) |
 | [`exclude_agents`](#exclude_agents) | Directive | Removes specific personas from the active debate pool (`off` requires Slack Admin). | `/exclude AgentA` | `[exclude: AgentA]` | Standard (`off` = **Slack Admin**) |
 | [`list_skills`](#list_skills) | Directive | Deterministically posts the thread-aware directory of skills and authorized agents directly from `SkillRegistry` (no LLM call) and halts further turns. | `/list_skills` | `[list_skills]` | **Slash Origin Only** |
@@ -94,6 +94,16 @@ This document provides a complete reference guide for all **26 platform skills a
 - **Location**: [`skills/list_agents/SKILL.md`](file:///engine/skills/builtin/list_agents/SKILL.md)
 - **Triggers**: `/list_agents`, `/list-agents`, `/agents` (supports `[thread | workflow | active | system | all]` and `[detailed | detail | details]` in any order; bare `/list_agents` defaults to `thread`)
 - **Behavior & Privilege Boundary**: Runs deterministically (`auto_detect: false`, `requires_admin: false`, zero LLM calls) by reading thread state and workspace settings, formatting an agent roster per scope with inline badges (OFF, excluded/included in thread, provenance), and — with `detailed` — extracting a 1-sentence objective from each persona/system prompt file plus model/output/skills metadata. Output is chunked into multiple Slack messages (each ≤ 3,400 chars) when it exceeds a single message, then halts further agent turns.
+
+### `list_workflows`
+- **Location**: [`skills/list_workflows/SKILL.md`](file:///engine/skills/builtin/list_workflows/SKILL.md)
+- **Triggers**: `/list_workflows`, `/list-workflows`, `/workflows` (supports `[all | active | system | custom]` and `[detailed | detail | details]` in any order; bare `/list_workflows` defaults to `all`)
+- **Behavior & Privilege Boundary**: Runs deterministically (`auto_detect: false`, `requires_admin: false`, zero LLM calls) by reading `WorkflowManager` presets and thread state, formatting a workflow catalog per scope with active thread override badges, and — with `detailed` — resolved agent chain markers. Output is chunked into multiple Slack messages (each ≤ 3,400 chars) when it exceeds a single message, then halts further agent turns.
+
+### `select_workflow`
+- **Location**: [`skills/select_workflow/SKILL.md`](file:///engine/skills/builtin/select_workflow/SKILL.md)
+- **Triggers**: `/select_workflow`, `/select-workflow`, `/workflow`
+- **Behavior & Privilege Boundary**: Applies a workflow preset strictly to the current Slack thread via a `thread_override` snapshot (never mutating App Home / `agent_settings` / `agent_state.json`). Supports standalone (confirm & halt) and inline (confirm & continue) usage, plus reset via `off|default|reset|clear|none`. Requires both `origin: "slash"` and **Slack Workspace Admin** membership.
 
 ### `usage_summary`
 - **Location**: [`skills/usage_summary/SKILL.md`](file:///engine/skills/builtin/usage_summary/SKILL.md)
