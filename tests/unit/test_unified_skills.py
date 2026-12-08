@@ -245,7 +245,7 @@ async def test_dynamic_slash_parsing_grant_and_revoke_for_all():
 
 
 def test_declarative_requires_admin_all_skills():
-    """Verifies that all 21 skills in the registry define a boolean requires_admin,
+    """Verifies that all 27 skills in the registry define a boolean requires_admin,
     and get_admin_skills() returns exactly the expected administrative directives."""
     all_skills = skill_registry.list_skills()
     assert len(all_skills) >= 27

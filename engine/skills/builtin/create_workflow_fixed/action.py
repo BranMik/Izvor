@@ -66,7 +66,7 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
         except Exception as post_err:  # noqa: BLE001
             logger.warning(f"[CREATE WORKFLOW FIXED] Failed posting to {channel_id}:{thread_ts}: {post_err}")
 
-    def _abort(reason: str, msg: str) -> dict[str, Any]:
+    def _abort(reason: str) -> dict[str, Any]:
         return {"ok": False, "halted": True, "action": "create_workflow_fixed", "reason": reason}
 
     # 1. Command-only check
@@ -75,20 +75,20 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
             "⚠️ *Command-only directive.* `/create_workflow_fixed` does not accept any prompt text. "
             "Remove all text after the agent chain and try again."
         )
-        return _abort("extra_prompt_text", "")
+        return _abort("extra_prompt_text")
     other_actions = [a for a in getattr(ctx, "actions", []) if getattr(a, "name", "") != "create_workflow_fixed"]
     if other_actions:
         await _post(
             "⚠️ *Command-only directive.* `/create_workflow_fixed` cannot be combined with other directives. "
             "Run it on its own line."
         )
-        return _abort("extra_prompt_text", "")
+        return _abort("extra_prompt_text")
     if getattr(ctx, "modifiers", None):
         await _post(
             "⚠️ *Command-only directive.* `/create_workflow_fixed` does not accept modifiers. "
             "Run it on its own line."
         )
-        return _abort("extra_prompt_text", "")
+        return _abort("extra_prompt_text")
 
     # 2. Extract parsed definition
     wf_def = (params or {}).get("workflow_def") or {}
@@ -98,10 +98,10 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
     parse_error = wf_def.get("parse_error")
     if parse_error == "unterminated_quote":
         await _post("⚠️ *Syntax error:* Unterminated quote in workflow name.")
-        return _abort("syntax_error", "")
+        return _abort("syntax_error")
     if parse_error == "unclosed_bracket":
         await _post("⚠️ *Syntax error:* Unclosed bracket in workflow name or agent list.")
-        return _abort("syntax_error", "")
+        return _abort("syntax_error")
 
     clean_name = str(wf_def.get("name") or "").strip()
     raw_agents = wf_def.get("raw_agents") or []
@@ -111,19 +111,19 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
     # 3. Workflow name validation
     if not clean_name:
         await _post("⚠️ *Missing workflow name.*\n_Usage: /create_workflow_fixed <name> <Ag1> <Ag2> ..._")
-        return _abort("missing_name", "")
+        return _abort("missing_name")
     if len(clean_name) > 80:
         await _post("⚠️ *Invalid workflow name:* name must be 80 characters or fewer.")
-        return _abort("invalid_name", "")
+        return _abort("invalid_name")
     if re.search(r"[<>`]|@(?:channel|here|everyone)\b", clean_name, re.IGNORECASE) or any(ord(ch) < 32 for ch in clean_name):
         await _post(
             "⚠️ *Invalid workflow name:* names cannot contain `<`, `>`, backticks, control characters, "
             "or Slack broadcast mentions (`@channel`, `@here`, `@everyone`)."
         )
-        return _abort("invalid_name", "")
+        return _abort("invalid_name")
     if not re.search(r"[a-zA-Z0-9]", clean_name):
         await _post("⚠️ *Invalid workflow name:* name must contain at least one alphanumeric character.")
-        return _abort("invalid_name", "")
+        return _abort("invalid_name")
 
     from config_store.workflow_manager import slugify
 
@@ -133,13 +133,13 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
             f"⚠️ *Reserved name:* `{_sanitize_inline_token(clean_name)}` collides with a `/select_workflow` reset token "
             "(`off`, `default`, `reset`, `clear`, `none`). Choose a different name."
         )
-        return _abort("reserved_name", "")
+        return _abort("reserved_name")
     if entity_resolver.resolve_agent_name(clean_name, strict=True):
         await _post(
             f"⚠️ *Name matches an agent:* `{_sanitize_inline_token(clean_name)}` is an existing agent username. "
             "Provide a distinct workflow name as the first argument."
         )
-        return _abort("name_matches_agent", "")
+        return _abort("name_matches_agent")
     if (
         wf_slug in REQUIRED_DEFAULT_WORKFLOW_IDS
         or wm.get_workflow_tier(wf_slug) == "system"
@@ -148,12 +148,12 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
         await _post(
             f"⚠️ *Reserved system workflow:* `{_sanitize_inline_token(wf_slug)}` is a built-in system default and cannot be overwritten."
         )
-        return _abort("reserved_system_workflow", "")
+        return _abort("reserved_system_workflow")
     if wm.get_workflow(wf_slug) is not None:
         await _post(
             f"⚠️ *Workflow already exists:* a preset with slug `{_sanitize_inline_token(wf_slug)}` already exists. Choose a different name."
         )
-        return _abort("workflow_already_exists", "")
+        return _abort("workflow_already_exists")
     for p in wm.list_workflows():
         pid = str(getattr(p, "id", "") or "")
         pname = str(getattr(p, "name", "") or "").strip()
@@ -161,12 +161,12 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
             await _post(
                 f"⚠️ *Workflow already exists:* a preset named `{_sanitize_inline_token(pname or pid)}` already exists. Choose a different name."
             )
-            return _abort("workflow_already_exists", "")
+            return _abort("workflow_already_exists")
 
     # 4. Agent list validation
     if not raw_agents:
         await _post("⚠️ *Missing agents.*\n_Usage: /create_workflow_fixed <name> <Ag1> <Ag2> ..._")
-        return _abort("missing_agents", "")
+        return _abort("missing_agents")
 
     known_debate_keys = set((settings_manager.agents_config or {}).keys())
     unknown_tokens: list[str] = []
@@ -214,14 +214,19 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
             parts.append(f"• System agents not allowed in chains: {', '.join(f'`{_sanitize_inline_token(t)}`' for t in system_agent_tokens)}")
         if ambiguous_tokens:
             for raw_t, cands in ambiguous_tokens:
-                parts.append(f"• Ambiguous `{_sanitize_inline_token(raw_t)}` → {', '.join(cands)}")
+                parts.append(f"• Ambiguous `{_sanitize_inline_token(raw_t)}` → {', '.join(f'`{c}`' for c in cands)}")
         if duplicate_agents:
             parts.append(f"• Duplicate agent(s): {', '.join(f'`{_sanitize_inline_token(d)}`' for d in duplicate_agents)}")
         parts.append("_This is a command-only directive — no changes were made._")
         await _post("\n".join(parts))
-        return _abort("invalid_agents", "")
+        return _abort("invalid_agents")
 
-    # 5. Atomic persist, live default activation, rollback & audit
+    # 5. Defensive guard: never persist a workflow with an empty chain
+    if not resolved_keys:
+        await _post("⚠️ *Missing agents.*\n_Usage: /create_workflow_fixed <name> <Ag1> <Ag2> ..._")
+        return _abort("missing_agents")
+
+    # 6. Atomic persist, live default activation, rollback & audit
     saved = wm.save_workflow(
         name=clean_name,
         mode=OrchestrationMode.FIXED.value,
@@ -234,7 +239,7 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
             f"⚠️ *Failed to activate workflow:* could not apply `{_sanitize_inline_token(saved.id)}` as the workspace default. "
             "The preset was rolled back."
         )
-        return _abort("apply_failed", "")
+        return _abort("apply_failed")
 
     # Activate immediately on current thread
     tsm.clear_workflow_snapshot(channel_id, thread_ts)
@@ -248,16 +253,19 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
         await log_audit_event_async(
             event_type="WORKFLOW_PRESET_MUTATION",
             actor={
-                "type": "slack_user",
+                "type": "slack_admin",
                 "id": str(getattr(inp, "user_id", "") or "unknown"),
             },
             action="create_workflow_fixed",
-            target=f"{channel_id}:{thread_ts}",
+            target=f"workflow:{saved.id}",
             details={
                 "workflow_id": saved.id,
                 "name": clean_name,
                 "mode": OrchestrationMode.FIXED.value,
                 "chain": resolved_keys,
+                "set_as_default": True,
+                "channel_id": channel_id,
+                "thread_ts": thread_ts,
             },
             severity="INFO",
             status="SUCCESS",

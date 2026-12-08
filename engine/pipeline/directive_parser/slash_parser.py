@@ -643,14 +643,14 @@ def parse_create_workflow_fixed(slash_cmd: str, text: str) -> tuple[bool, dict[s
     name: str | None = None
     consumed = 0
 
-    # Bracketed [Name]
-    bracket_match = re.match(r"^\[([^\]\r\n]+)\]", normalized)
+    # Bracketed [Name] — also matches empty []
+    bracket_match = re.match(r"^\[([^\]\r\n]*)\]", normalized)
     if bracket_match:
         name = bracket_match.group(1).strip()
         consumed = bracket_match.end()
     else:
-        # Quoted "Name" or 'Name'
-        quote_match = re.match(r'^"([^"\r\n]+)"', normalized) or re.match(r"^'([^'\r\n]+)'", normalized)
+        # Quoted "Name" or 'Name' — also matches empty "" / ''
+        quote_match = re.match(r'^"([^"\r\n]*)"', normalized) or re.match(r"^'([^'\r\n]*)'", normalized)
         if quote_match:
             name = quote_match.group(1).strip()
             consumed = quote_match.end()
@@ -688,21 +688,37 @@ def parse_create_workflow_fixed(slash_cmd: str, text: str) -> tuple[bool, dict[s
         if rest_stripped[i] in (" ", "\t", ","):
             i += 1
             continue
+        # Atomic Slack <...> token (covers <@U...>, <!channel>, <http://...|label with spaces>)
+        if rest_stripped[i] == "<":
+            close_idx = rest_stripped.find(">", i + 1)
+            if close_idx != -1:
+                agent_tokens.append(rest_stripped[i : close_idx + 1])
+                i = close_idx + 1
+                continue
         # Check for bracketed token (possibly with leading /)
         bracket_start = i
         if rest_stripped[i] == "/" and i + 1 < len(rest_stripped) and rest_stripped[i + 1] == "[":
-            bracket_start = i
             close_idx = rest_stripped.find("]", i + 2)
             if close_idx != -1:
                 agent_tokens.append(rest_stripped[bracket_start : close_idx + 1])
                 i = close_idx + 1
                 continue
+            else:
+                # Unclosed /[ — abort immediately to prevent infinite loop
+                definition["parse_error"] = "unclosed_bracket"
+                cleaned = remove_command_span(text, start_idx, line_end)
+                return True, definition, cleaned
         elif rest_stripped[i] == "[":
             close_idx = rest_stripped.find("]", i + 1)
             if close_idx != -1:
                 agent_tokens.append(rest_stripped[i : close_idx + 1])
                 i = close_idx + 1
                 continue
+            else:
+                # Unclosed [ — abort immediately to prevent infinite loop
+                definition["parse_error"] = "unclosed_bracket"
+                cleaned = remove_command_span(text, start_idx, line_end)
+                return True, definition, cleaned
         # Plain token: read until whitespace, comma, or bracket start
         j = i
         while j < len(rest_stripped) and rest_stripped[j] not in (" ", "\t", ",", "[") and not (
@@ -711,12 +727,16 @@ def parse_create_workflow_fixed(slash_cmd: str, text: str) -> tuple[bool, dict[s
             j += 1
         if j > i:
             agent_tokens.append(rest_stripped[i:j])
+        elif j == i:
+            # Defensive: guarantee strictly positive progress to prevent infinite loop
+            j = i + 1
+            agent_tokens.append(rest_stripped[i:j])
         i = j
 
     for tok in agent_tokens:
         if not tok:
             continue
-        is_slack_token = tok.startswith("<@") and tok.endswith(">")
+        is_slack_token = tok.startswith("<") and tok.endswith(">")
         bracketed = False
         clean = tok
         bracket_m = re.match(r"^/?\[([^\]\r\n]+)\]$", tok)
