@@ -172,7 +172,7 @@ Izvor enforces a strict 3-tier architectural separation to isolate **implementer
    - Contains core application packages (**155 `.py` files** across **11 packages** enforced by a 5-tier unidirectional DAG) and built-in engine definitions:
      - `engine/settings/system_agent_settings.json` — Engine-level configuration for the `orchestrator` and internal `system_agents` (`InternalRevisor`, `Challenger`, `Arbitrator`, `DiscussionScribe`).
      - `engine/workflows/` — Immutable seed workflow templates (`default_review_flow.json`, `default_sandwich.json`, `parallel_dialectic_flow.json`) used for integrity validation and factory resets.
-     - `engine/skills/builtin/` — **19 built-in** orchestration modifier, directive, and control-plane skills (`control_plane`, `first`, `forget_thread`, `rounds`, `max_words`, `min_words`, `open_debate`, `grant_skill`, `revoke_constraint`, `stop_discussion`, `usage_summary`, etc.).
+     - `engine/skills/builtin/` — **23 built-in** orchestration modifier, directive, and control-plane skills (`control_plane`, `first`, `forget_thread`, `rounds`, `max_words`, `min_words`, `open_debate`, `grant_skill`, `revoke_constraint`, `stop_discussion`, `usage_summary`, etc.).
      - `engine/avatars/` — Built-in fallback avatar assets (`image_99.png`).
      - Core Python packages across 5 tiers: `core` (`L1`), `config_store` (`L1.5`), `services`, `skills`, `nlp`, `prompts`, `pipeline` (`L2`), `orchestration`, `agents` (`L3`), `adapters`, `api` (`L4`).
 3. **`data/` (Runtime & Slack UI State Tier)**:
@@ -216,7 +216,7 @@ Izvor/
 │   │   ├── slack/                  # Modular Slack WebClient wrapper (client_core, messages, files, views)
 │   │   └── slack_home/             # Modular App Home tab builders (agents, workflows, governance tabs)
 │   ├── settings/                   # system_agent_settings.json (Orchestrator & built-in system agents)
-│   ├── skills/                     # Tier 2: parser.py, policy.py, recommender.py, registry.py & 19 builtin/ skills
+│   ├── skills/                     # Tier 2: parser.py, policy.py, recommender.py, registry.py & 23 builtin/ skills
 │   └── workflows/                  # Immutable seed workflows (default_review_flow, default_sandwich, parallel_dialectic_flow)
 ├── data/                           # PILLAR 3: Runtime & Slack UI State
 │   ├── state/                      # app_settings.json, agent_state.json & presidio_skill_exclusions.json

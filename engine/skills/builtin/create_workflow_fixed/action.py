@@ -30,6 +30,14 @@ def _sanitize_inline_token(text: str) -> str:
     return out
 
 
+def _format_inline_token(raw: str) -> str:
+    """Sanitize a token for inline backtick rendering, avoiding empty backticks."""
+    sanitized = _sanitize_inline_token(raw)
+    if not sanitized or sanitized == "/":
+        return "(empty)"
+    return sanitized
+
+
 def _username_of(agent_key: str) -> str:
     from pipeline.entity_resolver import entity_resolver
 
@@ -115,9 +123,9 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
     if len(clean_name) > 80:
         await _post("⚠️ *Invalid workflow name:* name must be 80 characters or fewer.")
         return _abort("invalid_name")
-    if re.search(r"[<>`]|@(?:channel|here|everyone)\b", clean_name, re.IGNORECASE) or any(ord(ch) < 32 for ch in clean_name):
+    if re.search(r"[<>`\[\]]|@(?:channel|here|everyone)\b", clean_name, re.IGNORECASE) or any(ord(ch) < 32 for ch in clean_name):
         await _post(
-            "⚠️ *Invalid workflow name:* names cannot contain `<`, `>`, backticks, control characters, "
+            "⚠️ *Invalid workflow name:* names cannot contain `<`, `>`, square brackets, backticks, control characters, "
             "or Slack broadcast mentions (`@channel`, `@here`, `@everyone`)."
         )
         return _abort("invalid_name")
@@ -208,15 +216,15 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
         parts: list[str] = ["⚠️ *Invalid agent(s) in workflow chain:*"]
         if unknown_tokens:
             avail = ", ".join(f"`{_username_of(k)}`" for k in sorted(known_debate_keys)) or "(none)"
-            parts.append(f"• Unrecognized: {', '.join(f'`{_sanitize_inline_token(t)}`' for t in unknown_tokens)}")
+            parts.append(f"• Unrecognized: {', '.join(f'`{_format_inline_token(t)}`' for t in unknown_tokens)}")
             parts.append(f"  _Available debate agents: {avail}_")
         if system_agent_tokens:
-            parts.append(f"• System agents not allowed in chains: {', '.join(f'`{_sanitize_inline_token(t)}`' for t in system_agent_tokens)}")
+            parts.append(f"• System agents not allowed in chains: {', '.join(f'`{_format_inline_token(t)}`' for t in system_agent_tokens)}")
         if ambiguous_tokens:
             for raw_t, cands in ambiguous_tokens:
-                parts.append(f"• Ambiguous `{_sanitize_inline_token(raw_t)}` → {', '.join(f'`{c}`' for c in cands)}")
+                parts.append(f"• Ambiguous `{_format_inline_token(raw_t)}` → {', '.join(f'`{c}`' for c in cands)}")
         if duplicate_agents:
-            parts.append(f"• Duplicate agent(s): {', '.join(f'`{_sanitize_inline_token(d)}`' for d in duplicate_agents)}")
+            parts.append(f"• Duplicate agent(s): {', '.join(f'`{_format_inline_token(d)}`' for d in duplicate_agents)}")
         parts.append("_This is a command-only directive — no changes were made._")
         await _post("\n".join(parts))
         return _abort("invalid_agents")

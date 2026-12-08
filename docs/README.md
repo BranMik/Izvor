@@ -26,7 +26,7 @@ docs/
 ├── agents-and-skills/                     # Personas, Prompts & Tools
 │   ├── personas-catalog.md                # 16 Persona Roster, System Agents & Prompt Construction
 │   ├── skills-framework.md                # Dynamic Skills Engine, Grant/Revoke & Injection
-│   ├── built-in-skills-reference.md       # Complete Manual of 23 Skills (4 Configurable + 19 Built-in)
+│   ├── built-in-skills-reference.md       # Complete Manual of 27 Skills (4 Configurable + 23 Built-in)
 │   └── mcp-and-tools.md                   # MCP Workspace Isolation, ToolPrincipal & Web Security
 ├── administration-and-security/           # Security, Operations & Governance
 │   ├── slack-app-home.md                  # App Home UI Configuration, Settings SSOT & Backups

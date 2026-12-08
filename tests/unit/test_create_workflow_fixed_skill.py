@@ -305,6 +305,7 @@ async def test_directive_parser_create_workflow_fixed_skips_intent_extractor():
 async def test_end_to_end_creation_and_activation(tmp_path):
     from config_store.agent_settings import settings_manager
     from orchestration.thread_state import thread_state_manager
+    from pipeline.entity_resolver import entity_resolver
 
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
@@ -318,6 +319,8 @@ async def test_end_to_end_creation_and_activation(tmp_path):
         # Seed a stale thread snapshot to verify it gets cleared
         thread_state_manager.set_workflow_snapshot(ch, ts, {"workflow_id": "old_wf", "mode": "sandwich", "source": "thread_override"})
         thread_state_manager.set_round_sequence(ch, ts, ["agent-10001"])
+        thread_state_manager.set_remaining_agents(ch, ts, ["agent-10001"])
+        assert thread_state_manager.has_remaining_agents_key(ch, ts) is True
 
         posted: list[str] = []
         configure_post_system_message(await _capture_post(posted))
@@ -338,18 +341,22 @@ async def test_end_to_end_creation_and_activation(tmp_path):
         finally:
             reset_post_system_message()
 
+        expected_chain = [
+            entity_resolver.resolve_candidates("Visionary", strict=False)[0],
+            entity_resolver.resolve_candidates("Sceptic", strict=False)[0],
+        ]
         assert result["ok"] is True
         assert result["halted"] is True
         assert result["action"] == "create_workflow_fixed"
         assert result["workflow_id"] == "e2e_test_flow"
-        assert len(result["chain"]) == 2
+        assert result["chain"] == expected_chain
 
         # File written to disk
         wf_file = tmp_path / "workflows" / "e2e_test_flow.json"
         assert wf_file.exists()
         data = _json.loads(wf_file.read_text(encoding="utf-8"))
         assert data["mode"] == "fixed"
-        assert len(data["fixed_config"]["chain"]) == 2
+        assert data["fixed_config"]["chain"] == expected_chain
 
         # Immediately visible in workflow manager
         wm = settings_manager.workflow_manager
@@ -360,7 +367,7 @@ async def test_end_to_end_creation_and_activation(tmp_path):
         assert settings_manager.get_active_workflow_id() == "e2e_test_flow"
         assert settings_manager.get_orchestration_mode() == "fixed"
         fc = settings_manager.get_fixed_config()
-        assert len(fc["chain"]) == 2
+        assert fc["chain"] == expected_chain
 
         # agent_state.json reflects the new workflow
         state_file = tmp_path / "agent_state.json"
@@ -596,44 +603,80 @@ async def test_command_only_rejects_trailing_prompt(tmp_path):
 
 
 @pytest.mark.anyio
-async def test_command_only_rejects_combined_directive(tmp_path):
-    from config_store.agent_settings import settings_manager
+@pytest.mark.parametrize("raw_input,seed_snapshot", [
+    ("/grant_skill_for_all web_research\n/create_workflow_fixed ComboFlow Visionary", False),
+    ("/forget_thread\n/create_workflow_fixed ComboFlow Visionary", True),
+    ("/select_workflow default_review_flow\n/create_workflow_fixed ComboFlow Visionary", False),
+])
+async def test_command_only_rejects_combined_directive(tmp_path, raw_input, seed_snapshot):
+    from core.config import set_admin_slack_user_ids_override
+    from orchestration.stages.directive_handlers import handle_slash_directives
     from orchestration.thread_state import thread_state_manager
+    from config_store.agent_settings import settings_manager
+    from services.audit_logger import audit_logger
+    from services.thread_skills_store import thread_skills_manager
 
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
         agent_state_file=tmp_path / "agent_state.json",
     )
+    audit_logger.configure_paths(audit_dir=tmp_path / "audit")
+    set_admin_slack_user_ids_override({"U_ADMIN_TEST"})
     try:
         ch, ts = "C_COMBINED", "6.0006"
         thread_state_manager.cleanup_thread(ch, ts)
+        if seed_snapshot:
+            thread_state_manager.set_workflow_snapshot(ch, ts, {"workflow_id": "old_wf", "mode": "sandwich", "source": "thread_override"})
         posted: list[str] = []
         configure_post_system_message(await _capture_post(posted))
 
-        wf_def = {
-            "name": "Combined Flow",
-            "raw_agents": [
-                {"raw": "Visionary", "clean": "Visionary", "bracketed": False, "is_slack_token": False},
-            ],
-            "parse_error": None,
-        }
-        ctx = _make_ctx(ch, ts, raw_text_cleaned="")
-        ctx.actions = [
-            ActionDirective(name="max_words", params={"words": 50}, origin="slash"),
-            ActionDirective(name="create_workflow_fixed", params={"workflow_def": wf_def}, origin="slash"),
-        ]
+        d = await directive_parser.parse(raw_input)
+        ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text=raw_input, user_id="U_ADMIN_TEST")
+        ctx.raw_text_cleaned = d.cleaned_prompt
+        ctx.actions = d.actions
+        ctx.modifiers = d.modifiers
 
+        directives = SimpleNamespace(is_stop=False, actions=d.actions)
         try:
-            result = await create_workflow_fixed_run(ctx, {"workflow_def": wf_def})
+            result = await handle_slash_directives(ctx, directives, await _capture_post(posted))
         finally:
             reset_post_system_message()
 
+        assert result is not None
         assert result["ok"] is False
+        assert result["halted"] is True
+        assert result["action"] == "create_workflow_fixed"
         assert result["reason"] == "extra_prompt_text"
-        assert not (tmp_path / "workflows" / "combined_flow.json").exists()
+        # Zero mutations
+        assert thread_skills_manager.get_active_skills(ch, ts) == []
+        assert list((tmp_path / "workflows").glob("*.json")) == []
+        if seed_snapshot:
+            # Thread snapshot still present (zero GDPR purge)
+            snap = thread_state_manager.get_workflow_snapshot(ch, ts)
+            assert snap is not None and snap["workflow_id"] == "old_wf"
+        else:
+            assert thread_state_manager.get_workflow_snapshot(ch, ts) is None
+        # Audit: ADMIN_DIRECTIVE_EXECUTED with FAILURE
+        audit_files = list((tmp_path / "audit").glob("*.jsonl"))
+        found_failure = False
+        for af in audit_files:
+            for line in af.read_text(encoding="utf-8").splitlines():
+                if not line.strip():
+                    continue
+                rec = _json.loads(line)
+                if rec.get("event_type") == "ADMIN_DIRECTIVE_EXECUTED" and rec.get("action") == "create_workflow_fixed":
+                    assert rec.get("status") == "FAILURE"
+                    found_failure = True
+                    break
+            if found_failure:
+                break
+        assert found_failure, "expected ADMIN_DIRECTIVE_EXECUTED FAILURE audit record"
         thread_state_manager.cleanup_thread(ch, ts)
     finally:
+        set_admin_slack_user_ids_override(None)
+        reset_post_system_message()
+        audit_logger.configure_paths(audit_dir=None)
         settings_manager.reset_paths()
 
 
@@ -671,6 +714,12 @@ async def test_syntax_error_unterminated_quote(tmp_path):
     ("bad<name", "invalid_name"),
     ("bad`name", "invalid_name"),
     ("<!channel>", "invalid_name"),
+    ("ping @channel", "invalid_name"),
+    ("ping @here", "invalid_name"),
+    ("ping @everyone", "invalid_name"),
+    ("bad\x07name", "invalid_name"),
+    ("my[flow", "invalid_name"),
+    ("my]flow", "invalid_name"),
     ("off", "reserved_name"),
     ("default", "reserved_name"),
     ("reset", "reserved_name"),
@@ -708,6 +757,9 @@ async def test_name_validation_failures(tmp_path, bad_name, expected_reason):
             reset_post_system_message()
         assert result["ok"] is False
         assert result["reason"] == expected_reason, f"name='{bad_name}' expected {expected_reason}, got {result.get('reason')}"
+        assert posted
+        for p in posted:
+            assert "[" not in p and "]" not in p, f"bracket leak in posted message: {p}"
         assert list((tmp_path / "workflows").glob("*.json")) == []
     finally:
         settings_manager.reset_paths()
@@ -896,12 +948,14 @@ async def test_rollback_on_apply_failure(tmp_path):
         }
         ctx = _make_ctx(ch, ts, raw_text_cleaned="")
         ctx.actions = [ActionDirective(name="create_workflow_fixed", params={"workflow_def": wf_def}, origin="slash")]
+        before_wid = settings_manager.get_active_workflow_id()
         try:
             result = await create_workflow_fixed_run(ctx, {"workflow_def": wf_def})
         finally:
             reset_post_system_message()
         assert result["ok"] is False
         assert result["reason"] == "apply_failed"
+        assert settings_manager.get_active_workflow_id() == before_wid
         # Preset file should be rolled back (deleted)
         assert not (tmp_path / "workflows" / "rollback_flow.json").exists()
     finally:
@@ -1009,8 +1063,12 @@ async def test_inferred_origin_blocked_even_for_admin(tmp_path):
         ctx.modifiers = {}
 
         directives = SimpleNamespace(is_stop=False, actions=ctx.actions)
+        before_wid = settings_manager.get_active_workflow_id()
         try:
-            await handle_slash_directives(ctx, directives, await _capture_post(posted))
+            res = await handle_slash_directives(ctx, directives, await _capture_post(posted))
+            assert res is None
+            assert ctx.actions == []
+            assert settings_manager.get_active_workflow_id() == before_wid
             assert list((tmp_path / "workflows").glob("*.json")) == []
         finally:
             thread_state_manager.cleanup_thread(ch, ts)
@@ -1049,6 +1107,7 @@ def test_sanitize_inline_token_neutralizes_broadcast_mentions():
 
 def test_sanitize_inline_token_strips_links():
     out = _sanitize_inline_token("<http://evil.com|click>")
+    assert out == "click"
     assert "<" not in out
     assert ">" not in out
 
@@ -1256,8 +1315,8 @@ async def test_ambiguous_agent_token_rejected(tmp_path):
         assert result["reason"] == "invalid_agents"
         warning_text = "\n".join(posted)
         assert "Ambiguous" in warning_text
-        assert "SalesAdvisor" in warning_text
-        assert "LegalAdvisor" in warning_text
+        assert "`SalesAdvisor`" in warning_text
+        assert "`LegalAdvisor`" in warning_text
         assert list((tmp_path / "workflows").glob("*.json")) == []
     finally:
         settings_manager.reset_paths()
@@ -1308,8 +1367,9 @@ async def test_immediate_visibility_in_list_and_select_workflows(tmp_path):
         # Immediately visible in /list_workflows as workspace default
         msgs = format_list_workflows_messages(scope="all", detailed=False, channel_id=ch, thread_ts=ts)
         all_text = "\n".join(msgs)
-        assert "⭐ Workspace Default" in all_text
-        assert saved_id in all_text
+        assert any(saved_id in line and "⭐ Workspace Default" in line for line in all_text.splitlines()), (
+            f"expected saved_id '{saved_id}' and '⭐ Workspace Default' on same line in: {all_text}"
+        )
 
         # Immediately resolvable by /select_workflow
         wm = settings_manager.workflow_manager
@@ -1387,8 +1447,11 @@ async def test_full_admin_audit_trail_via_handle_slash_directives(tmp_path):
                     admin_exec_found = True
                 if rec.get("event_type") == "WORKFLOW_PRESET_MUTATION" and rec.get("action") == "create_workflow_fixed":
                     assert rec.get("actor", {}).get("type") == "slack_admin"
-                    assert rec.get("target", "").startswith("workflow:")
+                    assert rec.get("target") == f"workflow:{result['workflow_id']}"
+                    assert rec.get("actor", {}).get("id") == "U_ADMIN_TEST"
                     assert rec.get("details", {}).get("set_as_default") is True
+                    assert rec.get("details", {}).get("channel_id") == ch
+                    assert rec.get("details", {}).get("thread_ts") == ts
                     preset_mutation_found = True
         assert admin_exec_found, "expected ADMIN_DIRECTIVE_EXECUTED audit record"
         assert preset_mutation_found, "expected WORKFLOW_PRESET_MUTATION audit record"
@@ -1473,6 +1536,9 @@ async def test_command_only_rejects_trailing_prompt_on_line2(tmp_path):
 
 @pytest.mark.anyio
 async def test_command_only_rejects_non_empty_modifiers(tmp_path):
+    from core.config import set_admin_slack_user_ids_override
+    from orchestration.stages.directive_handlers import handle_slash_directives
+    from orchestration.thread_state import thread_state_manager
     from config_store.agent_settings import settings_manager
 
     settings_manager.configure_paths(
@@ -1480,28 +1546,40 @@ async def test_command_only_rejects_non_empty_modifiers(tmp_path):
         engine_workflows_dir=tmp_path / "engine_workflows",
         agent_state_file=tmp_path / "agent_state.json",
     )
+    set_admin_slack_user_ids_override({"U_ADMIN_TEST"})
     try:
         ch, ts = "C_MODIFIERS", "24.0024"
+        thread_state_manager.cleanup_thread(ch, ts)
         posted: list[str] = []
         configure_post_system_message(await _capture_post(posted))
 
-        wf_def = {
-            "name": "Modifiers Flow",
-            "raw_agents": [
-                {"raw": "Visionary", "clean": "Visionary", "bracketed": False, "is_slack_token": False},
-            ],
-            "parse_error": None,
-        }
-        ctx = _make_ctx(ch, ts, raw_text_cleaned="", modifiers={"max_words": 50})
-        ctx.actions = [ActionDirective(name="create_workflow_fixed", params={"workflow_def": wf_def}, origin="slash")]
+        raw_input = "/max_words 50\n/create_workflow_fixed ModifiersFlow Visionary"
+        d = await directive_parser.parse(raw_input)
+        assert "max_words" in d.modifiers
+        assert "create_workflow_fixed" in [a.name for a in d.actions]
+
+        ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text=raw_input, user_id="U_ADMIN_TEST")
+        ctx.raw_text_cleaned = d.cleaned_prompt
+        ctx.actions = d.actions
+        ctx.modifiers = d.modifiers
+
+        directives = SimpleNamespace(is_stop=False, actions=d.actions)
         try:
-            result = await create_workflow_fixed_run(ctx, {"workflow_def": wf_def})
+            result = await handle_slash_directives(ctx, directives, await _capture_post(posted))
         finally:
             reset_post_system_message()
+
+        assert result is not None
         assert result["ok"] is False
         assert result["reason"] == "extra_prompt_text"
+        assert posted
         assert list((tmp_path / "workflows").glob("*.json")) == []
+        # max_words state not persisted
+        assert thread_state_manager.get_max_words(ch, ts) is None
+        thread_state_manager.cleanup_thread(ch, ts)
     finally:
+        set_admin_slack_user_ids_override(None)
+        reset_post_system_message()
         settings_manager.reset_paths()
 
 
@@ -1598,5 +1676,157 @@ async def test_disabled_agent_warning_has_no_brackets_or_internal_ids(tmp_path):
             assert "[" not in p and "]" not in p, f"square bracket leak in message: {p}"
             assert "agent-100" not in p, f"internal agent ID leak in message: {p}"
         thread_state_manager.cleanup_thread(ch, ts)
+    finally:
+        settings_manager.reset_paths()
+
+
+# ---------------------------------------------------------------------------
+# 19. Same-line trailing prompt end-to-end
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_same_line_trailing_prompt_aborts_end_to_end(tmp_path):
+    from config_store.agent_settings import settings_manager
+
+    settings_manager.configure_paths(
+        workflows_dir=tmp_path / "workflows",
+        engine_workflows_dir=tmp_path / "engine_workflows",
+        agent_state_file=tmp_path / "agent_state.json",
+    )
+    try:
+        ch, ts = "C_SAME_LINE", "27.0027"
+        posted: list[str] = []
+        configure_post_system_message(await _capture_post(posted))
+
+        d = await directive_parser.parse("/create_workflow_fixed my_flow Visionary please review this")
+        acts = [a for a in d.actions if a.name == "create_workflow_fixed"]
+        assert len(acts) == 1
+        wf_def = acts[0].params.get("workflow_def", {})
+
+        before_wid = settings_manager.get_active_workflow_id()
+        ctx = _make_ctx(ch, ts, raw_text_cleaned=d.cleaned_prompt, actions=d.actions, modifiers=d.modifiers)
+        try:
+            result = await create_workflow_fixed_run(ctx, {"workflow_def": wf_def})
+        finally:
+            reset_post_system_message()
+        assert result["ok"] is False
+        assert result["reason"] == "invalid_agents"
+        assert posted
+        assert list((tmp_path / "workflows").glob("*.json")) == []
+        assert settings_manager.get_active_workflow_id() == before_wid
+    finally:
+        settings_manager.reset_paths()
+
+
+# ---------------------------------------------------------------------------
+# 20. Hyphen alias /create-workflow-fixed
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_directive_parser_hyphen_alias_create_workflow_fixed():
+    d = await directive_parser.parse("/create-workflow-fixed HyphenFlow Visionary Sceptic")
+    assert len(d.actions) == 1
+    assert d.actions[0].name == "create_workflow_fixed"
+    assert d.actions[0].origin == "slash"
+    wf_def = d.actions[0].params["workflow_def"]
+    assert wf_def["name"] == "HyphenFlow"
+    assert [a["clean"] for a in wf_def["raw_agents"]] == ["Visionary", "Sceptic"]
+
+
+# ---------------------------------------------------------------------------
+# 21. Empty bracket agent token renders (empty) placeholder
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("raw_cmd", [
+    "/create_workflow_fixed EmptyBrk []",
+    "/create_workflow_fixed EmptyBrk /[]",
+])
+async def test_empty_bracket_agent_token_renders_empty_placeholder(tmp_path, raw_cmd):
+    from config_store.agent_settings import settings_manager
+
+    settings_manager.configure_paths(
+        workflows_dir=tmp_path / "workflows",
+        engine_workflows_dir=tmp_path / "engine_workflows",
+        agent_state_file=tmp_path / "agent_state.json",
+    )
+    try:
+        ch, ts = f"C_EMPTY_BRK_{abs(hash(raw_cmd)) % 10000}", "28.0028"
+        posted: list[str] = []
+        configure_post_system_message(await _capture_post(posted))
+        matched, wf_def, cleaned = parse_create_workflow_fixed("/create_workflow_fixed", raw_cmd)
+        assert matched is True
+        ctx = _make_ctx(ch, ts, raw_text_cleaned=cleaned)
+        ctx.actions = [ActionDirective(name="create_workflow_fixed", params={"workflow_def": wf_def}, origin="slash")]
+        try:
+            result = await create_workflow_fixed_run(ctx, {"workflow_def": wf_def})
+        finally:
+            reset_post_system_message()
+        assert result["ok"] is False
+        assert result["reason"] == "invalid_agents"
+        assert posted
+        all_text = "\n".join(posted)
+        assert "`(empty)`" in all_text
+        assert "``" not in all_text
+        for p in posted:
+            assert "[" not in p and "]" not in p, f"bracket leak: {p}"
+        assert list((tmp_path / "workflows").glob("*.json")) == []
+    finally:
+        settings_manager.reset_paths()
+
+
+# ---------------------------------------------------------------------------
+# 22. Secondary display-name collision branch (distinct slug)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_existing_custom_workflow_display_name_collision_distinct_id(tmp_path):
+    from config_store.agent_settings import settings_manager
+
+    settings_manager.configure_paths(
+        workflows_dir=tmp_path / "workflows",
+        engine_workflows_dir=tmp_path / "engine_workflows",
+        agent_state_file=tmp_path / "agent_state.json",
+    )
+    try:
+        # Seed a custom workflow whose id differs from the slug of the colliding name
+        existing = {
+            "id": "custom_preset_id",
+            "name": "Existing Flow",
+            "mode": "fixed",
+            "fixed_config": {"chain": ["agent-10001"]},
+        }
+        (tmp_path / "workflows").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "workflows" / "custom_preset_id.json").write_text(_json.dumps(existing), encoding="utf-8")
+
+        ch, ts = "C_COLLISION_DISTINCT", "29.0029"
+        posted: list[str] = []
+        configure_post_system_message(await _capture_post(posted))
+        wf_def = {
+            "name": "existing flow",
+            "raw_agents": [
+                {"raw": "Visionary", "clean": "Visionary", "bracketed": False, "is_slack_token": False},
+            ],
+            "parse_error": None,
+        }
+        ctx = _make_ctx(ch, ts, raw_text_cleaned="")
+        ctx.actions = [ActionDirective(name="create_workflow_fixed", params={"workflow_def": wf_def}, origin="slash")]
+        try:
+            result = await create_workflow_fixed_run(ctx, {"workflow_def": wf_def})
+        finally:
+            reset_post_system_message()
+        assert result["ok"] is False
+        assert result["reason"] == "workflow_already_exists"
+        assert posted
+        # Original file untouched
+        data = _json.loads((tmp_path / "workflows" / "custom_preset_id.json").read_text(encoding="utf-8"))
+        assert data["id"] == "custom_preset_id"
+        assert data["name"] == "Existing Flow"
+        # No new file created
+        assert not (tmp_path / "workflows" / "existing_flow.json").exists()
     finally:
         settings_manager.reset_paths()

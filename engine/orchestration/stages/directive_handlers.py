@@ -18,6 +18,51 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_COMMAND_ONLY_EXCLUSIVE_ACTIONS: frozenset[str] = frozenset({"create_workflow_fixed"})
+
+
+async def _execute_registered_action(
+    ctx: TurnContext,
+    act: Any,
+    skill_registry: Any,
+    post_sys_msg_fn: Any,
+) -> dict[str, Any] | None:
+    """Dispatch a single registered action handler with audit logging and halted check."""
+    sk = None
+    try:
+        sk = (
+            skill_registry.resolve_skill(act.name)
+            if hasattr(skill_registry, "resolve_skill")
+            else skill_registry.get(act.name)
+        )
+        if sk and sk.action_handler:
+            if sk.triggers.get("auto_detect", False) is False and getattr(act, "origin", "slash") != "slash":
+                logger.warning(
+                    f"[VALIDATION] Refusing to execute privileged action '{act.name}' because origin is '{getattr(act, 'origin', 'unknown')}'"
+                )
+                return None
+            act_res = await sk.action_handler(ctx, act.params)
+            is_admin_act = bool(getattr(sk, "requires_admin", False))
+            act_ok = not (isinstance(act_res, dict) and act_res.get("ok") is False)
+            if is_admin_act:
+                _log_admin_directive_audit(
+                    ctx,
+                    sk.name,
+                    details=act.params or {},
+                    status="SUCCESS" if act_ok else "FAILURE",
+                )
+            return act_res
+    except Exception as e:  # noqa: BLE001 - Isolate each skill action failure
+        logger.error(f"[VALIDATION] Error executing skill action handler '{act.name}': {e}")
+        if sk and getattr(sk, "requires_admin", False):
+            _log_admin_directive_audit(ctx, sk.name, details=act.params or {}, status="FAILURE")
+        if not has_substantive_prompt(ctx.raw_text_cleaned):
+            await post_sys_msg_fn(
+                f"⚠️ Error executing `/{act.name}`: command failed. Check logs for details."
+            )
+            return {"ok": False, "halted": True, "action": act.name, "error": str(e)}
+    return None
+
 
 def get_example_agent_display(default: str = "AgentName") -> str:
     """Returns an example agent username (preferring username so unbracketed slash examples work verbatim)."""
@@ -168,6 +213,20 @@ async def handle_slash_directives(
                 return admin_check
         validated_actions.append(act)
     ctx.actions = validated_actions
+
+    # Pre-dispatch exclusive command-only actions (e.g. create_workflow_fixed) before any
+    # mutating inline directive so they abort cleanly with zero side-effects when combined
+    # with other directives, modifiers, or prompt text.
+    pre_dispatched_ids: set[int] = set()
+    for act in ctx.actions:
+        if (
+            getattr(act, "name", "") in _COMMAND_ONLY_EXCLUSIVE_ACTIONS
+            and getattr(act, "origin", "slash") == "slash"
+        ):
+            pre_dispatched_ids.add(id(act))
+            act_res = await _execute_registered_action(ctx, act, skill_registry, _safe_post_sys_msg)
+            if act_res and isinstance(act_res, dict) and act_res.get("halted"):
+                return act_res
 
     # Process /forget_thread action (strictly slash-only + admin-only GDPR erasure)
     raw_forget_acts = [
@@ -421,40 +480,11 @@ async def handle_slash_directives(
 
     skill_registry = get_skill_registry()
     for act in ctx.actions:
-        sk = None
-        try:
-            sk = (
-                skill_registry.resolve_skill(act.name)
-                if hasattr(skill_registry, "resolve_skill")
-                else skill_registry.get(act.name)
-            )
-            if sk and sk.action_handler:
-                if sk.triggers.get("auto_detect", False) is False and getattr(act, "origin", "slash") != "slash":
-                    logger.warning(
-                        f"[VALIDATION] Refusing to execute privileged action '{act.name}' because origin is '{getattr(act, 'origin', 'unknown')}'"
-                    )
-                    continue
-                act_res = await sk.action_handler(ctx, act.params)
-                is_admin_act = bool(getattr(sk, "requires_admin", False))
-                act_ok = not (isinstance(act_res, dict) and act_res.get("ok") is False)
-                if is_admin_act:
-                    _log_admin_directive_audit(
-                        ctx,
-                        sk.name,
-                        details=act.params or {},
-                        status="SUCCESS" if act_ok else "FAILURE",
-                    )
-                if act_res and isinstance(act_res, dict) and act_res.get("halted"):
-                    return act_res
-        except Exception as e:  # noqa: BLE001 - Isolate each skill action failure inside loop
-            logger.error(f"[VALIDATION] Error executing skill action handler '{act.name}': {e}")
-            if sk and getattr(sk, "requires_admin", False):
-                _log_admin_directive_audit(ctx, sk.name, details=act.params or {}, status="FAILURE")
-            if not has_substantive_prompt(ctx.raw_text_cleaned):
-                await _safe_post_sys_msg(
-                    f"⚠️ Error executing `/{act.name}`: command failed. Check logs for details."
-                )
-                return {"ok": False, "halted": True, "action": act.name, "error": str(e)}
+        if id(act) in pre_dispatched_ids:
+            continue
+        act_res = await _execute_registered_action(ctx, act, skill_registry, _safe_post_sys_msg)
+        if act_res and isinstance(act_res, dict) and act_res.get("halted"):
+            return act_res
 
     # Update persistent word limits and off toggles
     from core.config import is_slack_admin
