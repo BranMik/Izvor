@@ -1053,9 +1053,10 @@ async def test_mid_thread_workflow_switch_clears_round_sequence():
     assert thread_state_manager.has_remaining_agents_key(ch, ts) is False
     # parse_agent_and_prompt should pick quick_tech_triage's first agent, NOT agent-10001
     agent_key, _, _ = parse_agent_and_prompt("Review this API", ch, ts)
-    # After the call, remaining_agents should be initialized from get_initial_agents (quick_tech_triage chain)
     snap = thread_state_manager.get_workflow_snapshot(ch, ts)
     assert snap is not None and snap["workflow_id"] == "quick_tech_triage"
+    assert agent_key == snap["fixed_config"]["chain"][0]
+    assert agent_key != "agent-10001"
     thread_state_manager.cleanup_thread(ch, ts)
 
 

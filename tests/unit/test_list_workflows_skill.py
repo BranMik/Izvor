@@ -378,23 +378,24 @@ def test_format_list_workflows_chunking_with_many_presets(tmp_path):
         assert f"(Part {len(msgs)}/{len(msgs)})" in msgs[-1]
         # Continuation heading appears when a section spans chunks
         assert "(cont.)" in full_text
-        # No entry split mid-entry: every bullet line's ↳ detail lines must be in the same chunk
+        # No entry split mid-entry: every temp_wf_ bullet must keep its ↳ detail lines in the same chunk
         for m in msgs:
             lines = m.split("\n")
             for idx, line in enumerate(lines):
-                if line.strip().startswith("• ") and "↳" not in line:
-                    # Find the next bullet or end of chunk
+                if line.strip().startswith("• ") and "`temp_wf_" in line:
                     subsequent = lines[idx + 1:]
-                    next_bullet_idx = next(
-                        (j for j, ln in enumerate(subsequent) if ln.strip().startswith("• ")),
+                    next_boundary_idx = next(
+                        (
+                            j
+                            for j, ln in enumerate(subsequent)
+                            if ln.strip().startswith("• ") or ln.strip() == _DIVIDER
+                        ),
                         len(subsequent),
                     )
-                    entry_lines = subsequent[:next_bullet_idx]
-                    # If this entry has ↳ lines in the full text, they must be in this chunk
-                    entry_text = "\n".join(entry_lines)
-                    assert "↳" not in entry_text or True  # ↳ may or may not be present per entry
-                    # The key invariant: no ↳ line appears at the start of a chunk without its bullet
-                    pass
+                    entry_lines = subsequent[:next_boundary_idx]
+                    assert any(ln.strip().startswith("↳") for ln in entry_lines), (
+                        f"temp_wf_ entry split across chunks without ↳ detail lines: {line}"
+                    )
             # Stronger invariant: first non-header/non-divider body line of each chunk must NOT start with ↳
             body_started = False
             for line in lines:
