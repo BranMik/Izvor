@@ -24,7 +24,8 @@ from config_store.app_settings import (
 def test_app_settings_defaults():
     with tempfile.TemporaryDirectory() as tmp_dir:
         settings_file = Path(tmp_dir) / "app_settings.json"
-        mgr = AppSettingsManager(settings_file=settings_file, auto_load=True)
+        backup_file = Path(tmp_dir) / "app_settings_backup.json"
+        mgr = AppSettingsManager(settings_file=settings_file, backup_file=backup_file, auto_load=True)
 
         assert mgr.thread_skill_expiration_time == 12.0
         assert mgr.circuit_breaker_enabled is True
@@ -38,7 +39,8 @@ def test_app_settings_defaults():
 def test_app_settings_custom_persistence():
     with tempfile.TemporaryDirectory() as tmp_dir:
         settings_file = Path(tmp_dir) / "app_settings.json"
-        mgr = AppSettingsManager(settings_file=settings_file, auto_load=True)
+        backup_file = Path(tmp_dir) / "app_settings_backup.json"
+        mgr = AppSettingsManager(settings_file=settings_file, backup_file=backup_file, auto_load=True)
 
         mgr.set_thread_skill_expiration_time(6.0)
         mgr.set_circuit_breaker_enabled(True)
@@ -47,7 +49,7 @@ def test_app_settings_custom_persistence():
         mgr.set_weekly_pricing_update_enabled(False)
 
         # Reload from disk
-        mgr2 = AppSettingsManager(settings_file=settings_file, auto_load=True)
+        mgr2 = AppSettingsManager(settings_file=settings_file, backup_file=backup_file, auto_load=True)
         assert mgr2.get_thread_skill_expiration_time() == 6.0
         assert mgr2.is_circuit_breaker_enabled() is True
         assert mgr2.get_circuit_breaker_threshold() == 2.5
@@ -58,7 +60,8 @@ def test_app_settings_custom_persistence():
 def test_app_settings_circuit_breaker_independent():
     with tempfile.TemporaryDirectory() as tmp_dir:
         settings_file = Path(tmp_dir) / "app_settings.json"
-        mgr = AppSettingsManager(settings_file=settings_file, auto_load=True)
+        backup_file = Path(tmp_dir) / "app_settings_backup.json"
+        mgr = AppSettingsManager(settings_file=settings_file, backup_file=backup_file, auto_load=True)
 
         mgr.set_circuit_breaker_enabled(False)
         assert mgr.is_circuit_breaker_enabled() is False
