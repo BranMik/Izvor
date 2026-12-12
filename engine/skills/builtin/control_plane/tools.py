@@ -5,7 +5,10 @@ Control Plane tools for explicit multi-agent turn-taking, user clarification, an
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 def build_control_plane_tool_schemas(
     allow_clarification: bool = True,
@@ -138,6 +141,12 @@ def handle_nominate_next_speaker(
     agent_name: str = "",
     **kwargs: Any,
 ) -> str:
+    logger.info(
+        "[CONTROL PLANE] handle_nominate_next_speaker called with args=%r, agent_name=%r, kwargs=%r",
+        args,
+        agent_name,
+        kwargs,
+    )
     nominated_raw = str(args.get("agent_name", "")).strip()
     rationale = str(args.get("rationale", "")).strip()
 
