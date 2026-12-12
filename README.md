@@ -1,7 +1,7 @@
 # Izvor — Multi-Agent Dialectical AI Advisory and Orchestration Platform for Slack
 
 <p align="center">
-	<img src="izvor_logo.png" alt="Logo" width="200">
+	<img src="docs/assets/izvor_logo.png" alt="Logo" width="200">
 </p>
 
 ## Table of Contents
@@ -69,10 +69,10 @@ Managed by [workflow_manager.py](engine/config_store/workflow_manager.py) and [s
 - **Slack App Home Control Plane**: Interactive UI ([slack_home/](engine/services/slack_home/__init__.py)) for Slack admins to monitor Today's Spend (`Production (Prod + Test) / Cap`) and configure workflows, agent models/skills, system settings, and budgets with rolling JSON backups, Block Kit sanitization, per-user publish locking, and SHA-256 view deduplication.
 
 <p align="center">
-	<img src="slack_app_home.png" alt="Slack App Home Control Plane" width="1000">
+	<img src="docs/assets/slack_app_home.png" alt="Slack App Home Control Plane" width="1000">
 </p>
 <p align="center">
-	<img src="slack_debate.png" alt="Multi-Agent Slack Debate" width="1000">
+	<img src="docs/assets/slack_debate.png" alt="Multi-Agent Slack Debate" width="1000">
 </p>
 
 **Discussion demo (short preview):**
