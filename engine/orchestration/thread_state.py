@@ -110,11 +110,9 @@ class ThreadStateManager:
             with self._activity_lock:
                 if len(self.thread_last_activity) <= self.max_tracked_threads:
                     break
-            # Never evict a thread with a live task or an active/paused/checkpointed discussion.
-            if self.is_discussion_active(c_id, t_ts):
-                continue
-            task = self.get_active_task(c_id, t_ts)
-            if task and not task.done():
+            # DA1-09 (DEEP-213): never evict a thread protected by a live task, paused status,
+            # active checkpoint, or pending HITL request.
+            if self.is_eviction_protected(c_id, t_ts):
                 continue
             self.cleanup_thread(c_id, t_ts)
 
@@ -568,6 +566,28 @@ class ThreadStateManager:
             logger.debug(f"[THREAD STATE] Pause-state check failed for {(channel_id, thread_ts)}: {e}")
         return False
 
+    def is_eviction_protected(self, channel_id: str, thread_ts: str) -> bool:
+        """DA1-09 (DEEP-213): True only when a live task, paused status, active checkpoint, or
+        pending HITL request makes the thread ineligible for TTL/LRU eviction. A stale non-paused
+        thread with leftover remaining_agents but none of those is NOT protected, mirroring the
+        SQLite cleanup query (status != 'paused' AND no active checkpoint AND no pending HITL)."""
+        task = self.get_active_task(channel_id, thread_ts)
+        if task and not task.done():
+            return True
+        if self.discussion.is_paused(channel_id, thread_ts):
+            return True
+        try:
+            from services.hitl import has_pending_request_for_thread
+            from services.turn_checkpoint_store import turn_checkpoint_store
+
+            if turn_checkpoint_store.has_active_checkpoint(channel_id, thread_ts):
+                return True
+            if has_pending_request_for_thread(channel_id, thread_ts):
+                return True
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[THREAD STATE] Eviction-protection check failed for {(channel_id, thread_ts)}: {e}")
+        return False
+
     def suspend_thread(self, channel_id: str, thread_ts: str) -> None:
         """Suspends thread execution (e.g., for circuit breakers), keeping context intact for resumption."""
         self._touch(channel_id, thread_ts)
@@ -913,10 +933,7 @@ class ThreadStateManager:
         with self._activity_lock:
             candidates = [key for key, last_time in list(self.thread_last_activity.items()) if (now - last_time) > ttl_seconds]
         for channel_id, thread_ts in candidates:
-            task = self.get_active_task(channel_id, thread_ts)
-            if task and not task.done():
-                continue
-            if self.is_discussion_active(channel_id, thread_ts):
+            if self.is_eviction_protected(channel_id, thread_ts):
                 continue
             self.cleanup_thread(channel_id, thread_ts)
             evicted_count += 1

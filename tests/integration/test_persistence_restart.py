@@ -295,3 +295,85 @@ def test_da1_11_live_claim_and_exclude_threads_protect_stale_recovery():
     assert n2 == 2
     assert turn_checkpoint_store.get_checkpoint(live.checkpoint_id).status == "ACTIVE"
     assert turn_checkpoint_store.get_checkpoint(excluded.checkpoint_id).status == "ACTIVE"
+
+
+def test_da1_09_stale_remaining_agents_thread_is_evicted():
+    """DA1-09 (DEEP-213) negative counterpart: an expired NON-paused thread with stale
+    remaining_agents but no live task, active checkpoint, or pending HITL IS cleanly evicted by
+    both cleanup_expired_threads (TTL) and _check_capacity (LRU), while a paused/checkpointed
+    thread survives both."""
+    from core.database import get_db_transaction
+    from orchestration.thread_state import thread_state_manager
+
+    ch_stale, ts_stale = "C_DA109_STALE", "1700000700.0001"
+    ch_live, ts_live = "C_DA109_LIVE", "1700000700.0002"
+    ch_lru, ts_lru = "C_DA109_LRU", "1700000700.0003"
+    for c, t in [(ch_stale, ts_stale), (ch_live, ts_live), (ch_lru, ts_lru)]:
+        thread_state_manager.cleanup_thread(c, t)
+    try:
+        old = time.time() - 7200.0
+
+        # Stale thread: leftover remaining_agents, not paused, no task/checkpoint/HITL.
+        thread_state_manager.set_remaining_agents(ch_stale, ts_stale, ["agent-10011"])
+        thread_state_manager.thread_last_activity[(ch_stale, ts_stale)] = old
+        # is_discussion_active still reports True (remaining_agents non-empty) — that is the
+        # root cause being fixed; eviction protection must NOT follow it.
+        assert thread_state_manager.is_discussion_active(ch_stale, ts_stale) is True
+        assert thread_state_manager.is_eviction_protected(ch_stale, ts_stale) is False
+
+        # Protected thread: paused status plus an unexpired ACTIVE checkpoint.
+        gen = thread_state_manager.increment_generation(ch_live, ts_live)
+        thread_state_manager.set_remaining_agents(ch_live, ts_live, ["agent-10011"])
+        thread_state_manager.discussion.set_paused(ch_live, ts_live, True)
+        chk = TurnCheckpoint(
+            checkpoint_id="chk_da109_live",
+            session_id=f"{ch_live}:{ts_live}",
+            channel_id=ch_live,
+            thread_ts=ts_live,
+            agent_key="agent-10011",
+            pause_reason="hitl",
+            status="ACTIVE",
+            my_generation=gen,
+            expires_at=time.time() + 86400.0,
+        )
+        turn_checkpoint_store.save_checkpoint(chk)
+        thread_state_manager.thread_last_activity[(ch_live, ts_live)] = old
+        assert thread_state_manager.is_eviction_protected(ch_live, ts_live) is True
+
+        # TTL eviction: exactly the stale thread is evicted, in-memory and in SQLite.
+        evicted = thread_state_manager.cleanup_expired_threads(ttl_seconds=3600.0)
+        assert evicted == 1
+        assert (ch_stale, ts_stale) not in thread_state_manager.thread_last_activity
+        assert (ch_live, ts_live) in thread_state_manager.thread_last_activity
+        with get_db_transaction(immediate=True) as conn:
+            stale_row = conn.execute(
+                "SELECT 1 FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?;",
+                (ch_stale, ts_stale),
+            ).fetchone()
+            live_row = conn.execute(
+                "SELECT status FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?;",
+                (ch_live, ts_live),
+            ).fetchone()
+        assert stale_row is None, "stale thread_sessions row was not purged"
+        assert live_row is not None and live_row["status"] == "paused"
+
+        # LRU capacity eviction: a stale remaining_agents thread is evicted under capacity
+        # pressure while the paused/checkpointed thread survives.
+        thread_state_manager.set_remaining_agents(ch_lru, ts_lru, ["agent-10011"])
+        assert thread_state_manager.is_eviction_protected(ch_lru, ts_lru) is False
+        thread_state_manager.configure_capacity(max_tracked_threads=1, ttl_seconds=86400.0)
+        thread_state_manager._check_capacity()
+        assert (ch_lru, ts_lru) not in thread_state_manager.thread_last_activity
+        assert (ch_live, ts_live) in thread_state_manager.thread_last_activity
+        assert len(thread_state_manager.thread_last_activity) <= 1
+        with get_db_transaction(immediate=True) as conn:
+            live_row2 = conn.execute(
+                "SELECT status FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?;",
+                (ch_live, ts_live),
+            ).fetchone()
+        assert live_row2 is not None and live_row2["status"] == "paused"
+    finally:
+        thread_state_manager.reset_capacity()
+        turn_checkpoint_store.abandon_thread_checkpoints(ch_live, ts_live)
+        for c, t in [(ch_stale, ts_stale), (ch_live, ts_live), (ch_lru, ts_lru)]:
+            thread_state_manager.cleanup_thread(c, t)
