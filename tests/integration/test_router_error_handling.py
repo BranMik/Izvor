@@ -808,3 +808,155 @@ async def test_pre_stage3_error_preserves_sqlite_remaining_agents():
     assert res["is_completed"] is False
     assert thread_state_manager.get_remaining_agents(ch, ts) == ["agent-10001", "agent-10002", "agent-10003"]
 
+
+def test_classify_agent_error_502_bad_gateway_not_api_key():
+    """Plan 269: HTTP 502 Bad Gateway with upstream auth-service outage body classifies as service_unavailable."""
+    import litellm
+
+    bgw_auth_outage = litellm.exceptions.BadGatewayError(
+        message='{"detail":"Authentication service unreachable"}',
+        llm_provider="mistral",
+        model="mistral/mistral-large-latest",
+    )
+    assert classify_agent_error(bgw_auth_outage) == "service_unavailable"
+
+    bgw_upstream = litellm.exceptions.BadGatewayError(
+        message="An invalid response was received from the upstream server",
+        llm_provider="mistral",
+        model="mistral/mistral-large-latest",
+    )
+    assert classify_agent_error(bgw_upstream) == "service_unavailable"
+
+    untyped = Exception('BadGatewayError: MistralException - {"detail":"Authentication service unreachable"}')
+    assert classify_agent_error(untyped) == "service_unavailable"
+
+    svc_unavail = litellm.exceptions.ServiceUnavailableError(
+        message="Authentication service unavailable",
+        llm_provider="mistral",
+        model="mistral/mistral-large-latest",
+    )
+    assert classify_agent_error(svc_unavail) == "service_unavailable"
+
+
+def test_classify_agent_error_missing_key_wrappers_still_api_key():
+    """Plan 269: LiteLLM wrapped missing-key errors still classify as api_key_not_found (negative/regression)."""
+    import litellm
+
+    openai_missing = litellm.exceptions.InternalServerError(
+        message="OpenAIException - Missing credentials. Please pass an api_key, or set OPENAI_API_KEY.",
+        llm_provider="openai",
+        model="openai/gpt-5.6-sol",
+    )
+    assert classify_agent_error(openai_missing) == "api_key_not_found"
+
+    gemini_missing = litellm.exceptions.APIConnectionError(
+        message="Missing Gemini API key. Set the GEMINI_API_KEY or GOOGLE_API_KEY environment variable.",
+        llm_provider="gemini",
+        model="gemini/gemini-3.8-flash",
+    )
+    assert classify_agent_error(gemini_missing) == "api_key_not_found"
+
+    bad_req_key = litellm.exceptions.BadRequestError(
+        message="API key not valid. Please pass a valid API key.",
+        llm_provider="gemini",
+        model="gemini/gemini-3.8-flash",
+    )
+    assert classify_agent_error(bad_req_key) == "api_key_not_found"
+
+    auth_err = litellm.exceptions.AuthenticationError(
+        message="401 Invalid API key",
+        llm_provider="mistral",
+        model="mistral/mistral-large-latest",
+    )
+    assert classify_agent_error(auth_err) == "api_key_not_found"
+
+    assert classify_agent_error(Exception("Unauthorized: 401 Invalid Token")) == "api_key_not_found"
+
+
+@pytest.mark.anyio
+async def test_execute_llm_with_retry_retries_bad_gateway_502():
+    """Plan 269: execute_llm_with_retry retries BadGatewayError up to max_attempts and succeeds on attempt 2."""
+    import litellm
+
+    call_count = 0
+
+    async def mock_502_then_success(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            raise litellm.exceptions.BadGatewayError(
+                message='{"detail":"Authentication service unreachable"}',
+                llm_provider="mistral",
+                model="mistral/mistral-large-latest",
+            )
+        choice = MagicMock()
+        choice.message.content = "Recovered."
+        choice.message.tool_calls = None
+        resp = MagicMock(choices=[choice], usage=None)
+        return resp
+
+    configure_llm_sleep_fn(async_noop_sleep)
+    try:
+        res = await execute_llm_with_retry(
+            mock_502_then_success,
+            {},
+            agent_key="TestAgent",
+            thread_key=("C", "T"),
+            max_attempts=3,
+        )
+        assert call_count == 2
+        assert res.choices[0].message.content == "Recovered."
+    finally:
+        configure_llm_sleep_fn(None)
+
+
+@pytest.mark.anyio
+async def test_execute_llm_with_retry_single_agent_502_retries_immediately():
+    """Plan 269: single-agent turn (force_termination=True, remaining=[]) retries 502 immediately."""
+    from orchestration.stages.execution import should_allow_immediate_503_retry
+    from orchestration.turn_pipeline import TurnContext
+
+    ctx = TurnContext(channel_id="C_502_SA", thread_ts="502.0001", raw_text="test")
+    ctx.agent_key = "agent-10001"
+    ctx.force_termination = True
+    ctx.remaining = []
+
+    assert should_allow_immediate_503_retry(ctx, already_503_errored=False) is True
+
+    call_count = 0
+
+    async def mock_502(*args, **kwargs):
+        nonlocal call_count
+        call_count += 1
+        raise RuntimeError("BadGatewayError: 502 Authentication service unreachable")
+
+    configure_llm_sleep_fn(async_noop_sleep)
+    try:
+        with pytest.raises(RuntimeError, match="502"):
+            await execute_llm_with_retry(
+                mock_502,
+                {},
+                agent_key="agent-10001",
+                thread_key=("C_502_SA", "502.0001"),
+                allow_503_immediate_retry=True,
+                max_attempts=3,
+            )
+        assert call_count == 3
+    finally:
+        configure_llm_sleep_fn(None)
+
+
+@pytest.mark.anyio
+async def test_should_allow_immediate_503_retry_multi_agent_skips_when_candidates_exist():
+    """Plan 269: multi-agent turn with eligible remaining speakers still skips immediate retry."""
+    from orchestration.stages.execution import should_allow_immediate_503_retry
+    from orchestration.turn_pipeline import TurnContext
+
+    ctx = TurnContext(channel_id="C_503_MA", thread_ts="503.0001", raw_text="test")
+    ctx.agent_key = "agent-10011"
+    ctx.remaining = ["agent-10002", "DeepSeek_Challenger"]
+    ctx.force_termination = False
+
+    assert should_allow_immediate_503_retry(ctx, already_503_errored=False) is False
+    assert should_allow_immediate_503_retry(ctx, already_503_errored=True) is True
+

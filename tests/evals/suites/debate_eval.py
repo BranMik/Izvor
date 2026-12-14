@@ -309,6 +309,7 @@ async def run_debate_suite(
 
             try:
                 with eval_isolation(
+                    copy_guardrail_signatures=True,
                     run_id=run_id,
                     include_custom_settings=include_custom_settings,
                     test_spend_target_db=test_spend_target_db,

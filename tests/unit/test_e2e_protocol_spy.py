@@ -482,3 +482,44 @@ async def test_da1_25_mock_fetch_thread_history_matches_production_shape():
         assert user[0]["content"] == "user question"
     finally:
         await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_synthetic_dm_channel_ids_do_not_forward_to_live_slack():
+    """Plan 269: in live_mode=True, mock_post_agent_response / mock_update_slack_message /
+    mock_post_system_message with synthetic DM channel IDs (D_TEST_DM_*) must NOT call
+    the raw Slack client — they record cleanly on the bus instead."""
+    raw_double = AsyncMock()
+    raw_double.chat_postMessage = AsyncMock(return_value=MockSlackResponse({"ok": True, "ts": "1700.001"}))
+    raw_double.chat_update = AsyncMock(return_value=MockSlackResponse({"ok": True, "ts": "1700.001"}))
+    client = SlackProtocolClient(
+        live_mode=True,
+        live_channel_id="C_LIVE",
+        raw_slack_client=raw_double,
+        bot_token="xoxb-fake-live-test-token",
+    )
+
+    try:
+        synthetic_dm = "D_TEST_DM_U_ADMIN_TESTER"
+
+        # mock_post_agent_response with synthetic DM — must not hit raw Slack
+        res = await client.mock_post_agent_response(
+            channel_id=synthetic_dm, thread_ts="1700.000", text="admin alert", username="Security Audit Guard"
+        )
+        assert res["ok"] is True
+        assert len(client.bus.posted_messages) == 1
+        raw_double.chat_postMessage.assert_not_called()
+
+        # mock_update_slack_message with synthetic DM — must not hit raw Slack
+        await client.mock_update_slack_message(channel_id=synthetic_dm, ts="1700.001", text="updated")
+        assert len(client.bus.updated_messages) == 1
+        raw_double.chat_update.assert_not_called()
+
+        # mock_post_system_message with synthetic DM — must not hit raw Slack
+        await client.mock_post_system_message(
+            channel_id=synthetic_dm, thread_ts="1700.000", text="system notice"
+        )
+        assert len(client.bus.system_messages) == 1
+        assert raw_double.chat_postMessage.call_count == 0
+    finally:
+        await client.aclose()

@@ -950,3 +950,14 @@ async def test_rubric_judge_system_prompt_restricts_fatal_flaws_to_severe_failur
     assert "mild cross-domain framing" in system_prompt
 
 
+def test_debate_suite_passes_copy_guardrail_signatures_true():
+    """Plan 269: run_debate_suite must invoke eval_isolation with copy_guardrail_signatures=True
+    so the guardrail service points at the real 203-signature lancedb, not an empty temp dir."""
+    import inspect
+
+    from tests.evals.suites.debate_eval import run_debate_suite
+
+    source = inspect.getsource(run_debate_suite)
+    assert "copy_guardrail_signatures=True" in source
+
+

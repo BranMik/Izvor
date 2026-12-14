@@ -777,7 +777,7 @@ class SlackProtocolClient:
     ) -> dict[str, Any]:
         has_live_token = bool(self.bot_token and self.bot_token != "xoxb-your-bot-user-oauth-token")
         if _SUPPRESS_SPY_POST_RECORD.get():
-            if self.live_mode and has_live_token:
+            if self.live_mode and has_live_token and not _is_synthetic_e2e_id(channel_id):
                 # DA1-20: ContextVar-scoped bypass instead of globally resetting the override,
                 # so concurrent coroutines never clobber each other's override state.
                 with _sc.bypass_post_agent_override():
@@ -793,7 +793,7 @@ class SlackProtocolClient:
             return {"ok": True, "ts": self.next_ts()}
 
         real_result = None
-        if self.live_mode and has_live_token:
+        if self.live_mode and has_live_token and not _is_synthetic_e2e_id(channel_id):
             tok = _SUPPRESS_SPY_POST_RECORD.set(True)
             try:
                 with _sc.bypass_post_agent_override():
@@ -860,6 +860,7 @@ class SlackProtocolClient:
             self.live_mode
             and self.bot_token
             and self.bot_token != "xoxb-your-bot-user-oauth-token"
+            and not _is_synthetic_e2e_id(channel_id)
         ):
             try:
                 real_result = await _REAL_SLACK_UPDATE(
@@ -895,6 +896,7 @@ class SlackProtocolClient:
             self.live_mode
             and self.bot_token
             and self.bot_token != "xoxb-your-bot-user-oauth-token"
+            and not _is_synthetic_e2e_id(channel_id)
         ):
             tok = _SUPPRESS_SPY_POST_RECORD.set(True)
             try:

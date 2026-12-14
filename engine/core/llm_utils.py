@@ -193,8 +193,40 @@ def _has_status_code(error_str: str, *codes: int) -> bool:
     return re.search(pattern, error_str) is not None
 
 
+_UPSTREAM_AUTH_SERVICE_OUTAGE_RE = re.compile(
+    r"\bauthentication\s+service\s+(?:is\s+)?(?:unreachable|unavailable|down|timed?\s*out|overloaded)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_upstream_gateway_outage(error_str: str, error_type: str) -> bool:
+    """True for provider-agnostic upstream gateway/auth-backend outage signals (502/503 style)."""
+    return (
+        "badgateway" in error_type
+        or "bad gateway" in error_str
+        or "badgateway" in error_str
+        or "service unreachable" in error_str
+        or "invalid response was received from the upstream" in error_str
+        or _UPSTREAM_AUTH_SERVICE_OUTAGE_RE.search(error_str) is not None
+    )
+
+
+def _has_explicit_missing_key_marker(error_str: str) -> bool:
+    """Explicit missing/invalid local API key markers — never confused with upstream outages."""
+    return (
+        "api_key" in error_str
+        or "apikey" in error_str
+        or "api key" in error_str
+        or "missing credentials" in error_str
+    )
+
+
 def _is_api_key_error_text(error_str: str, error_type: str) -> bool:
     """Checks whether exception text or type indicates a missing or invalid API key."""
+    # Upstream gateway/auth-backend outages are never API-key errors unless an explicit
+    # missing-key marker is also present (LiteLLM wraps local missing keys in 500/conn errors).
+    if _is_upstream_gateway_outage(error_str, error_type) and not _has_explicit_missing_key_marker(error_str):
+        return False
     is_auth_type = (
         error_type in ("authenticationerror", "autherror", "permissiondeniederror", "unauthenticatederror")
         or error_type.startswith("auth")
@@ -247,6 +279,19 @@ def classify_agent_error(e: Exception) -> str:
                 return "api_key_not_found"
             if isinstance(e, litellm_exceptions.NotFoundError):
                 return "model_not_found"
+            # Unambiguous upstream availability exceptions classify as service_unavailable
+            # before any auth/bad-request text checks (502 Bad Gateway etc.).
+            unavailable_types = tuple(
+                cls
+                for cls in (
+                    getattr(litellm_exceptions, "BadGatewayError", None),
+                    getattr(litellm_exceptions, "ServiceUnavailableError", None),
+                    getattr(litellm_exceptions, "Timeout", None),
+                )
+                if cls is not None
+            )
+            if unavailable_types and isinstance(e, unavailable_types):
+                return "service_unavailable"
             bad_request_types = tuple(
                 cls
                 for cls in (
@@ -276,6 +321,8 @@ def classify_agent_error(e: Exception) -> str:
             return "api_key_not_found"
         if status_code == 404:
             return "model_not_found"
+        if status_code in (502, 503, 504, 529):
+            return "service_unavailable"
         if status_code in (400, 413, 422):
             if _is_api_key_error_text(error_str, error_type):
                 return "api_key_not_found"
@@ -329,12 +376,18 @@ def classify_agent_error(e: Exception) -> str:
     if (
         "serviceunavailable" in error_type
         or "internalservererror" in error_type
+        or "badgateway" in error_type
         or "serveroverloaded" in error_type
         or "overloadederror" in error_type
         or "capacityerror" in error_type
         or "timeout" in error_type
         or "service_unavailable" in error_str
         or "service unavailable" in error_str
+        or "bad gateway" in error_str
+        or "badgateway" in error_str
+        or "service unreachable" in error_str
+        or "invalid response was received from the upstream" in error_str
+        or _UPSTREAM_AUTH_SERVICE_OUTAGE_RE.search(error_str) is not None
         or "timed out" in error_str
         or "timeout" in error_str
         or re.search(r"\b(?:http|status|code|error)[:\s=]*500\b|\b500\s+(?:internal|error|server)\b", error_str)

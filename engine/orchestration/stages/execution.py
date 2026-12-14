@@ -31,6 +31,28 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def should_allow_immediate_503_retry(ctx: TurnContext, *, already_503_errored: bool) -> bool:
+    """True when a 502/503 should retry immediately instead of rotating to another speaker.
+
+    Returns True when the agent already 503-errored in this thread, or when no other
+    eligible speaker exists to rotate to (terminal turn, isolated branch, or empty
+    remaining list excluding challenger/arbitrator standby roles).
+    """
+    if already_503_errored:
+        return True
+    if ctx.force_termination:
+        return True
+    if getattr(ctx.input, "isolated_branch", False):
+        return True
+    challenger = settings_manager.get_challenger_agent()
+    arbitrator = settings_manager.get_arbitrator_agent()
+    other_candidates = [
+        a for a in ctx.remaining
+        if a != ctx.agent_key and a != challenger and a != arbitrator
+    ]
+    return len(other_candidates) == 0
+
+
 class ExecutionStage:
     """Thin coordinator for Stage 4 LLM execution, status updates, and tool loops."""
 
@@ -91,10 +113,11 @@ class ExecutionStage:
         already_503_errored = thread_state_manager.has_agent_503_errored(
             ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key
         )
-        allow_503_immediate = already_503_errored
+        allow_503_immediate = should_allow_immediate_503_retry(ctx, already_503_errored=already_503_errored)
 
         logger.info(
-            f"[LLM] Dispatching litellm.completion for {ctx.agent_key} (already_503_errored={already_503_errored})..."
+            f"[LLM] Dispatching litellm.completion for {ctx.agent_key} "
+            f"(already_503_errored={already_503_errored}, allow_503_immediate={allow_503_immediate})..."
         )
         llm_start = time.time()
         skill_registry = self.skill_registry

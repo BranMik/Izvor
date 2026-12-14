@@ -565,7 +565,9 @@ async def _confirm_hallucination(
         kwargs=confirm_kwargs,
         agent_key="InternalRevisorConfirm",
         thread_key=ctx.thread_key,
-        allow_503_immediate_retry=False,
+        max_attempts=2,
+        allow_503_immediate_retry=True,
+        is_superseded_fn=ctx.is_superseded,
     )
     _record_revisor_usage(ctx, confirm_model, confirm_res)
 
@@ -638,7 +640,9 @@ async def _verify_single_candidate(
         kwargs=kwargs,
         agent_key="InternalRevisor",
         thread_key=ctx.thread_key,
-        allow_503_immediate_retry=False,
+        max_attempts=2,
+        allow_503_immediate_retry=True,
+        is_superseded_fn=ctx.is_superseded,
     )
     _record_revisor_usage(ctx, active_stage1_model, res)
 

@@ -39,6 +39,7 @@ from orchestration.stages import (
     ResolutionStage,
     ValidationStage,
 )
+from orchestration.stages.execution import should_allow_immediate_503_retry
 from orchestration.thread_state import thread_state_manager
 
 logger = logging.getLogger(__name__)
@@ -968,6 +969,9 @@ class TurnPipeline:
             )
             thread_ttl_hours = app_settings_manager.get_thread_skill_expiration_time()
 
+            already_503_errored_resume = thread_state_manager.has_agent_503_errored(
+                ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key
+            )
             halt = await self.execution_stage.execute_tool_loop(
                 ctx,
                 active_tools=active_tools,
@@ -975,7 +979,9 @@ class TurnPipeline:
                 expired_thread_skills=expired_thread_skills,
                 thread_ttl_hours=thread_ttl_hours,
                 initial_response_message=None,
-                allow_503_immediate=False,
+                allow_503_immediate=should_allow_immediate_503_retry(
+                    ctx, already_503_errored=already_503_errored_resume
+                ),
             )
             if halt is not None:
                 if isinstance(halt, dict) and (halt.get("waiting_hitl") or halt.get("circuit_breaker_triggered")):
