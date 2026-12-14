@@ -247,19 +247,26 @@ def test_forget_thread():
     assert flat_file.exists()
 
     # Call forget_thread
-    counts = forget_thread(cid, tts)
+    result = forget_thread(cid, tts)
+
+    # Assert ThreadPurgeResult structure
+    assert result.is_complete is True
+    assert result.status == "forgotten"
+    assert result.errors == {}
+    assert result.channel_id == cid
+    assert result.thread_ts == tts
 
     # Assert all tables purged
-    assert counts["thread_sessions"] == 1
-    assert counts["thread_context"] == 1
-    assert counts["spend_ledger"] == 1
-    assert counts["hitl_approvals"] == 1
-    assert counts["thread_skills"] == 1
-    assert counts["thread_usage_meta"] == 1
-    assert counts["thread_notes_state"] == 1
-    assert counts["turn_checkpoints"] == 1
-    assert counts["turn_traces"] == 1
-    assert counts["flat_histories"] == 1
+    assert result.deleted["thread_sessions"] == 1
+    assert result.deleted["thread_context"] == 1
+    assert result.deleted["spend_ledger"] == 1
+    assert result.deleted["hitl_approvals"] == 1
+    assert result.deleted["thread_skills"] == 1
+    assert result.deleted["thread_usage_meta"] == 1
+    assert result.deleted["thread_notes_state"] == 1
+    assert result.deleted["turn_checkpoints"] == 1
+    assert result.deleted["turn_traces"] == 1
+    assert result.deleted["flat_histories"] == 1
 
     # Verify database state
     with get_connection() as conn:
@@ -303,8 +310,11 @@ def test_forget_thread_purges_thread_notes_via_configured_dir(tmp_path):
 
     configure_paths(thread_notes_dir=notes_dir)
     try:
-        counts = forget_thread("C_NOTES_RET", target_ts)
-        assert counts["thread_notes"] == 1
+        result = forget_thread("C_NOTES_RET", target_ts)
+        assert result.is_complete is True
+        assert result.status == "forgotten"
+        assert result.errors == {}
+        assert result.deleted["thread_notes"] == 1
         assert not note_file.exists()
     finally:
         reset_paths()

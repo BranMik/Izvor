@@ -6,6 +6,8 @@ from unittest.mock import patch
 import pytest
 
 from services.web_tools import (
+    PinnedIPBackend,
+    PinnedIPTransport,
     check_and_increment_web_budget,
     is_ip_blocked,
     reset_turn_web_budget,
@@ -166,3 +168,72 @@ def test_sanitize_outbound_url_strips_query_when_allowed_domains_empty():
     with patch("services.web_tools.get_web_security_limits", return_value=limits):
         sanitized = sanitize_outbound_url("https://external.example.com/search?secret=alice@corp.com#frag")
     assert sanitized == "https://external.example.com/search"
+
+
+def test_pinned_ip_backend_fail_closed_validation():
+    """PinnedIPBackend rejects empty, None, hostname, and blocked IPs with ValueError."""
+    for bad in ("", "   ", None, "example.com", "127.0.0.1", "::1"):
+        with pytest.raises(ValueError):
+            PinnedIPBackend(bad)
+
+
+def test_pinned_ip_backend_valid_public_ip():
+    """PinnedIPBackend accepts a valid public IP and normalizes it."""
+    backend = PinnedIPBackend("93.184.216.34")
+    assert backend._pinned_ip == "93.184.216.34"
+
+
+def test_pinned_ip_transport_fail_closed_validation():
+    """PinnedIPTransport rejects invalid IPs via PinnedIPBackend validation."""
+    for bad in ("", "   ", None, "example.com", "127.0.0.1", "::1"):
+        with pytest.raises(ValueError):
+            PinnedIPTransport(bad)
+
+
+@pytest.mark.anyio
+async def test_fetch_web_page_refuses_missing_ip_on_initial_request():
+    """fetch_web_page returns security violation JSON when validate_url_security returns None IP."""
+    from services.web_tools import fetch_web_page
+
+    with patch("services.web_tools.validate_url_security", return_value=(True, "https://example.com", None, None)):
+        result = await fetch_web_page("https://example.com")
+        data = json.loads(result)
+        assert "Security violation: DNS pinning failed" in data["error"]
+
+
+@pytest.mark.anyio
+async def test_fetch_web_page_refuses_missing_ip_on_redirect():
+    """fetch_web_page returns security violation JSON when a redirect hop has no verified IP."""
+    from unittest.mock import AsyncMock, MagicMock
+    from services.web_tools import fetch_web_page
+
+    call_count = 0
+
+    def _mock_validate(url):
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            return (True, "https://example.com", None, "93.184.216.34")
+        return (True, "https://other.example.com", None, "")
+
+    # Mock httpx.AsyncClient to return a 302 redirect on the first request
+    mock_response = MagicMock()
+    mock_response.status_code = 302
+    mock_response.headers = {"location": "https://other.example.com"}
+
+    mock_stream_ctx = AsyncMock()
+    mock_stream_ctx.__aenter__ = AsyncMock(return_value=mock_response)
+    mock_stream_ctx.__aexit__ = AsyncMock(return_value=None)
+
+    mock_client_instance = AsyncMock()
+    mock_client_instance.stream = MagicMock(return_value=mock_stream_ctx)
+    mock_client_instance.__aenter__ = AsyncMock(return_value=mock_client_instance)
+    mock_client_instance.__aexit__ = AsyncMock(return_value=None)
+
+    with (
+        patch("services.web_tools.validate_url_security", side_effect=_mock_validate),
+        patch("services.web_tools.httpx.AsyncClient", return_value=mock_client_instance),
+    ):
+        result = await fetch_web_page("https://example.com")
+        data = json.loads(result)
+        assert "Security violation on redirect: DNS pinning failed" in data["error"]

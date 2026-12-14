@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -52,12 +52,13 @@ class RagReconcileResponse(BaseModel):
 
 
 class ThreadDeleteResponse(BaseModel):
-    """Confirmation payload for permanent GDPR thread erasure."""
+    """Confirmation or partial-failure payload for permanent GDPR thread erasure."""
 
-    status: str
+    status: Literal["forgotten", "partial"]
     channel_id: str
     thread_ts: str
-    deleted: dict[str, Any]
+    deleted: dict[str, int]
+    errors: dict[str, str] = Field(default_factory=dict)
 
 
 class PublicReadinessResponse(BaseModel):

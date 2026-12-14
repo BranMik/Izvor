@@ -73,7 +73,7 @@ Workspace administrators (`SLACK_ADMIN_USER_IDS`) can grant or revoke tool capab
 | `/forget_thread` | `/forget-thread` | **Slack Admin + Slash Origin** (`requires_admin: true`, permanently purges thread DB rows, flat histories, notes, downloads, and caches) |
 
 > [!CAUTION]
-> Governed declaratively by `requires_admin: true` in `SKILL.md` frontmatter and enforced centrally in [`orchestration/stages/directive_handlers.py`](file:///engine/orchestration/stages/directive_handlers.py), `/grant_skill`, `/grant_skill_for_all`, `/revoke_skill_for_all`, `/revoke_constraint`, `/select_workflow`, `/create_workflow_fixed`, `/forget_thread`, and disabling constraints via `=off` require **Slack Workspace Admin** privileges (`is_slack_admin(user_id)`) AND explicit slash invocation (`origin: "slash"`). Unauthorized attempts are rejected and emit an `UNAUTHORIZED_DIRECTIVE_ATTEMPT` security audit log; authorized executions emit `ADMIN_DIRECTIVE_EXECUTED` (plus `GDPR_THREAD_FORGOTTEN` / `THREAD_DATA_PURGED` for `/forget_thread`).
+> Governed declaratively by `requires_admin: true` in `SKILL.md` frontmatter and enforced centrally in [`orchestration/stages/directive_handlers.py`](file:///engine/orchestration/stages/directive_handlers.py), `/grant_skill`, `/grant_skill_for_all`, `/revoke_skill_for_all`, `/revoke_constraint`, `/select_workflow`, `/create_workflow_fixed`, `/forget_thread`, and disabling constraints via `=off` require **Slack Workspace Admin** privileges (`is_slack_admin(user_id)`) AND explicit slash invocation (`origin: "slash"`). Unauthorized attempts are rejected and emit an `UNAUTHORIZED_DIRECTIVE_ATTEMPT` security audit log; authorized executions emit `ADMIN_DIRECTIVE_EXECUTED` (plus `GDPR_THREAD_FORGOTTEN` for `/forget_thread`).
 
 ---
 

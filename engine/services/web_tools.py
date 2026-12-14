@@ -264,7 +264,15 @@ class PinnedIPBackend(AutoBackend):
 
     def __init__(self, pinned_ip: str):
         super().__init__()
-        self._pinned_ip = pinned_ip
+        if not isinstance(pinned_ip, str) or not pinned_ip.strip():
+            raise ValueError("PinnedIPBackend requires a non-empty pinned IP address string.")
+        try:
+            ip_obj = ipaddress.ip_address(pinned_ip.strip())
+        except ValueError:
+            raise ValueError(f"PinnedIPBackend received invalid IP address: '{pinned_ip}'.") from None
+        if is_ip_blocked(ip_obj):
+            raise ValueError(f"PinnedIPBackend refuses blocked/non-global IP address: '{ip_obj}'.")
+        self._pinned_ip = str(ip_obj)
 
     async def connect_tcp(self, host: str, port: int, *args, **kwargs):
         return await super().connect_tcp(self._pinned_ip, port, *args, **kwargs)
@@ -282,7 +290,8 @@ class PinnedIPTransport(httpx.AsyncHTTPTransport):
                 "PinnedIPTransport cannot bind PinnedIPBackend: httpx AsyncHTTPTransport internal "
                 "_pool._network_backend attribute is missing. Refusing to proceed without IP pinning."
             )
-        self._pool._network_backend = PinnedIPBackend(pinned_ip)
+        backend = PinnedIPBackend(pinned_ip)
+        self._pool._network_backend = backend
 
 BLOCKED_HOSTNAMES = {
     "localhost",
@@ -489,6 +498,9 @@ def validate_url_security(url: str) -> tuple[bool, str, str | None, str | None]:
     except (OSError, ValueError) as e:
         return False, cleaned_url, f"Host validation error for '{hostname_lower}': {e}", None
 
+    if primary_ip is None:
+        return False, cleaned_url, f"Could not resolve a usable IP address for '{hostname_lower}'.", None
+
     return True, cleaned_url, None, primary_ip
 
 
@@ -509,6 +521,15 @@ async def _fetch_web_page_inner(url: str, max_chars: int = 4000) -> str:
             {
                 "error": f"Security violation: {reason}",
                 "url": url.strip() if isinstance(url, str) else "",
+            }
+        )
+
+    if not resolved_ip or not str(resolved_ip).strip():
+        logger.warning(f"[FETCH_WEB_PAGE] DNS pinning failed — no verified IP address for '{cleaned_url}'.")
+        return json.dumps(
+            {
+                "error": "Security violation: DNS pinning failed — no verified IP address returned.",
+                "url": cleaned_url,
             }
         )
 
@@ -540,7 +561,9 @@ async def _fetch_web_page_inner(url: str, max_chars: int = 4000) -> str:
             if remaining <= 0:
                 return json.dumps({"error": f"Request to '{cleaned_url}' timed out.", "url": cleaned_url})
             hop_timeout = httpx.Timeout(remaining, connect=min(remaining, 10.0), read=remaining)
-            transport = PinnedIPTransport(current_ip) if current_ip else None
+            if not current_ip:
+                raise RuntimeError("Refusing to create unpinned HTTP transport without a verified IP address.")
+            transport = PinnedIPTransport(current_ip)
             async with httpx.AsyncClient(transport=transport, timeout=hop_timeout, follow_redirects=False) as client:
                 async with client.stream("GET", current_url, headers=headers) as response:
                     # Check for redirect (3xx status code with Location header)
@@ -564,6 +587,16 @@ async def _fetch_web_page_inner(url: str, max_chars: int = 4000) -> str:
                                 {
                                     "error": f"Security violation on redirect: {redirect_reason}",
                                     "url": next_url,
+                                }
+                            )
+                        if not next_ip or not str(next_ip).strip():
+                            logger.warning(
+                                f"[FETCH_WEB_PAGE] DNS pinning failed on redirect to '{next_url}' — no verified IP address."
+                            )
+                            return json.dumps(
+                                {
+                                    "error": "Security violation on redirect: DNS pinning failed — no verified IP address returned.",
+                                    "url": validated_next,
                                 }
                             )
                         cleaned_redirect = sanitize_outbound_url(validated_next)

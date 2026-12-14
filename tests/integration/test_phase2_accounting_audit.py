@@ -218,6 +218,7 @@ async def test_da308_delete_thread_failure_emits_failed_gdpr_audit():
         ev.get("event_type") == "GDPR_THREAD_FORGOTTEN"
         and ev.get("status") == "FAILED"
         and ev.get("severity") == "CRITICAL"
+        and ev.get("target") == "C_GDPR:1700002000.0001"
         for ev in logged_events
     )
 

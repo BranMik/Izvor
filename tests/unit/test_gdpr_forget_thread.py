@@ -77,9 +77,12 @@ def test_forget_thread_strict_channel_isolation_and_downloads_and_guardrail_purg
 
         # Forget ONLY C_ONE
         purged = forget_thread("C_ONE", shared_ts)
-        assert purged["flat_histories"] == 1
-        assert purged["thread_notes"] == 2
-        assert purged["downloads"] == 1
+        assert purged.is_complete is True
+        assert purged.status == "forgotten"
+        assert purged.errors == {}
+        assert purged.deleted["flat_histories"] == 1
+        assert purged.deleted["thread_notes"] == 2
+        assert purged.deleted["downloads"] == 1
         assert not p1_flat.exists()
         assert not Path(notes1["live_notes_path"]).exists()
         assert not Path(notes1["conclusion_path"]).exists()
@@ -154,12 +157,15 @@ def test_http_delete_thread_requires_admin_auth_and_emits_audit(tmp_path: Path):
         assert body["channel_id"] == "C_HTTP"
         assert body["thread_ts"] == target_ts
         assert body["deleted"]["flat_histories"] == 1
+        assert body["errors"] == {}
         assert not hist_path.exists()
 
         mock_audit.assert_awaited_once()
         assert mock_audit.call_args.kwargs["event_type"] == "GDPR_THREAD_FORGOTTEN"
         assert mock_audit.call_args.kwargs["actor"] == {"type": "admin_user", "id": "sec_admin"}
         assert mock_audit.call_args.kwargs["target"] == f"C_HTTP:{target_ts}"
+        assert mock_audit.call_args.kwargs["status"] == "SUCCESS"
+        assert mock_audit.call_args.kwargs["severity"] == "WARNING"
     finally:
         app.dependency_overrides.clear()
         flat_history_recorder.reset_paths()
@@ -233,10 +239,15 @@ async def test_slash_forget_thread_skill_admin_and_origin_enforcement(tmp_path: 
         assert res_ok["ok"] is True
         assert res_ok["halted"] is True
         assert res_ok["action"] == "forget_thread"
+        assert res_ok["status"] == "forgotten"
+        assert res_ok["errors"] == {}
         assert res_ok["deleted"]["flat_histories"] == 1
         assert not hist_path.exists()
         mock_audit.assert_awaited_once()
         assert mock_audit.call_args.kwargs["event_type"] == "GDPR_THREAD_FORGOTTEN"
+        assert mock_audit.call_args.kwargs["target"] == f"C_SLASH:{tts}"
+        assert mock_audit.call_args.kwargs["status"] == "SUCCESS"
+        assert mock_audit.call_args.kwargs["severity"] == "WARNING"
         post_sys_mock.assert_awaited()
     finally:
         flat_history_recorder.reset_paths()
@@ -330,4 +341,265 @@ async def test_forget_thread_through_pipeline_with_active_task_and_trace_buffer_
             assert cnt == 0
     finally:
         flat_history_recorder.reset_paths()
+
+
+def test_single_audit_event_no_thread_data_purged(tmp_path: Path):
+    """DELETE /api/threads emits exactly one GDPR_THREAD_FORGOTTEN event and zero THREAD_DATA_PURGED."""
+    from api.dependencies import verify_admin_basic_auth
+    from main import app
+    from services.audit_logger import audit_logger
+
+    audit_dir = tmp_path / "audit"
+    audit_dir.mkdir(parents=True, exist_ok=True)
+    audit_logger.configure_paths(audit_dir=audit_dir)
+
+    flat_dir = tmp_path / "flat"
+    flat_history_recorder.configure_paths(flat_dir)
+    target_ts = "1712345999.00777"
+    flat_history_recorder.record_flat_history(
+        channel_id="C_AUDIT",
+        thread_ts=target_ts,
+        initial_prompt="Audit event count test",
+        messages=[{"role": "user", "content": "test"}],
+    )
+
+    client = TestClient(app)
+    try:
+        app.dependency_overrides[verify_admin_basic_auth] = lambda: "sec_admin"
+        resp = client.delete(f"/api/threads/C_AUDIT/{target_ts}")
+        assert resp.status_code == 200
+
+        # Read the real audit log and verify single event
+        from services.audit_logger import get_audit_trail
+
+        events = [e for e in get_audit_trail(audit_dir=audit_dir) if e.get("event_type") == "GDPR_THREAD_FORGOTTEN"]
+        assert len(events) == 1
+        assert events[0]["target"] == f"C_AUDIT:{target_ts}"
+        assert events[0]["status"] == "SUCCESS"
+        assert events[0]["severity"] == "WARNING"
+        purged_events = [e for e in get_audit_trail(audit_dir=audit_dir) if e.get("event_type") == "THREAD_DATA_PURGED"]
+        assert len(purged_events) == 0
+    finally:
+        app.dependency_overrides.clear()
+        flat_history_recorder.reset_paths()
+        audit_logger.reset_paths()
+
+
+def test_partial_erasure_continues_cleanup_and_aggregates_errors(tmp_path: Path):
+    """Partial erasure: a failing hook + PermissionError on downloads must not abort remaining cleanup."""
+    from core.paths import set_downloads_dir_override
+    from services.retention_service import forget_thread, register_thread_purge_hook, unregister_thread_purge_hook
+
+    flat_dir = tmp_path / "flat"
+    notes_dir = tmp_path / "notes"
+    dl_dir = tmp_path / "downloads"
+    flat_history_recorder.configure_paths(flat_dir)
+    thread_notes_writer.configure_paths(thread_notes_dir=notes_dir)
+    set_downloads_dir_override(dl_dir)
+
+    cid = "C_PARTIAL"
+    tts = "1712346000.00111"
+    try:
+        # Set up flat history, notes, and downloads
+        flat_history_recorder.record_flat_history(
+            channel_id=cid, thread_ts=tts,
+            initial_prompt="partial test",
+            messages=[{"role": "user", "content": "data"}],
+        )
+        thread_notes_writer.save_thread_notes_to_disk(
+            channel_id=cid, thread_ts=tts,
+            initial_prompt="partial test",
+            live_notes_text="notes",
+            conclusion_text="conclusion",
+            force=True,
+        )
+        dl_sub = get_thread_downloads_subdir(cid, tts, downloads_dir=dl_dir)
+        dl_sub.mkdir(parents=True, exist_ok=True)
+        (dl_sub / "file.txt").write_text("dl", encoding="utf-8")
+
+        # Register a failing hook
+        def failing_hook(cid_: str, tts_: str) -> None:
+            raise RuntimeError("hook boom")
+
+        register_thread_purge_hook("failing_hook", failing_hook)
+
+        # Patch shutil.rmtree to fail for the downloads subdir
+        import shutil as _shutil
+
+        orig_rmtree = _shutil.rmtree
+
+        def _failing_rmtree(path, *args, **kwargs):
+            if "downloads" in str(path):
+                raise PermissionError("simulated permission denied")
+            return orig_rmtree(path, *args, **kwargs)
+
+        with patch("services.retention_service.shutil.rmtree", side_effect=_failing_rmtree):
+            result = forget_thread(cid, tts)
+
+        assert result.is_complete is False
+        assert result.status == "partial"
+        assert result.deleted["downloads"] == 0
+        assert "downloads" in result.errors
+        assert "hook:failing_hook" in result.errors
+        # flat_histories and thread_notes should still have been purged
+        assert result.deleted["flat_histories"] == 1
+        assert result.deleted["thread_notes"] == 2
+    finally:
+        unregister_thread_purge_hook("failing_hook")
+        flat_history_recorder.reset_paths()
+        thread_notes_writer.reset_paths()
+        set_downloads_dir_override(None)
+
+
+def test_flat_history_unlink_failure_recorded_in_errors(tmp_path: Path):
+    """An OSError on Path.unlink for a matched flat history file must produce a partial result."""
+    flat_dir = tmp_path / "flat"
+    flat_history_recorder.configure_paths(flat_dir)
+    cid = "C_UNLINK"
+    tts = "1712346100.00222"
+    try:
+        hist_path = flat_history_recorder.record_flat_history(
+            channel_id=cid, thread_ts=tts,
+            initial_prompt="unlink fail test",
+            messages=[{"role": "user", "content": "secret content here"}],
+        )
+        assert hist_path is not None
+
+        orig_unlink = Path.unlink
+
+        def _failing_unlink(self, *args, **kwargs):
+            if self == hist_path:
+                raise OSError("simulated unlink failure")
+            return orig_unlink(self, *args, **kwargs)
+
+        with patch("pathlib.Path.unlink", _failing_unlink):
+            result = forget_thread(cid, tts)
+
+        assert result.is_complete is False
+        assert result.status == "partial"
+        assert "flat_histories" in result.errors
+        err_str = result.errors["flat_histories"]
+        assert hist_path.name in err_str
+        assert "secret content here" not in err_str
+    finally:
+        flat_history_recorder.reset_paths()
+
+
+def test_rest_api_partial_erasure_returns_500_and_partial_failure_audit(tmp_path: Path):
+    """REST API partial erasure returns HTTP 500 with status=partial and PARTIAL_FAILURE/CRITICAL audit."""
+    from api.dependencies import verify_admin_basic_auth
+    from main import app
+    from services.retention_service import register_thread_purge_hook, unregister_thread_purge_hook
+
+    flat_dir = tmp_path / "flat"
+    flat_history_recorder.configure_paths(flat_dir)
+    cid = "C_REST_PARTIAL"
+    tts = "1712346200.00333"
+
+    flat_history_recorder.record_flat_history(
+        channel_id=cid, thread_ts=tts,
+        initial_prompt="REST partial test",
+        messages=[{"role": "user", "content": "data"}],
+    )
+
+    def failing_hook(cid_: str, tts_: str) -> None:
+        raise RuntimeError("hook failure for REST partial")
+
+    register_thread_purge_hook("rest_fail_hook", failing_hook)
+
+    client = TestClient(app)
+    try:
+        app.dependency_overrides[verify_admin_basic_auth] = lambda: "sec_admin"
+        with patch("services.audit_logger.log_audit_event_async", new_callable=AsyncMock) as mock_audit:
+            resp = client.delete(f"/api/threads/{cid}/{tts}")
+
+        assert resp.status_code == 500
+        body = resp.json()
+        assert body["status"] == "partial"
+        assert body["channel_id"] == cid
+        assert body["thread_ts"] == tts
+        assert "hook:rest_fail_hook" in body["errors"]
+        assert body["deleted"]["flat_histories"] == 1
+
+        mock_audit.assert_awaited_once()
+        assert mock_audit.call_args.kwargs["event_type"] == "GDPR_THREAD_FORGOTTEN"
+        assert mock_audit.call_args.kwargs["status"] == "PARTIAL_FAILURE"
+        assert mock_audit.call_args.kwargs["severity"] == "CRITICAL"
+        assert mock_audit.call_args.kwargs["target"] == f"{cid}:{tts}"
+    finally:
+        unregister_thread_purge_hook("rest_fail_hook")
+        app.dependency_overrides.clear()
+        flat_history_recorder.reset_paths()
+
+
+@pytest.mark.anyio
+async def test_slash_forget_thread_partial_erasure(tmp_path: Path):
+    """Slack /forget_thread partial erasure returns ok=False, status=partial, and posts warning."""
+    from core.models import ActionDirective
+    from orchestration.stages.directive_handlers import handle_slash_directives
+    from orchestration.turn_pipeline import TurnContext, TurnInput
+    from services.retention_service import register_thread_purge_hook, unregister_thread_purge_hook
+
+    flat_dir = tmp_path / "flat"
+    flat_history_recorder.configure_paths(flat_dir)
+    cid = "C_SLASH_PARTIAL"
+    tts = "1712346300.00444"
+
+    flat_history_recorder.record_flat_history(
+        channel_id=cid, thread_ts=tts,
+        initial_prompt="slash partial test",
+        messages=[{"role": "user", "content": "data"}],
+    )
+
+    def failing_hook(cid_: str, tts_: str) -> None:
+        raise RuntimeError("slash hook failure")
+
+    register_thread_purge_hook("slash_fail_hook", failing_hook)
+
+    post_sys_mock = AsyncMock()
+    try:
+        ctx = TurnContext(
+            input=TurnInput(channel_id=cid, thread_ts=tts, raw_text="/forget_thread", user_id="U_ADMIN")
+        )
+        ctx.actions = [ActionDirective(name="forget_thread", origin="slash")]
+        with (
+            patch("core.config.is_slack_admin", return_value=True),
+            patch("services.audit_logger.log_audit_event_async", new_callable=AsyncMock) as mock_audit,
+        ):
+            res = await handle_slash_directives(
+                ctx, SimpleNamespace(is_stop=False, actions=ctx.actions), post_sys_mock
+            )
+
+        assert res is not None
+        assert res["ok"] is False
+        assert res["halted"] is True
+        assert res["action"] == "forget_thread"
+        assert res["status"] == "partial"
+        assert "hook:slash_fail_hook" in res["errors"]
+
+        mock_audit.assert_awaited_once()
+        assert mock_audit.call_args.kwargs["status"] == "PARTIAL_FAILURE"
+        assert mock_audit.call_args.kwargs["severity"] == "CRITICAL"
+
+        # Verify the partial warning was posted (not the "all permanently deleted" message)
+        post_sys_mock.assert_awaited()
+        posted_text = post_sys_mock.call_args.kwargs.get("text", "")
+        assert "Partial Thread Data Erasure" in posted_text
+        assert "slash_fail_hook" in posted_text
+    finally:
+        unregister_thread_purge_hook("slash_fail_hook")
+        flat_history_recorder.reset_paths()
+
+
+def test_dead_action_py_removed_skill_registry_intact():
+    """The forget_thread skill has no action_handler after action.py removal, but registry stays intact."""
+    from core.registry import get_skill_registry
+
+    skill_registry = get_skill_registry()
+    skill_registry.reload()
+    skill_def = skill_registry.get("forget_thread")
+    assert skill_def is not None
+    assert skill_def.action_handler is None
+    assert skill_def.requires_admin is True
+    assert len(skill_registry.list_skills()) >= 27
 

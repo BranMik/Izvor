@@ -723,7 +723,9 @@ def test_cb08_forget_thread_purges_event_dedup_strictly_for_thread():
         assert PROCESSED_EVENTS.claim_event((ch, ts_sibling), thread_ts=ts_sibling) is True
 
         purged = forget_thread(ch, ts_target)
-        assert purged.get("event_dedup") == 2
+        assert purged.deleted.get("event_dedup") == 2
+        assert purged.is_complete is True
+        assert purged.errors == {}
         assert (ch, ts_target) not in PROCESSED_EVENTS
         assert (ch, "1700001417.1001") not in PROCESSED_EVENTS
         assert (ch, ts_sibling) in PROCESSED_EVENTS

@@ -193,48 +193,32 @@ async def get_audit_status() -> dict[str, Any]:
     return await asyncio.to_thread(AppIntegrityValidator.check_audit_log_integrity)
 
 
-@api_router.delete("/threads/{channel_id}/{thread_ts}", response_model=ThreadDeleteResponse)
+@api_router.delete(
+    "/threads/{channel_id}/{thread_ts}",
+    responses={500: {"model": ThreadDeleteResponse, "description": "Partial erasure — cleanup incomplete"}},
+)
 async def delete_thread_data(
     channel_id: str,
     thread_ts: str,
     admin_user: str = Depends(verify_admin_basic_auth),
-) -> ThreadDeleteResponse:
+) -> JSONResponse:
     """Permanently purges persisted state, flat histories, notes, downloads, and caches for a thread."""
-    from services.audit_logger import log_audit_event_async
-    from services.retention_service import forget_thread
+    from services.retention_service import execute_gdpr_thread_erasure
 
-    try:
-        deleted = await asyncio.to_thread(forget_thread, channel_id, thread_ts)
-    except Exception as e:  # noqa: BLE001
-        # DA-308: a failed GDPR purge must leave an explicit FAILED audit trail before re-raising
-        try:
-            await log_audit_event_async(
-                event_type="GDPR_THREAD_FORGOTTEN",
-                actor={"type": "admin_user", "id": admin_user},
-                action="forget_thread",
-                target=f"{channel_id}:{thread_ts}",
-                details={"error": f"{type(e).__name__}: {str(e)[:200]}"},
-                severity="CRITICAL",
-                status="FAILED",
-            )
-        except Exception as audit_err:  # noqa: BLE001
-            logger.warning(f"[API] Failed emitting GDPR failure audit for {channel_id}:{thread_ts}: {audit_err}")
-        raise
-    await log_audit_event_async(
-        event_type="GDPR_THREAD_FORGOTTEN",
+    result = await execute_gdpr_thread_erasure(
+        channel_id,
+        thread_ts,
         actor={"type": "admin_user", "id": admin_user},
-        action="forget_thread",
-        target=f"{channel_id}:{thread_ts}",
-        details=deleted,
-        severity="WARNING",
-        status="SUCCESS",
     )
-    return ThreadDeleteResponse(
-        status="forgotten",
-        channel_id=channel_id,
-        thread_ts=thread_ts,
-        deleted=deleted,
+    payload = ThreadDeleteResponse(
+        status=result.status,
+        channel_id=result.channel_id,
+        thread_ts=result.thread_ts,
+        deleted=result.deleted,
+        errors=result.errors,
     )
+    status_code = status.HTTP_200_OK if result.is_complete else status.HTTP_500_INTERNAL_SERVER_ERROR
+    return JSONResponse(content=payload.model_dump(), status_code=status_code)
 
 
 @api_router.get(

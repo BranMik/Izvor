@@ -5,13 +5,14 @@ Provides lifecycle pruning of expired records and GDPR-compliant thread data era
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
-import hashlib
+from dataclasses import dataclass, field
 import logging
 import shutil
 import threading
 import time
-from typing import Any
+from typing import Any, Literal
 
 from config_store.system_settings import (
     get_retention_audit_anchors_compact_enabled,
@@ -291,17 +292,46 @@ def prune_expired_records(
     return pruned_counts
 
 
-def forget_thread(channel_id: str, thread_ts: str, *, caller_task: Any | None = None) -> dict[str, int]:
+@dataclass
+class ThreadPurgeResult:
+    """Structured outcome of channel-scoped GDPR thread erasure."""
+
+    channel_id: str
+    thread_ts: str
+    deleted: dict[str, int] = field(default_factory=dict)
+    errors: dict[str, str] = field(default_factory=dict)
+
+    @property
+    def is_complete(self) -> bool:
+        """True only when every database, filesystem, and in-memory cleanup step succeeded."""
+        return not self.errors
+
+    @property
+    def status(self) -> Literal["forgotten", "partial"]:
+        return "forgotten" if self.is_complete else "partial"
+
+    @property
+    def total_deleted(self) -> int:
+        return sum(self.deleted.values())
+
+
+def _format_purge_error(exc: Exception, *, max_len: int = 200) -> str:
+    """Formats an exception into a sanitized error string without leaking file contents or message text."""
+    return f"{type(exc).__name__}: {str(exc)[:max_len]}"
+
+
+def forget_thread(channel_id: str, thread_ts: str, *, caller_task: Any | None = None) -> ThreadPurgeResult:
     """
     Atomically purges all rows for (channel_id, thread_ts) across SQLite tables,
-    deletes flat history files, cleans in-memory thread state, and emits an audit event.
+    deletes flat history files, cleans in-memory thread state, and returns a
+    structured ThreadPurgeResult capturing per-step outcomes and errors.
     """
     cid = str(channel_id).strip()
     tts = str(thread_ts).strip()
     thread_identifier = f"{cid}:{tts}"
-    thread_hash = hashlib.sha256(thread_identifier.encode("utf-8")).hexdigest()
 
     purged_counts: dict[str, int] = {}
+    errors: dict[str, str] = {}
     tables = [
         "thread_sessions",
         "thread_context",
@@ -342,16 +372,21 @@ def forget_thread(channel_id: str, thread_ts: str, *, caller_task: Any | None = 
         if flat_dir.exists():
             expected_cid_hdr = f"**Channel ID:** `{cid}`"
             expected_ts_hdr = f"**Thread TS:** `{tts}`"
+            file_errors: list[str] = []
             for p in list(flat_dir.glob("*.md")):
                 try:
                     content = p.read_text(encoding="utf-8", errors="ignore")
                     if expected_cid_hdr in content and expected_ts_hdr in content:
                         p.unlink(missing_ok=True)
                         flat_history_deleted += 1
-                except OSError:
-                    pass
+                except OSError as fe:
+                    logger.warning(f"[RETENTION] Error processing flat history file {p.name} for {thread_identifier}: {fe}")
+                    file_errors.append(f"{p.name}: {_format_purge_error(fe, max_len=120)}")
+            if file_errors:
+                errors["flat_histories"] = "; ".join(file_errors)[:500]
     except OSError as fe:
-        logger.debug(f"[RETENTION] Error removing flat history file for {thread_identifier}: {fe}")
+        logger.warning(f"[RETENTION] Error scanning flat histories dir for {thread_identifier}: {fe}")
+        errors["flat_histories"] = _format_purge_error(fe)
     purged_counts["flat_histories"] = flat_history_deleted
 
     # Remove thread notes file(s) (strictly channel-scoped)
@@ -363,16 +398,21 @@ def forget_thread(channel_id: str, thread_ts: str, *, caller_task: Any | None = 
         if notes_dir.exists():
             cid_hdrs = (f"**Channel ID**: `{cid}`", f"**Channel ID:** `{cid}`")
             ts_hdrs = (f"**Thread Timestamp**: `{tts}`", f"**Thread Timestamp:** `{tts}`")
+            file_errors = []
             for p in list(notes_dir.glob("*.md")):
                 try:
                     content = p.read_text(encoding="utf-8", errors="ignore")
                     if any(h in content for h in cid_hdrs) and any(h in content for h in ts_hdrs):
                         p.unlink(missing_ok=True)
                         thread_notes_deleted += 1
-                except OSError:
-                    pass
+                except OSError as ne:
+                    logger.warning(f"[RETENTION] Error processing thread notes file {p.name} for {thread_identifier}: {ne}")
+                    file_errors.append(f"{p.name}: {_format_purge_error(ne, max_len=120)}")
+            if file_errors:
+                errors["thread_notes"] = "; ".join(file_errors)[:500]
     except OSError as ne:
-        logger.debug(f"[RETENTION] Error removing thread notes files for {thread_identifier}: {ne}")
+        logger.warning(f"[RETENTION] Error scanning thread notes dir for {thread_identifier}: {ne}")
+        errors["thread_notes"] = _format_purge_error(ne)
     purged_counts["thread_notes"] = thread_notes_deleted
 
     # Remove thread-scoped downloaded attachments subdirectory
@@ -384,10 +424,12 @@ def forget_thread(channel_id: str, thread_ts: str, *, caller_task: Any | None = 
         downloads_dir = get_downloads_dir().resolve()
         subdir = get_thread_downloads_subdir(cid, tts, downloads_dir=downloads_dir)
         if subdir.exists() and subdir.is_dir():
-            downloads_deleted = sum(1 for f in subdir.rglob("*") if f.is_file())
+            candidate_count = sum(1 for f in subdir.rglob("*") if f.is_file())
             shutil.rmtree(subdir)
+            downloads_deleted = candidate_count
     except (OSError, PermissionError, ValueError) as de:
-        logger.debug(f"[RETENTION] Error removing downloads subdir for {thread_identifier}: {de}")
+        logger.warning(f"[RETENTION] Error removing downloads subdir for {thread_identifier}: {de}")
+        errors["downloads"] = _format_purge_error(de)
     purged_counts["downloads"] = downloads_deleted
 
     # Evict buffered and persisted telemetry traces for this thread session (CB-08 / TF-02)
@@ -397,6 +439,7 @@ def forget_thread(channel_id: str, thread_ts: str, *, caller_task: Any | None = 
         clear_turn_traces(session_id=thread_identifier)
     except Exception as te:  # noqa: BLE001
         logger.warning(f"[RETENTION] Error clearing telemetry traces for {thread_identifier}: {te}")
+        errors["telemetry"] = _format_purge_error(te)
 
     # Clear guardrail LRU embedding cache
     try:
@@ -405,6 +448,7 @@ def forget_thread(channel_id: str, thread_ts: str, *, caller_task: Any | None = 
         guardrail_service.clear_cache()
     except Exception as ge:  # noqa: BLE001
         logger.warning(f"[RETENTION] Error clearing guardrail cache for {thread_identifier}: {ge}")
+        errors["guardrail_cache"] = _format_purge_error(ge)
 
     # Clear in-memory thread state and tracking via registered purge hooks (decouples L2 from L3)
     import inspect
@@ -420,6 +464,7 @@ def forget_thread(channel_id: str, thread_ts: str, *, caller_task: Any | None = 
                 hook_fn(cid, tts)
         except Exception as he:  # noqa: BLE001
             logger.warning(f"[RETENTION] Error executing thread purge hook '{hook_name}' for {thread_identifier}: {he}")
+            errors[f"hook:{hook_name}"] = _format_purge_error(he)
 
     try:
         from pipeline.spend_governance import spend_governance
@@ -427,31 +472,83 @@ def forget_thread(channel_id: str, thread_ts: str, *, caller_task: Any | None = 
         spend_governance.clear_session(f"{cid}:{tts}")
     except Exception as sge:  # noqa: BLE001
         logger.warning(f"[RETENTION] Error clearing spend_governance for {thread_identifier}: {sge}")
+        errors["spend_governance"] = _format_purge_error(sge)
 
-    # Emit audit event
-    total_records = sum(purged_counts.values())
-    try:
-        from services.audit_logger import log_audit_event
-
-        log_audit_event(
-            event_type="THREAD_DATA_PURGED",
-            actor={"type": "system", "id": "retention_service"},
-            action="forget_thread",
-            target=thread_hash,
-            details={
-                "channel_id": cid,
-                "thread_hash": thread_hash,
-                "purged_records": total_records,
-                "table_counts": purged_counts,
-            },
-            severity="INFO",
-            status="SUCCESS",
+    result = ThreadPurgeResult(channel_id=cid, thread_ts=tts, deleted=purged_counts, errors=errors)
+    if result.is_complete:
+        logger.info(
+            f"[RETENTION] Successfully forgot thread {cid}:{tts} "
+            f"({result.total_deleted} records removed)"
         )
-    except Exception as ae:  # noqa: BLE001
-        logger.warning(f"[RETENTION] Failed logging audit event for forget_thread {thread_identifier}: {ae}")
+    else:
+        logger.error(
+            f"[RETENTION] Partial forget_thread for {cid}:{tts} — failed steps: {sorted(errors.keys())}"
+        )
+    return result
 
-    logger.info(
-        f"[RETENTION] Successfully forgot thread {cid}:{tts} "
-        f"(hash: {thread_hash[:12]}..., {total_records} records removed)"
-    )
-    return purged_counts
+
+async def execute_gdpr_thread_erasure(
+    channel_id: str,
+    thread_ts: str,
+    *,
+    actor: dict[str, Any],
+    caller_task: Any | None = None,
+) -> ThreadPurgeResult:
+    """
+    Executes forget_thread in a worker thread and emits a single canonical
+    GDPR_THREAD_FORGOTTEN audit event (SUCCESS / PARTIAL_FAILURE / FAILED).
+    """
+    cid = str(channel_id).strip()
+    tts = str(thread_ts).strip()
+    target = f"{cid}:{tts}"
+
+    try:
+        result = await asyncio.to_thread(forget_thread, cid, tts, caller_task=caller_task)
+    except Exception as e:
+        from services.audit_logger import log_audit_event_async
+
+        try:
+            await log_audit_event_async(
+                event_type="GDPR_THREAD_FORGOTTEN",
+                actor=actor,
+                action="forget_thread",
+                target=target,
+                details={"error": _format_purge_error(e)},
+                severity="CRITICAL",
+                status="FAILED",
+            )
+        except Exception as ae:  # noqa: BLE001
+            logger.warning(f"[RETENTION] Failed emitting GDPR failure audit for {target}: {ae}")
+        raise
+
+    from services.audit_logger import log_audit_event_async
+
+    try:
+        if result.is_complete:
+            await log_audit_event_async(
+                event_type="GDPR_THREAD_FORGOTTEN",
+                actor=actor,
+                action="forget_thread",
+                target=target,
+                details={"deleted": result.deleted, "total_deleted": result.total_deleted},
+                severity="WARNING",
+                status="SUCCESS",
+            )
+        else:
+            await log_audit_event_async(
+                event_type="GDPR_THREAD_FORGOTTEN",
+                actor=actor,
+                action="forget_thread",
+                target=target,
+                details={
+                    "deleted": result.deleted,
+                    "total_deleted": result.total_deleted,
+                    "errors": result.errors,
+                },
+                severity="CRITICAL",
+                status="PARTIAL_FAILURE",
+            )
+    except Exception as ae:  # noqa: BLE001
+        logger.error(f"[RETENTION] Failed emitting GDPR audit for {target}: {ae}")
+
+    return result

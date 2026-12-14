@@ -250,8 +250,7 @@ async def handle_slash_directives(
     if forget_act:
         import asyncio
 
-        from services.audit_logger import log_audit_event_async
-        from services.retention_service import forget_thread
+        from services.retention_service import execute_gdpr_thread_erasure
 
         admin_check = await require_directive_admin(
             ctx,
@@ -263,52 +262,55 @@ async def handle_slash_directives(
             return admin_check
 
         caller_task = getattr(ctx, "current_task", None) or asyncio.current_task()
-        try:
-            summary = await asyncio.to_thread(
-                forget_thread,
-                ctx.input.channel_id,
-                ctx.input.thread_ts,
-                caller_task=caller_task,
-            )
-        except Exception as e:  # noqa: BLE001
-            # DA-308: a failed GDPR purge must leave an explicit FAILED audit trail before re-raising
+        result = await execute_gdpr_thread_erasure(
+            ctx.input.channel_id,
+            ctx.input.thread_ts,
+            actor={"type": "user", "id": getattr(ctx.input, "user_id", None) or "unknown"},
+            caller_task=caller_task,
+        )
+
+        if result.is_complete:
             try:
-                await log_audit_event_async(
-                    event_type="GDPR_THREAD_FORGOTTEN",
-                    actor={"type": "user", "id": getattr(ctx.input, "user_id", None) or "unknown"},
-                    action="forget_thread",
-                    target=f"{ctx.input.channel_id}:{ctx.input.thread_ts}",
-                    details={"error": f"{type(e).__name__}: {str(e)[:200]}"},
-                    severity="CRITICAL",
-                    status="FAILED",
+                await post_sys_msg(
+                    channel_id=ctx.input.channel_id,
+                    thread_ts=ctx.input.thread_ts,
+                    text=(
+                        "🧹 *Thread Data Forgotten (GDPR Purge)*: All persisted histories, notes, "
+                        "downloads, and memory caches for this channel thread have been permanently deleted."
+                    ),
                 )
-            except Exception as ae:  # noqa: BLE001
-                logger.warning(f"[VALIDATION] Failed logging GDPR failure audit event: {ae}")
-            raise
-        try:
-            await log_audit_event_async(
-                event_type="GDPR_THREAD_FORGOTTEN",
-                actor={"type": "user", "id": getattr(ctx.input, "user_id", None) or "unknown"},
-                action="forget_thread",
-                target=f"{ctx.input.channel_id}:{ctx.input.thread_ts}",
-                details=summary,
-                severity="WARNING",
-                status="SUCCESS",
-            )
-        except Exception as ae:  # noqa: BLE001
-            logger.warning(f"[VALIDATION] Failed logging GDPR forget audit event: {ae}")
-        try:
-            await post_sys_msg(
-                channel_id=ctx.input.channel_id,
-                thread_ts=ctx.input.thread_ts,
-                text=(
-                    "🧹 *Thread Data Forgotten (GDPR Purge)*: All persisted histories, notes, "
-                    "downloads, and memory caches for this channel thread have been permanently deleted."
-                ),
-            )
-        except Exception as pe:  # noqa: BLE001
-            logger.warning(f"[VALIDATION] Failed delivering GDPR forget notice: {pe}")
-        return {"ok": True, "halted": True, "action": "forget_thread", "deleted": summary}
+            except Exception as pe:  # noqa: BLE001
+                logger.warning(f"[VALIDATION] Failed delivering GDPR forget notice: {pe}")
+            return {
+                "ok": True,
+                "halted": True,
+                "action": "forget_thread",
+                "status": "forgotten",
+                "deleted": result.deleted,
+                "errors": {},
+            }
+        else:
+            failed_steps = ", ".join(f"`{k}`" for k in sorted(result.errors))
+            try:
+                await post_sys_msg(
+                    channel_id=ctx.input.channel_id,
+                    thread_ts=ctx.input.thread_ts,
+                    text=(
+                        "⚠️ *Partial Thread Data Erasure (GDPR Purge Incomplete)*: Database rows were purged, "
+                        f"but cleanup failed for: {failed_steps}. Check server logs and the audit trail, "
+                        "then retry `/forget_thread` or `DELETE /api/threads/{channel_id}/{thread_ts}`."
+                    ),
+                )
+            except Exception as pe:  # noqa: BLE001
+                logger.warning(f"[VALIDATION] Failed delivering partial GDPR notice: {pe}")
+            return {
+                "ok": False,
+                "halted": True,
+                "action": "forget_thread",
+                "status": "partial",
+                "deleted": result.deleted,
+                "errors": result.errors,
+            }
 
     # Process /grant_skill_for_all action
     grant_act = next((a for a in ctx.actions if a.name in ("grant_skill_for_all", "grant_for_all")), None)

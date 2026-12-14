@@ -214,9 +214,9 @@ This document provides complete technical specifications for the HTTP endpoints 
 ### 7. Forget Thread Data (GDPR Channel-Scoped Erasure)
 - **Endpoint**: `DELETE /api/threads/{channel_id}/{thread_ts}`
 - **Authentication**: Admin Basic Auth
-- **Audit Event**: Emits `THREAD_DATA_PURGED` (`retention_service`) and `GDPR_THREAD_FORGOTTEN` (`admin_user`, `WARNING` severity).
-- **Behavior**: Invokes `forget_thread(channel_id, thread_ts)` in a worker thread to permanently purge SQLite thread rows, channel-scoped flat histories (`data/flat-histories/`), Scribe thread notes (`data/thread_notes/`), thread-scoped attachment folders (`data/downloads/<cid>_<tts>/`), guardrail embedding LRU cache, spend session state, and registered in-memory thread purge hooks.
-- **Response** (`200 OK`):
+- **Audit Event**: Emits a single canonical `GDPR_THREAD_FORGOTTEN` event (`admin_user`, `WARNING`/`SUCCESS` on complete purge, `CRITICAL`/`PARTIAL_FAILURE` on partial erasure, `CRITICAL`/`FAILED` on exception). The append-only audit log intentionally retains the opaque non-content `channel_id:thread_ts` target as GDPR Art. 17(3)(b) compliance proof.
+- **Behavior**: Invokes `execute_gdpr_thread_erasure(channel_id, thread_ts)` which runs `forget_thread(channel_id, thread_ts)` in a worker thread to permanently purge SQLite thread rows, channel-scoped flat histories (`data/flat-histories/`), Scribe thread notes (`data/thread_notes/`), thread-scoped attachment folders (`data/downloads/<cid>_<tts>/`), guardrail embedding LRU cache, spend session state, and registered in-memory thread purge hooks.
+- **Response** (`200 OK` on complete purge):
 ```json
 {
   "status": "forgotten",
@@ -232,10 +232,24 @@ This document provides complete technical specifications for the HTTP endpoints 
     "thread_skills": 0,
     "hitl_approvals": 0,
     "spend_ledger": 4,
+    "event_dedup": 2,
+    "thread_retry_state": 1,
+    "thread_generations": 1,
     "flat_histories": 1,
     "thread_notes": 2,
     "downloads": 0
-  }
+  },
+  "errors": {}
+}
+```
+- **Response** (`500 Internal Server Error` on partial erasure — cleanup failed for at least one step):
+```json
+{
+  "status": "partial",
+  "channel_id": "C0123456789",
+  "thread_ts": "1790455185.000100",
+  "deleted": { "...": "..." },
+  "errors": { "downloads": "PermissionError: ..." }
 }
 ```
 
