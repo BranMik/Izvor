@@ -71,7 +71,11 @@ def eval_isolation(
         system_settings_manager,
     )
     from core.database import db_manager
-    from core.llm_utils import reset_default_llm_guard, reset_llm_completion_fn
+    from core.llm_utils import (
+        configure_llm_settings_file,
+        reset_default_llm_guard,
+        reset_llm_completion_fn,
+    )
     from core.model_catalog import reset_env_provider
     from core.paths import (
         AGENT_CUSTOM_BACKUP_FILE as REAL_CUSTOM_BACKUP_FILE,
@@ -94,6 +98,8 @@ def eval_isolation(
     )
     from services.rag.config import LANCEDB_DIR as REAL_LANCEDB_DIR
     from services.rag.embeddings import EmbeddingService
+    import services.security as _security_module
+    from services.security import configure_security_settings_file
     from services.security.guardrail import guardrail_service
     from services.security.pii_masker import pii_masker
     from services.thread_notes_writer import (
@@ -128,6 +134,8 @@ def eval_isolation(
     prev_sys_backup = system_settings_manager.default_backup_file
     prev_exclusions_file = getattr(pii_masker, "exclusions_file", PRESIDIO_SKILL_EXCLUSIONS_FILE)
     prev_guardrail_dir = guardrail_service.db_dir
+    # DA1-24: snapshot the current security settings-file override so it can be restored.
+    prev_security_settings_file = _security_module._settings_file_override
 
     with tempfile.TemporaryDirectory(prefix="izvor_eval_", ignore_cleanup_errors=True) as tmp_str:
         iso = Path(tmp_str)
@@ -234,6 +242,10 @@ def eval_isolation(
         app_settings_manager.load()
         system_settings_manager.configure_paths(settings_file=temp_sys, backup_file=temp_sys_bak)
         system_settings_manager.load()
+        # DA1-24: services.security and llm_utils fallback reads must follow the isolated
+        # settings file too, never the tracked production config/settings/system_settings.json.
+        configure_security_settings_file(temp_sys)
+        configure_llm_settings_file(temp_sys)
         pii_masker.configure_paths(exclusions_file=temp_excl)
         db_manager.configure_paths(db_path=iso / "eval_izvor.db")
         configure_flat_paths(temp_flat)
@@ -255,7 +267,9 @@ def eval_isolation(
             guardrail_service.clear_cache()
             db_manager.stop_writer()
             db_manager.close_all_connections()
-            if record_test_spend:
+            # DA1-21: never sync spend into the canonical data/izvor.db when running under
+            # pytest without an explicit isolated test_spend_target_db.
+            if record_test_spend and not (in_pytest and test_spend_target_db is None):
                 try:
                     from pipeline.spend_governance import sync_spend_ledger_to_test_ledger
 
@@ -267,6 +281,7 @@ def eval_isolation(
                     )
                 except Exception:  # noqa: BLE001
                     pass
+            configure_security_settings_file(prev_security_settings_file)
             if in_pytest:
                 db_manager.configure_paths(db_path=prev_db_path)
                 audit_logger.configure_paths(audit_dir=prev_audit_dir)
@@ -311,15 +326,15 @@ def eval_isolation(
 
 
 def inspect_eval_custom_settings(
-    include_custom_settings: bool = True,
+    include_custom_settings: bool | None = True,
     custom_settings_source: Path | None = None,
 ) -> tuple[bool, dict[str, str]]:
     """Probes effective custom overlay application and agent model overrides in an isolated temp dir."""
-    if not include_custom_settings:
+    if include_custom_settings is False:
         return False, {}
     with eval_isolation(
         record_test_spend=False,
-        include_custom_settings=True,
+        include_custom_settings=include_custom_settings,
         custom_settings_source=custom_settings_source,
     ) as iso:
         return iso.custom_settings_applied, dict(iso.custom_agent_models)

@@ -300,3 +300,130 @@ async def test_execute_llm_with_retry_caches_masked_messages_across_turn_calls()
     finally:
         set_pii_masker_instance(default_masker)
         set_privacy_mode_provider(None)
+
+
+@pytest.mark.presidio
+@pytest.mark.anyio
+async def test_turn_pipeline_and_tool_loop_with_real_presidio_ner():
+    """DA1-23 (DEEP-412): a 2-turn TurnPipeline + ToolLoopRunner flow with strict privacy and
+    real Presidio NER masks outbound LLM prompts, unmasks local tool args only, keeps outbound
+    tool args masked, and unmasks the final Slack response for human readers."""
+    import json
+    from unittest.mock import AsyncMock, MagicMock
+
+    from orchestration.thread_state import thread_state_manager
+    from orchestration.turn_pipeline import TurnContext, TurnPipeline
+    from orchestration.stages.turn_finalizer import TurnFinalizer
+    from config_store.system_settings import system_settings_manager
+    from services.security.pii_masker import pii_masker
+    from skills.registry import SkillDefinition
+    from skills.registry import skill_registry as global_skill_registry
+
+    channel_id = "C_PRESIDIO_PIPE"
+    thread_ts = "95000.0001"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    thread_state_manager.set_remaining_agents(channel_id, thread_ts, [])
+
+    test_skill = SkillDefinition(
+        name="presidio_pipe_skill",
+        display_name="Presidio Pipe",
+        description="desc",
+        tools=["read_document", "web_search"],
+        requires_human_ITL=False,
+    )
+    global_skill_registry.register_skill_definition_for_tests(test_skill)
+
+    captured_llm_messages: list[list[dict]] = []
+    captured_tool_calls: list[tuple[str, dict]] = []
+    llm_call_count = {"n": 0}
+
+    async def capture_tool_executor(fn_name, fn_args, **kwargs):
+        captured_tool_calls.append((fn_name, dict(fn_args)))
+        return f"tool result for {fn_name}"
+
+    async def capturing_llm(*args, **kwargs):
+        msgs = kwargs.get("messages")
+        if msgs is None and len(args) > 1 and isinstance(args[1], dict):
+            msgs = args[1].get("messages")
+        if msgs is None and args and isinstance(args[0], dict):
+            msgs = args[0].get("messages")
+        captured_llm_messages.append(list(msgs or []))
+        n = llm_call_count["n"]
+        llm_call_count["n"] += 1
+        if n == 0:
+            tc_local = MagicMock()
+            tc_local.id = "call_local"
+            tc_local.function.name = "read_document"
+            tc_local.function.arguments = json.dumps({"path": "<PERSON_0> notes from <LOCATION_0>"})
+            tc_web = MagicMock()
+            tc_web.id = "call_web"
+            tc_web.function.name = "web_search"
+            tc_web.function.arguments = json.dumps({"query": "<PERSON_0> in <LOCATION_0>"})
+            msg = MagicMock(content="", tool_calls=[tc_local, tc_web])
+            msg.model_dump.return_value = {"role": "assistant", "content": ""}
+            return MagicMock(choices=[MagicMock(message=msg)], usage=None)
+        msg = MagicMock(content="Summary for <PERSON_0> in <LOCATION_0>.", tool_calls=None)
+        return MagicMock(choices=[MagicMock(message=msg)], usage=None)
+
+    orig_strict = system_settings_manager.is_strict_privacy_mode_enabled()
+    system_settings_manager.set_strict_privacy_mode_enabled(True, save=False)
+    pipeline = TurnPipeline(
+        llm_executor=capturing_llm,
+        tool_executor=capture_tool_executor,
+        slack_poster=AsyncMock(return_value={"ok": True, "ts": "95000.0002"}),
+    )
+    try:
+        raw_text = "Review the profile of Dr. Elena Vance in Zurich."
+        masked_text, mapping = pii_masker.mask(raw_text)
+        assert "<PERSON_0>" in masked_text
+        assert "<LOCATION_0>" in masked_text
+        assert "Elena Vance" not in masked_text
+        assert "Zurich" not in masked_text
+
+        ctx = TurnContext(channel_id=channel_id, thread_ts=thread_ts, raw_text=raw_text, user_id="U_ADMIN")
+        ctx.thread_key = (channel_id, thread_ts)
+        ctx.agent_key = "agent-10001"
+        ctx.agent_cfg = {"model": "test-model", "username": "Visionary", "skills": ["presidio_pipe_skill"]}
+        ctx.turn_token_mapping = mapping
+        ctx.messages = [{"role": "user", "content": masked_text}]
+
+        # Turn 1 (LLM call 1): tool calls execute (local unmasked, outbound masked);
+        # turn 2 (LLM call 2): final text.
+        await pipeline.execution_stage.execute_tool_loop(
+            ctx,
+            active_tools=[],
+            agent_skills=["presidio_pipe_skill"],
+            expired_thread_skills=[],
+            thread_ttl_hours=1.0,
+            initial_response_message=None,
+        )
+
+        # 1. Every outbound LLM call carried masked placeholders, never plaintext PII.
+        assert len(captured_llm_messages) >= 2
+        all_llm_text = json.dumps(captured_llm_messages)
+        assert "<PERSON_0>" in all_llm_text
+        assert "<LOCATION_0>" in all_llm_text
+        assert "Elena Vance" not in all_llm_text
+        assert "Zurich" not in all_llm_text
+
+        # 2. Local tool args were unmasked; outbound web_search args stayed masked.
+        by_name = {name: args for name, args in captured_tool_calls}
+        assert "read_document" in by_name
+        assert "web_search" in by_name
+        assert "Elena Vance" in by_name["read_document"]["path"]
+        assert "Zurich" in by_name["read_document"]["path"]
+        assert "<PERSON_0>" in by_name["web_search"]["query"]
+        assert "<LOCATION_0>" in by_name["web_search"]["query"]
+        assert "Elena Vance" not in by_name["web_search"]["query"]
+
+        # 3. Final Slack response unmasks back to real entities via the turn finalizer.
+        final_msg = MagicMock(content="Summary for <PERSON_0> in <LOCATION_0>.", tool_calls=None)
+        TurnFinalizer(pipeline.deps).finalize_message(ctx, final_msg)
+        assert "Elena Vance" in ctx.output.final_text
+        assert "Zurich" in ctx.output.final_text
+        assert "<PERSON_0>" not in ctx.output.final_text
+        assert "<LOCATION_0>" not in ctx.output.final_text
+    finally:
+        global_skill_registry.remove_skill_definition_for_tests("presidio_pipe_skill")
+        system_settings_manager.set_strict_privacy_mode_enabled(orig_strict, save=False)
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)

@@ -57,6 +57,16 @@ class ManifestManager:
         self._manifest: dict[str, dict[str, Any]] = {}
         self.load()
 
+    def configure_paths(self, *, manifest_path: Path | None = None) -> None:
+        """Repoints the manifest file and reloads it (DI for tests)."""
+        if manifest_path is not None:
+            self.manifest_path = Path(manifest_path)
+        self.load()
+
+    def reset_paths(self) -> None:
+        """Restores the canonical manifest path and reloads it."""
+        self.configure_paths(manifest_path=MANIFEST_PATH)
+
     def load(self) -> dict[str, dict[str, Any]]:
         """Loads manifest from disk. Returns empty dict if not found or corrupted."""
         if not self.manifest_path.exists():

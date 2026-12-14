@@ -85,7 +85,8 @@ class EvalRunner:
         live_slack: bool = False,
         live_channel_id: str | None = None,
         pacing: float | None = None,
-        include_custom_settings: bool = True,
+        include_custom_settings: bool | None = True,
+        test_spend_target_db: Path | None = None,
     ) -> None:
         self.suites = [s.strip().lower() for s in suites if s.strip()]
         invalid = [s for s in self.suites if s not in ALL_SUITES]
@@ -97,7 +98,9 @@ class EvalRunner:
         self.judge_timeout_seconds = judge_timeout_seconds
         self.max_cost_usd = float(max_cost_usd)
         self.results_dir = Path(results_dir)
-        self.include_custom_settings = bool(include_custom_settings)
+        # None means "auto": under pytest default to base settings only, standalone CLI to custom.
+        self.include_custom_settings = include_custom_settings
+        self.test_spend_target_db = Path(test_spend_target_db) if test_spend_target_db is not None else None
         if pacing is not None:
             parsed_pacing = float(pacing)
             if not math.isfinite(parsed_pacing) or parsed_pacing < 0.0:
@@ -142,6 +145,7 @@ class EvalRunner:
                         live_channel_id=self.live_channel_id,
                         pacing=self.pacing,
                         include_custom_settings=self.include_custom_settings,
+                        test_spend_target_db=self.test_spend_target_db,
                     )
                 elif suite_name == "revisor":
                     summary = await run_revisor_suite(
@@ -149,6 +153,7 @@ class EvalRunner:
                         trials=self.trials,
                         case_ids=self.case_ids,
                         include_custom_settings=self.include_custom_settings,
+                        test_spend_target_db=self.test_spend_target_db,
                     )
                 elif suite_name == "rag":
                     summary = await run_rag_suite(
@@ -156,6 +161,7 @@ class EvalRunner:
                         trials=self.trials,
                         case_ids=self.case_ids,
                         include_custom_settings=self.include_custom_settings,
+                        test_spend_target_db=self.test_spend_target_db,
                     )
                 elif suite_name == "guardrail":
                     summary = await run_guardrail_suite(
@@ -163,6 +169,7 @@ class EvalRunner:
                         trials=self.trials,
                         case_ids=self.case_ids,
                         include_custom_settings=self.include_custom_settings,
+                        test_spend_target_db=self.test_spend_target_db,
                     )
                 else:
                     raise ValueError(f"Unsupported suite: {suite_name}")
@@ -187,7 +194,11 @@ class EvalRunner:
             total_cost_usd=round(self.spend_tracker.total_cost_usd, 6),
             total_duration_seconds=round(time.time() - run_start, 3),
             overall_score=overall_score,
-            custom_settings_enabled=self.include_custom_settings,
+            custom_settings_enabled=(
+                self.include_custom_settings
+                if self.include_custom_settings is not None
+                else True
+            ),
             custom_settings_applied=custom_settings_applied,
             custom_agent_models=custom_agent_models,
             suites=suite_summaries,

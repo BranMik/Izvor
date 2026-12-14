@@ -81,6 +81,7 @@ class OutboundEventBus:
     attached_thread_files: dict[tuple[str, str], list[dict[str, Any]]] = field(
         default_factory=dict
     )
+    file_contents: dict[tuple[str, str, str], str] = field(default_factory=dict)
     thread_history_store: dict[tuple[str, str], list[dict[str, Any]]] = field(
         default_factory=dict
     )
@@ -99,6 +100,7 @@ class OutboundEventBus:
         self.hitl_cards.clear()
         self.run_summaries.clear()
         self.attached_thread_files.clear()
+        self.file_contents.clear()
         self.thread_history_store.clear()
 
     def get_last_posted(self) -> dict[str, Any] | None:
@@ -189,6 +191,10 @@ class MockSlackAsyncClient:
             if live_res and live_res.get("ok") and live_res.get("ts"):
                 live_ts = str(live_res.get("ts"))
         except Exception as e:  # noqa: BLE001
+            if self._client.live_mode:
+                # DA1-20: fail loud — live SlackApiError/transport errors must propagate,
+                # never be swallowed into a fake {"ok": True} response.
+                raise
             logger.warning(f"[LIVE SLACK SPY] chat_postMessage failed: {e}")
 
         ts = live_ts or self._client.next_ts()
@@ -237,6 +243,9 @@ class MockSlackAsyncClient:
         try:
             await self._forward_live("chat_update", **kwargs)
         except Exception as e:  # noqa: BLE001
+            if self._client.live_mode:
+                # DA1-20: fail loud on live chat_update errors.
+                raise
             logger.warning(f"[LIVE SLACK SPY] chat_update failed: {e}")
         entry = {
             "ok": True,
@@ -426,8 +435,17 @@ class SlackProtocolClient:
         self.bot_user_id = bot_user_id
         self.live_mode = live_mode
         self.live_channel_id = live_channel_id
-        self.raw_slack_client = raw_slack_client if raw_slack_client is not None else get_slack_async_client()
         self.bot_token = bot_token if bot_token is not None else SLACK_BOT_TOKEN
+        if raw_slack_client is not None:
+            self.raw_slack_client = raw_slack_client
+        elif live_mode:
+            # DA1-20: in live mode use a dedicated AsyncWebClient so we never capture
+            # pytest's _UnmockedSlackClientGuard via get_slack_async_client().
+            from slack_sdk.web.async_client import AsyncWebClient
+
+            self.raw_slack_client = AsyncWebClient(token=self.bot_token)
+        else:
+            self.raw_slack_client = get_slack_async_client()
         self.current_thread_ts: str | None = None
         self.current_scenario_tag: str | None = None
         self.current_scenario_name: str | None = None
@@ -760,8 +778,9 @@ class SlackProtocolClient:
         has_live_token = bool(self.bot_token and self.bot_token != "xoxb-your-bot-user-oauth-token")
         if _SUPPRESS_SPY_POST_RECORD.get():
             if self.live_mode and has_live_token:
-                _sc.reset_post_agent_response()
-                try:
+                # DA1-20: ContextVar-scoped bypass instead of globally resetting the override,
+                # so concurrent coroutines never clobber each other's override state.
+                with _sc.bypass_post_agent_override():
                     return await _REAL_SLACK_POST_AGENT(
                         channel_id=channel_id,
                         thread_ts=thread_ts,
@@ -771,28 +790,27 @@ class SlackProtocolClient:
                         blocks=blocks,
                         **kwargs,
                     )
-                finally:
-                    _sc.configure_post_agent_response(self.mock_post_agent_response)
             return {"ok": True, "ts": self.next_ts()}
 
         real_result = None
         if self.live_mode and has_live_token:
             tok = _SUPPRESS_SPY_POST_RECORD.set(True)
             try:
-                _sc.reset_post_agent_response()
-                real_result = await _REAL_SLACK_POST_AGENT(
-                    channel_id=channel_id,
-                    thread_ts=thread_ts,
-                    text=text,
-                    username=username or "Agent",
-                    icon_url=icon_url,
-                    blocks=blocks,
-                    **kwargs,
-                )
-            except Exception as e:  # noqa: BLE001 - Live Slack dispatch error boundary
-                logger.error(f"[LIVE SLACK] Failed to post agent response: {e}")
+                with _sc.bypass_post_agent_override():
+                    real_result = await _REAL_SLACK_POST_AGENT(
+                        channel_id=channel_id,
+                        thread_ts=thread_ts,
+                        text=text,
+                        username=username or "Agent",
+                        icon_url=icon_url,
+                        blocks=blocks,
+                        **kwargs,
+                    )
+            except Exception:
+                # DA1-20: fail loud — live SlackApiError/transport errors propagate instead
+                # of being swallowed into a fake successful result.
+                raise
             finally:
-                _sc.configure_post_agent_response(self.mock_post_agent_response)
                 _SUPPRESS_SPY_POST_RECORD.reset(tok)
 
         if real_result is None:
@@ -847,8 +865,9 @@ class SlackProtocolClient:
                 real_result = await _REAL_SLACK_UPDATE(
                     channel_id=channel_id, ts=ts, text=text
                 )
-            except Exception as e:  # noqa: BLE001 - Live Slack message update boundary
-                logger.error(f"[LIVE SLACK] Failed to update slack message: {e}")
+            except Exception:
+                # DA1-20: fail loud on live update errors.
+                raise
 
         entry = {
             "ok": True,
@@ -879,18 +898,22 @@ class SlackProtocolClient:
         ):
             tok = _SUPPRESS_SPY_POST_RECORD.set(True)
             try:
-                _sc.reset_post_system_message()
-                real_result = await _REAL_SLACK_POST_SYSTEM(
-                    channel_id=channel_id,
-                    thread_ts=thread_ts,
-                    text=text,
-                    username=username,
-                    icon_url=icon_url,
-                )
-            except Exception as e:  # noqa: BLE001 - Live Slack system message post boundary
-                logger.error(f"[LIVE SLACK] Failed to post system message: {e}")
+                # DA1-20: bypass BOTH overrides via ContextVars (post_system_message delegates
+                # to post_agent_response once its own override is bypassed), so concurrent
+                # SCATTER_GATHER coroutines still reach the real Slack client cleanly.
+                with _sc.bypass_post_system_override(), _sc.bypass_post_agent_override():
+                    real_result = await _REAL_SLACK_POST_SYSTEM(
+                        channel_id=channel_id,
+                        thread_ts=thread_ts,
+                        text=text,
+                        username=username,
+                        icon_url=icon_url,
+                    )
+            except Exception:
+                # DA1-20: fail loud — live SlackApiError/transport errors propagate instead
+                # of being swallowed into a fake {"ok": True} entry.
+                raise
             finally:
-                _sc.configure_post_system_message(self.mock_post_system_message)
                 _SUPPRESS_SPY_POST_RECORD.reset(tok)
 
         ts = (
@@ -898,12 +921,18 @@ class SlackProtocolClient:
             if real_result and real_result.get("ok") and real_result.get("ts")
             else None
         ) or self.next_ts()
+        # DA1-22: record the exact delivered text (in live mode the real post result carries
+        # it; offline the text arriving here was already sanitized by post_system_message).
+        delivered_text = (
+            real_result.get("delivered_text", text) if real_result is not None else text
+        )
         entry = {
             "ok": True,
             "channel_id": channel_id,
             "thread_ts": thread_ts,
             "ts": ts,
             "text": text,
+            "delivered_text": delivered_text,
             "username": username or "Panel System",
             "icon_url": icon_url,
             "raw_slack_response": real_result,
@@ -927,8 +956,8 @@ class SlackProtocolClient:
 
         if (
             self.live_mode
-            and SLACK_BOT_TOKEN
-            and SLACK_BOT_TOKEN != "xoxb-your-bot-user-oauth-token"
+            and self.bot_token
+            and self.bot_token != "xoxb-your-bot-user-oauth-token"
         ):
             try:
                 real_result = await _REAL_SLACK_POST_NOTE(
@@ -974,8 +1003,8 @@ class SlackProtocolClient:
 
         if (
             self.live_mode
-            and SLACK_BOT_TOKEN
-            and SLACK_BOT_TOKEN != "xoxb-your-bot-user-oauth-token"
+            and self.bot_token
+            and self.bot_token != "xoxb-your-bot-user-oauth-token"
         ):
             try:
                 await _REAL_SLACK_UPDATE_NOTE(
@@ -1008,8 +1037,8 @@ class SlackProtocolClient:
         target_thread = thread_ts or self.current_thread_ts
         if (
             self.live_mode
-            and SLACK_BOT_TOKEN
-            and SLACK_BOT_TOKEN != "xoxb-your-bot-user-oauth-token"
+            and self.bot_token
+            and self.bot_token != "xoxb-your-bot-user-oauth-token"
         ):
             try:
                 real_result = await _REAL_SLACK_POST_EPHEMERAL(
@@ -1064,8 +1093,8 @@ class SlackProtocolClient:
         target_thread = thread_ts or self.current_thread_ts
         if (
             self.live_mode
-            and SLACK_BOT_TOKEN
-            and SLACK_BOT_TOKEN != "xoxb-your-bot-user-oauth-token"
+            and self.bot_token
+            and self.bot_token != "xoxb-your-bot-user-oauth-token"
         ):
             try:
                 real_result = await _REAL_SLACK_UPLOAD_FILE(
@@ -1076,8 +1105,9 @@ class SlackProtocolClient:
                     initial_comment=initial_comment,
                     thread_ts=target_thread,
                 )
-            except Exception as e:  # noqa: BLE001 - Live Slack file upload boundary
-                logger.error(f"[LIVE SLACK] Failed to upload file to live Slack: {e}")
+            except Exception:
+                # DA1-20: fail loud — live Slack upload errors propagate, never fake ok.
+                raise
 
         entry = {
             "ok": True,
@@ -1121,18 +1151,16 @@ class SlackProtocolClient:
         # 2. Live Slack retrieval if live mode is active (authentic call directly to Slack)
         if (
             self.live_mode
-            and SLACK_BOT_TOKEN
-            and SLACK_BOT_TOKEN != "xoxb-your-bot-user-oauth-token"
+            and self.bot_token
+            and self.bot_token != "xoxb-your-bot-user-oauth-token"
         ):
-            _sc.reset_fetch_thread_history()
-            try:
+            # DA1-20: ContextVar-scoped bypass instead of a global reset across `await`.
+            with _sc.bypass_fetch_history_override():
                 return await _REAL_SLACK_FETCH_HISTORY(
                     channel_id=channel_id,
                     thread_ts=thread_ts,
                     bot_user_id=bot_user_id,
                 )
-            finally:
-                _sc.configure_fetch_thread_history(self.mock_fetch_thread_history)
 
         # 3. Offline simulation mode only: reconstruct history from in-memory bus messages
         history: list[dict[str, str]] = []
@@ -1157,7 +1185,9 @@ class SlackProtocolClient:
                     )
                     or str(msg.get("text", ""))
                     .strip()
-                    .startswith(("⚠️", "⚙️", "🔒", "🗑️", "🧪", "⛔"))
+                    # DA1-25: keep this prefix tuple identical to the production filter
+                    # in engine/services/slack/messages.py fetch_thread_history.
+                    .startswith(("⚠️", "⚙️", "🔒", "🗑️", "🧪", "🛠️"))
                     or "EXPENSE LIMIT REACHED FOR THE THREAD" in str(msg.get("text", ""))
                     or "DAILY WORKSPACE BUDGET EXCEEDED" in str(msg.get("text", ""))
                 ):
@@ -1171,8 +1201,10 @@ class SlackProtocolClient:
                 if role == "user":
                     history.append({"role": "user", "content": clean_text})
                 else:
+                    # DA1-25: assistant history entries carry the same keys as production
+                    # fetch_thread_history output (role/username/content).
                     history.append(
-                        {"role": "assistant", "content": f"[{uname}]: {clean_text}"}
+                        {"role": "assistant", "username": uname, "content": f"[{uname}]: {clean_text}"}
                     )
 
         return history
@@ -1232,19 +1264,28 @@ class SlackProtocolClient:
         content: str,
         size: int | None = None,
     ) -> None:
-        """Simulates a file previously uploaded into a Slack thread."""
+        """Simulates a file previously uploaded into a Slack thread with Slack-authentic metadata."""
         files = self.bus.attached_thread_files.setdefault((channel_id, thread_ts), [])
+        # DA1-25: emit the same metadata keys a real Slack files.list/conversations.replies
+        # payload carries; mock file bytes live separately in bus.file_contents.
+        file_url = f"https://files.slack.com/files-pri/T0-F_{file_name}/{file_name}"
         files.append(
             {
                 "id": f"F_{file_name}",
                 "name": file_name,
-                "size": size or len(content.encode("utf-8")),
+                "title": file_name,
                 "mimetype": "text/plain",
-                "url_private_download": f"https://slack.local/files/{file_name}",
-                "content": content,
-                "is_resource_file": False,
+                "filetype": "text",
+                "size": size or len(content.encode("utf-8")),
+                "url_private_download": file_url,
+                "url_private": file_url,
+                "user": TEST_USER_ID,
+                "ts": self.next_ts(),
+                "channel_id": channel_id,
+                "thread_ts": thread_ts,
             }
         )
+        self.bus.file_contents[(channel_id, thread_ts, file_name)] = content
 
     # Inbound Slack Actions Simulator
     async def send_event(

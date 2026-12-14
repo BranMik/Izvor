@@ -1,13 +1,66 @@
+import os
 import shutil
 
 import pytest
 
+from core.llm_utils import reset_default_llm_guard, reset_llm_completion_fn
+from core.model_catalog import reset_env_provider
 from core.paths import AGENTS_RESOURCES_DIR as REAL_AGENTS_RESOURCES_DIR, PROJECT_ROOT
 from services.local_tools import configure_paths as configure_local_tools_paths, reset_paths as reset_local_tools_paths
+from services.rag.embeddings import EmbeddingService
+
+
+def _e2e_mock_requested(request) -> bool:
+    """DA1-21: resolves whether this E2E run is offline mock mode (CLI --mock or E2E_MOCK=1)."""
+    mock_opt = (
+        request.config.getoption("mock")
+        if hasattr(request.config, "getoption")
+        else False
+    )
+    mock_env = os.getenv("E2E_MOCK", "0").strip().lower()
+    return bool(mock_opt) or mock_env in ("1", "true", "yes")
 
 
 @pytest.fixture(autouse=True)
-def isolate_local_tools_for_tests(tmp_path):
+def guard_unmocked_llm_calls_for_tests(request):
+    """
+    DA1-21: shadows tests/conftest.py's fail-closed LLM guard, lifting it ONLY for live
+    (non-mock) E2E runs so real LLM APIs can be exercised. In mock mode the fail-closed
+    guard behavior is preserved.
+    """
+    if _e2e_mock_requested(request):
+        yield []
+        return
+    reset_default_llm_guard()
+    reset_llm_completion_fn()
+    reset_env_provider()
+    yield []
+    reset_default_llm_guard()
+
+
+@pytest.fixture(autouse=True)
+def mock_embedding_service_for_tests(request):
+    """
+    DA1-21: shadows tests/conftest.py's deterministic embeddings, lifting the override ONLY
+    for live (non-mock) E2E runs so real embeddings/guardrails are exercised. In mock mode
+    the deterministic embeddings stay installed.
+    """
+    if _e2e_mock_requested(request):
+        from tests.e2e.guardrail_stub import deterministic_embeddings_fn
+
+        EmbeddingService.configure_embeddings_fn(deterministic_embeddings_fn())
+        try:
+            yield
+        finally:
+            EmbeddingService.reset_embeddings_fn()
+        return
+    EmbeddingService.reset_embeddings_fn()
+    yield
+    EmbeddingService.reset_embeddings_fn()
+
+
+@pytest.fixture(autouse=True)
+def isolate_local_tools_for_tests(request, tmp_path):
     """
     Isolates local_tools document authoring/reading inside a temporary agents_resources
     directory during pytest E2E runs so tests never dirty the repository workspace.
@@ -23,13 +76,15 @@ def isolate_local_tools_for_tests(tmp_path):
         workspace_dir=PROJECT_ROOT,
         agents_resources_dir=temp_resources,
     )
-    from core.config import reset_token
-    from core.model_catalog import reset_env_provider
-    from services.slack import reset_slack_async_client
+    if not _e2e_mock_requested(request):
+        # DA1-21: only live runs clear the parent conftest's guard overrides; in mock mode
+        # the _UnmockedSlackClientGuard installed by tests/conftest.py must be preserved.
+        from core.config import reset_token
+        from services.slack import reset_slack_async_client
 
-    reset_env_provider()
-    reset_token()
-    reset_slack_async_client()
+        reset_env_provider()
+        reset_token()
+        reset_slack_async_client()
     try:
         yield temp_resources
     finally:

@@ -109,6 +109,7 @@ def test_dynamic_agent_sets_and_predicates():
     assert is_system_agent("agent-10001") is False
 
 
+@pytest.mark.presidio
 def test_pii_masker_preserves_directive_bounds_and_identifiers():
     """
     Verifies that Presidio NER does not falsely mask directive bounds (max 2 words, min 5 words),
@@ -138,13 +139,13 @@ def test_pii_masker_preserves_directive_bounds_and_identifiers():
     assert "int_or_off" in masked_complex
 
     # Genuine PII must still be masked
-    if masker._presidio_analyzer is not None:
-        assert "Alice" not in masked_complex
-        assert "<PERSON_0>" in masked_complex
-        assert map_complex["<PERSON_0>"] == "Alice"
-        assert "New York" not in masked_complex
-        assert "<LOCATION_0>" in masked_complex
-        assert map_complex["<LOCATION_0>"] == "New York"
+    assert masker._presidio_analyzer is not None
+    assert "Alice" not in masked_complex
+    assert "<PERSON_0>" in masked_complex
+    assert map_complex["<PERSON_0>"] == "Alice"
+    assert "New York" not in masked_complex
+    assert "<LOCATION_0>" in masked_complex
+    assert map_complex["<LOCATION_0>"] == "New York"
 
 
 def test_sync_skill_exclusions_creates_json_and_caps_keywords(tmp_path):
@@ -182,6 +183,7 @@ def test_sync_skill_exclusions_creates_json_and_caps_keywords(tmp_path):
             "grant_skill", "grant_skill_for_all", "revoke_skill_for_all",
             "revoke_constraint", "rounds", "stop_discussion", "first",
             "open_debate", "list_skills", "list_agents", "control_plane", "usage_summary",
+            "create_workflow_fixed", "forget_thread", "list_workflows", "select_workflow",
         }
         for s in non_auto_skills:
             assert s not in data["skills"]
@@ -249,6 +251,7 @@ def test_static_sentence_start_allowlist_contains_zero_skill_keywords():
     assert _STATIC_SENTENCE_START_ALLOWLIST_LOWER.isdisjoint(forbidden_stems)
 
 
+@pytest.mark.presidio
 def test_sentence_start_boundary_filtering():
     """
     Verifies that capitalized single-word auto-detected skill keywords are skipped by Presidio
@@ -276,25 +279,26 @@ def test_sentence_start_boundary_filtering():
     assert "Exclude" in masked_clause
 
     # 4. Sentence starting with a person name MUST be masked (not exempted at sentence start)
-    if masker._presidio_analyzer is not None:
-        text_person = "John Morrison submitted the budget report yesterday."
-        masked_person, map_person = masker.mask(text_person)
-        assert "John Morrison" not in masked_person
-        assert "<PERSON_0>" in masked_person
-        assert map_person["<PERSON_0>"] == "John Morrison"
+    assert masker._presidio_analyzer is not None
+    text_person = "John Morrison submitted the budget report yesterday."
+    masked_person, map_person = masker.mask(text_person)
+    assert "John Morrison" not in masked_person
+    assert "<PERSON_0>" in masked_person
+    assert map_person["<PERSON_0>"] == "John Morrison"
 
     # 5. Mid-sentence -> Grant and Max as person names ARE masked
-    if masker._presidio_analyzer is not None:
-        text_mid = "Please ask Grant and Max about the budget in New York."
-        masked_mid, map_mid = masker.mask(text_mid)
-        assert "Grant" not in masked_mid
-        assert "Max" not in masked_mid
-        assert "New York" not in masked_mid
-        assert any("Grant" in v for v in map_mid.values())
-        assert any("Max" in v for v in map_mid.values())
-        assert any("New York" in v for v in map_mid.values())
+    assert masker._presidio_analyzer is not None
+    text_mid = "Please ask Grant and Max about the budget in New York."
+    masked_mid, map_mid = masker.mask(text_mid)
+    assert "Grant" not in masked_mid
+    assert "Max" not in masked_mid
+    assert "New York" not in masked_mid
+    assert any("Grant" in v for v in map_mid.values())
+    assert any("Max" in v for v in map_mid.values())
+    assert any("New York" in v for v in map_mid.values())
 
 
+@pytest.mark.presidio
 def test_pii_masker_excludes_organization_entities():
     """
     Verifies that ORGANIZATION entities (such as 'The AI First Company') remain unmasked,
@@ -303,30 +307,30 @@ def test_pii_masker_excludes_organization_entities():
     """
     masker = PIIMasker()
     masker._init_presidio_if_available()
-    if masker._presidio_analyzer is not None:
-        nlp_engine = getattr(masker._presidio_analyzer, "nlp_engine", None)
-        if nlp_engine and hasattr(nlp_engine, "ner_model_configuration"):
-            ner_cfg = nlp_engine.ner_model_configuration
-            ignored = getattr(ner_cfg, "labels_to_ignore", None) or (
-                ner_cfg.get("labels_to_ignore", []) if isinstance(ner_cfg, dict) else []
-            )
-            assert "ORGANIZATION" in ignored
-            assert "ORG" in ignored
+    assert masker._presidio_analyzer is not None
+    nlp_engine = getattr(masker._presidio_analyzer, "nlp_engine", None)
+    if nlp_engine and hasattr(nlp_engine, "ner_model_configuration"):
+        ner_cfg = nlp_engine.ner_model_configuration
+        ignored = getattr(ner_cfg, "labels_to_ignore", None) or (
+            ner_cfg.get("labels_to_ignore", []) if isinstance(ner_cfg, dict) else []
+        )
+        assert "ORGANIZATION" in ignored
+        assert "ORG" in ignored
 
-        text = "The AI First Company by Benjamin Simkin contains 4 foundations. Contact: secret@corp.com"
-        masked, mapping = masker.mask(text)
+    text = "The AI First Company by Benjamin Simkin contains 4 foundations. Contact: secret@corp.com"
+    masked, mapping = masker.mask(text)
 
-        # Organization remains unmasked
-        assert "The AI First Company" in masked
-        assert "<ORGANIZATION" not in masked
+    # Organization remains unmasked
+    assert "The AI First Company" in masked
+    assert "<ORGANIZATION" not in masked
 
-        # Person name is masked
-        assert "Benjamin Simkin" not in masked
-        assert any("Benjamin Simkin" in v for v in mapping.values())
+    # Person name is masked
+    assert "Benjamin Simkin" not in masked
+    assert any("Benjamin Simkin" in v for v in mapping.values())
 
-        # Email is strictly masked
-        assert "secret@corp.com" not in masked
-        assert any("secret@corp.com" in v for v in mapping.values())
+    # Email is strictly masked
+    assert "secret@corp.com" not in masked
+    assert any("secret@corp.com" in v for v in mapping.values())
 
 
 @pytest.mark.anyio

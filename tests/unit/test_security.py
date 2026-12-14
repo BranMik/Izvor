@@ -2,6 +2,8 @@ import hashlib
 import hmac
 import time
 
+import pytest
+
 from core.slack_security import verify_slack_signature
 
 
@@ -401,3 +403,49 @@ def test_da1_01_verify_slack_signature_propagates_real_peer_ip():
         ss.reset_auth_failure_tracker()
         ss.set_audit_logger_hook(None)
         ss.set_trust_proxy_headers_override(None)
+
+
+@pytest.mark.anyio
+async def test_da1_22_post_system_message_sanitizes_even_when_override_active():
+    """DA1-22 (DEEP-411): with a configure_post_system_message override active, the override
+    still receives production-sanitized text: brackets stripped outside backticks, backticked
+    command syntax preserved, secrets redacted, and broadcast mentions neutralized."""
+    from services.slack.messages import configure_post_system_message, post_system_message, reset_post_system_message
+
+    captured: list[str] = []
+
+    async def _capture(channel_id, thread_ts, text, username=None, icon_url=None):
+        captured.append(text)
+        return {"ok": True, "ts": "1.0"}
+
+    configure_post_system_message(_capture)
+    try:
+        res = await post_system_message(
+            "C1",
+            "1.0",
+            "Notifying [Visionary] — run `/usage [day|week|month] [detailed]` now <!channel>",
+        )
+        assert res["ok"] is True
+        assert len(captured) == 1
+        out = captured[0]
+        assert "Visionary" in out  # inside brackets but brackets stripped -> plain mention text
+        assert "[Visionary]" not in out  # brackets stripped outside backticks
+        assert "`/usage [day|week|month] [detailed]`" in out  # backticked syntax preserved intact
+        assert "<!channel>" not in out  # broadcast mention neutralized
+
+        fake_key = "-".join(["sk", "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ"])
+        await post_system_message("C1", "1.0", f"leaked {fake_key} here")
+        assert len(captured) == 2
+        assert fake_key not in captured[1]
+        assert "security policy" in captured[1]  # DLP-blocked placeholder
+    finally:
+        reset_post_system_message()
+
+
+def test_da1_22_strip_brackets_outside_backticks_helper():
+    """DA1-22: unit-level contract of the backtick-preserving bracket stripper."""
+    from services.slack.messages import _strip_brackets_outside_backticks
+
+    assert _strip_brackets_outside_backticks("[Visionary] said `code [x]` ok") == "Visionary said `code [x]` ok"
+    assert _strip_brackets_outside_backticks("```\nblock [keep]\n``` tail [gone]") == "```\nblock [keep]\n``` tail gone"
+    assert _strip_brackets_outside_backticks("no brackets") == "no brackets"

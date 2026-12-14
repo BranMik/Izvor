@@ -99,10 +99,11 @@ def test_resolve_target_file():
 
 
 def test_resolve_target_file_resources_fallback_and_slack_precedence():
-    from services.local_tools import AGENTS_RESOURCES_DIR
+    # DA1-24: conftest isolates agents_resources per test — write into the isolated dir.
+    from services.local_tools import get_agents_resources_dir
 
     test_filename = "precedence_test_doc.txt"
-    res_file = AGENTS_RESOURCES_DIR / test_filename
+    res_file = get_agents_resources_dir() / test_filename
     res_file.write_text("Content in agents_resources folder", encoding="utf-8")
 
     try:
@@ -467,21 +468,24 @@ async def test_context_prep_populates_shared_evidence_sources_and_respects_expli
 
 
 @pytest.mark.anyio
-async def test_download_slack_file_mock_mode():
+async def test_download_slack_file_fails_closed_without_token():
+    """DA1-25: missing or placeholder SLACK_BOT_TOKEN must fail closed, never return mock content."""
     file_info = {
         "name": "sample.py",
         "url_private_download": "https://files.slack.com/files-pri/T1/sample.py",
         "size": 100,
     }
-    configure_token("")
-    try:
-        res = await download_slack_file(file_info)
-        assert res["ok"] is True
-        assert res["file_name"] == "sample.py"
-        assert res["size"] == 100
-        assert "Mock file content" in res["content"]
-    finally:
-        reset_token()
+    for token_value in ("", "xoxb-your-bot-user-oauth-token"):
+        configure_token(token_value)
+        try:
+            res = await download_slack_file(file_info)
+            assert res["ok"] is False
+            assert res["file_name"] == "sample.py"
+            assert res["content"] == ""
+            assert "SLACK_BOT_TOKEN" in res["error"]
+            assert "Mock file content" not in res["content"]
+        finally:
+            reset_token()
 
 
 class AsyncMockStreamResponse:
@@ -697,13 +701,14 @@ async def test_file_context_lifecycle_in_process_and_respond():
 @pytest.mark.anyio
 async def test_resource_file_resolution_in_validation_stage():
     from orchestration.turn_pipeline import TurnContext, TurnPipeline
-    from services.local_tools import AGENTS_RESOURCES_DIR
+    # DA1-24: conftest isolates agents_resources per test — write into the isolated dir.
+    from services.local_tools import get_agents_resources_dir
 
     channel_id = "C_RES_STAGE_TEST"
     thread_ts = "1700000000.9999"
 
     doc_filename = "server_resource_doc.txt"
-    res_file = AGENTS_RESOURCES_DIR / doc_filename
+    res_file = get_agents_resources_dir() / doc_filename
     res_file.write_text("Unique local server resource document text", encoding="utf-8")
 
     try:

@@ -9,7 +9,7 @@ from tests.evals.suites import ALL_SUITES
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("suite_name", ALL_SUITES)
-async def test_eval_suite(suite_name: str, request):
+async def test_eval_suite(suite_name: str, request, isolate_database_for_tests):
     """Executes each live AI evaluation suite via pytest tests/evals/test_evals_suite.py."""
     raw_case = request.config.getoption("eval_case") if hasattr(request.config, "getoption") else None
     max_cost = (
@@ -59,7 +59,12 @@ async def test_eval_suite(suite_name: str, request):
         live_slack=live_slack,
         live_channel_id=live_channel,
         pacing=pacing,
-        include_custom_settings=not base_settings_only,
+        # DA1-21: None lets eval_isolation auto-decide (base-only under pytest by default);
+        # --eval-base-settings-only forces False explicitly.
+        include_custom_settings=(False if base_settings_only else None),
+        # DA1-21: under pytest, route any live spend sync into the isolated per-test DB
+        # instead of the canonical data/izvor.db.
+        test_spend_target_db=isolate_database_for_tests,
     )
     report = await runner.run()
     _json_path, _md_path, _transcripts_path = save_report(report, DEFAULT_RESULTS_DIR)

@@ -404,3 +404,107 @@ async def test_da1_12_out_of_order_delayed_webhook_is_ignored_and_newer_message_
         with get_db_transaction(immediate=True) as conn:
             conn.execute("DELETE FROM event_dedup WHERE channel_id = ?;", (ch,))
         thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_da1_25_off_loop_db_writer_concurrent_stop_interrupt_and_events_no_races():
+    """DA1-25 (DEEP-414): with the dedicated "izvor-db-writer" off-loop writer thread active,
+    interrupt_discussion_async / request_stop_async (including via the POST /slack/events handler)
+    running concurrently with RoundEvidenceStore churn must be deterministic: zero races, every
+    /stop commits stop_requested=1, and the writer is stopped cleanly afterward."""
+    import json as _json
+    from unittest.mock import MagicMock
+
+    from adapters.slack.events import handle_slack_events, reset_thread_ingress_locks
+    from core.database import db_manager, get_db_transaction
+    from starlette.requests import Request
+
+    base_ch = "C_DA125"
+    threads = [(base_ch, f"170000300{i:02d}.0001") for i in range(6)]
+    for ch, ts in threads:
+        thread_state_manager.cleanup_thread(ch, ts)
+
+    errors: list[BaseException] = []
+
+    async def evidence_worker(ch: str, ts: str, idx: int) -> None:
+        try:
+            for i in range(15):
+                thread_state_manager.add_round_evidence(
+                    ch, ts, "web_search", {"q": f"q-{i}"}, f"r-{i}", f"agent-{idx}"
+                )
+                thread_state_manager.get_round_evidence(ch, ts)
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    async def interrupt_worker(ch: str, ts: str) -> None:
+        try:
+            await thread_state_manager.interrupt_discussion_async(ch, ts)
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    async def stop_worker(ch: str, ts: str) -> None:
+        try:
+            await thread_state_manager.request_stop_async(ch, ts)
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    def _req(payload: dict):
+        req = MagicMock(spec=Request)
+        req.body = AsyncMock(return_value=_json.dumps(payload).encode("utf-8"))
+        req.json = AsyncMock(return_value=payload)
+        req.headers = {}
+        req.client = None
+        return req
+
+    def _payload(ch: str, ts: str, text: str, event_ts: str, event_id: str):
+        return {
+            "type": "event_callback",
+            "event_id": event_id,
+            "event": {
+                "type": "app_mention",
+                "user": "U_USER",
+                "channel": ch,
+                "ts": event_ts,
+                "thread_ts": ts,
+                "text": text,
+            },
+            "authorizations": [{"user_id": "U_BOT"}],
+        }
+
+    dispatched: list = []
+    thread_state_manager.configure_task_dispatcher(lambda cid, tts, coro: dispatched.append(coro))
+
+    ch0, ts0 = threads[0]
+    db_manager.start_writer()  # off-loop "izvor-db-writer" thread active for the whole test
+    try:
+        with patch("adapters.slack.events.verify_slack_signature", return_value=True):
+            await asyncio.gather(
+                *[evidence_worker(ch, ts, i) for i, (ch, ts) in enumerate(threads) for _ in range(2)],
+                *[interrupt_worker(ch, ts) for ch, ts in threads],
+                *[stop_worker(ch, ts) for ch, ts in threads[1:]],
+                # /stop delivered through the real POST /slack/events ingress path on thread 0
+                handle_slack_events(
+                    _req(_payload(ch0, ts0, "<@U_BOT> /stop", "200.2", "Ev_DA125STOP")), MagicMock()
+                ),
+            )
+        assert errors == [], f"off-loop writer concurrency raised: {errors[:3]}"
+
+        for ch, ts in threads:
+            with get_db_transaction(immediate=True) as conn:
+                row = conn.execute(
+                    "SELECT stop_requested FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?;",
+                    (ch, ts),
+                ).fetchone()
+            assert row is not None
+            assert row["stop_requested"] == 1
+            assert thread_state_manager.is_stopped(ch, ts) is True
+        for coro in dispatched:
+            coro.close()
+    finally:
+        db_manager.stop_writer()
+        thread_state_manager.reset_task_dispatcher()
+        reset_thread_ingress_locks()
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM event_dedup WHERE channel_id = ?;", (base_ch,))
+        for ch, ts in threads:
+            thread_state_manager.cleanup_thread(ch, ts)

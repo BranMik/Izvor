@@ -47,7 +47,8 @@ async def run_revisor_suite(
     trials: int = 1,
     case_ids: set[str] | None = None,
     dataset_path: Path = DEFAULT_REVISOR_DATASET,
-    include_custom_settings: bool = True,
+    include_custom_settings: bool | None = None,
+    test_spend_target_db: Path | None = None,
 ) -> SuiteSummary:
     """Evaluates InternalRevisor precision, recall, F1, FPR, and FNR across faithful vs. hallucinated turns."""
     cases = _load_cases(dataset_path, case_ids=case_ids)
@@ -71,7 +72,7 @@ async def run_revisor_suite(
             warning_text = ""
 
             try:
-                with eval_isolation(include_custom_settings=include_custom_settings):
+                with eval_isolation(include_custom_settings=include_custom_settings, test_spend_target_db=test_spend_target_db):
                     from agents.usage_agent import usage_tracker
 
                     thread_state_manager.reset_all()

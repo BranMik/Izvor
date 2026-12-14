@@ -55,12 +55,19 @@ def test_local_tools_document_write_and_read():
 def test_local_tools_list_documents():
     from services.local_tools import list_documents
 
+    # DA1-24: conftest isolates agents_resources per test, so seed fixture files here
+    # instead of relying on repo .gitkeep/scratch_doc.txt.
+    from services.local_tools import get_agents_resources_dir
+
+    seeded = get_agents_resources_dir() / "scratch_doc.txt"
+    seeded.write_text("seeded fixture", encoding="utf-8")
+
     list_res = list_documents(".", principal=SYSTEM_PRINCIPAL)
     res_json = json.loads(list_res)
     assert "contents" in res_json
     assert isinstance(res_json["contents"], list)
     names = [item["name"] for item in res_json["contents"]]
-    assert ".gitkeep" in names or "scratch_doc.txt" in names
+    assert "scratch_doc.txt" in names
 
 
 def test_local_tools_document_traversal_prevention():
@@ -100,9 +107,10 @@ async def test_local_tools_execute_tool_document_dispatch():
     assert "contents" in json.loads(list_res)
 
     # Clean up test artifacts
-    from services.local_tools import AGENTS_RESOURCES_DIR
+    from services.local_tools import get_agents_resources_dir
+    iso_res = get_agents_resources_dir()
     for fname in ("scratch_doc.txt", "dispatch_test.txt"):
-        fpath = AGENTS_RESOURCES_DIR / fname
+        fpath = iso_res / fname
         if fpath.exists():
             fpath.unlink()
 
@@ -112,10 +120,10 @@ def test_local_tools_read_pdf_document():
 
     import pypdf
 
-    from services.local_tools import AGENTS_RESOURCES_DIR, read_document
+    from services.local_tools import get_agents_resources_dir, read_document
 
     pdf_filename = "test_sample.pdf"
-    pdf_path = AGENTS_RESOURCES_DIR / pdf_filename
+    pdf_path = get_agents_resources_dir() / pdf_filename
 
     # Create a real 2-page PDF
     writer = pypdf.PdfWriter()
@@ -153,9 +161,9 @@ def test_local_tools_read_pdf_document():
 
 
 def test_local_tools_read_pdf_corrupted():
-    from services.local_tools import AGENTS_RESOURCES_DIR, read_document
+    from services.local_tools import get_agents_resources_dir, read_document
 
-    bad_pdf = AGENTS_RESOURCES_DIR / "corrupt.pdf"
+    bad_pdf = get_agents_resources_dir() / "corrupt.pdf"
     bad_pdf.write_bytes(b"not a valid pdf data stream")
 
     try:
@@ -169,7 +177,9 @@ def test_local_tools_read_pdf_corrupted():
 
 
 def test_local_tools_resource_path_normalization_and_prefix_stripping():
-    from services.local_tools import AGENTS_RESOURCES_DIR, _resolve_resource_path
+    from services.local_tools import _resolve_resource_path, get_agents_resources_dir
+
+    AGENTS_RESOURCES_DIR = get_agents_resources_dir()
 
     # Naked filename
     p1 = _resolve_resource_path("doc.txt")
@@ -189,8 +199,9 @@ def test_local_tools_resource_path_normalization_and_prefix_stripping():
 
 
 def test_local_tools_read_document_exact_path_and_no_fuzzy_subdirectory_fallback():
-    from services.local_tools import AGENTS_RESOURCES_DIR, read_document
+    from services.local_tools import get_agents_resources_dir, read_document
 
+    AGENTS_RESOURCES_DIR = get_agents_resources_dir()
     sub_dir = AGENTS_RESOURCES_DIR / "subfolder"
     sub_dir.mkdir(parents=True, exist_ok=True)
     nested_file = sub_dir / "Nested_Report.txt"
@@ -217,9 +228,9 @@ def test_local_tools_read_document_exact_path_and_no_fuzzy_subdirectory_fallback
 
 
 def test_local_tools_read_file_fallback_to_resources():
-    from services.local_tools import AGENTS_RESOURCES_DIR, read_document
+    from services.local_tools import get_agents_resources_dir, read_document
 
-    res_only_file = AGENTS_RESOURCES_DIR / "resource_only.txt"
+    res_only_file = get_agents_resources_dir() / "resource_only.txt"
     res_only_file.write_text("Hello from resources folder fallback", encoding="utf-8")
 
     try:
@@ -233,9 +244,9 @@ def test_local_tools_read_file_fallback_to_resources():
 
 
 def test_local_tools_write_document_normalizes_resources_prefix():
-    from services.local_tools import AGENTS_RESOURCES_DIR, write_document
+    from services.local_tools import get_agents_resources_dir, write_document
 
-    test_file = AGENTS_RESOURCES_DIR / "normalized_write.txt"
+    test_file = get_agents_resources_dir() / "normalized_write.txt"
     try:
         # Write specifying "agents_resources/normalized_write.txt"
         res = json.loads(write_document("agents_resources/normalized_write.txt", "Content via resources prefix", principal=SYSTEM_PRINCIPAL))
@@ -432,8 +443,8 @@ async def test_local_tools_execute_tool_agent_authorization():
     assert "agent-10003" in unauth_read_json.get("error", "")
 
     # Dynamic write_document with document_authoring
-    from core.paths import AGENTS_RESOURCES_DIR
-    dyn_file = AGENTS_RESOURCES_DIR / "dynamic_auth_test.txt"
+    from services.local_tools import get_agents_resources_dir
+    dyn_file = get_agents_resources_dir() / "dynamic_auth_test.txt"
     try:
         dyn_write_res = await execute_local_tool(
             "write_document",
@@ -465,10 +476,10 @@ def test_local_tools_system_resources_boundary_enforcement():
 def test_local_tools_write_document_append_mode_and_validation():
     """Plan 227: write_document supports mode='append', preserves existing content, enforces max_write_bytes, and validates mode."""
     from config_store.system_settings import system_settings_manager
-    from services.local_tools import AGENTS_RESOURCES_DIR, write_document
+    from services.local_tools import get_agents_resources_dir, write_document
 
     rel = "test_append_mode_doc.md"
-    target = AGENTS_RESOURCES_DIR / rel
+    target = get_agents_resources_dir() / rel
     target.unlink(missing_ok=True)
     orig_max_write = system_settings_manager.get_max_write_bytes()
 

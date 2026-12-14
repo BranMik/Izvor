@@ -91,6 +91,15 @@ async def test_three_round_five_word_croatian_test():
         return mock_run_turn.current_response
 
     configure_llm_completion_fn(make_mock_acompletion(mock_agent_turn))
+    # DA1-19: the new-schema extractor mock reports language="English", which would lock the
+    # thread language before the detect_language_llm fallback runs. Pin the extractor result
+    # via DI so this Croatian-language test keeps its original intent.
+    from core.models import ExtractedIntent
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+
+    configure_intent_extractor(
+        AsyncMock(return_value=ExtractedIntent(detected_language="Croatian"))
+    )
 
     async def mock_generate_thread_notes(
         history,
@@ -235,6 +244,7 @@ async def test_three_round_five_word_croatian_test():
         # Language and max_words held across all 3 rounds!
         assert thread_state_manager.get_language(channel, thread_ts) == "Croatian"
         assert thread_state_manager.get_max_words(channel, thread_ts) == 5
+    reset_intent_extractor()
 
 
 @pytest.mark.anyio

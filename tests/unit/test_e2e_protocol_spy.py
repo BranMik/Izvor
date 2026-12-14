@@ -359,3 +359,126 @@ async def test_live_mode_uses_test_runner_username_and_real_slack_timestamps_for
     assert transcript[0].speaker == "Tester"
     assert transcript[0].turn == 1
     await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_da1_20_concurrent_scatter_gather_live_spy_routes_without_cross_talk():
+    """DA1-20 (DEEP-409): 3 concurrent agent posts + 1 system post through ContextVar bypasses
+    land in the correct bus collections with delivered_text and zero cross-routing."""
+    import asyncio
+
+    import services.slack as _sc
+
+    async def _slow_post(**kwargs):
+        await asyncio.sleep(0.05)
+        return MockSlackResponse({"ok": True, "ts": f"1700.{kwargs.get('text', '')[-1]}00"})
+
+    raw_double = AsyncMock()
+    raw_double.chat_postMessage = AsyncMock(side_effect=_slow_post)
+    client = SlackProtocolClient(
+        live_mode=True,
+        live_channel_id="C_LIVE",
+        raw_slack_client=raw_double,
+        bot_token="xoxb-fake-live-test-token",
+    )
+
+    _sc.configure_post_agent_response(client.mock_post_agent_response)
+    _sc.configure_post_system_message(client.mock_post_system_message)
+    _sc.configure_slack_async_client(client.slack_client_double)
+    _sc.configure_token("xoxb-fake-live-test-token")
+    try:
+        await asyncio.gather(
+            _sc.post_agent_response(channel_id="C_LIVE", thread_ts="1700.000", text="agent one", username="A1"),
+            _sc.post_agent_response(channel_id="C_LIVE", thread_ts="1700.000", text="agent two", username="A2"),
+            _sc.post_agent_response(channel_id="C_LIVE", thread_ts="1700.000", text="agent three", username="A3"),
+            _sc.post_system_message(channel_id="C_LIVE", thread_ts="1700.000", text="system notice"),
+        )
+        agent_entries = [m for m in client.bus.posted_messages if m.get("username") in ("A1", "A2", "A3")]
+        assert len(agent_entries) == 3
+        assert all("delivered_text" in m for m in agent_entries)
+        assert {m["username"] for m in agent_entries} == {"A1", "A2", "A3"}
+        system_entries = [m for m in client.bus.system_messages if m.get("text") == "system notice"]
+        assert len(system_entries) == 1
+        assert "delivered_text" in system_entries[0]
+        # The system post must NOT also land in posted_messages
+        assert all(m.get("text") != "system notice" for m in client.bus.posted_messages)
+    finally:
+        _sc.reset_token()
+        _sc.reset_post_agent_response()
+        _sc.reset_post_system_message()
+        _sc.reset_slack_async_client()
+        await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_da1_20_live_slack_api_error_propagates_instead_of_fake_ok():
+    """DA1-20 (DEEP-409): in live mode, SlackApiError from the raw client propagates out of
+    mock_post_agent_response and mock_post_system_message — never a fake {"ok": True}."""
+    from slack_sdk.errors import SlackApiError
+
+    async def _raising_post(**kwargs):
+        raise SlackApiError(
+            "Slack API error: invalid_blocks",
+            response={"ok": False, "error": "invalid_blocks"},
+        )
+
+    raw_double = AsyncMock()
+    raw_double.chat_postMessage = AsyncMock(side_effect=_raising_post)
+    client = SlackProtocolClient(
+        live_mode=True,
+        live_channel_id="C_LIVE",
+        raw_slack_client=raw_double,
+        bot_token="xoxb-fake-live-test-token",
+    )
+    _sc = __import__("services.slack", fromlist=["configure_post_agent_response"])
+    _sc.configure_post_agent_response(client.mock_post_agent_response)
+    _sc.configure_post_system_message(client.mock_post_system_message)
+    _sc.configure_slack_async_client(client.slack_client_double)
+    _sc.configure_token("xoxb-fake-live-test-token")
+    try:
+        with pytest.raises(SlackApiError, match="invalid_blocks"):
+            await client.mock_post_agent_response(
+                channel_id="C_LIVE", thread_ts="1700.000", text="boom", username="A1"
+            )
+        with pytest.raises(SlackApiError, match="invalid_blocks"):
+            await client.mock_post_system_message(
+                channel_id="C_LIVE", thread_ts="1700.000", text="boom system"
+            )
+        # Nothing fake was recorded on the bus
+        assert client.bus.posted_messages == []
+        assert client.bus.system_messages == []
+    finally:
+        _sc.reset_token()
+        _sc.reset_post_agent_response()
+        _sc.reset_post_system_message()
+        _sc.reset_slack_async_client()
+        await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_da1_25_mock_fetch_thread_history_matches_production_shape():
+    """DA1-25 (DEEP-414): mock_fetch_thread_history output keys and prefix filtering match the
+    real fetch_thread_history in engine/services/slack/messages.py exactly."""
+    client = SlackProtocolClient(live_mode=False)
+    try:
+        client.bus.posted_messages.extend([
+            {"channel_id": "C1", "thread_ts": "T1", "ts": "1.0", "text": "🛠️ tool output card", "username": "Panel System"},
+            {"channel_id": "C1", "thread_ts": "T1", "ts": "2.0", "text": "⚠️ warning notice", "username": "Bot"},
+            {"channel_id": "C1", "thread_ts": "T1", "ts": "3.0", "text": "real answer", "username": "Visionary"},
+            {"channel_id": "C1", "thread_ts": "T1", "ts": "4.0", "text": "user question", "role": "user", "username": "Tester"},
+        ])
+        history = await client.mock_fetch_thread_history("C1", "T1")
+        texts = [h["content"] for h in history]
+        assert not any("🛠️" in t for t in texts)
+        assert not any("⚠️" in t for t in texts)
+        assistant = [h for h in history if h["role"] == "assistant"]
+        assert len(assistant) == 1
+        assert set(assistant[0].keys()) == {"role", "username", "content"}
+        assert assistant[0]["username"] == "Visionary"
+        assert assistant[0]["content"] == "[Visionary]: real answer"
+        user = [h for h in history if h["role"] == "user"]
+        assert len(user) == 1
+        assert set(user[0].keys()) == {"role", "content"}
+        assert user[0]["content"] == "user question"
+    finally:
+        await client.aclose()

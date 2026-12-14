@@ -15,7 +15,7 @@ from tests.e2e.scenarios import ALL_SCENARIOS, Scenario
 
 @pytest.mark.anyio
 @pytest.mark.parametrize("scenario", ALL_SCENARIOS, ids=[s.id for s in ALL_SCENARIOS])
-async def test_scenario(scenario: Scenario, request):
+async def test_scenario(scenario: Scenario, request, isolate_database_for_tests):
     mock_opt = (
         request.config.getoption("mock")
         if hasattr(request.config, "getoption")
@@ -32,7 +32,13 @@ async def test_scenario(scenario: Scenario, request):
     llm_env = os.getenv("E2E_HYBRID_MOCKED_LLM", "0").strip().lower()
     mocked_llm = llm_opt or (llm_env in ("1", "true", "yes"))
 
-    runner = E2ETestRunner(mock=mock, mocked_llm=mocked_llm)
+    # DA1-21: under pytest, route any live spend sync into the isolated per-test DB
+    # instead of the canonical data/izvor.db.
+    runner = E2ETestRunner(
+        mock=mock,
+        mocked_llm=mocked_llm,
+        test_spend_target_db=isolate_database_for_tests,
+    )
     try:
         result = await runner.run_scenario(scenario)
     finally:

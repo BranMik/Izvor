@@ -74,6 +74,18 @@ class VectorStore:
         self._table: Any = None
         self._lock = threading.RLock()
 
+    def configure_paths(self, *, db_dir: Path | None = None) -> None:
+        """Repoints the LanceDB directory and drops cached connections/tables (DI for tests)."""
+        with self._lock:
+            if db_dir is not None:
+                self.db_dir = Path(db_dir)
+            self._db = None
+            self._table = None
+
+    def reset_paths(self) -> None:
+        """Restores the canonical LanceDB directory and drops cached connections/tables."""
+        self.configure_paths(db_dir=LANCEDB_DIR)
+
     def configure_ensure_fts_index_for_tests(self, fn: Any) -> None:
         """Test-only override of the FTS-index ensure step (instance attr shadows the method)."""
         self._ensure_fts_index = fn

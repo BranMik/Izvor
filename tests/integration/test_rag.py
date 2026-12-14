@@ -187,6 +187,7 @@ async def test_skill_registry_loads_knowledge_base_rag():
     assert isinstance(result_agent, str)
 
 
+@pytest.mark.presidio
 def test_pii_masker_patterns():
     masker = PIIMasker()
 
@@ -206,11 +207,11 @@ def test_pii_masker_patterns():
 
     assert "alice.smith@example.com" not in masked
     assert "<EMAIL_0>" in masked
-    if masker._presidio_analyzer is not None:
-        assert "Branko" not in masked
-        assert "<PERSON_0>" in masked
-        assert "New York" not in masked
-        assert "<LOCATION_0>" in masked
+    assert masker._presidio_analyzer is not None
+    assert "Branko" not in masked
+    assert "<PERSON_0>" in masked
+    assert "New York" not in masked
+    assert "<LOCATION_0>" in masked
     assert "000-12-3456" not in masked
     assert "<SSN_0>" in masked
     assert "4111-2222-3333-4444" not in masked

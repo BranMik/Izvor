@@ -279,7 +279,8 @@ async def run_debate_suite(
     live_slack: bool = False,
     live_channel_id: str | None = None,
     pacing: float | None = None,
-    include_custom_settings: bool = True,
+    include_custom_settings: bool | None = None,
+    test_spend_target_db: Path | None = None,
 ) -> SuiteSummary:
     """Evaluates live multi-turn dialectical topologies, document grounding, and convergence via RubricJudge."""
     cases = _load_cases(dataset_path, case_ids=case_ids)
@@ -310,6 +311,7 @@ async def run_debate_suite(
                 with eval_isolation(
                     run_id=run_id,
                     include_custom_settings=include_custom_settings,
+                    test_spend_target_db=test_spend_target_db,
                 ) as iso:
                     importlib.import_module("main")
                     from adapters.slack.events import PROCESSED_EVENTS

@@ -27,6 +27,9 @@ from services.slack.files import (
 )
 from services.slack.messages import (
     _sanitize_and_truncate_slack_text,
+    bypass_fetch_history_override,
+    bypass_post_agent_override,
+    bypass_post_system_override,
     configure_fetch_thread_history,
     configure_post_agent_response,
     configure_post_system_message,
@@ -71,6 +74,9 @@ __all__ = [
     "post_ephemeral_to_slack",
     "_sanitize_and_truncate_slack_text",
     "configure_post_agent_response",
+    "bypass_post_agent_override",
+    "bypass_post_system_override",
+    "bypass_fetch_history_override",
     "reset_post_agent_response",
     "configure_fetch_thread_files",
     "configure_fetch_thread_history",

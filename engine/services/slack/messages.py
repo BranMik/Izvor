@@ -1,10 +1,12 @@
 import inspect
 import json
 import logging
+from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 import re
 import time
-from typing import Any
+from typing import Any, Iterator
 
 from slack_sdk.errors import SlackApiError
 
@@ -25,6 +27,43 @@ logger = logging.getLogger(__name__)
 _post_agent_response_override: Any = None
 _fetch_thread_history_override: Any = None
 _post_system_message_override: Any = None
+
+# Coroutine-scoped bypass flags: when set inside a `with bypass_*_override():` block,
+# the matching override is skipped for the current async context only (no global toggling
+# across `await` boundaries, so concurrent SCATTER_GATHER coroutines never clobber each other).
+_BYPASS_POST_AGENT_OVERRIDE: ContextVar[bool] = ContextVar("_BYPASS_POST_AGENT_OVERRIDE", default=False)
+_BYPASS_POST_SYSTEM_OVERRIDE: ContextVar[bool] = ContextVar("_BYPASS_POST_SYSTEM_OVERRIDE", default=False)
+_BYPASS_FETCH_HISTORY_OVERRIDE: ContextVar[bool] = ContextVar("_BYPASS_FETCH_HISTORY_OVERRIDE", default=False)
+
+
+@contextmanager
+def bypass_post_agent_override() -> Iterator[None]:
+    """Skips the post_agent_response override for the current coroutine scope only."""
+    token = _BYPASS_POST_AGENT_OVERRIDE.set(True)
+    try:
+        yield
+    finally:
+        _BYPASS_POST_AGENT_OVERRIDE.reset(token)
+
+
+@contextmanager
+def bypass_post_system_override() -> Iterator[None]:
+    """Skips the post_system_message override for the current coroutine scope only."""
+    token = _BYPASS_POST_SYSTEM_OVERRIDE.set(True)
+    try:
+        yield
+    finally:
+        _BYPASS_POST_SYSTEM_OVERRIDE.reset(token)
+
+
+@contextmanager
+def bypass_fetch_history_override() -> Iterator[None]:
+    """Skips the fetch_thread_history override for the current coroutine scope only."""
+    token = _BYPASS_FETCH_HISTORY_OVERRIDE.set(True)
+    try:
+        yield
+    finally:
+        _BYPASS_FETCH_HISTORY_OVERRIDE.reset(token)
 
 
 def configure_post_agent_response(fn: Any) -> None:
@@ -61,6 +100,18 @@ def reset_post_system_message() -> None:
     """Resets the in-memory post_system_message override."""
     global _post_system_message_override
     _post_system_message_override = None
+
+
+def _strip_brackets_outside_backticks(text: str) -> str:
+    """
+    Strips `[` and `]` only outside fenced code blocks (```...```) and inline code spans (`...`),
+    so system messages never trigger Slack agent nomination / bracket parsers while command
+    syntax such as `/usage [day|week|month] [detailed]` inside backticks stays intact.
+    """
+    parts = re.split(r"(```[\s\S]*?```|`[^`]*`)", text)
+    for i in range(0, len(parts), 2):  # even indices are non-code segments
+        parts[i] = parts[i].replace("[", "").replace("]", "")
+    return "".join(parts)
 
 
 def _sanitize_and_truncate_slack_text(text: str, max_chars: int = 3800) -> str:
@@ -138,7 +189,7 @@ async def post_agent_response(
     """
     Posts a message to Slack thread using dynamic persona fields (chat:write.customize).
     """
-    if _post_agent_response_override is not None:
+    if _post_agent_response_override is not None and not _BYPASS_POST_AGENT_OVERRIDE.get():
         try:
             res = _post_agent_response_override(channel_id, thread_ts, text, username, icon_url=icon_url, blocks=blocks)
         except TypeError:
@@ -223,12 +274,6 @@ async def post_system_message(
     """
     Posts a system warning/notice message to a Slack thread using the System Agent persona.
     """
-    if _post_system_message_override is not None:
-        res = _post_system_message_override(channel_id, thread_ts, text, username=username, icon_url=icon_url)
-        if inspect.isawaitable(res):
-            return await res
-        return res
-
     default_username = "Panel System"
     default_icon = "avatars/image_99.png"
 
@@ -246,8 +291,18 @@ async def post_system_message(
     final_username = username or default_username
     final_icon = icon_url or default_icon
 
-    # Strip square brackets from system messages to avoid triggering Slack agent nomination / bracket parsers
-    sanitized_text = text.replace("[", "").replace("]", "")
+    # Strip square brackets outside backticks to avoid triggering Slack agent nomination /
+    # bracket parsers while preserving command syntax such as `/usage [day|week|month]`.
+    sanitized_text = _strip_brackets_outside_backticks(text)
+
+    if _post_system_message_override is not None and not _BYPASS_POST_SYSTEM_OVERRIDE.get():
+        # Run the full outbound DLP + mention sanitization before the override so test
+        # doubles observe the exact production-delivered payload.
+        clean_text, _, _ = _prepare_outbound_payload(sanitized_text, user_id=final_username)
+        res = _post_system_message_override(channel_id, thread_ts, clean_text, username=final_username, icon_url=final_icon)
+        if inspect.isawaitable(res):
+            return await res
+        return res
 
     return await post_agent_response(
         channel_id=channel_id,
@@ -268,7 +323,7 @@ async def fetch_thread_history(
     Fetches past messages in a Slack thread and formats them as LiteLLM conversation history.
     Implements cursor-based pagination (up to max_messages) to prevent truncating long discussions.
     """
-    if _fetch_thread_history_override is not None:
+    if _fetch_thread_history_override is not None and not _BYPASS_FETCH_HISTORY_OVERRIDE.get():
         res = _fetch_thread_history_override(channel_id, thread_ts, bot_user_id=bot_user_id, max_messages=max_messages)
         if inspect.isawaitable(res):
             return await res

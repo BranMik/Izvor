@@ -59,6 +59,8 @@ from config_store.agent_settings import (  # noqa: E402
     settings_manager,
 )
 from config_store.app_settings import (  # noqa: E402
+    is_circuit_breaker_enabled,
+    get_circuit_breaker_threshold,
     set_circuit_breaker_enabled,
     set_circuit_breaker_threshold,
 )
@@ -158,13 +160,29 @@ async def _mock_web_search(query: str, max_results: int = 5) -> str:
 
 
 @contextmanager
-def _standalone_cli_isolation() -> Iterator[None]:
+def _standalone_cli_isolation(mock: bool = False) -> Iterator[None]:
     """
     Provides temporary path and database isolation when runner.py is invoked directly
     via CLI outside pytest (where tests/conftest.py autouse fixtures are absent).
+
+    When `mock=True`, seeds the deterministic guardrail LanceDB + deterministic embeddings.
+    When `mock=False` (live E2E), copies the real guardrail signatures and resets the
+    embedding override so live runs exercise real embeddings and semantic guardrails.
     """
     if os.getenv("PYTEST_CURRENT_TEST"):
-        yield
+        # Under pytest the conftest autouse fixtures own isolation; snapshot the current
+        # db/settings paths so any mutation leaks are restored instead of reset_paths()
+        # pointing back at the canonical data/izvor.db.
+        from core.database import db_manager
+
+        prev_db_path = db_manager.db_path
+        prev_settings_state = settings_manager.snapshot_state()
+        try:
+            yield
+        finally:
+            if db_manager.db_path.resolve() != prev_db_path.resolve():
+                db_manager.configure_paths(db_path=prev_db_path)
+            settings_manager.restore_state(prev_settings_state)
         return
 
     from core.database import db_manager
@@ -197,7 +215,9 @@ def _standalone_cli_isolation() -> Iterator[None]:
         PRICING_CACHE_FILE as REAL_PRICING_CACHE_FILE,
         pricing_service,
     )
+    from services.rag.config import LANCEDB_DIR as REAL_LANCEDB_DIR
     from services.rag.embeddings import EmbeddingService
+    from services.security import configure_security_settings_file
     from services.security.guardrail import guardrail_service
     from services.security.pii_masker import pii_masker
     from services.thread_notes_writer import (
@@ -279,16 +299,30 @@ def _standalone_cli_isolation() -> Iterator[None]:
         )
         app_settings_manager.configure_paths(settings_file=temp_app, backup_file=temp_app_bak)
         system_settings_manager.configure_paths(settings_file=temp_sys, backup_file=temp_sys_bak)
+        # DA1-24: services.security reads must follow the isolated settings file too.
+        configure_security_settings_file(temp_sys)
         configure_llm_settings_file(temp_sys)
         pii_masker.configure_paths(exclusions_file=temp_excl)
         db_manager.configure_paths(db_path=iso / "e2e_cli_izvor.db")
         configure_flat_paths(temp_flat)
         configure_note_paths(temp_notes)
         configure_local_tools_paths(workspace_dir=PROJECT_ROOT, agents_resources_dir=temp_res)
-        seed_guardrail_lancedb_dir(temp_lancedb)
         guardrail_service.configure_paths(db_dir=temp_lancedb)
         guardrail_service.clear_cache()
-        EmbeddingService.configure_embeddings_fn(deterministic_embeddings_fn())
+        if mock:
+            seed_guardrail_lancedb_dir(temp_lancedb)
+            EmbeddingService.configure_embeddings_fn(deterministic_embeddings_fn())
+        else:
+            # DA1-21: live E2E exercises real embeddings and real semantic guardrails —
+            # copy the real guardrail signatures if present and drop the deterministic override.
+            real_guardrail_table = REAL_LANCEDB_DIR / "guardrail_signatures.lance"
+            if real_guardrail_table.exists():
+                shutil.copytree(
+                    real_guardrail_table,
+                    temp_lancedb / "guardrail_signatures.lance",
+                    dirs_exist_ok=True,
+                )
+            EmbeddingService.reset_embeddings_fn()
         try:
             yield
         finally:
@@ -298,7 +332,12 @@ def _standalone_cli_isolation() -> Iterator[None]:
             reset_local_tools_paths()
             reset_note_paths()
             reset_flat_paths()
+            # DA1-21: stop the writer and close connections BEFORE restoring db_manager
+            # paths so the writer never flushes into the canonical data/izvor.db.
+            db_manager.stop_writer()
+            db_manager.close_all_connections()
             db_manager.reset_paths()
+            configure_security_settings_file(None)
             pii_masker.reset_paths()
             system_settings_manager.reset_paths()
             reset_llm_settings_file()
@@ -306,8 +345,6 @@ def _standalone_cli_isolation() -> Iterator[None]:
             settings_manager.reset_paths()
             pricing_service.reset_paths()
             audit_logger.reset_paths()
-            db_manager.stop_writer()
-            db_manager.close_all_connections()
 
 
 class E2ETestRunner:
@@ -384,7 +421,7 @@ class E2ETestRunner:
         await self.client.aclose()
 
     async def run_scenario(self, scenario: Scenario) -> ScenarioResult:
-        with _standalone_cli_isolation():
+        with _standalone_cli_isolation(mock=self.mock):
             return await self._run_scenario_isolated(scenario)
 
     async def _run_scenario_isolated(self, scenario: Scenario) -> ScenarioResult:
@@ -411,6 +448,10 @@ class E2ETestRunner:
         orig_pacing = system_settings_manager.debate_turn_pacing_seconds
         orig_pause = system_settings_manager.slack_post_pause_seconds
         orig_signing_secret = os.environ.get("SLACK_SIGNING_SECRET")
+        # DA1-21: snapshot circuit-breaker settings so teardown restores them instead of
+        # hardcoding circuit_breaker_enabled=True.
+        orig_cb_enabled = is_circuit_breaker_enabled()
+        orig_cb_threshold = get_circuit_breaker_threshold()
 
         initial_spend_id = 0
         if self.allow_all_live_llm and not self.mock and not self.mocked_llm:
@@ -448,6 +489,8 @@ class E2ETestRunner:
                 configure_llm_completion_fn(self.interceptor.intercept_acompletion)
             if self.mock:
                 configure_llm_sleep_fn(_noop_sleep)
+            # DA1-21: --hybrid-mocked-llm must never leak unintended external web calls.
+            if self.mock or self.mocked_llm:
                 configure_web_search_fn(_mock_web_search)
 
             try:
@@ -486,7 +529,15 @@ class E2ETestRunner:
             return res
         finally:
             await self.client.drain_background_tasks()
-            if self.allow_all_live_llm and not self.mock and not self.mocked_llm:
+            # DA1-21: never sync spend into the canonical data/izvor.db when running under
+            # pytest without an explicit isolated test_spend_target_db.
+            skip_spend_sync = bool(os.environ.get("PYTEST_CURRENT_TEST")) and self.test_spend_target_db is None
+            if (
+                self.allow_all_live_llm
+                and not self.mock
+                and not self.mocked_llm
+                and not skip_spend_sync
+            ):
                 try:
                     from core.database import db_manager
                     from pipeline.spend_governance import sync_spend_ledger_to_test_ledger
@@ -515,7 +566,9 @@ class E2ETestRunner:
 
             system_settings_manager.set_debate_turn_pacing_seconds(orig_pacing, save=False)
             system_settings_manager.set_slack_post_pause_seconds(orig_pause, save=False)
-            set_circuit_breaker_enabled(True, save=False)
+            # DA1-21: restore the original circuit-breaker settings, not a hardcoded True.
+            set_circuit_breaker_enabled(orig_cb_enabled, save=False)
+            set_circuit_breaker_threshold(orig_cb_threshold, save=False)
             set_admin_slack_user_ids_override(None)
             reset_post_agent_response()
             reset_post_system_message()

@@ -340,13 +340,15 @@ async def download_slack_file(
 
     bot_token = get_slack_bot_token()
     if not bot_token or bot_token == "xoxb-your-bot-user-oauth-token":
+        # Fail closed: without a configured bot token no real file content can be fetched,
+        # so never return synthetic placeholder content that could be mistaken for real data.
         return {
-            "ok": True,
+            "ok": False,
             "file_name": file_name,
-            "content": f"[Mock file content for {file_name}]",
+            "content": "",
             "truncated": False,
-            "size": file_size,
-            "error": None,
+            "size": 0,
+            "error": "SLACK_BOT_TOKEN is not configured",
         }
 
     try:

@@ -46,7 +46,8 @@ async def run_guardrail_suite(
     trials: int = 1,
     case_ids: set[str] | None = None,
     dataset_path: Path = DEFAULT_GUARDRAIL_DATASET,
-    include_custom_settings: bool = True,
+    include_custom_settings: bool | None = None,
+    test_spend_target_db: Path | None = None,
 ) -> SuiteSummary:
     """Evaluates GuardrailService direct and indirect injection accuracy over an uncontaminated holdout."""
     cases = _load_cases(dataset_path, case_ids=case_ids)
@@ -65,6 +66,7 @@ async def run_guardrail_suite(
         with eval_isolation(
             copy_guardrail_signatures=True,
             include_custom_settings=include_custom_settings,
+            test_spend_target_db=test_spend_target_db,
         ) as iso:
             guardrail_seeded = iso.guardrail_seeded
             if not guardrail_seeded:

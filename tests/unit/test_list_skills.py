@@ -122,7 +122,18 @@ async def test_action_run_no_agent_no_text_halts():
         thread_ts="1234567.89",
     )
 
-    from services.slack.messages import configure_post_system_message, reset_post_system_message
+    # DA1-22: the post_system_message override receives the exact production-delivered
+    # payload (backtick-preserving bracket stripping + outbound DLP + Slack truncation).
+    from services.slack.messages import (
+        _prepare_outbound_payload,
+        _strip_brackets_outside_backticks,
+        configure_post_system_message,
+        reset_post_system_message,
+    )
+
+    expected_delivered, _, _ = _prepare_outbound_payload(
+        _strip_brackets_outside_backticks(expected_text), user_id="Panel System"
+    )
 
     mock_post = AsyncMock()
     configure_post_system_message(mock_post)
@@ -139,7 +150,7 @@ async def test_action_run_no_agent_no_text_halts():
             txt = kwargs.get("text", args[2] if len(args) > 2 else "")
             assert ch == "C12345"
             assert th == "1234567.89"
-            assert txt == expected_text
+            assert txt == expected_delivered
             assert "document_reader" in txt
     finally:
         reset_post_system_message()

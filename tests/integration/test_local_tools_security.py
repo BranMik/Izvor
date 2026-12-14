@@ -74,8 +74,9 @@ def test_write_document_size_cap_enforcement():
         assert "exceeds maximum permitted write limit" in data["error"]
     finally:
         set_max_write_bytes(1_048_576)
-        from services.local_tools import AGENTS_RESOURCES_DIR
-        for p in [AGENTS_RESOURCES_DIR / "test_small.txt", AGENTS_RESOURCES_DIR / "test_large.txt"]:
+        from services.local_tools import get_agents_resources_dir
+        iso_res = get_agents_resources_dir()
+        for p in [iso_res / "test_small.txt", iso_res / "test_large.txt"]:
             if p.exists():
                 p.unlink()
 

@@ -3,6 +3,8 @@ import os
 import shutil
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -44,7 +46,7 @@ from core.slack_security import set_audit_logger_hook, set_secret_scanner_hook
 from prompts.builder import build_agent_prompt
 from services.audit_logger import audit_logger, log_audit_event
 from services.retention_service import register_thread_purge_hook
-from services.security import scan_output_for_secrets
+from services.security import configure_security_settings_file, scan_output_for_secrets
 from services.security.pii_masker import pii_masker
 from skills.registry import skill_registry
 
@@ -523,11 +525,16 @@ def isolate_system_settings_for_tests(tmp_path, _session_config_templates):
         settings_file=temp_sys_settings,
         backup_file=temp_sys_backup,
     )
+    # DA1-24: services.security must also read the isolated settings file so guardrail /
+    # security settings never leak from the tracked production system_settings.json.
+    configure_security_settings_file(temp_sys_settings)
     # DA-406: llm_utils fallback file reads must point at the isolated settings file too,
     # so tests never read the tracked production config/settings/system_settings.json.
     configure_llm_settings_file(temp_sys_settings)
 
     yield
+
+    configure_security_settings_file(None)
 
 
 @pytest.fixture(autouse=True)
@@ -624,6 +631,45 @@ def isolate_flat_histories_and_notes_for_tests(tmp_path):
     system_settings_manager.set_slack_post_pause_seconds(orig_pause, save=False)
 
 
+@pytest.fixture(scope="session")
+def _session_skill_registry_baseline():
+    """Captures the canonical loaded skill registry once per worker session (DA1-24)."""
+    return skill_registry.snapshot_skills_for_tests()
+
+
+@pytest.fixture(autouse=True)
+def isolate_local_tools_and_rag_for_tests(tmp_path):
+    """
+    DA1-24: isolates services.local_tools (workspace + agents_resources) and the RAG
+    singletons (vector_store LanceDB dir, manifest, rag_sync_engine knowledge dir) into
+    a per-test temporary directory so tests never dirty the repository workspace or the
+    canonical data/.rag_cache.
+    """
+    from services.local_tools import configure_paths as configure_local_tools_paths, reset_paths as reset_local_tools_paths
+    from services.rag.sync_engine import rag_sync_engine
+
+    iso_dir = tmp_path / "_conftest_iso"
+    iso_dir.mkdir(parents=True, exist_ok=True)
+    temp_ws = iso_dir / "workspace"
+    temp_ws.mkdir(parents=True, exist_ok=True)
+    temp_res = iso_dir / "agents_resources"
+    temp_res.mkdir(parents=True, exist_ok=True)
+    temp_rag = iso_dir / "rag"
+    temp_rag.mkdir(parents=True, exist_ok=True)
+
+    configure_local_tools_paths(workspace_dir=temp_ws, agents_resources_dir=temp_res)
+    rag_sync_engine.configure_paths(
+        knowledge_dir=temp_rag / "rag_knowledge",
+        db_dir=temp_rag / "lancedb",
+        manifest_path=temp_rag / "file_manifest.json",
+    )
+
+    yield
+
+    rag_sync_engine.reset_paths()
+    reset_local_tools_paths()
+
+
 @pytest.fixture(scope="session", autouse=True)
 def isolate_workspace_tests_for_tests():
     """
@@ -648,11 +694,25 @@ def isolate_workspace_tests_for_tests():
                     pass
 
 
+def _mock_usage(prompt: int = 20, completion: int = 10) -> Any:
+    """Builds a realistic non-zero token usage object for mocked system-agent LLM calls."""
+    return SimpleNamespace(
+        prompt_tokens=prompt,
+        completion_tokens=completion,
+        total_tokens=prompt + completion,
+    )
+
+
 def make_mock_acompletion(agent_turn_handler=None, default_content="Response text"):
     """
     Creates an AsyncMock for litellm.acompletion that automatically handles
     system agent calls (Language Detector, Intent Extractor, Internal Revisor, Discussion Scribe)
     while routing debate agent calls to `agent_turn_handler` or returning a standard mock choice.
+
+    System agents are detected via exact `<system_agent_specification id="...">` markers
+    (or the extractor catalog intro phrase) so a bare "intent" substring inside a persona
+    prompt (e.g. agent-10007) can never hijack the call away from `agent_turn_handler`.
+    Each system-agent branch returns a realistic non-zero `usage` object.
     """
     async def _mock_acompletion(*args, **kwargs):
         messages = kwargs.get("messages") or (
@@ -664,39 +724,31 @@ def make_mock_acompletion(agent_turn_handler=None, default_content="Response tex
         for m in messages:
             if isinstance(m, dict) and m.get("role") == "system":
                 sys_content += str(m.get("content", ""))
+        sys_lower = sys_content.lower()
 
-        if "language_detector" in sys_content.lower() or "language identification" in sys_content.lower():
+        if 'id="language_detector"' in sys_lower:
             m = MagicMock()
             m.message.content = "English"
             m.message.tool_calls = None
-            return MagicMock(choices=[m], usage=None)
+            return MagicMock(choices=[m], usage=_mock_usage(15, 3))
 
-        if "intent_extractor" in sys_content.lower() or "intent" in sys_content.lower():
+        if 'id="intent_extractor"' in sys_lower or "intent, directive, and parameter extractor" in sys_lower:
             m = MagicMock()
-            m.message.content = '{"detected_language": "English", "directives": {}}'
+            m.message.content = '{"language": "English", "modifiers": {}, "actions": [], "is_pure_skill_task": false}'
             m.message.tool_calls = None
-            return MagicMock(choices=[m], usage=None)
+            return MagicMock(choices=[m], usage=_mock_usage(40, 18))
 
-        if (
-            "internalrevisor" in sys_content.lower()
-            or "internal revisor" in sys_content.lower()
-            or "factual consistency" in sys_content.lower()
-        ):
+        if 'id="internalrevisor"' in sys_lower:
             m = MagicMock()
-            m.message.content = "VERDICT: APPROVED"
+            m.message.content = "NO_HALLUCINATION"
             m.message.tool_calls = None
-            return MagicMock(choices=[m], usage=None)
+            return MagicMock(choices=[m], usage=_mock_usage(50, 5))
 
-        if (
-            "discussion_scribe_live" in sys_content.lower()
-            or "discussion_scribe_conclusion" in sys_content.lower()
-            or "strategic synthesis scribe" in sys_content.lower()
-            or "dialectical conclusion synthesizer" in sys_content.lower()
-        ):
+        if 'id="discussion_scribe_live"' in sys_lower or 'id="discussion_scribe_conclusion"' in sys_lower:
             m = MagicMock()
             m.message.content = "*Core Objective & Problem Statement*\nMock synthesis."
             m.message.tool_calls = None
-            return MagicMock(choices=[m], usage=None)
+            return MagicMock(choices=[m], usage=_mock_usage(60, 20))
 
         if agent_turn_handler is not None:
             res = agent_turn_handler(*args, **kwargs)
@@ -707,7 +759,7 @@ def make_mock_acompletion(agent_turn_handler=None, default_content="Response tex
         m = MagicMock()
         m.message.content = default_content
         m.message.tool_calls = None
-        return MagicMock(choices=[m], usage=None)
+        return MagicMock(choices=[m], usage=_mock_usage())
 
     return _mock_acompletion
 
@@ -752,7 +804,7 @@ def guard_unmocked_llm_calls_for_tests():
 
 
 @pytest.fixture(autouse=True)
-def reset_router_and_llm_di_for_tests():
+def reset_router_and_llm_di_for_tests(_session_skill_registry_baseline):
     """Guarantees that all in-memory DI overrides for router, LLM, slack messages, and usage tracking are cleanly reset."""
     from core.config import (
         configure_token,
@@ -761,10 +813,16 @@ def reset_router_and_llm_di_for_tests():
         set_admin_credentials_override,
         set_admin_slack_user_ids_override,
         set_internal_revisor_enabled_override,
+        set_production_override,
     )
     from core.model_catalog import configure_env_provider, reset_env_provider
     from core.registry import register_llm_attempted_call_recorder
-    from core.slack_security import reset_auth_failure_tracker
+    from core.slack_security import (
+        reset_auth_failure_tracker,
+        set_trust_proxy_headers_override,
+        set_trusted_ip_header_override,
+        set_trusted_proxy_cidrs_override,
+    )
     from pipeline.spend_governance import spend_governance
     from services.pricing_feeds import (
         clear_feed_cache,
@@ -810,6 +868,11 @@ def reset_router_and_llm_di_for_tests():
     set_internal_revisor_enabled_override(None)
     set_admin_credentials_override(None, None)
     set_admin_slack_user_ids_override(None)
+    # DA1-24: reset all leaked global overrides so the next test observes clean defaults
+    set_production_override(None)
+    set_trust_proxy_headers_override(None)
+    set_trusted_proxy_cidrs_override(None)
+    set_trusted_ip_header_override(None)
     reset_report_timezone()
     reset_token()
     reset_slack_async_client()
@@ -827,6 +890,10 @@ def reset_router_and_llm_di_for_tests():
 
     if "adapters.slack.events" in sys.modules:
         sys.modules["adapters.slack.events"].reset_skills_slash_cache()
+        sys.modules["adapters.slack.events"].reset_thread_ingress_locks()
+    if "services.audit_logger" in sys.modules:
+        sys.modules["services.audit_logger"].set_main_event_loop(None)
+    skill_registry.restore_skills_for_tests(_session_skill_registry_baseline)
     if "orchestration.agent_router" in sys.modules:
         router_mod = sys.modules["orchestration.agent_router"]
         router_mod.reset_router_sleep_fn()

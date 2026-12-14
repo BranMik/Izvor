@@ -229,6 +229,17 @@ class SkillRegistry:
         with self._lock:
             self._skills = dict(mapping)
 
+    def snapshot_skills_for_tests(self) -> dict[str, SkillDefinition]:
+        """Returns a shallow copy of the in-memory skill map for later restore (DI for tests)."""
+        self.ensure_loaded()
+        with self._lock:
+            return dict(self._skills)
+
+    def restore_skills_for_tests(self, snapshot: dict[str, SkillDefinition]) -> None:
+        """Restores the in-memory skill map from a snapshot_skills_for_tests() copy."""
+        with self._lock:
+            self._skills = dict(snapshot)
+
     def resolve_skill(self, name_or_alias: str) -> SkillDefinition | None:
         """Resolves a skill by its canonical name or slash command alias (e.g. 'grant_for_all' or '/grant_for_all')."""
         if not name_or_alias:

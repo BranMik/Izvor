@@ -13,7 +13,7 @@ _OBSERVED_ORIG_FLAGS: dict[str, bool] = {}
 
 
 def test_conftest_isolation_seed_mutations() -> None:
-    """Mutates app flags, auth failure tracker, slash cache, readiness, and telemetry."""
+    """Mutates app flags, auth failure tracker, slash cache, readiness, telemetry, and DA1-24 overrides."""
     orig_ff = app_settings_manager.convergence_fast_forward_enabled
     orig_fu = app_settings_manager.filter_unauthorized_skill_agents_enabled
     _OBSERVED_ORIG_FLAGS["convergence_fast_forward_enabled"] = orig_ff
@@ -35,6 +35,33 @@ def test_conftest_isolation_seed_mutations() -> None:
     readiness_registry.mark_component("pricing_cache", "failed", detail="injected", critical=False)
     readiness_registry.mark_startup_complete(True)
     record_turn_trace("C:1", "C", "1", "agent-1", "validation", 12.5)
+
+    # DA1-24: leaked global overrides that the next test must observe as clean defaults
+    from core import config as core_config
+    from services import audit_logger as audit_logger_mod
+    from services.security.pii_masker import pii_masker
+    from skills.registry import SkillDefinition
+    from skills.registry import skill_registry
+
+    core_config.set_production_override(True)
+    slack_security.set_trust_proxy_headers_override(True)
+    slack_security.set_trusted_proxy_cidrs_override("10.0.0.0/8")
+    slack_security.set_trusted_ip_header_override("cf-connecting-ip")
+    audit_logger_mod.set_main_event_loop(object())
+    skill_registry.register_skill_definition_for_tests(
+        SkillDefinition(name="leaked_test_skill", display_name="Leaked", description="leak", tools=[])
+    )
+    # local_tools / RAG / security settings path isolation is asserted via their public getters
+    from services.local_tools import get_agents_resources_dir
+    from services.rag.vector_store import vector_store
+    from core.paths import AGENTS_RESOURCES_DIR as CANONICAL_RES, LANCEDB_DIR as CANONICAL_LANCEDB
+
+    _OBSERVED_ORIG_FLAGS["agents_resources_isolated"] = get_agents_resources_dir().resolve() != CANONICAL_RES.resolve()
+    _OBSERVED_ORIG_FLAGS["vector_store_isolated"] = vector_store.db_dir.resolve() != CANONICAL_LANCEDB.resolve()
+    _OBSERVED_ORIG_FLAGS["security_settings_isolated"] = (
+        pii_masker is not None
+        and __import__("services.security", fromlist=["_settings_file_override"])._settings_file_override is not None
+    )
 
     # DA-403: in-memory thread-state and spend reservations must also be reset between tests
     from unittest.mock import MagicMock
@@ -70,6 +97,33 @@ def test_conftest_isolation_verifies_clean_slate() -> None:
     assert thread_state_manager.retry.get_retry_queue("C_LEAK", "1") == []
     assert thread_state_manager.discussion.active_thread_tasks == {}
     assert spend_governance.get_active_reservations_usd() == 0.0
+
+    # DA1-24: all leaked overrides from the previous test must be reset to clean defaults
+    from core import config as core_config
+    from services import audit_logger as audit_logger_mod
+    from skills.registry import skill_registry
+
+    assert core_config.is_production() is False
+    assert slack_security._trust_proxy_headers_override is None
+    assert slack_security._trusted_proxy_cidrs_override is None
+    assert slack_security._trusted_ip_header_override is None
+    assert audit_logger_mod._main_event_loop is None
+    assert skill_registry.get("leaked_test_skill") is None
+
+    # DA1-24: filesystem isolation — this test observes per-test isolated dirs, not canonical paths
+    from services.local_tools import get_agents_resources_dir
+    from services.rag.vector_store import vector_store
+    from core.paths import AGENTS_RESOURCES_DIR as CANONICAL_RES, LANCEDB_DIR as CANONICAL_LANCEDB
+    import services.security as security_mod
+    from core.paths import SYSTEM_SETTINGS_FILE as CANONICAL_SYS_SETTINGS
+
+    assert _OBSERVED_ORIG_FLAGS["agents_resources_isolated"] is True
+    assert get_agents_resources_dir().resolve() != CANONICAL_RES.resolve()
+    assert _OBSERVED_ORIG_FLAGS["vector_store_isolated"] is True
+    assert vector_store.db_dir.resolve() != CANONICAL_LANCEDB.resolve()
+    assert _OBSERVED_ORIG_FLAGS["security_settings_isolated"] is True
+    assert security_mod._settings_file_override is not None
+    assert security_mod._settings_file_override.resolve() != CANONICAL_SYS_SETTINGS.resolve()
 
 
 async def _run_unmocked_llm_call():
@@ -140,3 +194,107 @@ def test_make_mock_acompletion_intercepts_discussion_scribe() -> None:
 
 
 
+
+
+def test_make_mock_acompletion_routes_every_persona_to_agent_turn_handler() -> None:
+    """DA1-19 (DEEP-408): every config/personas/agent-*.md prompt (incl. agent-10007, whose
+    persona mentions 'intent') must reach agent_turn_handler — never be hijacked by a bare
+    'intent' substring into the IntentExtractor branch."""
+    import asyncio
+    from pathlib import Path
+    from unittest.mock import MagicMock
+
+    from conftest import make_mock_acompletion
+    from prompts.builder import build_agent_prompt
+
+    personas_dir = Path(__file__).resolve().parents[2] / "config" / "personas"
+    persona_files = sorted(personas_dir.glob("agent-*.md"))
+    assert persona_files, "no persona files found"
+
+    handler = MagicMock(
+        return_value=MagicMock(
+            choices=[MagicMock(message=MagicMock(content="Persona reply", tool_calls=None))],
+            usage=None,
+        )
+    )
+    mock_fn = make_mock_acompletion(handler)
+
+    async def _run() -> None:
+        for pf in persona_files:
+            agent_key = pf.stem
+            prompt = build_agent_prompt(agent_key)
+            resp = await mock_fn(
+                messages=[{"role": "system", "content": prompt}, {"role": "user", "content": "hello"}]
+            )
+            assert resp.choices[0].message.content == "Persona reply", (
+                f"{agent_key} was not routed to agent_turn_handler"
+            )
+
+    asyncio.run(_run())
+    assert handler.call_count == len(persona_files)
+
+
+def test_make_mock_acompletion_extractor_catalog_prompt_returns_valid_schema_and_usage() -> None:
+    """DA1-19 (DEEP-408): the runtime extractor catalog prompt must be detected as
+    IntentExtractor (valid new-schema JSON) and carry non-zero token usage."""
+    import asyncio
+    import json
+    from unittest.mock import MagicMock
+
+    from conftest import make_mock_acompletion
+    from skills.registry import skill_registry
+
+    handler = MagicMock(
+        return_value=MagicMock(
+            choices=[MagicMock(message=MagicMock(content="Persona reply", tool_calls=None))],
+            usage=None,
+        )
+    )
+    mock_fn = make_mock_acompletion(handler)
+
+    async def _run():
+        catalog_prompt = skill_registry.build_extractor_catalog_prompt()
+        resp = await mock_fn(
+            messages=[{"role": "system", "content": catalog_prompt}, {"role": "user", "content": "hi"}]
+        )
+        return resp
+
+    resp = asyncio.run(_run())
+    handler.assert_not_called()
+    payload = json.loads(resp.choices[0].message.content)
+    assert set(payload.keys()) == {"language", "modifiers", "actions", "is_pure_skill_task"}
+    assert payload["language"] == "English"
+    assert resp.usage is not None
+    assert resp.usage.prompt_tokens > 0
+    assert resp.usage.completion_tokens > 0
+    assert resp.usage.total_tokens == resp.usage.prompt_tokens + resp.usage.completion_tokens
+
+
+def test_make_mock_acompletion_system_agents_have_exact_markers_and_nonzero_usage() -> None:
+    """DA1-19: system-agent branches key off exact id= markers and attach realistic usage."""
+    import asyncio
+    from unittest.mock import MagicMock
+
+    from conftest import make_mock_acompletion
+    from prompts.builder import load_system_prompt
+
+    mock_fn = make_mock_acompletion(MagicMock())
+
+    async def _run():
+        lang = await mock_fn(messages=[{"role": "system", "content": load_system_prompt("Language_Detector")}])
+        assert lang.choices[0].message.content == "English"
+        assert lang.usage.prompt_tokens == 15 and lang.usage.completion_tokens == 3
+
+        intent = await mock_fn(messages=[{"role": "system", "content": load_system_prompt("Intent_Extractor")}])
+        assert '"is_pure_skill_task": false' in intent.choices[0].message.content
+        assert intent.usage.prompt_tokens == 40 and intent.usage.completion_tokens == 18
+
+        rev = await mock_fn(messages=[{"role": "system", "content": load_system_prompt("InternalRevisor")}])
+        assert rev.choices[0].message.content == "NO_HALLUCINATION"
+        assert rev.usage.prompt_tokens == 50 and rev.usage.completion_tokens == 5
+
+        scribe = await mock_fn(messages=[{"role": "system", "content": load_system_prompt("Discussion_Scribe_Live")}])
+        assert "Mock synthesis" in scribe.choices[0].message.content
+        assert scribe.usage.prompt_tokens == 60 and scribe.usage.completion_tokens == 20
+
+    asyncio.run(_run())

@@ -2,7 +2,15 @@ import asyncio
 import logging
 from pathlib import Path
 
-from .config import EMBEDDING_DIM, EMBEDDING_MODEL, RAG_KNOWLEDGE_DIR, get_pii_masking_mode, get_rag_setting
+from .config import (
+    EMBEDDING_DIM,
+    EMBEDDING_MODEL,
+    LANCEDB_DIR,
+    MANIFEST_PATH,
+    RAG_KNOWLEDGE_DIR,
+    get_pii_masking_mode,
+    get_rag_setting,
+)
 from .document_parser import DocumentParser
 from .embeddings import EmbeddingService, embedding_service
 from .manifest_manager import ManifestManager, compute_rag_config_hash
@@ -32,6 +40,29 @@ class SyncReconciliationEngine:
         self.parser = parser or DocumentParser()
         self._lock: asyncio.Lock | None = None
         self._lock_loop: asyncio.AbstractEventLoop | None = None
+
+    def configure_paths(
+        self,
+        *,
+        knowledge_dir: Path | None = None,
+        db_dir: Path | None = None,
+        manifest_path: Path | None = None,
+    ) -> None:
+        """Repoints knowledge dir / LanceDB / manifest (DI for tests)."""
+        if knowledge_dir is not None:
+            self.knowledge_dir = Path(knowledge_dir)
+        if db_dir is not None:
+            self.vector_store.configure_paths(db_dir=db_dir)
+        if manifest_path is not None:
+            self.manifest_manager.configure_paths(manifest_path=manifest_path)
+
+    def reset_paths(self) -> None:
+        """Restores canonical knowledge dir / LanceDB / manifest paths."""
+        self.configure_paths(
+            knowledge_dir=RAG_KNOWLEDGE_DIR,
+            db_dir=LANCEDB_DIR,
+            manifest_path=MANIFEST_PATH,
+        )
 
     @property
     def lock(self) -> asyncio.Lock:

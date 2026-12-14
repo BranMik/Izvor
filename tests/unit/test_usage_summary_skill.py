@@ -542,17 +542,17 @@ def test_build_app_home_view_reads_live_daily_spend_and_handles_errors(tmp_path)
 # ---------------------------------------------------------------------------
 
 
-def test_migration_14_and_testing_ledger_isolation(tmp_path):
-    """test_spend_ledger exists via Migration 14 and never trips production daily circuit breaker."""
+def test_migration_latest_and_testing_ledger_isolation(tmp_path):
+    """test_spend_ledger exists via the latest migration and never trips production daily circuit breaker."""
     from core.database import MIGRATIONS, DatabaseManager
 
     prev_db = db_manager.db_path
-    db_file = tmp_path / "mig14.db"
+    db_file = tmp_path / "mig_latest.db"
     db_manager.configure_paths(db_path=db_file)
     try:
         with db_manager.get_connection() as conn:
             ver = conn.execute("PRAGMA user_version;").fetchone()[0]
-            assert ver == MIGRATIONS[-1][0] == 14
+            assert ver == MIGRATIONS[-1][0] == 15
             tbl = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'test_spend_ledger';"
             ).fetchone()
@@ -789,3 +789,25 @@ async def test_usage_summary_action_renders_testing_only_when_nonzero(tmp_path):
         set_daily_budget_usd(prev_budget, save=False)
         reset_post_system_message()
         db_manager.configure_paths(db_path=prev_db)
+
+
+@pytest.mark.anyio
+async def test_da1_22_usage_summary_help_preserves_backticked_bracket_syntax():
+    """DA1-22 (DEEP-411): /usage system output keeps `/usage [day|week|month] [detailed]` intact
+    inside backticks even though the post_system_message override is active."""
+    posted: list[str] = []
+
+    async def _capture_post(channel_id: str, thread_ts: str, text: str, **_kwargs) -> dict:
+        posted.append(text)
+        return {"ok": True}
+
+    configure_post_system_message(_capture_post)
+    try:
+        ctx = SimpleNamespace(input=SimpleNamespace(channel_id="C_USAGE_SYNTAX", thread_ts="555.111", user_id="U_REGULAR"))
+        res = await usage_summary_run(ctx, {"args": ["year"]})
+        assert res["ok"] is True
+        assert len(posted) == 1
+        assert "`/usage [day | week | month] [detailed]`" in posted[0]
+        assert "[day | week | month]" in posted[0]
+    finally:
+        reset_post_system_message()
