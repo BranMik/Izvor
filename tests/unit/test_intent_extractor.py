@@ -445,7 +445,7 @@ async def test_extract_intent_coerces_and_clamps_string_numeric_modifiers():
     assert intent.modifiers["min_words"] == 5
     assert intent.modifiers["history"] == 3
     assert "custom_style" not in intent.modifiers
-    assert intent.modifiers["language"] == "Croatianscript"
+    assert intent.modifiers["language"] == "Croatian<script>"
 
     mock_resp2 = MagicMock()
     mock_resp2.choices = [

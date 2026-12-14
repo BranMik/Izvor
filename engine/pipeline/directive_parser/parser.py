@@ -47,6 +47,32 @@ def is_stop_command(raw_text: str, is_mention_or_dm: bool = False) -> bool:
     return skill_registry.is_stop_command(raw_text, is_mention_or_dm=is_mention_or_dm)
 
 
+_CONTROL_CHARS_RE = re.compile(r"[\r\n\x00-\x1f\x7f]")
+MAX_MODIFIER_VALUE_LEN = 128
+
+
+def sanitize_modifier_value(value: Any) -> str | int | float | bool | None:
+    """
+    Canonical sanitizer for prompt-modifier values.
+    Only primitive scalars (str/int/float/bool) are permitted; dict/list/None are rejected.
+    Strings are stripped of ASCII control chars, trimmed, capped at 128 chars, and rejected
+    if empty after sanitization. Returns None when the value is not allowed.
+    """
+    if isinstance(value, bool) or isinstance(value, int) or isinstance(value, float):
+        return value
+    if not isinstance(value, str):
+        return None
+    cleaned = _CONTROL_CHARS_RE.sub("", value).strip()[:MAX_MODIFIER_VALUE_LEN]
+    if not cleaned:
+        return None
+    return cleaned
+
+
+def is_primitive_modifier_value(value: Any) -> bool:
+    """True only for primitive scalar values (str/int/float/bool); dict/list/None are rejected."""
+    return isinstance(value, (str, int, float, bool))
+
+
 @dataclass
 class ParsedDirectives:
     """Consolidated container for all parsed directives and skills from a user prompt."""
@@ -577,10 +603,27 @@ class DirectiveParser:
                     )
 
             # Merge any other modifiers or actions from intent
+            from core.registry import get_skill_registry as _get_skill_registry
+
+            _skill_registry = _get_skill_registry()
+            _allowed_llm_mod_keys = {
+                s.name
+                for s in _skill_registry.list_skills()
+                if getattr(s, "scope", "") == "prompt_modifier"
+                and getattr(s, "instructions", "")
+                and not getattr(s, "requires_admin", False)
+            } | set(INT_MODIFIER_BOUNDS.keys()) | {
+                "excluded_agents", "included_agents", "file_use", "target_file", "language"
+            }
             llm_modifiers = intent.modifiers or {}
             for mk, mv in llm_modifiers.items():
                 if mk not in modifiers and mk not in ("excluded_agents", "included_agents"):
-                    modifiers[mk] = mv
+                    if mk not in _allowed_llm_mod_keys:
+                        continue
+                    sanitized = sanitize_modifier_value(mv)
+                    if sanitized is None and not isinstance(mv, (int, float, bool)):
+                        continue
+                    modifiers[mk] = sanitized if sanitized is not None else mv
 
             llm_actions = intent.actions or []
             for act in llm_actions:

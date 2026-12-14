@@ -358,7 +358,7 @@ async def fetch_thread_history(
                 )
                 or msg.get("is_scribe_note")
                 or msg.get("is_conclusion_note")
-                or (is_bot_msg and msg_text.strip().startswith(("⚠️", "⚙️", "🔒", "🗑️", "🧪")))
+                or (is_bot_msg and msg_text.strip().startswith(("⚠️", "⚙️", "🔒", "🗑️", "🧪", "🛠️")))
                 or "EXPENSE LIMIT REACHED FOR THE THREAD" in msg_text
                 or "DAILY WORKSPACE BUDGET EXCEEDED" in msg_text
             ):

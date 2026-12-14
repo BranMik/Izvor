@@ -631,6 +631,7 @@ class TurnPipeline:
         tool_result: Any | None = None,
         user_id: str | None = None,
         claim_held: bool = False,
+        tool_result_already_screened: bool = False,
     ) -> dict[str, Any]:
         """
         Resumes an in-flight agent turn from a durable TurnCheckpoint (TKT-810 / TKT-1201).
@@ -641,6 +642,10 @@ class TurnPipeline:
         When `claim_held` is True the caller (HITL approval flow, DA-201) already claimed the
         checkpoint via claim_for_resume; the stop/generation re-checks below still run so a
         concurrent interrupt after tool execution is detected and can be compensated.
+
+        When `tool_result_already_screened` is True, the caller (HITL approval flow, DA1-04)
+        has already run guardrail screening on the tool result; skip duplicate semantic
+        embedding calls and duplicate INDIRECT_INJECTION_DETECTED audits.
         """
         from services.turn_checkpoint_store import turn_checkpoint_store
         from services.web_tools import reset_turn_web_budget
@@ -719,13 +724,19 @@ class TurnPipeline:
         reset_turn_web_budget()
 
         with active_thread_scope(chk.channel_id, chk.thread_ts):
-            return await self._resume_in_scope(chk, tool_result=tool_result, user_id=user_id)
+            return await self._resume_in_scope(
+                chk,
+                tool_result=tool_result,
+                user_id=user_id,
+                tool_result_already_screened=tool_result_already_screened,
+            )
 
     async def _resume_in_scope(
         self,
         chk: Any,
         *,
         tool_result: Any | None = None,
+        tool_result_already_screened: bool = False,
         user_id: str | None = None,
     ) -> dict[str, Any]:
         from core.config import AGENTS_CONFIG, is_slack_admin
@@ -858,7 +869,9 @@ class TurnPipeline:
                     "request_user_clarification",
                     "signal_consensus_convergence",
                 )
-                if fn_name not in meta_or_control_tools and raw_tool_str.strip():
+                if tool_result_already_screened:
+                    screened_str = raw_tool_str
+                elif fn_name not in meta_or_control_tools and raw_tool_str.strip():
                     screening = await guardrail_service.screen_untrusted_tool_output(fn_name, raw_tool_str)
                     screened_str = screening.sanitized_content
                 else:

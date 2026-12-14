@@ -61,8 +61,19 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any] 
         thread_state_manager.clear_round_sequence(channel_id, thread_ts)
         msg = "🗑️ *Revoked constraint*: Thread workflow override cleared. Reverted to workspace default."
     else:
-        logger.warning(f"[REVOKE CONSTRAINT ACTION] Unknown revoke target '{target}' for thread {channel_id}:{thread_ts}")
-        msg = f"⚠️ *Unknown Revoke Target*: `{target}`. Available: `max_words`, `min_words`, `scribe_max_words`, `scribe_min_words`, `exclude`, `include`, `language`, `modifiers`, `workflow`, `all`."
+        # Per-key modifier revocation: if target matches a key in existing format modifiers,
+        # remove only that key while leaving sibling modifiers intact.
+        existing_mods = thread_state_manager.get_format_modifiers(channel_id, thread_ts)
+        if isinstance(existing_mods, dict) and target in existing_mods:
+            del existing_mods[target]
+            if existing_mods:
+                thread_state_manager.set_format_modifiers(channel_id, thread_ts, existing_mods)
+            else:
+                thread_state_manager.clear_format_modifiers(channel_id, thread_ts)
+            msg = f"🗑️ *Revoked constraint*: modifier `{target}` removed for this thread."
+        else:
+            logger.warning(f"[REVOKE CONSTRAINT ACTION] Unknown revoke target '{target}' for thread {channel_id}:{thread_ts}")
+            msg = f"⚠️ *Unknown Revoke Target*: `{target}`. Available: `max_words`, `min_words`, `scribe_max_words`, `scribe_min_words`, `exclude`, `include`, `language`, `modifiers`, a specific modifier name, `workflow`, `all`."
 
     if channel_id and thread_ts and msg:
         try:

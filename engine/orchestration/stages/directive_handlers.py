@@ -621,14 +621,16 @@ async def handle_slash_directives(
             thread_state_manager.add_included_agent(ctx.input.channel_id, ctx.input.thread_ts, ag)
 
     # Persist custom format modifiers into thread state (strictly verified prompt modifier skills only)
-    registered_mod_skills = {
-        s.name for s in skill_registry.list_skills() if getattr(s, "instructions", "")
+    from pipeline.directive_parser.parser import sanitize_modifier_value
+
+    registered_mod_skills: dict[str, Any] = {
+        s.name: s
+        for s in skill_registry.list_skills()
+        if getattr(s, "scope", "") == "prompt_modifier" and getattr(s, "instructions", "")
     }
-    custom_mods = {
-        k: ("".join(ch for ch in str(v) if ord(ch) >= 32 and ch not in "<>")[:128] if isinstance(v, str) else v)
-        for k, v in (ctx.modifiers or {}).items()
-        if k
-        not in (
+    custom_mods: dict[str, Any] = {}
+    for k, v in (ctx.modifiers or {}).items():
+        if k in (
             "max_words",
             "min_words",
             "history",
@@ -639,9 +641,25 @@ async def handle_slash_directives(
             "scribe_max_words",
             "scribe_min_words",
             "language",
-        )
-        and k in registered_mod_skills
-    }
+        ):
+            continue
+        if k not in registered_mod_skills:
+            continue
+        sk = registered_mod_skills[k]
+        if getattr(sk, "requires_admin", False):
+            admin_check = await require_directive_admin(
+                ctx,
+                k,
+                _safe_post_sys_msg,
+                details={"modifier": k, "origin": "inferred_modifier"},
+            )
+            if admin_check is not None:
+                continue
+        sanitized = sanitize_modifier_value(v)
+        if sanitized is None:
+            logger.warning(f"[VALIDATION] Dropping non-primitive/invalid modifier value for key '{k}'")
+            continue
+        custom_mods[k] = sanitized
     if custom_mods and not ctx.input.is_bot_trigger:
         existing_mods = thread_state_manager.get_format_modifiers(ctx.input.channel_id, ctx.input.thread_ts)
         if isinstance(existing_mods, dict):

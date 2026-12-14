@@ -472,7 +472,7 @@ async def test_tf07_real_hitl_mask_unmask_and_inbound_pii_token_mapping_roundtri
 
         resumed_calls: list[dict] = []
 
-        async def _capture_resume(self_pipe, *, checkpoint, tool_result, user_id=None, is_denied=False, claim_held=False):
+        async def _capture_resume(self_pipe, *, checkpoint, tool_result, user_id=None, is_denied=False, claim_held=False, tool_result_already_screened=False):
             resumed_calls.append({"checkpoint": checkpoint, "tool_result": tool_result, "claim_held": claim_held})
             return {"ok": True, "agent_key": checkpoint.agent_key, "final_text": "Done"}
 

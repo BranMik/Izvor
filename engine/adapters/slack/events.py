@@ -302,7 +302,8 @@ async def handle_slack_events(request: Request, background_tasks: BackgroundTask
         return Response(status_code=200)
 
     # 3. Verify Slack HMAC Signature
-    if not verify_slack_signature(body_bytes, headers):
+    client_host = request.client.host if request.client and request.client.host else None
+    if not verify_slack_signature(body_bytes, headers, client_host=client_host):
         logger.warning("Rejected unauthorized request to /slack/events")
         raise HTTPException(status_code=401, detail="Invalid Slack signature")
 

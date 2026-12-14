@@ -215,22 +215,38 @@ def test_tkt_727_proxy_header_trust_and_auth_tracker():
         == "direct_client"
     )
 
-    # 2. When TRUST_PROXY_HEADERS is true, extracts CF-Connecting-IP first, else rightmost X-Forwarded-For hop
+    # 2. When TRUST_PROXY_HEADERS is true and peer is a trusted proxy, extracts rightmost
+    #    untrusted X-Forwarded-For hop (default TRUSTED_IP_HEADER=x-forwarded-for).
     assert (
         _extract_client_ip(
             {"x-forwarded-for": "203.0.113.195, 70.41.3.18"},
             env={"TRUST_PROXY_HEADERS": "1"},
+            fallback_host="127.0.0.1",
         )
         == "70.41.3.18"
     )
+    # CF-Connecting-IP is ignored when TRUSTED_IP_HEADER=x-forwarded-for (fail closed)
     assert (
         _extract_client_ip(
             {"CF-Connecting-IP": "198.51.100.77", "X-Forwarded-For": "203.0.113.195, 70.41.3.18"},
             env={"TRUST_PROXY_HEADERS": "1"},
+            fallback_host="127.0.0.1",
         )
-        == "198.51.100.77"
+        == "70.41.3.18"
     )
-    assert _extract_client_ip({}, env={"TRUST_PROXY_HEADERS": "1"}) == "direct_client"
+    # Untrusted peer -> forwarded headers ignored entirely
+    assert (
+        _extract_client_ip(
+            {"x-forwarded-for": "203.0.113.195"},
+            env={"TRUST_PROXY_HEADERS": "1"},
+            fallback_host="198.51.100.99",
+        )
+        == "198.51.100.99"
+    )
+    assert (
+        _extract_client_ip({}, env={"TRUST_PROXY_HEADERS": "1"}, fallback_host="127.0.0.1")
+        == "127.0.0.1"
+    )
 
     # 3. Auth failure tracker bounding
     from core.slack_security import _MAX_TRACKER_ENTRIES, _auth_failure_lock, _auth_failure_tracker

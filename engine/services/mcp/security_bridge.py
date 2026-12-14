@@ -74,7 +74,12 @@ def sanitize_inbound_mcp_result(
             "error": f"Output blocked by security policy: secret detected ({matched_rule})",
         })
 
-    # 2. PII masking
+    # 2. PII masking — gated on strict_privacy_mode_enabled so non-strict deployments
+    # do not inject irreversible <PERSON_0>/<EMAIL_0> placeholders into MCP results.
+    from config_store.system_settings import system_settings_manager
+
+    if not system_settings_manager.is_strict_privacy_mode_enabled():
+        return raw_result
     masked, new_map = pii_masker.mask(raw_result, existing_mapping=token_mapping)
     if token_mapping is not None and new_map:
         token_mapping.update(new_map)
@@ -125,6 +130,10 @@ async def async_sanitize_inbound_mcp_result(
             "error": f"Output blocked by security policy: secret detected ({matched_rule})",
         })
 
+    from config_store.system_settings import system_settings_manager
+
+    if not system_settings_manager.is_strict_privacy_mode_enabled():
+        return raw_result
     masked, new_map = await pii_masker.async_mask(raw_result, existing_mapping=token_mapping)
     if token_mapping is not None and new_map:
         token_mapping.update(new_map)

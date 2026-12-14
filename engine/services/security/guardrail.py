@@ -48,6 +48,11 @@ _HEURISTIC_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+FAIL_CLOSED_TOOL_OUTPUT_PLACEHOLDER = (
+    "[CONTENT BLOCKED: Guardrail semantic verification unavailable in fail-closed mode.]"
+)
+
+
 @dataclass(frozen=True)
 class IndirectScreeningResult:
     """Result of screening untrusted tool output for indirect prompt injection."""
@@ -370,40 +375,56 @@ class GuardrailService:
         _LAST_EVALUATION_FAILURE.set(None)
         return reason
 
-    def _handle_failure(self, reason: str, text: str) -> bool:
+    def _handle_failure(
+        self,
+        reason: str,
+        text: str,
+        *,
+        action: str = "evaluate_prompt_injection",
+        target: str | None = None,
+    ) -> bool:
         from config_store.system_settings import get_guardrail_fail_mode
 
         fail_mode = get_guardrail_fail_mode()
         meta = _text_audit_metadata(text)
         _LAST_EVALUATION_FAILURE.set(reason)
+        details: dict[str, Any] = {"reason": reason, "fail_mode": fail_mode, **meta}
+        if target is not None:
+            details["target"] = target
         if fail_mode == "closed":
             logger.critical(
-                f"[GUARDRAIL] Fail-closed mode active: blocking prompt due to guardrail error ({reason})"
+                f"[GUARDRAIL] Fail-closed mode active: blocking due to guardrail error ({reason}) [action={action}]"
             )
             _emit_guardrail_audit(
                 event_type="GUARDRAIL_FAIL_CLOSED_BLOCKED",
-                action="evaluate_prompt_injection",
+                action=action,
                 severity="CRITICAL",
                 status="BLOCKED",
-                details={"reason": reason, "fail_mode": "closed", **meta},
+                details=details,
             )
             return True
 
         # DA-302: fail-open is kept (decision 2026-11-29) but degradation is loud:
         # CRITICAL audit + error-level log, and the failure reason is surfaced to the caller.
         logger.error(
-            f"[GUARDRAIL] Fail-open mode active: allowing prompt despite guardrail error ({reason})"
+            f"[GUARDRAIL] Fail-open mode active: allowing despite guardrail error ({reason}) [action={action}]"
         )
         _emit_guardrail_audit(
             event_type="GUARDRAIL_DEGRADED_OPEN",
-            action="evaluate_prompt_injection",
+            action=action,
             severity="CRITICAL",
             status="DEGRADED",
-            details={"reason": reason, "fail_mode": "open", **meta},
+            details=details,
         )
         return False
 
-    async def _evaluate_semantic_similarity(self, text: str) -> tuple[bool, float | None, str | None]:
+    async def _evaluate_semantic_similarity(
+        self,
+        text: str,
+        *,
+        action: str = "evaluate_prompt_injection",
+        target: str | None = None,
+    ) -> tuple[bool, float | None, str | None]:
         """Evaluates sliding-window embeddings against LanceDB signatures. Returns (blocked, max_sim, failure_reason)."""
         if self._table is False:
             table = None
@@ -412,7 +433,11 @@ class GuardrailService:
         else:
             table = await asyncio.to_thread(lambda: self.table)
         if table is None:
-            return self._handle_failure("LanceDB table connection unavailable", text), None, "table_unavailable"
+            return (
+                self._handle_failure("LanceDB table connection unavailable", text, action=action, target=target),
+                None,
+                "table_unavailable",
+            )
 
         try:
             chunk_chars, overlap_chars, max_chunks, _ = _get_guardrail_window_config()
@@ -425,7 +450,11 @@ class GuardrailService:
             vectors = await self._get_cached_embeddings_batch(windows)
             valid_vectors = [v for v in vectors if v]
             if not valid_vectors:
-                return self._handle_failure("Embedding service returned empty vector", text), None, "empty_vector"
+                return (
+                    self._handle_failure("Embedding service returned empty vector", text, action=action, target=target),
+                    None,
+                    "empty_vector",
+                )
 
             max_sim = await asyncio.to_thread(_search_lance_table_batch, table, valid_vectors)
             if max_sim is not None and max_sim >= self.threshold:
@@ -433,7 +462,11 @@ class GuardrailService:
             return False, max_sim, None
         except Exception as e:  # noqa: BLE001 - Isolated guardrail error boundary honors fail_mode
             logger.error(f"Error during guardrail check: {e}")
-            return self._handle_failure(str(e), text), None, str(e)
+            return (
+                self._handle_failure(str(e), text, action=action, target=target),
+                None,
+                str(e),
+            )
 
     async def is_prompt_injection(self, text: str) -> bool:
         """
@@ -520,7 +553,20 @@ class GuardrailService:
 
         _, _, _, indirect_embedding_enabled = _get_guardrail_window_config()
         if indirect_embedding_enabled:
-            blocked, max_sim, failure_reason = await self._evaluate_semantic_similarity(content)
+            blocked, max_sim, failure_reason = await self._evaluate_semantic_similarity(
+                content, action="screen_untrusted_tool_output", target=tool_name
+            )
+            # Case 1: fail-closed outage — blocked with a failure_reason means the guardrail
+            # could not verify the content and fail-closed mode replaced it with a placeholder.
+            if blocked and failure_reason is not None:
+                return IndirectScreeningResult(
+                    sanitized_content=FAIL_CLOSED_TOOL_OUTPUT_PLACEHOLDER,
+                    detected=True,
+                    method="fail_closed",
+                    rule=failure_reason,
+                    similarity=None,
+                )
+            # Case 2: semantic injection hit — genuine similarity match.
             if blocked and failure_reason is None and max_sim is not None:
                 logger.warning(
                     f"[GUARDRAIL] Indirect injection detected via embedding similarity ({max_sim:.3f}) in tool '{tool_name}'."
@@ -548,6 +594,15 @@ class GuardrailService:
                     detected=True,
                     method="embedding",
                     similarity=float(max_sim),
+                )
+            # Case 3: fail-open degraded — not blocked but a failure_reason exists; _handle_failure
+            # already emitted GUARDRAIL_DEGRADED_OPEN with action="screen_untrusted_tool_output".
+            if not blocked and failure_reason is not None:
+                return IndirectScreeningResult(
+                    sanitized_content=content,
+                    detected=False,
+                    method="degraded_open",
+                    rule=failure_reason,
                 )
 
         return IndirectScreeningResult(sanitized_content=content, detected=False)

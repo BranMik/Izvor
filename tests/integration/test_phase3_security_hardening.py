@@ -291,7 +291,7 @@ def test_da309_webhook_503_on_db_error_then_exactly_once_after_recovery():
         },
     }
     with (
-        patch("adapters.slack.events.verify_slack_signature", lambda body, headers: True),
+        patch("adapters.slack.events.verify_slack_signature", lambda body, headers, **kwargs: True),
         patch("adapters.slack.events.process_and_respond", AsyncMock(return_value={"ok": True})) as mock_pnr,
     ):
         # DB down -> 503, nothing dispatched, nothing claimed
@@ -333,7 +333,7 @@ def test_dar03_webhook_503_when_outer_writer_transaction_fails():
     logged_events: list[dict] = []
     try:
         with (
-            patch("adapters.slack.events.verify_slack_signature", lambda body, headers: True),
+            patch("adapters.slack.events.verify_slack_signature", lambda body, headers, **kwargs: True),
             patch("adapters.slack.events.process_and_respond", AsyncMock(return_value={"ok": True})) as mock_pnr,
             patch("services.audit_logger.log_audit_event", side_effect=lambda **kw: logged_events.append(kw)),
             patch("core.database.DatabaseManager.transaction", side_effect=RuntimeError("outer begin immediate failed")),

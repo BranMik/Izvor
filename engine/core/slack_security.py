@@ -1,6 +1,7 @@
 from collections.abc import Callable, Mapping
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -100,12 +101,98 @@ def age_auth_failure_window_for_tests(client_id: str, delta_seconds: float) -> N
 
 
 _trust_proxy_headers_override: bool | None = None
+_trusted_proxy_cidrs_override: str | None = None
+_trusted_ip_header_override: str | None = None
+
+_DEFAULT_TRUSTED_PROXY_CIDRS = "127.0.0.1/8,::1/128"
+_DEFAULT_TRUSTED_IP_HEADER = "x-forwarded-for"
+_ALLOWED_IP_HEADERS = {"x-forwarded-for", "cf-connecting-ip", "x-real-ip"}
 
 
 def set_trust_proxy_headers_override(enabled: bool | None) -> None:
     """DI override for TRUST_PROXY_HEADERS used in unit/integration tests."""
     global _trust_proxy_headers_override
     _trust_proxy_headers_override = enabled
+
+
+def set_trusted_proxy_cidrs_override(cidrs: str | None) -> None:
+    """DI override for TRUSTED_PROXY_CIDRS used in unit/integration tests."""
+    global _trusted_proxy_cidrs_override
+    _trusted_proxy_cidrs_override = cidrs
+
+
+def set_trusted_ip_header_override(header: str | None) -> None:
+    """DI override for TRUSTED_IP_HEADER used in unit/integration tests."""
+    global _trusted_ip_header_override
+    _trusted_ip_header_override = header
+
+
+def _get_effective_cidrs(env: Mapping[str, str] | None) -> str:
+    if env is not None and "TRUSTED_PROXY_CIDRS" in env:
+        return env["TRUSTED_PROXY_CIDRS"]
+    if _trusted_proxy_cidrs_override is not None:
+        return _trusted_proxy_cidrs_override
+    return os.environ.get("TRUSTED_PROXY_CIDRS", _DEFAULT_TRUSTED_PROXY_CIDRS)
+
+
+def _get_effective_ip_header(env: Mapping[str, str] | None) -> str:
+    raw = None
+    if env is not None and "TRUSTED_IP_HEADER" in env:
+        raw = env["TRUSTED_IP_HEADER"]
+    elif _trusted_ip_header_override is not None:
+        raw = _trusted_ip_header_override
+    else:
+        raw = os.environ.get("TRUSTED_IP_HEADER", _DEFAULT_TRUSTED_IP_HEADER)
+    header = (raw or "").strip().lower()
+    if header not in _ALLOWED_IP_HEADERS:
+        if header:
+            logger.warning(
+                f"[SECURITY] Invalid TRUSTED_IP_HEADER {raw!r}; falling back to {_DEFAULT_TRUSTED_IP_HEADER!r} (fail closed)."
+            )
+        return _DEFAULT_TRUSTED_IP_HEADER
+    return header
+
+
+def _parse_trusted_networks(cidrs_raw: str) -> list[ipaddress._BaseNetwork]:
+    networks: list[ipaddress._BaseNetwork] = []
+    for entry in cidrs_raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        try:
+            networks.append(ipaddress.ip_network(entry, strict=False))
+        except ValueError:
+            logger.warning(f"[SECURITY] Ignoring malformed TRUSTED_PROXY_CIDRS entry: {entry!r}")
+    return networks
+
+
+def _is_trusted_proxy_peer(host: str, cidrs_raw: str) -> bool:
+    """Returns True only when host is a valid IP literal inside one of the trusted CIDRs."""
+    try:
+        peer_ip = ipaddress.ip_address(host.strip())
+    except ValueError:
+        return False
+    for net in _parse_trusted_networks(cidrs_raw):
+        if peer_ip in net:
+            return True
+    return False
+
+
+def _extract_rightmost_untrusted_xff(xff: str, trusted_networks: list[ipaddress._BaseNetwork]) -> str | None:
+    """Returns the rightmost untrusted valid IP from an X-Forwarded-For chain, or None."""
+    hops = [h.strip() for h in xff.split(",") if h.strip()]
+    valid_hops: list[ipaddress._BaseAddress] = []
+    for hop in hops:
+        try:
+            valid_hops.append(ipaddress.ip_address(hop))
+        except ValueError:
+            continue
+    if not valid_hops:
+        return None
+    for hop in reversed(valid_hops):
+        if not any(hop in net for net in trusted_networks):
+            return str(hop)
+    return str(valid_hops[0])
 
 
 def _extract_client_ip(
@@ -115,8 +202,9 @@ def _extract_client_ip(
 ) -> str:
     """
     Extracts client IP from headers safely.
-    Only trusts proxy headers (CF-Connecting-IP, X-Forwarded-For, X-Real-IP) if TRUST_PROXY_HEADERS is explicitly enabled.
-    Uses CF-Connecting-IP first, then the rightmost hop in X-Forwarded-For (set by the trusted local proxy), then X-Real-IP.
+    Only inspects forwarded headers when TRUST_PROXY_HEADERS is enabled AND the TCP peer
+    (fallback_host) is itself a trusted proxy IP inside TRUSTED_PROXY_CIDRS.
+    Only the single header selected by TRUSTED_IP_HEADER is read (fail closed).
     """
     if env is not None:
         trust_proxy = env.get("TRUST_PROXY_HEADERS", "false").lower() in ("1", "true", "yes")
@@ -127,23 +215,26 @@ def _extract_client_ip(
     if not trust_proxy:
         return fallback_host
 
+    effective_cidrs = _get_effective_cidrs(env)
+    if not _is_trusted_proxy_peer(fallback_host, effective_cidrs):
+        return fallback_host
+
+    effective_header = _get_effective_ip_header(env)
     lower_headers = {str(k).lower(): str(v) for k, v in headers.items()} if headers else {}
+    raw_value = lower_headers.get(effective_header, "").strip()
+    if not raw_value:
+        return fallback_host
 
-    cf_ip = lower_headers.get("cf-connecting-ip", "").strip()
-    if cf_ip:
-        return cf_ip
+    if effective_header == "x-forwarded-for":
+        trusted_networks = _parse_trusted_networks(effective_cidrs)
+        extracted = _extract_rightmost_untrusted_xff(raw_value, trusted_networks)
+        return extracted if extracted is not None else fallback_host
 
-    xff = lower_headers.get("x-forwarded-for", "").strip()
-    if xff:
-        hops = [h.strip() for h in xff.split(",") if h.strip()]
-        if hops:
-            return hops[-1]
-
-    real_ip = lower_headers.get("x-real-ip", "").strip()
-    if real_ip:
-        return real_ip
-
-    return fallback_host
+    # cf-connecting-ip / x-real-ip: single candidate, must be a valid IP
+    try:
+        return str(ipaddress.ip_address(raw_value))
+    except ValueError:
+        return fallback_host
 
 
 extract_client_ip = _extract_client_ip
@@ -273,11 +364,19 @@ def _record_auth_failure_audit(client_id: str) -> None:
             logger.debug(f"[SECURITY] Failed to record auth failure audit: {e}")
 
 
-def verify_slack_signature(body_bytes: bytes, headers: Mapping[str, str], signing_secret: str | None = None) -> bool:
+def verify_slack_signature(
+    body_bytes: bytes,
+    headers: Mapping[str, str],
+    signing_secret: str | None = None,
+    *,
+    client_host: str | None = None,
+) -> bool:
     """
     Verifies that the incoming HTTP request is genuinely sent from Slack
     using HMAC SHA256 signature verification.
     Accepts an explicit signing_secret parameter for dependency injection in tests.
+    client_host carries the real TCP peer IP so AUTH_FAILURE audits and per-peer
+    burst buckets attribute the correct source IP.
     """
     if signing_secret is None:
         signing_secret = os.getenv("SLACK_SIGNING_SECRET", "")
@@ -326,7 +425,7 @@ def verify_slack_signature(body_bytes: bytes, headers: Mapping[str, str], signin
     is_valid = hmac.compare_digest(my_signature, slack_signature)
     if not is_valid:
         logger.error("Slack signature verification failed!")
-        client_ip = _extract_client_ip(headers)
+        client_ip = _extract_client_ip(headers, fallback_host=client_host or "direct_client")
         _record_auth_failure_audit(client_ip)
 
     return is_valid

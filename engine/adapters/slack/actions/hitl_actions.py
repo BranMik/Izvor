@@ -160,7 +160,22 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
             chk.token_mapping = dict(active_token_mapping)
 
         # 4. Post tool execution result to Slack thread so all participants have visibility
-        display_res = str(tool_result)
+        from services.security.guardrail import guardrail_service
+
+        raw_tool_str = str(tool_result)
+        screening = await guardrail_service.screen_untrusted_tool_output(fn_name, raw_tool_str)
+        screened_tool_result = screening.sanitized_content
+
+        display_res = screened_tool_result
+        # Unmask PII for human Slack readers when strict privacy mode is on
+        from config_store.system_settings import system_settings_manager
+
+        if system_settings_manager.is_strict_privacy_mode_enabled() and active_token_mapping:
+            from services.security.pii_masker import pii_masker
+
+            display_res = pii_masker.unmask(display_res, active_token_mapping)
+        # Escape triple backticks to prevent code-fence breakout, then truncate
+        display_res = display_res.replace("```", "'''")
         if len(display_res) > 2000:
             display_res = display_res[:2000] + "\n... [truncated]"
 
@@ -169,6 +184,7 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
                 channel_id=channel_id,
                 thread_ts=thread_ts,
                 text=f"🛠️ *Tool `{fn_name}` executed following approval by <@{user_id}>:*\n```{display_res}```",
+                username="Panel System",
             )
         except Exception as e:  # noqa: BLE001 - Slack notification delivery boundary
             logger.error(f"[HITL] Failed to post tool result to Slack: {e}")
@@ -185,15 +201,8 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
         async def _run_fallback() -> None:
             """Injects the executed tool result via a fresh turn (no checkpoint involved)."""
             from pipeline.entity_resolver import format_nomination
-            from services.security.guardrail import guardrail_service
 
-            raw_tool_str = str(tool_result)
-            screened_str = (
-                (await guardrail_service.screen_untrusted_tool_output(fn_name, raw_tool_str)).sanitized_content
-                if raw_tool_str.strip()
-                else raw_tool_str
-            )
-            safe_tool_result = wrap_untrusted_content(screened_str)
+            safe_tool_result = wrap_untrusted_content(screened_tool_result)
             resume_prompt = (
                 f"{format_nomination(agent_name)} Tool '{fn_name}' execution was approved by <@{user_id}>.\n"
                 f"Tool Result:\n{safe_tool_result}\n\n"
@@ -221,9 +230,10 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
             async def _run_resumption():
                 turn_res = await pipeline.resume_from_checkpoint(
                     checkpoint=chk,
-                    tool_result=tool_result,
+                    tool_result=screened_tool_result,
                     user_id=user_id,
                     claim_held=True,
+                    tool_result_already_screened=True,
                 )
                 if not isinstance(turn_res, dict) or turn_res.get("reason") == "checkpoint_already_claimed":
                     return

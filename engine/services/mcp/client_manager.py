@@ -3,10 +3,16 @@ Model Context Protocol (MCP) Client Manager.
 
 Manages external MCP server connections (stdio, SSE), tool discovery caches,
 and tool execution with timeout bounds and failure isolation.
+
+Sessions are hosted in dedicated owner tasks so that anyio cancel-scope teardown
+(AsyncExitStack.__aexit__) runs on the exact same asyncio.Task that entered it,
+eliminating "Attempted to exit cancel scope in a different task" errors and
+allowing the MCP SDK (mcp>=2.0.0) to cleanly terminate Windows Job Object /
+POSIX process-group children.
 """
 
 import asyncio
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 import json
 import logging
@@ -27,12 +33,7 @@ from services.mcp.schema_translator import (
     parse_mcp_tool_name,
     translate_mcp_tool_to_litellm_schema,
 )
-from services.mcp.windows_process import (
-    assign_process_to_windows_job_object,
-    build_safe_stdio_env,
-    close_all_windows_job_handles,
-    close_windows_job_handle,
-)
+from services.mcp.windows_process import build_safe_stdio_env
 
 logger = logging.getLogger(__name__)
 
@@ -94,15 +95,16 @@ def _build_pinned_mcp_http_client(
 
 @dataclass
 class _ManagedServerSession:
-    """Tracks an active persistent MCP ClientSession and its teardown stack."""
+    """Tracks an active persistent MCP ClientSession hosted in a dedicated owner task."""
 
     server_name: str
-    config_signature: str
-    exit_stack: AsyncExitStack
+    config_signature: tuple[Any, ...]
     session: Any
     call_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    job_handle: Any = None
+    stop_event: asyncio.Event = field(default_factory=asyncio.Event)
+    owner_task: asyncio.Task[None] | None = None
     loop: asyncio.AbstractEventLoop | None = None
+    closed: bool = False
 
 
 @dataclass
@@ -116,6 +118,27 @@ class McpDiscoveredTool:
     input_schema: dict[str, Any]
     litellm_schema: dict[str, Any]
     is_mutating: bool = False
+
+
+async def _close_entry(entry: _ManagedServerSession) -> None:
+    """Signals the owner task to stop and awaits it with a bounded timeout."""
+    entry.closed = True
+    entry.stop_event.set()
+    if entry.owner_task is not None:
+        try:
+            await asyncio.wait_for(entry.owner_task, timeout=5.0)
+        except asyncio.TimeoutError:
+            entry.owner_task.cancel()
+            try:
+                await entry.owner_task
+            except asyncio.CancelledError:
+                pass
+            except Exception as cancel_exc:  # noqa: BLE001
+                logger.debug(f"[MCP_CLIENT] Owner task cancel error for '{entry.server_name}': {cancel_exc}")
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[MCP_CLIENT] Ignoring owner task error for '{entry.server_name}': {exc}")
 
 
 class McpClientManager:
@@ -165,29 +188,26 @@ class McpClientManager:
         self._custom_transport_factory = factory_fn
 
     def reset_transport_factory(self) -> None:
-        """Resets the custom transport factory and clears sessions, handles, and discovery caches."""
+        """Resets the custom transport factory and clears sessions and discovery caches."""
         self._custom_transport_factory = None
         self._sessions.clear()
         self._server_connect_locks.clear()
         self._discovered_tools.clear()
         self._mutating_tools.clear()
-        close_all_windows_job_handles()
         clear_mcp_tool_name_registry()
         self._lock = None
         self._lock_loop = None
 
     @staticmethod
-    def _compute_config_signature(server_cfg: McpServerConfig) -> str:
+    def _compute_config_signature(server_cfg: McpServerConfig) -> tuple[Any, ...]:
         payload = server_cfg.model_dump() if hasattr(server_cfg, "model_dump") else str(server_cfg)
-        return json.dumps(payload, sort_keys=True, default=str)
+        return tuple(sorted(payload.items())) if isinstance(payload, dict) else (str(payload),)
 
     @asynccontextmanager
     async def _create_client_session(
         self,
         server_name: str,
         server_cfg: McpServerConfig,
-        *,
-        _job_handles_out: list[Any] | None = None,
     ) -> AsyncGenerator[ClientSession, None]:
         """Creates an initialized ClientSession connected via stdio, sse, streamable_http, or mock factory."""
         if self._custom_transport_factory is not None:
@@ -235,15 +255,6 @@ class McpClientManager:
                 cwd=server_cfg.cwd,
             )
             async with stdio_client(server_params) as (read_stream, write_stream):
-                try:
-                    proc = getattr(write_stream, "_process", None) or getattr(read_stream, "_process", None)
-                    if proc and hasattr(proc, "pid"):
-                        h_job = assign_process_to_windows_job_object(proc.pid)
-                        if h_job and _job_handles_out is not None:
-                            _job_handles_out.append(h_job)
-                except Exception as exc:  # noqa: BLE001
-                    logger.debug(f"[MCP_CLIENT] Skipping Windows Job Object attachment for '{server_name}': {exc}")
-
                 async with ClientSession(read_stream, write_stream) as session:
                     yield session
 
@@ -280,18 +291,71 @@ class McpClientManager:
         else:
             raise ValueError(f"Unsupported MCP transport '{transport_type}' for server '{server_name}'")
 
-    async def _close_server_session(self, server_name: str) -> None:
-        """Closes and removes any cached persistent session for server_name."""
-        entry = self._sessions.pop(server_name, None)
-        if entry is None:
-            return
+    async def _spawn_session_owner(
+        self,
+        server_name: str,
+        server_cfg: McpServerConfig,
+        sig: tuple[Any, ...],
+    ) -> _ManagedServerSession:
+        """
+        Spawns a dedicated owner task that enters the AsyncExitStack and ClientSession,
+        publishes the session via a ready future, then waits on stop_event.
+        This guarantees anyio cancel-scope teardown runs on the same Task that entered it.
+        """
         try:
-            await entry.exit_stack.aclose()
-        except Exception as exc:  # noqa: BLE001
-            logger.debug(f"[MCP_CLIENT] Ignoring error closing session for '{server_name}': {exc}")
-        finally:
-            if entry.job_handle:
-                close_windows_job_handle(entry.job_handle)
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+
+        ready_fut: asyncio.Future[Any] = asyncio.get_running_loop().create_future()
+        stop_event = asyncio.Event()
+
+        async def _session_owner_loop() -> None:
+            from contextlib import AsyncExitStack
+
+            async with AsyncExitStack() as stack:
+                try:
+                    session = await stack.enter_async_context(
+                        self._create_client_session(server_name, server_cfg)
+                    )
+                    timeout_sec = server_cfg.timeout_seconds or 30.0
+                    await asyncio.wait_for(session.initialize(), timeout=timeout_sec)
+                    if not ready_fut.done():
+                        ready_fut.set_result(session)
+                except BaseException as exc:
+                    if not ready_fut.done():
+                        ready_fut.set_exception(exc)
+                    raise
+                await stop_event.wait()
+
+        owner_task = asyncio.get_running_loop().create_task(
+            _session_owner_loop(), name=f"mcp-session:{server_name}"
+        )
+        session = await ready_fut
+        return _ManagedServerSession(
+            server_name=server_name,
+            config_signature=sig,
+            session=session,
+            stop_event=stop_event,
+            owner_task=owner_task,
+            loop=loop,
+        )
+
+    async def _close_server_session(
+        self,
+        server_name: str,
+        *,
+        expected_entry: _ManagedServerSession | None = None,
+    ) -> None:
+        """Closes and removes the cached session for server_name, identity-safe against newer sessions."""
+        connect_lock = self._get_server_connect_lock(server_name)
+        async with connect_lock:
+            current = self._sessions.get(server_name)
+            if current is None or (expected_entry is not None and current is not expected_entry):
+                return
+            self._sessions.pop(server_name, None)
+            current.closed = True
+        await _close_entry(current)
 
     async def _get_or_connect_session(
         self,
@@ -308,43 +372,17 @@ class McpClientManager:
         connect_lock = self._get_server_connect_lock(server_name)
         async with connect_lock:
             existing = self._sessions.get(server_name)
-            if existing is not None and existing.config_signature == sig and existing.loop is running_loop:
+            if existing is not None and existing.config_signature == sig and existing.loop is running_loop and not existing.closed:
                 return existing
 
             if existing is not None:
-                if existing.loop is running_loop or existing.loop is None:
-                    await self._close_server_session(server_name)
-                else:
-                    self._sessions.pop(server_name, None)
-                    if existing.job_handle:
-                        close_windows_job_handle(existing.job_handle)
+                self._sessions.pop(server_name, None)
+                existing.closed = True
+                await _close_entry(existing)
 
-            stack = AsyncExitStack()
-            job_handles: list[Any] = []
-            try:
-                session = await stack.enter_async_context(
-                    self._create_client_session(server_name, server_cfg, _job_handles_out=job_handles)
-                )
-                timeout_sec = server_cfg.timeout_seconds or 30.0
-                await asyncio.wait_for(session.initialize(), timeout=timeout_sec)
-                entry = _ManagedServerSession(
-                    server_name=server_name,
-                    config_signature=sig,
-                    exit_stack=stack,
-                    session=session,
-                    job_handle=job_handles[0] if job_handles else None,
-                    loop=running_loop,
-                )
-                self._sessions[server_name] = entry
-                return entry
-            except BaseException:
-                try:
-                    await stack.aclose()
-                except Exception as close_exc:  # noqa: BLE001
-                    logger.debug(f"[MCP_CLIENT] Ignoring stack close error during cleanup for '{server_name}': {close_exc}")
-                for h_job in job_handles:
-                    close_windows_job_handle(h_job)
-                raise
+            entry = await self._spawn_session_owner(server_name, server_cfg, sig)
+            self._sessions[server_name] = entry
+            return entry
 
     async def _run_on_managed_session(
         self,
@@ -358,6 +396,8 @@ class McpClientManager:
             entry = await self._get_or_connect_session(server_name, server_cfg)
             try:
                 async with entry.call_lock:
+                    if entry.closed:
+                        continue
                     # DA-405: op_fn both performs the RPC and processes the result. Only
                     # transport-layer errors (_TRANSIENT_MCP_ERRORS) may trigger a reconnect
                     # + re-execution; anything else raised here (protocol MCPError, or
@@ -366,7 +406,8 @@ class McpClientManager:
                     # re-executed.
                     return await asyncio.wait_for(op_fn(entry.session), timeout=timeout_sec)
             except asyncio.TimeoutError:
-                await self._close_server_session(server_name)
+                entry.closed = True
+                await self._close_server_session(server_name, expected_entry=entry)
                 raise
             except MCPError as exc:
                 # DA-405 / DAR-02: never retry an MCPError (call may have reached the server),
@@ -380,7 +421,8 @@ class McpClientManager:
                         f"[MCP_CLIENT] Transport-level MCPError (code={err_code}) on '{server_name}'; "
                         "evicting dead session (no retry)."
                     )
-                    await self._close_server_session(server_name)
+                    entry.closed = True
+                    await self._close_server_session(server_name, expected_entry=entry)
                 else:
                     logger.warning(
                         f"[MCP_CLIENT] MCP protocol error on '{server_name}' (no retry, tool not re-executed): {exc}"
@@ -390,7 +432,8 @@ class McpClientManager:
                 logger.warning(
                     f"[MCP_CLIENT] Transient connection error on '{server_name}' (attempt {attempt + 1}/2): {exc}"
                 )
-                await self._close_server_session(server_name)
+                entry.closed = True
+                await self._close_server_session(server_name, expected_entry=entry)
                 if attempt == 1:
                     raise
 
@@ -599,10 +642,9 @@ class McpClientManager:
             })
 
     async def shutdown(self) -> None:
-        """Cleanly closes all managed sessions, Windows job handles, and cached state."""
+        """Cleanly closes all managed sessions and cached state."""
         for server_name in list(self._sessions.keys()):
             await self._close_server_session(server_name)
-        close_all_windows_job_handles()
         self._server_connect_locks.clear()
         self._discovered_tools.clear()
         self._mutating_tools.clear()

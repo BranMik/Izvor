@@ -141,9 +141,17 @@ class SlidingWindowIPRateLimiter:
                     self._entries.pop(k, None)
                     self._logged_block.discard(k)
 
-                # If still over capacity, evict oldest entry
+                # If still over capacity, evict oldest unlocked entry first;
+                # only evict a locked-out entry if every entry is currently locked out.
                 if len(self._entries) >= self._max_entries:
-                    oldest_k = min(self._entries.keys(), key=lambda k: self._entries[k][-1] if self._entries[k] else 0.0)
+                    unlocked = [
+                        k for k, timestamps in self._entries.items()
+                        if len(timestamps) < max_requests
+                    ]
+                    if unlocked:
+                        oldest_k = min(unlocked, key=lambda k: self._entries[k][-1] if self._entries[k] else 0.0)
+                    else:
+                        oldest_k = min(self._entries.keys(), key=lambda k: self._entries[k][-1] if self._entries[k] else 0.0)
                     self._entries.pop(oldest_k, None)
                     self._logged_block.discard(oldest_k)
 

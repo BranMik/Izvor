@@ -37,8 +37,8 @@ def patch_slack_calls():
     configure_post_agent_response(mock_post_agent_response)
     configure_fetch_thread_history(mock_fetch_thread_history)
     with patch("adapters.slack.events.process_and_respond", AsyncMock(return_value={"ok": True})), \
-         patch("adapters.slack.events.verify_slack_signature", lambda body, headers: True), \
-         patch("adapters.slack.interactivity.verify_slack_signature", lambda body, headers: True), \
+         patch("adapters.slack.events.verify_slack_signature", lambda body, headers, **kwargs: True), \
+         patch("adapters.slack.interactivity.verify_slack_signature", lambda body, headers, **kwargs: True), \
          patch("services.slack.views.publish_app_home", AsyncMock(return_value={"ok": True})), \
          patch("adapters.slack.interactivity.is_slack_admin", lambda user_id: True):
         yield

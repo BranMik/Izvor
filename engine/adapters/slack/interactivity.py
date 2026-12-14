@@ -364,7 +364,8 @@ async def handle_slack_interactivity(request: Request, background_tasks: Backgro
         logger.info("Slack client disconnected before interactivity body could be read.")
         return Response(status_code=200)
 
-    if not verify_slack_signature(body_bytes, headers):
+    client_host = request.client.host if request.client and request.client.host else None
+    if not verify_slack_signature(body_bytes, headers, client_host=client_host):
         logger.warning("Rejected unauthorized request to /slack/actions")
         raise HTTPException(status_code=401, detail="Invalid Slack signature")
 

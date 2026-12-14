@@ -208,7 +208,11 @@ class IntentExtractor:
             skill_registry = get_skill_registry()
             allowed_inferred_skills = {s.name for s in skill_registry.get_auto_detect_skills()} | {"exclude_agents"}
             registered_mod_skills = {
-                s.name for s in skill_registry.list_skills() if getattr(s, "instructions", "")
+                s.name
+                for s in skill_registry.list_skills()
+                if getattr(s, "scope", "") == "prompt_modifier"
+                and getattr(s, "instructions", "")
+                and not getattr(s, "requires_admin", False)
             }
             allowed_modifier_keys = (
                 set(INT_MODIFIER_BOUNDS.keys())
@@ -220,6 +224,8 @@ class IntentExtractor:
             modifiers: dict[str, Any] = {}
 
             # 1. Modifiers from structured "modifiers" sub-dict (strict allowlist + sanitization)
+            from pipeline.directive_parser.parser import sanitize_modifier_value
+
             raw_mods = parsed.get("modifiers")
             if isinstance(raw_mods, dict):
                 for k, v in raw_mods.items():
@@ -235,11 +241,14 @@ class IntentExtractor:
                             modifiers[k] = coerced
                     elif k in ("excluded_agents", "included_agents"):
                         modifiers[k] = _resolve_agent_names(v)
-                    elif isinstance(v, str):
-                        sanitized_val = "".join(ch for ch in v if ord(ch) >= 32 and ch not in "<>")
-                        modifiers[k] = sanitized_val.strip()[:128]
                     else:
-                        modifiers[k] = v
+                        sanitized = sanitize_modifier_value(v)
+                        if sanitized is None:
+                            logger.warning(
+                                f"[INTENT EXTRACTOR] Dropping non-primitive/invalid modifier value for key '{k}'"
+                            )
+                            continue
+                        modifiers[k] = sanitized
 
             # 2. Actions from structured "actions" list
             raw_actions = parsed.get("actions")

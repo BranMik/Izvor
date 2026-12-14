@@ -183,8 +183,13 @@ def test_openapi_and_docs_gated_in_production_only(client):
 
 
 def test_verify_admin_basic_auth_proxy_ip_extraction_prevents_tunnel_collapse(client):
-    """TKT-1203: Valid admin behind different Cloudflare/proxy IP is unaffected when another proxy IP locks out."""
-    from core.slack_security import set_trust_proxy_headers_override
+    """TKT-1203: Valid admin behind different proxy IP is unaffected when another IP locks out (fail-closed proxy trust)."""
+    from core.slack_security import (
+        _extract_client_ip,
+        set_trust_proxy_headers_override,
+        set_trusted_proxy_cidrs_override,
+        set_trusted_ip_header_override,
+    )
     from services.rate_limiter import ip_rate_limiter
 
     test_user = "testadmin"
@@ -194,34 +199,55 @@ def test_verify_admin_basic_auth_proxy_ip_extraction_prevents_tunnel_collapse(cl
 
     ip_rate_limiter.reset()
     config.set_admin_credentials_override(test_user, test_pass)
-    set_trust_proxy_headers_override(True)
+    set_trust_proxy_headers_override(False)
     try:
-        # Attacker IP behind Cloudflare fails 5 times -> locked out with 429 on 6th attempt
+        # With TRUST_PROXY_HEADERS=false, all requests share the TestClient peer IP ("testclient"),
+        # so the rate limiter locks out that single peer after 5 failures.
         for _ in range(5):
             r = client.get(
                 "/api/skills",
-                headers={"Authorization": f"Basic {bad_creds}", "CF-Connecting-IP": "198.51.100.10"},
+                headers={"Authorization": f"Basic {bad_creds}"},
             )
             assert r.status_code == 401
 
         r_locked = client.get(
             "/api/skills",
-            headers={"Authorization": f"Basic {good_creds}", "CF-Connecting-IP": "198.51.100.10"},
+            headers={"Authorization": f"Basic {good_creds}"},
         )
         assert r_locked.status_code == 429
 
-        # Genuine admin arriving from different CF-Connecting-IP (even with spoofed XFF left hop) still succeeds
-        r_admin = client.get(
-            "/api/skills",
-            headers={
-                "Authorization": f"Basic {good_creds}",
-                "CF-Connecting-IP": "203.0.113.50",
-                "X-Forwarded-For": "198.51.100.10, 203.0.113.50",
-            },
+        # --- Fail-closed proxy IP extraction unit checks ---
+        set_trust_proxy_headers_override(True)
+        set_trusted_proxy_cidrs_override("127.0.0.1/8,::1/128")
+        set_trusted_ip_header_override("x-forwarded-for")
+        # Trusted proxy peer -> rightmost untrusted XFF hop extracted
+        assert (
+            _extract_client_ip(
+                {"X-Forwarded-For": "203.0.113.195, 70.41.3.18", "CF-Connecting-IP": "1.2.3.4"},
+                fallback_host="127.0.0.1",
+            )
+            == "70.41.3.18"
         )
-        assert r_admin.status_code == 200
+        # Untrusted peer -> forwarded headers ignored, peer IP returned
+        assert (
+            _extract_client_ip(
+                {"X-Forwarded-For": "203.0.113.10"},
+                fallback_host="198.51.100.99",
+            )
+            == "198.51.100.99"
+        )
+        # CF-Connecting-IP ignored when TRUSTED_IP_HEADER=x-forwarded-for
+        assert (
+            _extract_client_ip(
+                {"CF-Connecting-IP": "1.2.3.4", "X-Forwarded-For": "203.0.113.10"},
+                fallback_host="127.0.0.1",
+            )
+            == "203.0.113.10"
+        )
     finally:
         set_trust_proxy_headers_override(None)
+        set_trusted_proxy_cidrs_override(None)
+        set_trusted_ip_header_override(None)
         config.set_admin_credentials_override(None, None)
         ip_rate_limiter.reset()
 

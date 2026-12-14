@@ -315,6 +315,8 @@ def build_agent_prompt(
 
             skill_registry = get_skill_registry()
 
+            from pipeline.directive_parser.parser import sanitize_modifier_value
+
             for mod_k, mod_v in modifiers.items():
                 if mod_k in (
                     "max_words",
@@ -329,13 +331,19 @@ def build_agent_prompt(
                 ):
                     continue
                 sk = skill_registry.get(mod_k)
-                if sk and sk.instructions:
-                    safe_mod_v = "".join(ch for ch in str(mod_v) if ord(ch) >= 32 and ch not in "<>")[:128]
+                if sk and getattr(sk, "scope", "") == "prompt_modifier" and sk.instructions:
+                    sanitized = sanitize_modifier_value(mod_v)
+                    if sanitized is None:
+                        logger.warning(
+                            f"[PROMPT BUILDER] Ignoring non-primitive modifier value for key '{mod_k}'"
+                        )
+                        continue
+                    safe_mod_v = str(sanitized)
                     formatted_inst = sk.instructions.replace("{value}", safe_mod_v)
                     custom_directives.append(formatted_inst)
                 elif mod_v:
                     logger.warning(
-                        f"[PROMPT BUILDER] Ignoring unverified prompt modifier key '{mod_k}' (not a registered skill with instructions)"
+                        f"[PROMPT BUILDER] Ignoring unverified prompt modifier key '{mod_k}' (not a registered prompt_modifier skill with instructions)"
                     )
         except (ImportError, AttributeError, KeyError, TypeError, ValueError, RuntimeError) as e:
             logger.debug(f"[PROMPT BUILDER] Error formatting custom modifiers: {e}")

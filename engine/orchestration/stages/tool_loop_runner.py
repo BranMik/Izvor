@@ -628,15 +628,21 @@ class ToolLoopRunner:
                         "signal_consensus_convergence",
                     )
                     raw_tool_str = str(tool_result)
+                    screening_method: str | None = None
                     if fn_name not in CONTROL_PLANE_OR_META_TOOLS and raw_tool_str.strip():
                         screening = await guardrail_service.screen_untrusted_tool_output(fn_name, raw_tool_str)
                         screened_str = screening.sanitized_content
+                        screening_method = screening.method
                     else:
                         screened_str = raw_tool_str
 
                     tool_result_str = wrap_untrusted_content(screened_str)
 
-                    if cached_evidence is None and not getattr(ctx.output, "halted", False):
+                    if (
+                        cached_evidence is None
+                        and not getattr(ctx.output, "halted", False)
+                        and screening_method != "fail_closed"
+                    ):
                         if not is_tool_error_payload(tool_result) and not is_tool_error_payload(screened_str):
                             thread_state_manager.add_round_evidence(
                                 channel_id=ctx.input.channel_id,
