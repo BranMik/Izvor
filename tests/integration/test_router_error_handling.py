@@ -912,8 +912,9 @@ async def test_execute_llm_with_retry_retries_bad_gateway_502():
 
 @pytest.mark.anyio
 async def test_execute_llm_with_retry_single_agent_502_retries_immediately():
-    """Plan 269/270: full single-agent process_and_respond() turn recovers from a transient
-    BadGatewayError on attempt 1 and succeeds on attempt 2, posting the recovered text."""
+    """Plan 269/270/271: full single-agent process_and_respond() turn recovers from a transient
+    BadGatewayError on the agent execution call (not the intent_extractor call) and succeeds
+    on attempt 2, posting the recovered text."""
     import litellm
 
     thread_state_manager.reset_all()
@@ -921,12 +922,28 @@ async def test_execute_llm_with_retry_single_agent_502_retries_immediately():
     thread_ts = "502.0001"
 
     posted = []
-    total_call_count = 0
+    agent_calls = 0
 
     async def mock_502_then_success(*args, **kwargs):
-        nonlocal total_call_count
-        total_call_count += 1
-        if total_call_count == 1:
+        nonlocal agent_calls
+        # intent_extractor calls carry response_format={"type": "json_object"}; return a no-op intent
+        if kwargs.get("response_format") == {"type": "json_object"}:
+            choice = MagicMock()
+            choice.message.content = "{}"
+            choice.message.tool_calls = None
+            resp = MagicMock(choices=[choice], usage=None)
+            return resp
+        # language_detector calls have a system message with Language_Detector spec; return a default
+        messages = kwargs.get("messages") or []
+        if messages and messages[0].get("role") == "system" and "Language_Detector" in (messages[0].get("content") or ""):
+            choice = MagicMock()
+            choice.message.content = '{"language": "en"}'
+            choice.message.tool_calls = None
+            resp = MagicMock(choices=[choice], usage=None)
+            return resp
+        # Agent execution calls: fail on first, succeed on second
+        agent_calls += 1
+        if agent_calls == 1:
             raise litellm.exceptions.BadGatewayError(
                 message='{"detail":"Authentication service unreachable"}',
                 llm_provider="mistral",
@@ -946,15 +963,18 @@ async def test_execute_llm_with_retry_single_agent_502_retries_immediately():
     configure_post_agent_response(mock_post)
     configure_fetch_thread_history(AsyncMock(return_value=[]))
 
-    await process_and_respond(
-        channel_id=channel_id,
-        thread_ts=thread_ts,
-        raw_text="/[LegalAdvisor] Quick single-agent check",
-        is_bot_trigger=False,
-    )
+    try:
+        await process_and_respond(
+            channel_id=channel_id,
+            thread_ts=thread_ts,
+            raw_text="/[LegalAdvisor] Quick single-agent check",
+            is_bot_trigger=False,
+        )
+    finally:
+        configure_llm_completion_fn(None)
+        configure_post_agent_response(None)
 
-    # First call (intent_extractor attempt 1) raises 502; all subsequent calls succeed
-    assert total_call_count >= 2
+    assert agent_calls == 2
     assert len(posted) == 1
     assert "Single-agent recovered." in posted[0]["text"]
     assert "API KEY NOT FOUND" not in posted[0]["text"]

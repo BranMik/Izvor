@@ -950,15 +950,19 @@ async def test_rubric_judge_system_prompt_restricts_fatal_flaws_to_severe_failur
     assert "mild cross-domain framing" in system_prompt
 
 
+class _EvalIsolationSpyStop(Exception):
+    """Sentinel raised by the eval_isolation spy to short-circuit before real setup."""
+
+
 @pytest.mark.anyio
 async def test_debate_suite_passes_copy_guardrail_signatures_true(tmp_path: Path):
-    """Plan 269/270: run_debate_suite must invoke eval_isolation with copy_guardrail_signatures=True
+    """Plan 269/270/271: run_debate_suite must invoke eval_isolation with copy_guardrail_signatures=True
     so the guardrail service points at the real 203-signature lancedb, not an empty temp dir.
-    Verified behaviorally by spying on the runtime kwarg instead of inspecting source."""
+    Verified behaviorally by spying on the runtime kwarg and short-circuiting before any
+    main/LLM/filesystem setup to avoid slow imports and leaked workflow files."""
     import json
     from unittest.mock import MagicMock, patch
 
-    from tests.evals.isolation import eval_isolation as real_eval_isolation
     from tests.evals.suites.debate_eval import run_debate_suite
 
     case_file = tmp_path / "debate_one_case.jsonl"
@@ -979,7 +983,7 @@ async def test_debate_suite_passes_copy_guardrail_signatures_true(tmp_path: Path
 
     def spy_eval_isolation(*args, **kwargs):
         captured_kwargs.append(kwargs.get("copy_guardrail_signatures"))
-        return real_eval_isolation(*args, **kwargs)
+        raise _EvalIsolationSpyStop
 
     spend_tracker = SpendTracker(max_cost_usd=1.0)
     judge = MagicMock()
@@ -994,5 +998,6 @@ async def test_debate_suite_passes_copy_guardrail_signatures_true(tmp_path: Path
 
     assert captured_kwargs == [True]
     assert len(summary.cases) == 1
+    assert "_EvalIsolationSpyStop" in (summary.cases[0].error or "")
 
 
