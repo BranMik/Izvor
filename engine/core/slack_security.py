@@ -135,21 +135,22 @@ def _get_effective_cidrs(env: Mapping[str, str] | None) -> str:
     return os.environ.get("TRUSTED_PROXY_CIDRS", _DEFAULT_TRUSTED_PROXY_CIDRS)
 
 
-def _get_effective_ip_header(env: Mapping[str, str] | None) -> str:
-    raw = None
+def _get_effective_ip_header(env: Mapping[str, str] | None) -> str | None:
+    """Resolves the forwarded-IP header to inspect. Returns None on invalid config (fail closed)."""
     if env is not None and "TRUSTED_IP_HEADER" in env:
         raw = env["TRUSTED_IP_HEADER"]
     elif _trusted_ip_header_override is not None:
         raw = _trusted_ip_header_override
     else:
-        raw = os.environ.get("TRUSTED_IP_HEADER", _DEFAULT_TRUSTED_IP_HEADER)
-    header = (raw or "").strip().lower()
-    if header not in _ALLOWED_IP_HEADERS:
-        if header:
-            logger.warning(
-                f"[SECURITY] Invalid TRUSTED_IP_HEADER {raw!r}; falling back to {_DEFAULT_TRUSTED_IP_HEADER!r} (fail closed)."
-            )
+        raw = os.environ.get("TRUSTED_IP_HEADER")
+    if raw is None or not str(raw).strip():
         return _DEFAULT_TRUSTED_IP_HEADER
+    header = str(raw).strip().lower()
+    if header not in _ALLOWED_IP_HEADERS:
+        logger.warning(
+            f"[SECURITY] Invalid TRUSTED_IP_HEADER {raw!r}; ignoring forwarded headers (fail closed)."
+        )
+        return None
     return header
 
 
@@ -220,6 +221,8 @@ def _extract_client_ip(
         return fallback_host
 
     effective_header = _get_effective_ip_header(env)
+    if effective_header is None:
+        return fallback_host
     lower_headers = {str(k).lower(): str(v) for k, v in headers.items()} if headers else {}
     raw_value = lower_headers.get(effective_header, "").strip()
     if not raw_value:

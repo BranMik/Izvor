@@ -6,6 +6,7 @@ declarative SKILL.md MCP bindings, and external tool execution.
 import asyncio
 from contextlib import asynccontextmanager
 import json
+import sys
 from unittest.mock import AsyncMock, MagicMock
 import pytest
 
@@ -464,5 +465,226 @@ async def test_dar02_result_parsing_oserror_does_not_reexecute_tool():
         assert "bad stream read during parse" in data["error"]
         assert session.call_tool.await_count == 1  # never re-executed
         assert len(created) == 1
+    finally:
+        await mgr.shutdown()
+
+
+@pytest.mark.anyio
+async def test_da1_05_cross_task_teardown_with_real_task_group(caplog):
+    """DA1-05 positive: transport factory enters a real anyio.create_task_group() in Task A
+    (connect/discover), tool invoked from Task B, shutdown() from Task C — zero
+    'Attempted to exit cancel scope in a different task' errors and clean task-group exit."""
+    import anyio
+    import logging
+
+    _da405_server_config()
+    session = MagicMock()
+    session.initialize = AsyncMock()
+    session.list_tools = AsyncMock(return_value=MagicMock(tools=[]))
+    session.call_tool = AsyncMock(return_value=DummyCallToolResult("tg_call_ok"))
+
+    factory_state: dict = {}
+
+    @asynccontextmanager
+    async def tg_transport_factory(server_name, server_cfg):
+        async with anyio.create_task_group() as tg:
+            factory_state["tg"] = tg
+            yield session
+        factory_state["exited_cleanly"] = True
+
+    mgr = McpClientManager()
+    mgr.configure_transport_factory(tg_transport_factory)
+
+    discovered = asyncio.Event()
+    called = asyncio.Event()
+    call_result: dict = {}
+
+    async def task_a_discover():
+        await mgr.discover_server_tools("github", force_refresh=True)
+        discovered.set()
+
+    async def task_b_call():
+        await discovered.wait()
+        call_result["res"] = await mgr.call_mcp_tool("github", "search_repos", {"q": "x"})
+        called.set()
+
+    async def task_c_shutdown():
+        await called.wait()
+        await mgr.shutdown()
+
+    try:
+        with caplog.at_level(logging.WARNING):
+            async with anyio.create_task_group() as outer:
+                outer.start_soon(task_a_discover)
+                outer.start_soon(task_b_call)
+                outer.start_soon(task_c_shutdown)
+
+        assert factory_state.get("exited_cleanly") is True
+        assert "tg_call_ok" in call_result.get("res", "")
+        assert len(mgr._sessions) == 0
+        assert not any(
+            "Attempted to exit cancel scope in a different task" in r.message for r in caplog.records
+        )
+    finally:
+        await mgr.shutdown()
+        mgr.reset_transport_factory()
+
+
+@pytest.mark.anyio
+async def test_da1_05_concurrent_caller_no_clobber_on_closed_entry():
+    """DA1-05 positive: 2 concurrent call_mcp_tool tasks share entry_1; Caller 1 raises
+    ConnectionError and marks entry_1.closed INSIDE call_lock before releasing it, then
+    reconnects entry_2. Caller 2 observes entry_1.closed (never invokes op_fn on entry_1,
+    never clobbers entry_2) and succeeds on entry_2."""
+    _da405_server_config()
+
+    session1 = MagicMock()
+    session1.initialize = AsyncMock()
+    c1_started = asyncio.Event()
+
+    async def _caller1_op(name, args):
+        c1_started.set()
+        # Give caller 2 time to block on entry_1.call_lock while caller 1 holds it
+        await asyncio.sleep(0.3)
+        raise ConnectionError("broken pipe")
+
+    session1.call_tool = AsyncMock(side_effect=_caller1_op)
+
+    session2 = MagicMock()
+    session2.initialize = AsyncMock()
+    session2.call_tool = AsyncMock(return_value=DummyCallToolResult("ok_session2"))
+
+    created: list = []
+
+    @asynccontextmanager
+    async def pool_factory(server_name, server_cfg):
+        sess = session1 if not created else session2
+        created.append(sess)
+        yield sess
+
+    mgr = McpClientManager()
+    mgr.configure_transport_factory(pool_factory)
+    results: dict = {}
+
+    async def caller1():
+        results["c1"] = await mgr.call_mcp_tool("github", "search_repos", {"q": "1"})
+
+    async def caller2():
+        await c1_started.wait()
+        await asyncio.sleep(0.05)  # ensure caller 2 is queued on entry_1.call_lock
+        results["c2"] = await mgr.call_mcp_tool("github", "search_repos", {"q": "2"})
+
+    try:
+        await asyncio.gather(caller1(), caller2())
+
+        # entry_1 saw exactly ONE op_fn invocation (caller 1); caller 2 never fired on entry_1
+        assert session1.call_tool.await_count == 1
+        # Both callers ultimately succeeded on the reconnected entry_2
+        assert results["c1"] == "ok_session2"
+        assert results["c2"] == "ok_session2"
+        assert session2.call_tool.await_count == 2
+        assert len(created) == 2  # exactly one reconnect, entry_2 not clobbered
+        assert len(mgr._sessions) == 1  # only entry_2 remains cached
+    finally:
+        await mgr.shutdown()
+        mgr.reset_transport_factory()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object confinement test")
+@pytest.mark.anyio
+async def test_da1_05_windows_stdio_subprocess_is_in_job_and_terminates(tmp_path):
+    """DA1-05 positive (Windows only): a real local Python stdio MCP server spawned via
+    McpClientManager (no mock transport factory) reports IsProcessInJob(GetCurrentProcess())
+    == True; after shutdown() from a different asyncio.Task the child PID terminates within 3s."""
+    import ctypes
+    import sys
+
+    server_script = tmp_path / "job_probe_server.py"
+    server_script.write_text(
+        "\n".join([
+            "import ctypes",
+            "import json",
+            "import os",
+            "from mcp.server.mcpserver import MCPServer",
+            "",
+            "server = MCPServer('win_job_probe')",
+            "",
+            "@server.tool()",
+            "def job_info() -> str:",
+            "    in_job = False",
+            "    try:",
+            "        k32 = ctypes.windll.kernel32",
+            "        # 64-bit handles must be passed as c_void_p, otherwise ctypes truncates them",
+            "        k32.IsProcessInJob.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_bool)]",
+            "        k32.GetCurrentProcess.restype = ctypes.c_void_p",
+            "        res = ctypes.c_bool(False)",
+            "        ok = k32.IsProcessInJob(k32.GetCurrentProcess(), None, ctypes.byref(res))",
+            "        in_job = bool(ok and res.value)",
+            "    except Exception:",
+            "        in_job = False",
+            "    return json.dumps({'pid': os.getpid(), 'in_job': in_job})",
+            "",
+            "if __name__ == '__main__':",
+            "    server.run('stdio')",
+            "",
+        ]),
+        encoding="utf-8",
+    )
+
+    set_mcp_servers({
+        "win_job_probe": {
+            "enabled": True,
+            "transport": "stdio",
+            "command": sys.executable,
+            "args": [str(server_script)],
+            "timeout_seconds": 15.0,
+        }
+    }, save=False)
+
+    mgr = McpClientManager()
+    try:
+        tools = await mgr.discover_server_tools("win_job_probe", force_refresh=True)
+        assert any(t.raw_name == "job_info" for t in tools)
+
+        res = await mgr.call_mcp_tool("win_job_probe", "job_info", {})
+        data = json.loads(res)
+        assert data["in_job"] is True
+        child_pid = int(data["pid"])
+
+        # Shutdown from a DIFFERENT asyncio.Task than the one that spawned the session
+        shutdown_task = asyncio.create_task(mgr.shutdown())
+        await asyncio.wait_for(shutdown_task, timeout=15.0)
+
+        # The child process must terminate cleanly within 3 seconds
+        import time
+
+        k32 = ctypes.windll.kernel32
+        # 64-bit handles must be passed as c_void_p, otherwise ctypes truncates them
+        k32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_bool, ctypes.c_uint32]
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.GetExitCodeProcess.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_ulong)]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        SYNCHRONIZE = 0x00100000
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        deadline = time.monotonic() + 3.0
+        terminated = False
+        while time.monotonic() < deadline:
+            handle = k32.OpenProcess(SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, child_pid)
+            if not handle:
+                # Process object fully released -> terminated cleanly
+                terminated = True
+                break
+            try:
+                if k32.WaitForSingleObject(handle, 200) == 0:
+                    exit_code = ctypes.c_ulong(0)
+                    assert k32.GetExitCodeProcess(handle, ctypes.byref(exit_code)) != 0
+                    assert exit_code.value != 259  # 259 == STILL_ACTIVE
+                    terminated = True
+                    break
+            finally:
+                k32.CloseHandle(handle)
+            await asyncio.sleep(0.05)
+        assert terminated, f"child pid {child_pid} did not terminate within 3s"
     finally:
         await mgr.shutdown()

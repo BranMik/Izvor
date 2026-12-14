@@ -461,3 +461,55 @@ async def test_hitl_strict_privacy_threads_token_mapping_and_masks_stored_args(s
         reset_llm_completion_fn()
         reset_post_agent_response()
         reset_token()
+
+
+@pytest.mark.anyio
+async def test_da1_04_mcp_inbound_privacy_toggle_gates_pii_masking_not_secret_scan():
+    """DA1-04 positive: strict_privacy_mode_enabled=False preserves emails (no <EMAIL_0>)
+    while leaked secrets are STILL blocked by scan_output_for_secrets; strict=True masks both.
+    Verified for both sanitize_inbound_mcp_result and async_sanitize_inbound_mcp_result."""
+    from config_store.system_settings import system_settings_manager
+    from services.mcp.security_bridge import (
+        async_sanitize_inbound_mcp_result,
+        sanitize_inbound_mcp_result,
+    )
+
+    orig_strict = system_settings_manager.is_strict_privacy_mode_enabled()
+    email_payload = "Contact alice@example.com for details"
+    secret_payload = "key sk-1234567890abcdef1234567890abcdef"
+    combined_payload = "Contact alice@example.com, key sk-1234567890abcdef1234567890abcdef"
+    try:
+        # strict OFF: email preserved, secret still blocked (sync + async)
+        system_settings_manager.set_strict_privacy_mode_enabled(False, save=False)
+        res_email = sanitize_inbound_mcp_result(email_payload)
+        assert "alice@example.com" in res_email
+        assert "<EMAIL_0>" not in res_email
+
+        res_secret = sanitize_inbound_mcp_result(secret_payload)
+        data_secret = json.loads(res_secret)
+        assert data_secret.get("isError") is True
+        assert "secret detected" in data_secret.get("error", "")
+
+        res_combined = sanitize_inbound_mcp_result(combined_payload)
+        assert json.loads(res_combined).get("isError") is True  # sk-... still blocks the whole result
+
+        ares_email = await async_sanitize_inbound_mcp_result(email_payload)
+        assert "alice@example.com" in ares_email
+        assert "<EMAIL_0>" not in ares_email
+        ares_secret = await async_sanitize_inbound_mcp_result(secret_payload)
+        assert json.loads(ares_secret).get("isError") is True
+
+        # strict ON: email masked to <EMAIL_0>, secret still blocked (sync + async)
+        system_settings_manager.set_strict_privacy_mode_enabled(True, save=False)
+        res_email_on = sanitize_inbound_mcp_result(email_payload)
+        assert "<EMAIL_0>" in res_email_on
+        assert "alice@example.com" not in res_email_on
+        ares_email_on = await async_sanitize_inbound_mcp_result(email_payload)
+        assert "<EMAIL_0>" in ares_email_on
+        assert "alice@example.com" not in ares_email_on
+        res_secret_on = sanitize_inbound_mcp_result(secret_payload)
+        assert json.loads(res_secret_on).get("isError") is True
+        ares_secret_on = await async_sanitize_inbound_mcp_result(combined_payload)
+        assert json.loads(ares_secret_on).get("isError") is True
+    finally:
+        system_settings_manager.set_strict_privacy_mode_enabled(orig_strict, save=False)

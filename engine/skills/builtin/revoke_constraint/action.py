@@ -62,7 +62,9 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any] 
         msg = "🗑️ *Revoked constraint*: Thread workflow override cleared. Reverted to workspace default."
     else:
         # Per-key modifier revocation: if target matches a key in existing format modifiers,
-        # remove only that key while leaving sibling modifiers intact.
+        # remove only that key while leaving sibling modifiers intact. A registered
+        # prompt_modifier skill that is not currently active gets a clean confirmation
+        # instead of an "Unknown Revoke Target" error.
         existing_mods = thread_state_manager.get_format_modifiers(channel_id, thread_ts)
         if isinstance(existing_mods, dict) and target in existing_mods:
             del existing_mods[target]
@@ -72,8 +74,24 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any] 
                 thread_state_manager.clear_format_modifiers(channel_id, thread_ts)
             msg = f"🗑️ *Revoked constraint*: modifier `{target}` removed for this thread."
         else:
-            logger.warning(f"[REVOKE CONSTRAINT ACTION] Unknown revoke target '{target}' for thread {channel_id}:{thread_ts}")
-            msg = f"⚠️ *Unknown Revoke Target*: `{target}`. Available: `max_words`, `min_words`, `scribe_max_words`, `scribe_min_words`, `exclude`, `include`, `language`, `modifiers`, a specific modifier name, `workflow`, `all`."
+            is_registered_mod_skill = False
+            try:
+                from core.registry import get_skill_registry
+
+                skill_registry = get_skill_registry()
+                sk = (
+                    skill_registry.resolve_skill(target)
+                    if hasattr(skill_registry, "resolve_skill")
+                    else skill_registry.get(target)
+                )
+                is_registered_mod_skill = bool(sk and getattr(sk, "scope", "") == "prompt_modifier")
+            except (AttributeError, KeyError, TypeError, ValueError):
+                is_registered_mod_skill = False
+            if is_registered_mod_skill:
+                msg = f"🗑️ *Revoked constraint*: modifier `{target}` was not active on this thread."
+            else:
+                logger.warning(f"[REVOKE CONSTRAINT ACTION] Unknown revoke target '{target}' for thread {channel_id}:{thread_ts}")
+                msg = f"⚠️ *Unknown Revoke Target*: `{target}`. Available: `max_words`, `min_words`, `scribe_max_words`, `scribe_min_words`, `exclude`, `include`, `language`, `modifiers`, a specific modifier name, `workflow`, `all`."
 
     if channel_id and thread_ts and msg:
         try:

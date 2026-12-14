@@ -855,3 +855,194 @@ def test_global_requires_admin_skill_blocked_for_non_admin_caller(tmp_path):
     assert "global_admin_ops" in reg.get_skills_catalog_prompt(allowed_skills=["global_admin_ops"])
 
 
+
+
+# ---------------------------------------------------------------------------
+# DA1-02 — prompt_modifier scope enforcement, explicit slash origin for admin
+# modifiers, primitive sanitization, and per-key /revoke_constraint
+# ---------------------------------------------------------------------------
+
+@pytest.mark.anyio
+async def test_da1_02_non_prompt_modifier_and_admin_mods_injected_nowhere():
+    """DA1-02 negative: modifiers for non-prompt_modifier skills (web_research/grant_skill)
+    or unregistered admin keys inject ZERO SKILL.md instructions into role=system prompts,
+    and are never persisted by handle_slash_directives — for non-admin AND admin callers
+    without explicit slash origin."""
+    from orchestration.thread_state import thread_state_manager
+    from pipeline.directive_parser.parser import ParsedDirectives
+    from orchestration.stages.directive_handlers import handle_slash_directives
+    from prompts.builder import build_agent_prompt
+
+    ch = "C_DA1_02_NEG"
+    ts = "1730000000.0001"
+    thread_state_manager.clear_state(ch, ts)
+    malicious_modifiers = {
+        "web_research": "INJECT_WEB_RESEARCH_TRUE",
+        "grant_skill": "INJECT_GRANT_SKILL_TRUE",
+        "custom_admin_mod": "INJECT_ADMIN_VAL",
+    }
+
+    try:
+        # 1. Direct prompt-builder injection attempt -> nothing rendered into system prompt
+        prompt = build_agent_prompt(agent_key="agent-10001", modifiers=dict(malicious_modifiers))
+        for marker in ("INJECT_WEB_RESEARCH_TRUE", "INJECT_GRANT_SKILL_TRUE", "INJECT_ADMIN_VAL"):
+            assert marker not in prompt
+        assert "DIRECTIVE: WEB_RESEARCH" not in prompt
+        assert "DIRECTIVE: GRANT_SKILL" not in prompt
+        assert "DIRECTIVE: CUSTOM_ADMIN_MOD" not in prompt
+
+        # 2. handle_slash_directives with non-admin caller -> nothing persisted
+        for admin in (False, True):
+            thread_state_manager.set_format_modifiers(ch, ts, {})
+            ctx = TurnContext(
+                channel_id=ch,
+                thread_ts=ts,
+                raw_text="hello there",
+                user_id="U_ADMIN" if admin else "U_REGULAR",
+                is_bot_trigger=False,
+            )
+            ctx.actions = []
+            ctx.modifiers = dict(malicious_modifiers)
+            directives = ParsedDirectives(
+                cleaned_prompt="hello there",
+                explicit_slash_modifiers=set(),  # NOT from an explicit slash command
+            )
+            with patch("core.config.is_slack_admin", return_value=admin):
+                await handle_slash_directives(ctx, directives, AsyncMock())
+            persisted = thread_state_manager.get_format_modifiers(ch, ts) or {}
+            assert persisted == {}, f"admin={admin}: unexpected persisted modifiers {persisted}"
+    finally:
+        thread_state_manager.clear_state(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_da1_02_admin_prompt_modifier_requires_explicit_slash_origin():
+    """DA1-02 negative: an admin-required prompt_modifier skill is rejected with
+    UNAUTHORIZED_DIRECTIVE_ATTEMPT even for an ADMIN caller when it did not originate
+    from an explicit slash command; allowed when it did (slash origin)."""
+    from orchestration.thread_state import thread_state_manager
+    from pipeline.directive_parser.parser import ParsedDirectives
+    from orchestration.stages.directive_handlers import handle_slash_directives
+    from skills.registry import SkillDefinition, skill_registry
+
+    admin_mod_skill = SkillDefinition(
+        name="admin_only_mod",
+        display_name="Admin Only Mod",
+        description="admin-gated prompt modifier",
+        instructions="### DIRECTIVE: ADMIN_ONLY_MOD\nSecret admin instruction {value}",
+        scope="prompt_modifier",
+        requires_admin=True,
+    )
+    skill_registry.register_skill_definition_for_tests(admin_mod_skill)
+
+    ch = "C_DA1_02_ADMIN"
+    ts = "1730000100.0001"
+    thread_state_manager.clear_state(ch, ts)
+    audit_events: list[dict] = []
+
+    def _capture_audit(**kwargs):
+        audit_events.append(kwargs)
+        return kwargs
+
+    try:
+        with patch("core.config.is_slack_admin", return_value=True):
+            # Case 1: admin caller but NO explicit slash origin -> blocked + audited, not persisted
+            ctx = TurnContext(
+                channel_id=ch, thread_ts=ts, raw_text="hello", user_id="U_ADMIN", is_bot_trigger=False
+            )
+            ctx.actions = []
+            ctx.modifiers = {"admin_only_mod": "sneaky"}
+            directives = ParsedDirectives(cleaned_prompt="hello", explicit_slash_modifiers=set())
+            with patch("services.audit_logger.log_audit_event", side_effect=_capture_audit):
+                await handle_slash_directives(ctx, directives, AsyncMock())
+            persisted = thread_state_manager.get_format_modifiers(ch, ts) or {}
+            assert "admin_only_mod" not in persisted
+            assert any(
+                ev.get("event_type") == "UNAUTHORIZED_DIRECTIVE_ATTEMPT"
+                and ev.get("action") == "admin_only_mod"
+                for ev in audit_events
+            )
+
+            # Case 2: explicit slash origin + admin -> persisted (sanitized)
+            audit_events.clear()
+            thread_state_manager.set_format_modifiers(ch, ts, {})
+            ctx2 = TurnContext(
+                channel_id=ch, thread_ts=ts, raw_text="/admin_only_mod hello", user_id="U_ADMIN", is_bot_trigger=False
+            )
+            ctx2.actions = []
+            ctx2.modifiers = {"admin_only_mod": "hello"}
+            directives2 = ParsedDirectives(cleaned_prompt="", explicit_slash_modifiers={"admin_only_mod"})
+            await handle_slash_directives(ctx2, directives2, AsyncMock())
+            persisted2 = thread_state_manager.get_format_modifiers(ch, ts) or {}
+            assert persisted2.get("admin_only_mod") == "hello"
+    finally:
+        skill_registry.remove_skill_definition_for_tests("admin_only_mod")
+        thread_state_manager.clear_state(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_da1_02_custom_modifier_sanitized_render_and_per_key_revoke():
+    """DA1-02 positive: a registered scope=prompt_modifier skill renders sanitized
+    (<=128 chars, no <>/control chars) in build_agent_prompt, and /revoke_constraint
+    <name> removes ONLY that key while leaving sibling modifiers intact."""
+    from types import SimpleNamespace
+
+    from orchestration.thread_state import thread_state_manager
+    from prompts.builder import build_agent_prompt
+    from skills.builtin.revoke_constraint.action import run as revoke_run
+    from skills.registry import SkillDefinition, skill_registry
+
+    tone_skill = SkillDefinition(
+        name="custom_tone_mod",
+        display_name="Custom Tone",
+        description="custom tone prompt modifier",
+        instructions="### DIRECTIVE: CUSTOM_TONE_MOD\nApply this tone: {value}",
+        scope="prompt_modifier",
+        requires_admin=False,
+    )
+    skill_registry.register_skill_definition_for_tests(tone_skill)
+
+    ch = "C_DA1_02_POS"
+    ts = "1730000200.0001"
+    thread_state_manager.clear_state(ch, ts)
+    dirty_value = "x" * 200 + "<script>alert(1)</script>" + "\r\n\x00"
+    try:
+        # 1. build_agent_prompt renders the modifier sanitized
+        prompt = build_agent_prompt(
+            agent_key="agent-10001",
+            modifiers={"custom_tone_mod": dirty_value},
+        )
+        assert "### DIRECTIVE: CUSTOM_TONE_MOD" in prompt
+        tone_line = next(
+            line for line in prompt.splitlines() if line.startswith("Apply this tone: ")
+        )
+        rendered_value = tone_line[len("Apply this tone: "):]
+        assert len(rendered_value) <= 128
+        assert "<" not in rendered_value and ">" not in rendered_value
+        assert all(ord(c) >= 32 and ord(c) != 127 for c in rendered_value)
+        assert "script" not in rendered_value
+
+        # 2. /revoke_constraint removes ONLY the targeted key, sibling stays intact
+        thread_state_manager.set_format_modifiers(
+            ch, ts, {"custom_tone_mod": "clean-value", "sibling_mod": "keepme"}
+        )
+        ctx = SimpleNamespace(input=SimpleNamespace(channel_id=ch, thread_ts=ts))
+        with patch("services.slack.post_system_message", new_callable=AsyncMock) as mock_post:
+            result = await revoke_run(ctx, {"target": "custom_tone_mod"})
+        assert result is not None and result.get("ok") is True
+        remaining = thread_state_manager.get_format_modifiers(ch, ts) or {}
+        assert "custom_tone_mod" not in remaining
+        assert remaining.get("sibling_mod") == "keepme"
+        posted_text = mock_post.call_args.kwargs.get("text", "")
+        assert "custom_tone_mod" in posted_text and "removed" in posted_text
+
+        # 3. Revoking a registered-but-inactive modifier posts a clean confirmation (not Unknown Target)
+        with patch("services.slack.post_system_message", new_callable=AsyncMock) as mock_post2:
+            result2 = await revoke_run(ctx, {"target": "custom_tone_mod"})
+        assert result2 is not None and result2.get("ok") is True
+        posted_text2 = mock_post2.call_args.kwargs.get("text", "")
+        assert "was not active on this thread" in posted_text2
+        assert "Unknown Revoke Target" not in posted_text2
+    finally:
+        skill_registry.remove_skill_definition_for_tests("custom_tone_mod")
+        thread_state_manager.clear_state(ch, ts)

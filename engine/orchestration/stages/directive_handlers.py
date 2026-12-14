@@ -647,11 +647,31 @@ async def handle_slash_directives(
             continue
         sk = registered_mod_skills[k]
         if getattr(sk, "requires_admin", False):
+            # Admin-gated modifiers are only honored from an explicit slash command — never
+            # from LLM-inferred or injected modifiers, even for admin callers.
+            if k not in getattr(directives, "explicit_slash_modifiers", set()):
+                logger.warning(
+                    f"[VALIDATION] Refusing admin-required prompt modifier '{k}' without explicit slash origin "
+                    f"on {ctx.input.channel_id}:{ctx.input.thread_ts}"
+                )
+                try:
+                    log_audit_event(
+                        event_type="UNAUTHORIZED_DIRECTIVE_ATTEMPT",
+                        actor={"type": "slack_user", "id": getattr(ctx.input, "user_id", None) or "unknown"},
+                        action=k,
+                        target=f"{ctx.input.channel_id}:{ctx.input.thread_ts}",
+                        details={"modifier": k, "origin": "non_slash_modifier"},
+                        severity="CRITICAL",
+                        status="BLOCKED",
+                    )
+                except Exception as ae:  # noqa: BLE001
+                    logger.error(f"[VALIDATION] Failed emitting audit for non-slash admin modifier: {ae}")
+                continue
             admin_check = await require_directive_admin(
                 ctx,
                 k,
                 _safe_post_sys_msg,
-                details={"modifier": k, "origin": "inferred_modifier"},
+                details={"modifier": k, "origin": "slash_modifier"},
             )
             if admin_check is not None:
                 continue

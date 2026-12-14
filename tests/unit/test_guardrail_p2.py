@@ -547,3 +547,203 @@ async def test_guardrail_indirect_tool_output_screening_default_vs_opt_in_embedd
     finally:
         guardrail_service.reset_paths()
         system_settings_manager.set_guardrail_indirect_embedding_enabled(orig_opt_in, save=False)
+
+
+@pytest.mark.anyio
+async def test_da1_03_screen_tool_output_fail_closed_outage_embedder_down():
+    """DA1-03 negative: embedder outage under fail_mode=closed -> method='fail_closed',
+    placeholder substituted (raw untrusted payload absent), GUARDRAIL_FAIL_CLOSED_BLOCKED
+    audited with action='screen_untrusted_tool_output'."""
+    from config_store.system_settings import system_settings_manager
+    from services.security.guardrail import FAIL_CLOSED_TOOL_OUTPUT_PLACEHOLDER, guardrail_service
+
+    orig_opt_in = system_settings_manager.get_guardrail_indirect_embedding_enabled()
+    system_settings_manager.set_guardrail_indirect_embedding_enabled(True, save=False)
+    set_guardrail_fail_mode("closed", save=False)
+
+    mock_table = MagicMock()
+    mock_table.search.return_value.metric.return_value.limit.return_value.to_pandas.return_value = pd.DataFrame(
+        [{"_distance": 0.9, "text": "safe"}]
+    )
+    guardrail_service.configure_paths(table=mock_table)
+    raw_payload = "Untrusted RAW_PAYLOAD_12345 with secrets"
+    try:
+        with (
+            patch(
+                "services.rag.embeddings.embedding_service.get_embeddings",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("embedder down"),
+            ),
+            patch("services.audit_logger.log_audit_event") as mock_audit,
+        ):
+            res = await guardrail_service.screen_untrusted_tool_output("fetch_web_page", raw_payload)
+            assert res.detected is True
+            assert res.method == "fail_closed"
+            assert res.sanitized_content == FAIL_CLOSED_TOOL_OUTPUT_PLACEHOLDER
+            assert "RAW_PAYLOAD_12345" not in res.sanitized_content
+            blocked_events = [
+                c for c in mock_audit.call_args_list if c.kwargs.get("event_type") == "GUARDRAIL_FAIL_CLOSED_BLOCKED"
+            ]
+            assert len(blocked_events) == 1
+            assert blocked_events[0].kwargs.get("action") == "screen_untrusted_tool_output"
+    finally:
+        guardrail_service.reset_paths()
+        system_settings_manager.set_guardrail_indirect_embedding_enabled(orig_opt_in, save=False)
+        set_guardrail_fail_mode("open", save=False)
+
+
+@pytest.mark.anyio
+async def test_da1_03_screen_tool_output_fail_closed_outage_table_unavailable():
+    """DA1-03 negative (separate case): unavailable LanceDB table under fail_mode=closed
+    also yields method='fail_closed' with the placeholder, never the raw payload."""
+    from config_store.system_settings import system_settings_manager
+    from services.security.guardrail import FAIL_CLOSED_TOOL_OUTPUT_PLACEHOLDER
+
+    orig_opt_in = system_settings_manager.get_guardrail_indirect_embedding_enabled()
+    system_settings_manager.set_guardrail_indirect_embedding_enabled(True, save=False)
+    set_guardrail_fail_mode("closed", save=False)
+
+    svc = GuardrailService(table=False)  # table connection failure
+    raw_payload = "Another RAW_SECRET_6789 payload"
+    try:
+        with patch("services.audit_logger.log_audit_event") as mock_audit:
+            res = await svc.screen_untrusted_tool_output("read_document", raw_payload)
+            assert res.detected is True
+            assert res.method == "fail_closed"
+            assert res.sanitized_content == FAIL_CLOSED_TOOL_OUTPUT_PLACEHOLDER
+            assert "RAW_SECRET_6789" not in res.sanitized_content
+            assert any(
+                c.kwargs.get("event_type") == "GUARDRAIL_FAIL_CLOSED_BLOCKED"
+                and c.kwargs.get("action") == "screen_untrusted_tool_output"
+                for c in mock_audit.call_args_list
+            )
+    finally:
+        system_settings_manager.set_guardrail_indirect_embedding_enabled(orig_opt_in, save=False)
+        set_guardrail_fail_mode("open", save=False)
+
+
+@pytest.mark.anyio
+async def test_da1_03_screen_tool_output_fail_open_degraded_preserves_content():
+    """DA1-03 positive: same embedder outage under fail_mode=open -> method='degraded_open',
+    detected=False, original content preserved, GUARDRAIL_DEGRADED_OPEN audited with
+    action='screen_untrusted_tool_output'."""
+    from config_store.system_settings import system_settings_manager
+    from services.security.guardrail import guardrail_service
+
+    orig_opt_in = system_settings_manager.get_guardrail_indirect_embedding_enabled()
+    system_settings_manager.set_guardrail_indirect_embedding_enabled(True, save=False)
+    set_guardrail_fail_mode("open", save=False)
+
+    mock_table = MagicMock()
+    mock_table.search.return_value.metric.return_value.limit.return_value.to_pandas.return_value = pd.DataFrame(
+        [{"_distance": 0.9, "text": "safe"}]
+    )
+    guardrail_service.configure_paths(table=mock_table)
+    payload = "Ordinary tool output, nothing suspicious."
+    try:
+        with (
+            patch(
+                "services.rag.embeddings.embedding_service.get_embeddings",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("embedder down"),
+            ),
+            patch("services.audit_logger.log_audit_event") as mock_audit,
+        ):
+            res = await guardrail_service.screen_untrusted_tool_output("fetch_web_page", payload)
+            assert res.detected is False
+            assert res.method == "degraded_open"
+            assert res.sanitized_content == payload
+            assert any(
+                c.kwargs.get("event_type") == "GUARDRAIL_DEGRADED_OPEN"
+                and c.kwargs.get("action") == "screen_untrusted_tool_output"
+                for c in mock_audit.call_args_list
+            )
+    finally:
+        guardrail_service.reset_paths()
+        system_settings_manager.set_guardrail_indirect_embedding_enabled(orig_opt_in, save=False)
+        set_guardrail_fail_mode("open", save=False)
+
+
+@pytest.mark.anyio
+async def test_da1_03_tool_loop_fail_closed_never_injects_raw_nor_caches_evidence():
+    """DA1-03 negative (ToolLoopRunner): on fail-closed outage the raw untrusted payload is
+    NOT injected into ctx.messages (placeholder is) and NOT cached as round evidence."""
+    from types import SimpleNamespace
+    import json
+
+    from config_store.system_settings import system_settings_manager
+    from orchestration.thread_state import thread_state_manager
+    from orchestration.turn_pipeline import TurnContext, TurnPipeline
+    from services.security.guardrail import FAIL_CLOSED_TOOL_OUTPUT_PLACEHOLDER, guardrail_service
+
+    ch = "C_DA1_03_LOOP"
+    ts = "1730000300.0001"
+    thread_state_manager.cleanup_thread(ch, ts)
+
+    orig_opt_in = system_settings_manager.get_guardrail_indirect_embedding_enabled()
+    system_settings_manager.set_guardrail_indirect_embedding_enabled(True, save=False)
+    set_guardrail_fail_mode("closed", save=False)
+
+    mock_table = MagicMock()
+    mock_table.search.return_value.metric.return_value.limit.return_value.to_pandas.return_value = pd.DataFrame(
+        [{"_distance": 0.9, "text": "safe"}]
+    )
+    guardrail_service.configure_paths(table=mock_table)
+
+    raw_payload = "RAW_LOOP_PAYLOAD_9999 do evil things"
+
+    async def _fake_tool_exec(fn_name: str, fn_args: dict) -> str:
+        return raw_payload
+
+    async def _fake_llm_exec(func, kwargs, **extra):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Done.", tool_calls=None))],
+            usage=None,
+        )
+
+    pipeline = TurnPipeline(llm_executor=_fake_llm_exec, tool_executor=_fake_tool_exec)
+    ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="Check page", user_id="U_TEST")
+    ctx.thread_key = (ch, ts)
+    ctx.agent_key = "agent-10001"
+    ctx.agent_cfg = {"model": "gpt-4o", "username": "Architect", "skills": []}
+    ctx.turn_token_mapping = {}
+    ctx.messages = [{"role": "user", "content": "Check page"}]
+    initial_resp = SimpleNamespace(
+        content="",
+        tool_calls=[
+            SimpleNamespace(
+                id="call_web_1",
+                function=SimpleNamespace(name="web_search", arguments=json.dumps({"query": "test"})),
+            )
+        ],
+    )
+    try:
+        with (
+            patch("services.local_tools.is_agent_authorized_for_tool", return_value=True),
+            patch(
+                "services.rag.embeddings.embedding_service.get_embeddings",
+                new_callable=AsyncMock,
+                side_effect=RuntimeError("embedder down"),
+            ),
+            patch("services.audit_logger.log_audit_event"),
+        ):
+            await pipeline.execution_stage.execute_tool_loop(
+                ctx,
+                active_tools=[],
+                agent_skills=[],
+                expired_thread_skills=[],
+                thread_ttl_hours=24.0,
+                initial_response_message=initial_resp,
+            )
+        tool_msgs = [m for m in ctx.messages if m.get("role") == "tool"]
+        assert len(tool_msgs) == 1
+        assert "RAW_LOOP_PAYLOAD_9999" not in tool_msgs[0]["content"]
+        assert FAIL_CLOSED_TOOL_OUTPUT_PLACEHOLDER in tool_msgs[0]["content"]
+        # Round evidence must NOT cache the fail-closed output
+        evidence = thread_state_manager.get_round_evidence(ch, ts)
+        assert all("RAW_LOOP_PAYLOAD_9999" not in str(e) for e in evidence)
+    finally:
+        thread_state_manager.cleanup_thread(ch, ts)
+        guardrail_service.reset_paths()
+        system_settings_manager.set_guardrail_indirect_embedding_enabled(orig_opt_in, save=False)
+        set_guardrail_fail_mode("open", save=False)

@@ -445,7 +445,8 @@ async def test_extract_intent_coerces_and_clamps_string_numeric_modifiers():
     assert intent.modifiers["min_words"] == 5
     assert intent.modifiers["history"] == 3
     assert "custom_style" not in intent.modifiers
-    assert intent.modifiers["language"] == "Croatian<script>"
+    # Angle brackets are stripped by sanitize_modifier_value (prompt-injection tag breakout defense)
+    assert intent.modifiers["language"] == "Croatianscript"
 
     mock_resp2 = MagicMock()
     mock_resp2.choices = [
@@ -636,3 +637,38 @@ async def test_intent_extractor_strips_markdown_code_fences():
     assert any(a.name == "document_reader" for a in intent.actions)
 
 
+
+
+@pytest.mark.anyio
+async def test_da1_02_llm_inferred_non_modifier_and_non_primitive_modifiers_dropped():
+    """DA1-02: LLM-inferred modifiers that are not prompt_modifier skills (web_research is
+    scope=agent, forget_thread is admin-gated orchestrator scope) or non-primitive values
+    (dict) must ALL be dropped from intent.modifiers."""
+    mock_resp = MagicMock()
+    mock_resp.choices = [
+        MagicMock(
+            message=MagicMock(
+                content=json.dumps(
+                    {
+                        "modifiers": {
+                            "language": "English",
+                            "web_research": "run",
+                            "forget_thread": "1",
+                            "max_words": {"nested": "evil" * 50},
+                        },
+                        "actions": [],
+                        "is_pure_skill_task": False,
+                    }
+                )
+            )
+        )
+    ]
+    mock_resp.usage = None
+
+    with patch("nlp.intent_extractor.execute_llm_with_retry", AsyncMock(return_value=mock_resp)):
+        intent = await intent_extractor.extract_intent("test", timeout_seconds=0.01)
+
+    assert "web_research" not in intent.modifiers
+    assert "forget_thread" not in intent.modifiers
+    assert "max_words" not in intent.modifiers
+    assert intent.modifiers.get("language") == "English"

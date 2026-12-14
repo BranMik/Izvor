@@ -190,6 +190,12 @@ class McpClientManager:
     def reset_transport_factory(self) -> None:
         """Resets the custom transport factory and clears sessions and discovery caches."""
         self._custom_transport_factory = None
+        # Best-effort cleanup of owner tasks so tests never leak pending MCP session owners.
+        for entry in list(self._sessions.values()):
+            entry.closed = True
+            entry.stop_event.set()
+            if entry.owner_task is not None and not entry.owner_task.done():
+                entry.owner_task.cancel()
         self._sessions.clear()
         self._server_connect_locks.clear()
         self._discovered_tools.clear()
@@ -392,50 +398,64 @@ class McpClientManager:
         timeout_sec: float,
     ) -> Any:
         """Executes op_fn on a managed session, reconnecting once on transient transport errors."""
-        for attempt in range(2):
+        transient_failures = 0
+        while True:
             entry = await self._get_or_connect_session(server_name, server_cfg)
+            should_close = False
             try:
                 async with entry.call_lock:
                     if entry.closed:
+                        # A concurrent caller already marked this session dead while we were
+                        # waiting on the lock: loop around to acquire the freshly reconnected
+                        # session WITHOUT burning a transient-failure retry attempt.
                         continue
-                    # DA-405: op_fn both performs the RPC and processes the result. Only
-                    # transport-layer errors (_TRANSIENT_MCP_ERRORS) may trigger a reconnect
-                    # + re-execution; anything else raised here (protocol MCPError, or
-                    # result-processing RuntimeError/ValueError/...) propagates immediately
-                    # so call_mcp_tool can return it as error JSON — the tool is never
-                    # re-executed.
-                    return await asyncio.wait_for(op_fn(entry.session), timeout=timeout_sec)
-            except asyncio.TimeoutError:
-                entry.closed = True
-                await self._close_server_session(server_name, expected_entry=entry)
-                raise
-            except MCPError as exc:
-                # DA-405 / DAR-02: never retry an MCPError (call may have reached the server),
-                # but evict the cached persistent session if the SDK signaled a dead transport
-                # (CONNECTION_CLOSED / REQUEST_TIMEOUT) so subsequent calls are not poisoned.
-                err_code = getattr(exc, "code", None)
-                if err_code is None:
-                    err_code = getattr(getattr(exc, "error", None), "code", None)
-                if err_code in (CONNECTION_CLOSED, REQUEST_TIMEOUT):
-                    logger.warning(
-                        f"[MCP_CLIENT] Transport-level MCPError (code={err_code}) on '{server_name}'; "
-                        "evicting dead session (no retry)."
-                    )
-                    entry.closed = True
+                    try:
+                        # DA-405: op_fn both performs the RPC and processes the result. Only
+                        # transport-layer errors (_TRANSIENT_MCP_ERRORS) may trigger a reconnect
+                        # + re-execution; anything else raised here (protocol MCPError, or
+                        # result-processing RuntimeError/ValueError/...) propagates immediately
+                        # so call_mcp_tool can return it as error JSON — the tool is never
+                        # re-executed.
+                        return await asyncio.wait_for(op_fn(entry.session), timeout=timeout_sec)
+                    except asyncio.TimeoutError:
+                        # Mark closed INSIDE the lock so a concurrent caller waking up on
+                        # call_lock observes entry.closed before the lock is released.
+                        entry.closed = True
+                        should_close = True
+                        raise
+                    except MCPError as exc:
+                        # DA-405 / DAR-02: never retry an MCPError (call may have reached the server),
+                        # but evict the cached persistent session if the SDK signaled a dead transport
+                        # (CONNECTION_CLOSED / REQUEST_TIMEOUT) so subsequent calls are not poisoned.
+                        err_code = getattr(exc, "code", None)
+                        if err_code is None:
+                            err_code = getattr(getattr(exc, "error", None), "code", None)
+                        if err_code in (CONNECTION_CLOSED, REQUEST_TIMEOUT):
+                            logger.warning(
+                                f"[MCP_CLIENT] Transport-level MCPError (code={err_code}) on '{server_name}'; "
+                                "evicting dead session (no retry)."
+                            )
+                            entry.closed = True
+                            should_close = True
+                        else:
+                            logger.warning(
+                                f"[MCP_CLIENT] MCP protocol error on '{server_name}' (no retry, tool not re-executed): {exc}"
+                            )
+                        raise
+                    except _TRANSIENT_MCP_ERRORS as exc:
+                        logger.warning(
+                            f"[MCP_CLIENT] Transient connection error on '{server_name}' "
+                            f"(failure {transient_failures + 1}): {exc}"
+                        )
+                        entry.closed = True
+                        should_close = True
+                        transient_failures += 1
+                        if transient_failures >= 2:
+                            raise
+            finally:
+                if should_close:
+                    # Close OUTSIDE entry.call_lock so teardown never blocks lock holders.
                     await self._close_server_session(server_name, expected_entry=entry)
-                else:
-                    logger.warning(
-                        f"[MCP_CLIENT] MCP protocol error on '{server_name}' (no retry, tool not re-executed): {exc}"
-                    )
-                raise
-            except _TRANSIENT_MCP_ERRORS as exc:
-                logger.warning(
-                    f"[MCP_CLIENT] Transient connection error on '{server_name}' (attempt {attempt + 1}/2): {exc}"
-                )
-                entry.closed = True
-                await self._close_server_session(server_name, expected_entry=entry)
-                if attempt == 1:
-                    raise
 
     async def discover_server_tools(
         self,

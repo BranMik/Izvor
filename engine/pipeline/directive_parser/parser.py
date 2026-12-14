@@ -47,7 +47,7 @@ def is_stop_command(raw_text: str, is_mention_or_dm: bool = False) -> bool:
     return skill_registry.is_stop_command(raw_text, is_mention_or_dm=is_mention_or_dm)
 
 
-_CONTROL_CHARS_RE = re.compile(r"[\r\n\x00-\x1f\x7f]")
+_CONTROL_AND_ANGLE_RE = re.compile(r"[\r\n\x00-\x1f\x7f<>]")
 MAX_MODIFIER_VALUE_LEN = 128
 
 
@@ -55,14 +55,15 @@ def sanitize_modifier_value(value: Any) -> str | int | float | bool | None:
     """
     Canonical sanitizer for prompt-modifier values.
     Only primitive scalars (str/int/float/bool) are permitted; dict/list/None are rejected.
-    Strings are stripped of ASCII control chars, trimmed, capped at 128 chars, and rejected
-    if empty after sanitization. Returns None when the value is not allowed.
+    Strings are stripped of ASCII control chars AND angle brackets (prompt-injection tag
+    breakout), trimmed, capped at 128 chars, and rejected if empty after sanitization.
+    Returns None when the value is not allowed.
     """
     if isinstance(value, bool) or isinstance(value, int) or isinstance(value, float):
         return value
     if not isinstance(value, str):
         return None
-    cleaned = _CONTROL_CHARS_RE.sub("", value).strip()[:MAX_MODIFIER_VALUE_LEN]
+    cleaned = _CONTROL_AND_ANGLE_RE.sub("", value).strip()[:MAX_MODIFIER_VALUE_LEN]
     if not cleaned:
         return None
     return cleaned
@@ -81,6 +82,7 @@ class ParsedDirectives:
     actions: list[ActionDirective] = field(default_factory=list)
     modifiers: dict[str, Any] = field(default_factory=dict)
     attachments: list[MediaAttachment] = field(default_factory=list)
+    explicit_slash_modifiers: set[str] = field(default_factory=set)
 
     detected_language: str | None = None
     is_pure_skill_task: bool = False
@@ -252,6 +254,7 @@ class DirectiveParser:
 
         actions: list[ActionDirective] = []
         modifiers: dict[str, Any] = {}
+        explicit_slash_modifiers: set[str] = set()
         text_cleaned = raw_text
 
         excluded: list[str] = []
@@ -498,6 +501,10 @@ class DirectiveParser:
         except (AttributeError, KeyError, re.error, TypeError, ValueError, IndexError) as e:
             logger.debug(f"[DIRECTIVE PARSER] Skill registry slash check error: {e}")
 
+        # Snapshot the modifiers that came from explicit slash commands BEFORE any
+        # LLM-inferred modifiers are merged in (admin-gated modifiers must require this origin).
+        explicit_slash_modifiers = set(modifiers.keys())
+
         # Skip micro-LLM intent extraction for strictly standalone commands (e.g. list_skills, revoke_constraint)
         # or admin commands when no substantive prompt text remains to evaluate.
         def _is_exclusive_action(a_name: str) -> bool:
@@ -621,9 +628,9 @@ class DirectiveParser:
                     if mk not in _allowed_llm_mod_keys:
                         continue
                     sanitized = sanitize_modifier_value(mv)
-                    if sanitized is None and not isinstance(mv, (int, float, bool)):
+                    if sanitized is None:
                         continue
-                    modifiers[mk] = sanitized if sanitized is not None else mv
+                    modifiers[mk] = sanitized
 
             llm_actions = intent.actions or []
             for act in llm_actions:
@@ -656,6 +663,7 @@ class DirectiveParser:
             modifiers=modifiers,
             detected_language=detected_language,
             is_pure_skill_task=is_pure_skill,
+            explicit_slash_modifiers=explicit_slash_modifiers,
         )
 
 

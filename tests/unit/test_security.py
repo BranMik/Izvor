@@ -300,3 +300,104 @@ def test_pii_masker_hardened_secrets_amex_phone_boundaries_and_missing_ner_warni
         set_pii_ner_models(orig_models, save=False)
 
 
+
+
+def test_da1_01_trusted_ip_header_cf_opt_in_and_invalid_fails_closed(caplog):
+    """DA1-01: TRUSTED_IP_HEADER selects exactly one forwarded header; an invalid value
+    fails CLOSED (returns the trusted peer host, never parses X-Forwarded-For)."""
+    import logging
+
+    from core.slack_security import _extract_client_ip
+
+    # Positive: opt-in to Cloudflare header, trusted peer reads CF-Connecting-IP only
+    env = {"TRUST_PROXY_HEADERS": "1", "TRUSTED_IP_HEADER": "cf-connecting-ip"}
+    ip = _extract_client_ip(
+        {"X-Forwarded-For": "203.0.113.10", "CF-Connecting-IP": "198.51.100.5"},
+        env=env,
+        fallback_host="127.0.0.1",
+    )
+    assert ip == "198.51.100.5"
+
+    # Negative: typo'd/invalid header name fails closed -> peer host, XFF is NOT parsed
+    bad_env = {"TRUST_PROXY_HEADERS": "1", "TRUSTED_IP_HEADER": "cf-conecting-ip"}
+    with caplog.at_level(logging.WARNING, logger="core.slack_security"):
+        ip_bad = _extract_client_ip(
+            {"X-Forwarded-For": "203.0.113.10", "CF-Connecting-IP": "198.51.100.5"},
+            env=bad_env,
+            fallback_host="127.0.0.1",
+        )
+    assert ip_bad == "127.0.0.1"
+    assert any("Invalid TRUSTED_IP_HEADER" in r.message and "fail closed" in r.message for r in caplog.records)
+
+    # Positive: XFF chain with trusted loopback peer -> rightmost untrusted hop
+    xff_env = {
+        "TRUST_PROXY_HEADERS": "true",
+        "TRUSTED_PROXY_CIDRS": "127.0.0.1/8,::1/128",
+        "TRUSTED_IP_HEADER": "x-forwarded-for",
+    }
+    ip_xff = _extract_client_ip(
+        {"X-Forwarded-For": "1.1.1.1, 203.0.113.5, 127.0.0.1"},
+        env=xff_env,
+        fallback_host="127.0.0.1",
+    )
+    assert ip_xff == "203.0.113.5"
+
+
+def test_da1_01_rate_limiter_lockout_retained_under_single_hit_flood():
+    """DA1-01: a locked-out IP stays blocked even when 20 single-hit IPs flood the bounded tracker."""
+    from services.rate_limiter import SlidingWindowIPRateLimiter
+
+    limiter = SlidingWindowIPRateLimiter(max_entries=5)
+    locked_ip = "198.51.100.1"
+
+    # 3 hits with max_requests=3 -> at the lockout threshold (is_blocked uses >=)
+    for _ in range(3):
+        limiter.check_and_record(locked_ip, max_requests=3, window_seconds=60.0)
+    blocked, count = limiter.is_blocked(locked_ip, max_requests=3, window_seconds=60.0)
+    assert blocked is True
+    assert count == 3
+
+    # Flood with 20 distinct single-hit IPs, far exceeding max_entries=5
+    for i in range(20):
+        limiter.check_and_record(f"10.66.0.{i}", max_requests=3, window_seconds=60.0)
+
+    # The locked-out entry must NOT have been evicted by the flood
+    blocked_after, count_after = limiter.is_blocked(locked_ip, max_requests=3, window_seconds=60.0)
+    assert blocked_after is True
+    assert count_after == 3
+
+
+def test_da1_01_verify_slack_signature_propagates_real_peer_ip():
+    """DA1-01: verify_slack_signature attributes AUTH_FAILURE audits to the real TCP peer IP."""
+    import time as _time
+
+    import core.slack_security as ss
+
+    emitted_events: list[dict] = []
+
+    def _capture_audit(**kwargs):
+        emitted_events.append(kwargs)
+        return kwargs
+
+    ss.set_trust_proxy_headers_override(False)
+    ss.set_audit_logger_hook(_capture_audit)
+    try:
+        ss.reset_auth_failure_tracker()
+        test_secret = "8f74a053265c0a1d752d47864070275e"
+        body = b'{"type": "url_verification"}'
+        timestamp = str(int(_time.time()))
+        headers = {
+            "X-Slack-Request-Timestamp": timestamp,
+            "X-Slack-Signature": "v0=invalid_signature_hash",
+        }
+        res = ss.verify_slack_signature(
+            body, headers, signing_secret=test_secret, client_host="203.0.113.77"
+        )
+        assert res is False
+        auth_failures = [ev for ev in emitted_events if ev.get("event_type") == "AUTH_FAILURE"]
+        assert len(auth_failures) == 1
+        assert auth_failures[0]["actor"]["id"] == "203.0.113.77"
+    finally:
+        ss.reset_auth_failure_tracker()
+        ss.set_audit_logger_hook(None)
+        ss.set_trust_proxy_headers_override(None)
