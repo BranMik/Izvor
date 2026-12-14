@@ -115,7 +115,10 @@ Refer to [`core/config.py`](file:///engine/core/config.py) and [`core/paths.py`]
 | `BASE_AVATAR_URL` | Recommended | `https://izvor.local/` | Public HTTPS URL of this deployment so Slack servers can fetch custom persona avatars at `/avatars/*`. |
 | `TOOLS_WORKSPACE_DIR` | No | `.` | Workspace root directory (`IZVOR_WORKSPACE_DIR` also supported); agent document tools remain sandboxed to `agents_resources/`. |
 | `IZVOR_DB_PATH` | No | `data/izvor.db` | Path to persistent SQLite WAL state database (part of the `IZVOR_*` path overrides in [`core/paths.py`](file:///engine/core/paths.py)). |
-| `IZVOR_INVALID_SETTINGS_DIR` | No | `data/invalid_settings` | Directory where untouched raw copies of invalid/duplicate config files are archived before resolution. |
+| `IZVOR_INVALID_SETTINGS_DIR` | No | `data/invalid_settings` | Directory where credential-redacted (`0o600`) snapshots of invalid/duplicate config files are archived before resolution (pruned after `retention_invalid_settings_days`). |
+| `TRUST_PROXY_HEADERS` | No | `false` | Master switch for trusting forwarded IP headers. When `true`, forwarded headers are read **only** if the TCP peer IP falls inside `TRUSTED_PROXY_CIDRS`; otherwise they are ignored (fail closed). |
+| `TRUSTED_PROXY_CIDRS` | No | `127.0.0.1/8,::1/128` | Comma-separated IPv4/IPv6 addresses or CIDRs whose peers are allowed to supply forwarded IP headers. Add your reverse-proxy subnet (e.g. Docker/LAN gateway) here. |
+| `TRUSTED_IP_HEADER` | No | `x-forwarded-for` | Single header to read when proxy headers are trusted; allowed values: `x-forwarded-for`, `cf-connecting-ip`, `x-real-ip`. Cloudflare Tunnel operators should set `cf-connecting-ip`. |
 | `IZVOR_STARTUP_WARNINGS_FILE` | No | `data/startup_warnings.md` | Path to the persistent date-grouped Markdown log of startup configuration warnings. |
 | `WEB_CONCURRENCY` | No | `1` | Must remain `1`; Izvor coordinates in-memory `asyncio.Task` cancellation and thread state within a single worker process. |
 | `THREAD_STATE_TTL_SECONDS` | No | `3600.0` | Idle TTL in seconds before inactive in-memory thread state is evicted (`MAX_TRACKED_THREADS` defaults to `500`). |
@@ -164,7 +167,7 @@ System operational parameters, security guardrails, and timeouts are managed by 
 | `default_fast_model` | `"gemini/gemini-3.8-flash"` | System-level fallback model for fast routing/parsing tasks. |
 | `default_reasoning_model` | `"mistral/mistral-large-latest"` | System-level fallback model for deep deliberation and Stage 2 revisor confirmation. |
 | `log_level` | `"INFO"` | Application log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
-| `strict_privacy_mode_enabled` | `true` | Enforces two-way Presidio + regex PII masking on outbound LLM prompts. |
+| `strict_privacy_mode_enabled` | `true` | Enforces two-way Presidio + regex PII masking on outbound LLM prompts **and gates inbound MCP result PII masking** (when `false`, inbound MCP results still get unconditional secret scanning but are not irreversibly masked with `<PERSON_0>`-style placeholders). |
 | `pii_ner_models` | `["en_core_web_md"]` | Configurable list of installed spaCy NER models validated via `spacy.util.is_package()` for multilingual Presidio detection. **If changed, you must also update the spaCy model dependency in [`pyproject.toml`](file:///pyproject.toml) (and [`requirements.txt`](file:///requirements.txt)) and install the model.** |
 | `internal_revisor_enabled` | `true` | Enables Two-Stage `InternalRevisor` post-turn hallucination/contradiction verification. |
 | `shared_evidence_max_chars` | `40000` | Maximum character budget for `<shared_round_evidence>` and `<retrieved_evidence>` blocks. |
@@ -173,12 +176,12 @@ System operational parameters, security guardrails, and timeouts are managed by 
 | `slack_post_pause_seconds` | `2.0` | Brief pause before posting to Slack to allow human visual parsing. |
 | `max_file_size_mb` | `50.0` | Maximum allowable file size (MB) for uploads and workspace document reading. |
 | `max_write_bytes` | `1048576` | Hard ceiling in bytes (1 MB) for individual `write_document` workspace writes. |
-| `guardrail_fail_mode` | `"open"` | Prompt-injection guardrail error fallback mode (`"open"` allows turn with warning, `"closed"` blocks execution and logs `GUARDRAIL_FAIL_CLOSED_BLOCKED`). |
+| `guardrail_fail_mode` | `"open"` | Prompt-injection guardrail error fallback mode (`"open"` allows turn with warning, `"closed"` blocks execution and logs `GUARDRAIL_FAIL_CLOSED_BLOCKED`). With `"closed"`, indirect screening of untrusted tool output (`screen_untrusted_tool_output`) also fails closed: content is replaced by a `[CONTENT BLOCKED: ...]` placeholder and never reaches the LLM. |
 | `guardrail_embedding_cache_size` | `500` | LRU cache capacity for prompt embedding similarity calculations. |
 | `guardrail_chunk_chars` | `800` *(schema default)* | Maximum characters per sliding window during semantic prompt-injection checks. |
 | `guardrail_chunk_overlap_chars` | `200` *(schema default)* | Overlap between adjacent prompt-injection sliding windows. |
 | `guardrail_max_chunks` | `8` *(schema default)* | Maximum sampled sliding windows embedded per prompt (`head`/`middle`/`tail` sampling). |
-| `guardrail_indirect_embedding_enabled` | `false` *(schema default)* | Opt-in embedding similarity check on untrusted tool outputs (`screen_untrusted_tool_output` always runs zero-cost heuristics). |
+| `guardrail_indirect_embedding_enabled` | `false` *(schema default)* | Opt-in embedding similarity check on untrusted tool outputs (`screen_untrusted_tool_output` always runs zero-cost heuristics; when this is enabled and `guardrail_fail_mode="closed"`, semantic-verification outages fail closed instead of passing raw untrusted content through). |
 | `audit_hmac_key_id` | `"default"` *(schema default)* | Fallback active HMAC `key_id` when `AUDIT_HMAC_ACTIVE_KEY_ID` is unset. |
 | `max_discussion_turns` | `20` | Hard ceiling for total agent turns in a single thread deliberation. |
 | `max_tool_iterations` | `3` | Maximum tool execution iterations per single agent turn. |
@@ -213,6 +216,7 @@ System operational parameters, security guardrails, and timeouts are managed by 
 | `retention_downloads_hours` | `24` | TTL in hours before cached Slack attachments in `data/downloads/` are evicted (`0` disables). |
 | `retention_flat_histories_days` | `0` | Opt-in retention window in days before `data/flat-histories/` and `data/thread_notes/` Markdown archives are deleted (`0` = disabled by default). |
 | `retention_audit_anchors_compact_enabled` | `true` | Compacts intermediate `audit_anchors` rows on closed past months (always keeping terminal `MAX(seq)` for on-disk `audit_YYYY_MM.jsonl` files) and prunes orphaned months. |
+| `retention_invalid_settings_days` | `30` | Retention window in days before credential-redacted archives in `data/invalid_settings/` are pruned (`0` disables). |
 | `retention_prune_interval_seconds` | `86400.0` | Background interval in seconds between scheduled `prune_expired_records()` runs (24 hours). |
 | `workspace_write_blacklist_additional` | `[]` | Additional filename patterns blocked from workspace `write_document` operations. |
 | `rag` | `{...}` | Chunking and LanceDB embedding settings (`max_chunk_chars: 1500`, `chunk_overlap_chars: 300`, `min_chunk_chars: 80`, `default_top_k: 3`, `embedding_model: "gemini/gemini-embedding-001"`, `embedding_dim: 3072`, `embedding_batch_size: 32`, `pii_masking: "AT_RETRIEVAL"`, `guardrail_threshold: 0.85`). See [configuration-guide.md](configuration-guide.md#63-tuning-rag--security-parameters-configsettingssystem_settingsjson) for per-key details. |

@@ -67,7 +67,7 @@ Workspace administrators (`SLACK_ADMIN_USER_IDS`) can grant or revoke tool capab
 | `/grant_skill web_research /[Visionary]` | `/grant-skill` | **Slack Admin + Slash Origin** (`requires_admin: true`) |
 | `/grant_skill_for_all web_research` | `/grant-skill-for-all`, `/grant_for_all`, `/grant-for-all` | **Slack Admin + Slash Origin** (`requires_admin: true`) |
 | `/revoke_skill_for_all web_research` | `/revoke-skill-for-all`, `/revoke_for_all` | **Slack Admin + Slash Origin** (`requires_admin: true`) |
-| `/revoke_constraint max_words` | `/revoke-constraint`, `/revoke` (targets: `max_words`, `min_words`, `scribe_max_words`, `scribe_min_words`, `exclude`, `include`, `language`, `modifiers`, `workflow`, `all`) | **Slack Admin + Slash Origin** (`requires_admin: true`) |
+| `/revoke_constraint max_words` | `/revoke-constraint`, `/revoke` (targets: `max_words`, `min_words`, `scribe_max_words`, `scribe_min_words`, `exclude`, `include`, `language`, `modifiers`, `workflow`, `all`, or a single individual modifier key `/revoke_constraint <modifier_name>`) | **Slack Admin + Slash Origin** (`requires_admin: true`) |
 | `/select_workflow <id\|name\|off> [prompt]` | `/select-workflow`, `/workflow` | **Slack Admin + Slash Origin** (`requires_admin: true`, applies workflow strictly to current thread, never mutates App Home) |
 | `/create_workflow_fixed <name> <Ag1> <Ag2> ...` | `/create-workflow-fixed` | **Slack Admin + Slash Origin** (`requires_admin: true`, creates a fixed-mode workflow preset, sets it as workspace default, activates immediately; strictly command-only) |
 | `/forget_thread` | `/forget-thread` | **Slack Admin + Slash Origin** (`requires_admin: true`, permanently purges thread DB rows, flat histories, notes, downloads, and caches) |

@@ -83,6 +83,12 @@ Requests older than 5 minutes are discarded immediately to protect against recor
 ### 2. Signature Computation & Constant-Time Comparison
 The raw request body is concatenated into `v0:{timestamp}:{raw_body}`, signed with `SLACK_SIGNING_SECRET` via HMAC-SHA256, and verified using `hmac.compare_digest`.
 
+### 2a. Fail-Closed Reverse-Proxy Client IP Extraction
+The real client IP used for `AUTH_FAILURE` audit attribution and per-IP burst buckets is extracted **fail closed** by `_extract_client_ip()`:
+- Forwarded headers are inspected **only** when `TRUST_PROXY_HEADERS=true` **and** the TCP peer IP falls inside `TRUSTED_PROXY_CIDRS` (default `127.0.0.1/8,::1/128`; add your Docker/LAN proxy subnet for non-loopback reverse proxies).
+- Only the single header selected by `TRUSTED_IP_HEADER` (default `x-forwarded-for`; allowed: `x-forwarded-for`, `cf-connecting-ip`, `x-real-ip`) is ever read — Cloudflare Tunnel operators should set `TRUSTED_IP_HEADER=cf-connecting-ip`. For `X-Forwarded-For`, the rightmost untrusted hop is used, so spoofed leftmost entries cannot forge the client IP.
+- Untrusted peers, malformed headers, or invalid header values fall back to the direct peer IP; `verify_slack_signature()` receives the real peer host (`client_host`) so direct webhook failures still carry accurate `source_ip` in audits.
+
 ---
 
 ## Administrative API & Interactivity Pre-Authorization
@@ -106,7 +112,7 @@ Administrative privilege requirements are defined directly in `SKILL.md` frontma
 - **Layer 1 (Directives)**: All directive actions in [`TurnContext`](file:///engine/orchestration/turn_pipeline.py) carry an explicit `origin` attribute (`"slash"` vs `"inferred"`). In [`orchestration/stages/directive_handlers.py`](file:///engine/orchestration/stages/directive_handlers.py), actions with `sk.requires_admin == True` (such as `/grant_skill`, `/grant_skill_for_all`, `/revoke_skill_for_all`, `/revoke_constraint`, `/select_workflow`, `/create_workflow_fixed`, `/forget_thread`, and disabling constraints via `=off`) require **both**:
   1. Explicit slash invocation (`origin == "slash"`).
   2. Slack Workspace Admin authorization (`is_slack_admin(ctx.input.user_id)`).
-  Unauthorized attempts are blocked immediately at Stage 1 and emit an `UNAUTHORIZED_DIRECTIVE_ATTEMPT` audit event.
+  Unauthorized attempts are blocked immediately at Stage 1 and emit an `UNAUTHORIZED_DIRECTIVE_ATTEMPT` audit event. Successful admin directive executions (including inline skill directives and `"off"` constraint resets) are audited as `ADMIN_DIRECTIVE_EXECUTED` with `actor.id` set to the invoking Slack admin.
 - **Layer 2 (Agent Tool RBAC)**: Agent-scoped skills with `requires_admin: true` are withheld from non-admin user turns during prompt building and tool execution unless explicitly granted for that thread by an admin, preventing unauthorized tool invocations and token spend.
 - **Anti-IDOR Scribe Download Verification**: [`adapters/slack/actions/scribe_actions.py`](file:///engine/adapters/slack/actions/scribe_actions.py) verifies that the button target channel ID matches the incoming payload's originating channel/container context, returning HTTP `403` and logging `UNAUTHORIZED_SCRIBE_DOWNLOAD` on mismatch.
 
@@ -171,10 +177,11 @@ Outgoing Slack messages are posted via [`services/slack/messages.py`](file:///en
 [`services/security/guardrail.py`](file:///engine/services/security/guardrail.py) protects both inbound user prompts and untrusted tool outputs:
 1. **Zero-Cost Heuristic Pre-Filter (`check_heuristic_injection`)**: Screens inbound prompts immediately against regex rules (`instruction_override`, `role_jailbreak`, `prompt_exfiltration`, `delimiter_tag_injection`), emitting `PROMPT_INJECTION_BLOCKED` at zero embedding API cost.
 2. **Capped Sliding-Window Embeddings & LRU Cache**: Splits long inputs into overlapping windows (`guardrail_chunk_chars: 800`, `guardrail_chunk_overlap_chars: 200`, capped at `guardrail_max_chunks: 8` with deterministic head/middle/tail sampling), evaluates single-batch embeddings cached in a 500-entry LRU cache (`guardrail_embedding_cache_size`), and searches LanceDB `guardrail_signatures` (threshold `0.85`).
-3. **Indirect Tool-Output Injection Screening (`screen_untrusted_tool_output`)**: Invoked in [`ToolLoopRunner`](file:///engine/orchestration/stages/tool_loop_runner.py) on tool outputs (`fetch_web_page`, `web_search`, `read_document`, MCP tool responses), running heuristic checks always and escalating to LanceDB embeddings when `guardrail_indirect_embedding_enabled: true`. Detected payloads are neutralized and logged as `INDIRECT_INJECTION_DETECTED`.
+3. **Indirect Tool-Output Injection Screening (`screen_untrusted_tool_output`)**: Invoked in [`ToolLoopRunner`](file:///engine/orchestration/stages/tool_loop_runner.py) on tool outputs (`fetch_web_page`, `web_search`, `read_document`, MCP tool responses), running heuristic checks always and escalating to LanceDB embeddings when `guardrail_indirect_embedding_enabled: true`. Detected payloads are neutralized and logged as `INDIRECT_INJECTION_DETECTED`. When the embedding/LanceDB verification path is unavailable and `guardrail_fail_mode="closed"`, screening **fails closed**: the tool output is replaced by a `[CONTENT BLOCKED: ...]` placeholder, audited as `GUARDRAIL_FAIL_CLOSED_BLOCKED`, and never cached as round evidence (with `"open"` it degrades to pass-through with `GUARDRAIL_DEGRADED_OPEN`).
 4. **Configurable Fail-Mode (`guardrail_fail_mode`)**:
    - `"open"` (Default): Logs a `GUARDRAIL_DEGRADED_OPEN` warning and allows the turn if the vector store or embedding provider is unreachable.
    - `"closed"`: Fails closed, blocks the turn, posts a user-visible notice to Slack, and logs a critical `GUARDRAIL_FAIL_CLOSED_BLOCKED` audit event.
+5. **HITL Tool-Output Isolation**: 🛠️ human-in-the-loop tool output posted to Slack is screened through `screen_untrusted_tool_output` first, unmasked for human readers (when `strict_privacy_mode_enabled`), has triple backticks escaped (```` ``` ```` -> `'''`) and is truncated at 2000 chars, and is posted with `username="Panel System"`; `🛠️`-prefixed system messages are excluded from `fetch_thread_history` so they can never be re-ingested as trusted assistant turns.
 
 ---
 
@@ -183,3 +190,4 @@ Outgoing Slack messages are posted via [`services/slack/messages.py`](file:///en
 Managed in [`core/slack_security.py`](file:///engine/core/slack_security.py) and configured via `security_burst_limits` in `system_settings.json`:
 - **Sliding-Window Throttling**: Monitors `AUTH_FAILURE` events over a `60.0`-second window (`auth_failure_window_seconds`).
 - **Thresholds**: Up to `5` discrete failure events per client IP (`auth_failure_burst_limit`) and `25` globally (`global_auth_failure_burst_limit`), with tracker memory bounded at `1000` entries (`max_tracker_entries`). Excess failures are aggregated into a single summary event.
+- **Lockout Eviction Protection**: When the per-IP entry map reaches `max_tracker_entries`, expired entries are pruned first, then the oldest *unlocked* key is evicted; a currently locked-out attacker IP can only be evicted if every single entry is locked out — so single-hit spoofed/unauthenticated keys can never evict an active lockout.

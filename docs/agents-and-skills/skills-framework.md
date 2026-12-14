@@ -177,7 +177,7 @@ Workspace administrators (`is_slack_admin`) can grant skills on the fly within a
 
 ### 3. Runtime Revocation & Constraint Reset (Slack Admin Only)
 - `/revoke_skill_for_all web_research` — Revokes the tool thread-wide from all participating personas.
-- `/revoke_constraint max_words` (or `/max_words off`, `/min_words off`, `/scribe_max_words off`, `/scribe_min_words off`, `/exclude off`, `/include off`) — Clears active thread constraints.
+- `/revoke_constraint max_words` (or `/max_words off`, `/min_words off`, `/scribe_max_words off`, `/scribe_min_words off`, `/exclude off`, `/include off`) — Clears active thread constraints; `/revoke_constraint <modifier_name>` revokes a single individual `prompt_modifier` key while leaving siblings intact.
 
 ### 4. Declarative Two-Layer Privilege Boundary Enforcement
 Administrative authorization is governed by `requires_admin: true` in `SKILL.md` frontmatter as the single source of truth (SSOT):

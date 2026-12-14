@@ -118,7 +118,9 @@ The App Home dashboard omits Block Kit `divider` blocks and instead uses inline 
 
   - **Preset Selection & Loading (`select_workflow_preset`, `load_workflow_preset_button`)**: Restricted strictly to **workspace administrators** (`admin_required=True` in `ACTION_REGISTRY`), preventing non-admin workspace members from altering the workspace-wide active workflow preset.
 
-  - **Preset Creation & Deletion (`save_workflow_preset_button`, `delete_workflow_preset_button`)**: Restricted strictly to **workspace administrators** (`admin_required=True`).
+  - **Preset Creation & Deletion (`save_workflow_preset_button`, `delete_workflow_preset_button`)**: Restricted strictly to **workspace administrators** (`admin_required=True`). Deleting the *currently active* custom preset automatically re-applies `default_review_flow` (workspace mode and chains reload from `engine/workflows/default_review_flow.json`).
+
+  - **Atomic Persistence & Reserved-Preset Guard**: Mode changes (`select_orchestration_mode`) and all chain/pool edits (`set_*_chain_input`, `save_*`/`clear_*` buttons) on a **custom** preset are persisted atomically — in-memory state and `config/workflows/<id>.json` are updated together, with RAM rolled back and a `FAILURE` audit emitted if the disk write fails. Mode switching is rejected on reserved default presets (`default_review_flow`, `default_sandwich`, `parallel_dialectic_flow`) with a `BLOCKED` audit.
 
   - **Turn 1 Workflow Snapshotting**: At Turn 1, each thread freezes a local snapshot of the active workflow configuration (`workflow_id`, `mode`, `sandwich_config`, `fixed_config`). This guarantees that concurrent thread deliberations are isolated and unaffected if another user switches the workspace preset in App Home.
 

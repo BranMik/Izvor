@@ -116,7 +116,8 @@ When `load_skill` is invoked by an authorized agent, Izvor discovers tools from 
 
 ### 5. Roadmap R-04 Defenses (`security_bridge.py`)
 - **Outbound Masking**: Arguments sent to external MCP servers are scanned by `PIIMasker`, preventing host tokens or sensitive entities from leaking to third-party MCP endpoints.
-- **Inbound Secret Scanning**: Responses from MCP servers are checked by `scan_output_for_secrets()`. Any response containing leaked credentials (e.g. AWS keys, tokens) is immediately blocked.
+- **Inbound Secret Scanning (unconditional)**: Responses from MCP servers are always checked by `scan_output_for_secrets()`. Any response containing leaked credentials (e.g. AWS keys, tokens) is immediately redacted.
+- **Inbound PII Masking (gated on `strict_privacy_mode_enabled`)**: Inbound MCP results are irreversibly masked with `<PERSON_0>`/`<EMAIL_0>`-style placeholders only while `strict_privacy_mode_enabled` is `true`; when disabled, the secret-scanned text passes through without placeholder injection.
 - **Mandatory HITL Gate for Mutating Tools**: Any tool listed in `mutating_tools` or marked with `destructiveHint=True` triggers Slack approval buttons before execution.
 
 
@@ -130,7 +131,7 @@ Every tool execution in **Stage 4 ([`ToolLoopRunner`](file:///engine/orchestrati
 - `thread_ts`: The active Slack thread identifier.
 - `allowed_skills`: The set of skills explicitly authorized for this agent in this thread (combining `agent_settings.json` baseline skills, `global: true` skills like `control_plane`, and active `ThreadSkillsManager` grants).
 
-[`SkillRegistry`](file:///engine/skills/registry.py) verifies `ToolPrincipal` before any tool handler is invoked. If `ToolPrincipal` is missing or the tool does not belong to `allowed_skills`, execution fails closed immediately. Before returning any external tool result (`fetch_web_page`, `web_search`, `read_document`, MCP outputs) to the LLM context, `ToolLoopRunner` runs [`guardrail_service.screen_untrusted_tool_output()`](file:///engine/services/security/guardrail.py) (heuristic detection, plus optional embedding check when `guardrail_indirect_embedding_enabled: true`), neutralizing injected payloads and logging `INDIRECT_INJECTION_DETECTED`.
+[`SkillRegistry`](file:///engine/skills/registry.py) verifies `ToolPrincipal` before any tool handler is invoked. If `ToolPrincipal` is missing or the tool does not belong to `allowed_skills`, execution fails closed immediately. Before returning any external tool result (`fetch_web_page`, `web_search`, `read_document`, MCP outputs) to the LLM context, `ToolLoopRunner` runs [`guardrail_service.screen_untrusted_tool_output()`](file:///engine/services/security/guardrail.py) (heuristic detection, plus optional embedding check when `guardrail_indirect_embedding_enabled: true`), neutralizing injected payloads and logging `INDIRECT_INJECTION_DETECTED`. If the embedding/LanceDB verification path is unavailable and `guardrail_fail_mode="closed"`, screening **fails closed** — the output is replaced by a `[CONTENT BLOCKED: ...]` placeholder and never cached as round evidence.
 
 ---
 

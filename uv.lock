@@ -1280,7 +1280,7 @@ wheels = [
 
 [[package]]
 name = "izvor"
-version = "0.11.0"
+version = "0.12.0"
 source = { editable = "." }
 dependencies = [
     { name = "beautifulsoup4" },
@@ -1329,7 +1329,7 @@ requires-dist = [
     { name = "httpx", specifier = ">=0.25.0,<1.0.0" },
     { name = "lancedb", specifier = ">=0.17.0,<1.0.0" },
     { name = "litellm", specifier = ">=1.0.0,<2.0.0" },
-    { name = "mcp", specifier = ">=1.2.0,<3.0.0" },
+    { name = "mcp", specifier = ">=2.0.0,<3.0.0" },
     { name = "pandas", specifier = ">=2.2.0,<3.0.0" },
     { name = "presidio-analyzer", specifier = ">=2.2.0" },
     { name = "pyarrow", specifier = ">=15.0.0,<26.0.0" },
