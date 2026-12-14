@@ -332,7 +332,7 @@ async def test_circuit_breaker_resume_sequence_stage2_and_stage4_checkpoints(tmp
         dispatched_coros.clear()
         ch_lock = "C_CB_LOCK"
         ts_lock = "1700000300.0001"
-        thread_state_manager.clear_state(ch_lock, ts_lock)
+        thread_state_manager.cleanup_thread(ch_lock, ts_lock)
         turn_checkpoint_store.save_checkpoint(
             TurnCheckpoint(
                 checkpoint_id="chk_cb_bg",
@@ -656,3 +656,154 @@ async def test_mid_turn_tool_loop_circuit_breaker_renders_blocks_suspends_and_sk
         set_internal_revisor_enabled_override(None)
         spend_governance.clear_all_sessions()
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_da1_07_deep316_resumed_checkpoint_restores_persisted_tokens_no_false_budget_retrip():
+    """DEEP-316 (DA1-07): a thread that spent $0.60 (threshold $1.00) pre-pause saves a checkpoint;
+    on resume BOTH total and persisted counters are restored, so a follow-up $0.10 tool call
+    ($0.70 < $1.00) does not falsely re-trip the mid-turn budget gate."""
+    from core.domain import TurnCheckpoint
+    from orchestration.stages.execution import ExecutionStage
+    from orchestration.turn_pipeline import TurnPipeline
+    from orchestration.thread_state import thread_state_manager
+    from pipeline.spend_governance.circuit_breaker import spend_governance
+    from services.pricing_service import pricing_service
+    from services.turn_checkpoint_store import turn_checkpoint_store
+
+    from core.config import set_internal_revisor_enabled_override
+    set_internal_revisor_enabled_override(False)
+    channel_id = "C_DEEP316"
+    thread_ts = "1700000400.0001"
+    session_id = f"{channel_id}:{thread_ts}"
+    model = "anthropic/claude-opus-5"
+    pricing = pricing_service.get_pricing(model)
+    in_rate = float(pricing["input_price_per_1m"])
+    prompt_toks_pre = int(round((0.60 / max(in_rate, 0.001)) * 1_000_000))
+    prompt_toks_followup = int(round((0.10 / max(in_rate, 0.001)) * 1_000_000))
+
+    set_circuit_breaker_enabled(True)
+    set_circuit_breaker_threshold(1.00)
+    spend_governance.clear_all_sessions()
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    gen = thread_state_manager.get_generation(channel_id, thread_ts)
+
+    chk = TurnCheckpoint(
+        checkpoint_id="chk_deep316",
+        session_id=session_id,
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        agent_key="agent-10001",
+        pause_reason="circuit_breaker",
+        messages=[{"role": "user", "content": "hi"}],
+        my_generation=gen,
+        initiator_user_id="U_USER",
+        prompt_tokens=prompt_toks_pre,
+        completion_tokens=0,
+    )
+    turn_checkpoint_store.save_checkpoint(chk)
+
+    captured: dict = {}
+    pipeline = TurnPipeline(llm_executor=AsyncMock(), skill_registry=MagicMock())
+
+    async def capture_tool_loop(ctx, **kwargs):
+        captured["ctx"] = ctx
+        return None
+
+    pipeline.execution_stage.execute_tool_loop = AsyncMock(side_effect=capture_tool_loop)
+    pipeline.post_record_stage.stage_post_and_record = AsyncMock(return_value={"ok": True, "final_text": "done"})
+
+    try:
+        res = await pipeline.resume_from_checkpoint(checkpoint=chk, tool_result=None, user_id="U_ADMIN")
+        assert isinstance(res, dict) and res.get("ok") is True
+        ctx = captured["ctx"]
+        assert ctx.output.total_prompt_tokens == prompt_toks_pre
+        assert ctx.output.persisted_prompt_tokens == prompt_toks_pre  # DEEP-316: persisted restored too
+
+        # Persisted pre-pause spend ~$0.60 in the ledger, follow-up call adds ~$0.10 -> $0.70 < $1.00
+        from agents import record_thread_tokens
+
+        record_thread_tokens(
+            channel_id=channel_id,
+            thread_ts=thread_ts,
+            model_name=model,
+            prompt_tokens=prompt_toks_pre,
+            completion_tokens=0,
+        )
+        ctx.add_usage(MagicMock(model=model, usage={"prompt_tokens": prompt_toks_followup, "completion_tokens": 0}))
+        stage = ExecutionStage(pipeline.deps)
+        assert stage._is_mid_turn_budget_exceeded(ctx) is False
+    finally:
+        spend_governance.clear_all_sessions()
+        set_circuit_breaker_threshold(0.0)
+        set_circuit_breaker_enabled(False)
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_da1_07_cb_resume_sequence_uses_initiator_principal_not_admin_clicker():
+    """DA1-07 (DEEP-311) CB path: admin U_ADMIN clicks 'Continue Sequence' on a checkpoint initiated
+    by U_USER — the resumed turn must run with user_id=U_USER (never escalated to the admin)."""
+    from unittest.mock import patch
+
+    from fastapi.testclient import TestClient
+
+    from core.config import set_admin_slack_user_ids_override
+    from core.domain import TurnCheckpoint
+    from main import app
+    from services.turn_checkpoint_store import turn_checkpoint_store
+
+    client = TestClient(app)
+    set_admin_slack_user_ids_override("U_ADMIN")
+    dispatched_coros = []
+    thread_state_manager.configure_task_dispatcher(lambda ch, ts, coro: dispatched_coros.append((ch, ts, coro)))
+
+    ch = "C_DA107_CB"
+    ts = "1700000500.0001"
+    thread_state_manager.cleanup_thread(ch, ts)
+    thread_state_manager.set_initiator_user_id(ch, ts, "U_USER")
+    chk = TurnCheckpoint(
+        checkpoint_id="chk_da107_cb",
+        session_id=f"{ch}:{ts}",
+        channel_id=ch,
+        thread_ts=ts,
+        agent_key="agent-10001",
+        pause_reason="circuit_breaker",
+        prompt="Resume me",
+        messages=[{"role": "user", "content": "continue"}],
+        initiator_user_id="U_USER",
+    )
+    turn_checkpoint_store.save_checkpoint(chk)
+
+    captured: dict = {}
+
+    async def fake_resume(self, checkpoint, tool_result=None, user_id=None, **kwargs):
+        captured["user_id"] = user_id
+        captured["checkpoint_id"] = checkpoint.checkpoint_id
+        return {"ok": True, "is_completed": True, "agent_key": checkpoint.agent_key}
+
+    try:
+        with (
+            patch("adapters.slack.interactivity.verify_slack_signature", return_value=True),
+            patch("orchestration.turn_pipeline.TurnPipeline.resume_from_checkpoint", new=fake_resume),
+            patch("orchestration.agent_router.continue_discussion_from_turn_result", new_callable=AsyncMock),
+        ):
+            payload = {
+                "type": "block_actions",
+                "user": {"id": "U_ADMIN"},
+                "actions": [{"action_id": "resume_sequence_action"}],
+                "channel": {"id": ch},
+                "container": {"thread_ts": ts},
+                "message": {"ts": "1700000500.0002"},
+            }
+            resp = client.post("/slack/actions", json=payload)
+            assert resp.status_code == 200
+            assert len(dispatched_coros) == 1
+            for _, _, coro in dispatched_coros:
+                await coro
+
+        assert captured.get("checkpoint_id") == "chk_da107_cb"
+        assert captured.get("user_id") == "U_USER"  # initiator principal, not U_ADMIN
+    finally:
+        thread_state_manager.reset_task_dispatcher()
+        thread_state_manager.cleanup_thread(ch, ts)

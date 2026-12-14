@@ -287,6 +287,8 @@ class ToolLoopRunner:
                 hitl_request_id=hitl_request_id,
                 prompt=safe_prompt,
                 my_generation=getattr(ctx, "my_generation", None),
+                initiator_user_id=ctx.input.user_id,
+                intermediate_msg_ts=getattr(ctx, "intermediate_msg_ts", None),
                 messages=safe_messages,
                 pending_tool_call=safe_pending,
                 active_tools=active_tools or [],

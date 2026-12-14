@@ -33,6 +33,8 @@ BASELINE_SCHEMA_STATEMENTS = [
         initial_prompt TEXT,
         created_at REAL NOT NULL,
         last_activity REAL NOT NULL,
+        last_user_event_ts REAL DEFAULT NULL,
+        initiator_user_id TEXT DEFAULT NULL,
         PRIMARY KEY (channel_id, thread_ts)
     );
     """,
@@ -171,6 +173,8 @@ BASELINE_SCHEMA_STATEMENTS = [
         status TEXT NOT NULL,
         prompt TEXT NOT NULL DEFAULT '',
         my_generation INTEGER DEFAULT NULL,
+        initiator_user_id TEXT DEFAULT NULL,
+        intermediate_msg_ts TEXT DEFAULT NULL,
         created_at REAL NOT NULL,
         expires_at REAL NOT NULL
     );
@@ -402,6 +406,16 @@ TEST_SPEND_LEDGER_STATEMENTS = [
     "CREATE INDEX IF NOT EXISTS idx_test_spend_timestamp ON test_spend_ledger(timestamp);",
 ]
 
+PRINCIPAL_EVENT_TS_AND_INTERMEDIATE_MSG_STATEMENTS = [
+    # 16. DA1-07/DA1-12/DA1-13 (DEEP-311, DEEP-316, DEEP-218, DEEP-221): initiator principal on
+    # sessions + checkpoints, monotonic last_user_event_ts watermark, and persisted intermediate
+    # status-message ts for HITL pause/resume reconciliation.
+    "ALTER TABLE thread_sessions ADD COLUMN last_user_event_ts REAL DEFAULT NULL;",
+    "ALTER TABLE thread_sessions ADD COLUMN initiator_user_id TEXT DEFAULT NULL;",
+    "ALTER TABLE turn_checkpoints ADD COLUMN initiator_user_id TEXT DEFAULT NULL;",
+    "ALTER TABLE turn_checkpoints ADD COLUMN intermediate_msg_ts TEXT DEFAULT NULL;",
+]
+
 MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (1, "baseline_schema", BASELINE_SCHEMA_STATEMENTS),
     (2, "audit_anchors_and_indices", AUDIT_ANCHORS_STATEMENTS),
@@ -417,6 +431,7 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (12, "seed_thread_generations_from_checkpoints", SEED_THREAD_GENERATIONS_STATEMENTS),
     (13, "event_dedup_thread_scope", EVENT_DEDUP_THREAD_SCOPE_STATEMENTS),
     (14, "test_spend_ledger", TEST_SPEND_LEDGER_STATEMENTS),
+    (15, "add_principal_event_ts_and_intermediate_msg_columns", PRINCIPAL_EVENT_TS_AND_INTERMEDIATE_MSG_STATEMENTS),
 ]
 
 

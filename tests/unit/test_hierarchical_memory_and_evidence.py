@@ -374,3 +374,34 @@ def test_round_evidence_store_format_excludes_named_files():
     assert "5000 rps" not in block3
     assert "Vacation policy" not in block3
 
+
+
+def test_da1_06_evidence_store_thread_safe_under_concurrent_access():
+    """DA1-06 (DEEP-211): RoundEvidenceStore RLock makes concurrent add/get/clear from many threads
+    safe — zero 'OrderedDict mutated during iteration' RuntimeErrors and consistent final state."""
+    import concurrent.futures
+
+    from orchestration.state.evidence_store import RoundEvidenceStore
+
+    store = RoundEvidenceStore(max_entries=64, max_items_per_thread=8)
+    errors: list[BaseException] = []
+
+    def worker(idx: int) -> None:
+        try:
+            for i in range(50):
+                store.add_evidence("C_T", "t.1", "web_search", {"q": i}, f"r-{idx}-{i}", f"agent-{idx}")
+                store.get_evidence("C_T", "t.1", "web_search", {"q": i}, f"agent-{idx}")
+                store.get_round_evidence("C_T", "t.1")
+                if i % 25 == 0:
+                    store.clear_thread_evidence("C_T", "t.2")
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+        futures = [ex.submit(worker, i) for i in range(8)]
+        for f in futures:
+            f.result()
+
+    assert errors == []
+    store.reset_all()
+    assert store.get_round_evidence("C_T", "t.1") == []

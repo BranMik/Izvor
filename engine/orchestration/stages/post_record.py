@@ -189,6 +189,9 @@ class PostRecordStage:
             ctx.output.is_completed
             and not ctx.input.isolated_branch
             and not getattr(ctx.input, "defer_round_decrement", False)
+            # DA1-08 (DEEP-212): never wipe round state while sibling branches are still paused —
+            # clear_round_execution_state would destroy their checkpoints and HITL cards.
+            and not getattr(ctx, "has_sibling_pauses", False)
         ):
             logger.info(
                 f"[ROUTER] Thread {ctx.thread_key} reached termination (forced or natural). Cleaning up state."
@@ -552,7 +555,7 @@ class PostRecordStage:
                     and not has_nominated_next
                 )
                 or (thread_state_manager.is_stopped(ctx.input.channel_id, ctx.input.thread_ts))
-            )
+            ) and not getattr(ctx, "has_sibling_pauses", False)  # DA1-08: wait for paused sibling branches
 
         await self._finalize_turn_bookkeeping(
             ctx, is_completed=ctx.output.is_completed, record_flat_history=True
@@ -630,6 +633,7 @@ class PostRecordStage:
                 ctx.remaining = [a for a in db_remaining if a != ctx.agent_key]
 
         is_first_503_skip = False
+        retry_scheduled = False  # DA1-10 (DEEP-214): explicit signal consumed by checkpoint resume paths
         mode = None
         if err_category == "api_key_not_found":
             error_sentence = "API KEY NOT FOUND"
@@ -646,6 +650,7 @@ class PostRecordStage:
                 thread_state_manager.add_to_retry_queue(
                     ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key
                 )
+                retry_scheduled = True
             else:
                 error_sentence = "RATE LIMITS CROSSED"
         elif err_category == "service_unavailable":
@@ -654,6 +659,7 @@ class PostRecordStage:
                 and not stop_requested
                 and not ctx.force_termination
             ):
+                retry_scheduled = True
                 thread_state_manager.mark_agent_503_errored(
                     ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key
                 )
@@ -792,6 +798,7 @@ class PostRecordStage:
             "ok": False,
             "error": str(e),
             "classified_error": err_category,
+            "retry_scheduled": retry_scheduled,  # DA1-10 (DEEP-214)
             "slack_res": slack_res,
             "is_completed": ctx.output.is_completed,
             "final_text": error_post_text,

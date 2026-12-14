@@ -367,14 +367,23 @@ class DiscussionLoop:
                                 if h_chk_id:
                                     turn_checkpoint_store.update_accumulated_history(h_chk_id, accumulated_history)
 
+                            # DA1-08 (DEEP-212): prune ALL checkpointed halted branches (not just the
+                            # first) so no paused sibling is left in remaining_agents to be re-run.
                             pruned_agents = set(completed_scatter_agents)
-                            if halted_res.get("checkpoint_id"):
-                                pruned_agents.add(halted_agent)
+                            checkpointed_halted = False
+                            for h_res, h_agent in halted_branches:
+                                if h_res.get("checkpoint_id"):
+                                    pruned_agents.add(h_agent)
+                                    checkpointed_halted = True
                             remaining_on_pause = [a for a in remaining if a not in pruned_agents]
                             thread_state_manager.set_remaining_agents(channel_id, thread_ts, remaining_on_pause)
+                            if checkpointed_halted:
+                                thread_state_manager.discussion.set_paused(channel_id, thread_ts, True)
                             logger.info(
                                 f"[ORCHESTRATOR] Scatter branch {halted_agent} triggered halt/HITL "
-                                f"(pruned completed siblings: {sorted(completed_scatter_agents)}). Halting scatter-gather sequence."
+                                f"(pruned completed siblings: {sorted(completed_scatter_agents)}, "
+                                f"checkpointed halted: {sorted(a for h, a in halted_branches if h.get('checkpoint_id'))}). "
+                                f"Halting scatter-gather sequence."
                             )
                             return halted_res
 
@@ -567,7 +576,9 @@ class DiscussionLoop:
                     logger.info(
                         f"[ORCHESTRATOR] Thread {thread_key} stop detected before turn {turn_num}. Terminating loop."
                     )
-                    thread_state_manager.clear_state(channel_id, thread_ts)
+                    # DA1-09 (DEEP-213): preserve stop_requested and thread_generations/context
+                    # snapshots on loop-stop exit instead of wiping the whole thread state.
+                    thread_state_manager.clear_round_execution_state(channel_id, thread_ts, preserve_stop=True)
                     break
 
                 if last_res.get("is_completed"):
@@ -673,7 +684,10 @@ class DiscussionLoop:
                 and not last_res.get("clarification_question")
                 and (hit_max_turns or not thread_state_manager.get_remaining_agents(channel_id, thread_ts))
             ):
-                thread_state_manager.clear_round_execution_state(channel_id, thread_ts)
+                # DA1-09 (DEEP-213): a /stop that landed during the loop must survive exit cleanup.
+                thread_state_manager.clear_round_execution_state(
+                    channel_id, thread_ts, preserve_stop=thread_state_manager.is_stopped(channel_id, thread_ts)
+                )
                 if hit_max_turns and not last_res.get("is_completed"):
                     try:
                         from agents import trigger_thread_notes_update, trigger_usage_update

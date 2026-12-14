@@ -295,7 +295,7 @@ async def test_dlp_preserves_interactive_action_blocks_and_redacts_post_record_f
         assert any(b.get("type") == "actions" for b in posted_blocks)
 
         # Now verify PostRecordStage overwrites ctx.output.final_text when dlp_blocked=True
-        thread_state_manager.clear_state("C_DLP", "100.2")
+        thread_state_manager.cleanup_thread("C_DLP", "100.2")
         ctx = TurnContext(channel_id="C_DLP", thread_ts="100.2", raw_text="hi")
         ctx.agent_key = "agent-10001"
         ctx.agent_cfg = {"username": "Architect", "model": "test-model"}

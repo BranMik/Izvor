@@ -160,7 +160,8 @@ async def test_da209_resume_error_with_retry_scheduled_releases_claim_instead_of
 
     async def fake_handle_error(ctx, exc):
         thread_state_manager.add_to_retry_queue(channel_id, thread_ts, ctx.agent_key or "agent-10001")
-        return {"ok": False, "reason": "rate_limit_retry_scheduled"}
+        # DA1-10 (DEEP-214): handle_error now returns an explicit retry_scheduled flag.
+        return {"ok": False, "reason": "rate_limit_retry_scheduled", "retry_scheduled": True}
 
     pipeline.post_record_stage.handle_error = fake_handle_error
 
@@ -280,3 +281,93 @@ async def test_dar05_stopped_resume_does_not_run_fallback_turn():
         mock_run.assert_not_awaited()
     finally:
         thread_state_manager.reset_task_dispatcher()
+
+
+@pytest.mark.anyio
+async def test_da1_10_429_on_resumed_checkpoint_releases_claim_and_bot_retry_resumes_from_checkpoint():
+    """DA1-10 (DEEP-214): a 429 on a resumed HITL checkpoint returns retry_scheduled=True, releases
+    the claim (checkpoint stays ACTIVE with persisted messages), and a subsequent bot-triggered turn
+    for the same agent delegates to resume_from_checkpoint instead of a fresh turn."""
+    import litellm
+
+    channel_id, thread_ts = "C_DA110_429", "1700001100.0001"
+    thread_state_manager.reset_all()
+    gen = thread_state_manager.increment_generation(channel_id, thread_ts)
+    chk = _save_hitl_checkpoint(channel_id, thread_ts, gen=gen, request_id="req_da110_429")
+    chk.initiator_user_id = "U_USER"
+    turn_checkpoint_store.save_checkpoint(chk)
+
+    pipeline = TurnPipeline(llm_executor=AsyncMock(), skill_registry=MagicMock())
+    tool_calls = {"n": 0}
+
+    async def fake_tool_loop(*args, **kwargs):
+        tool_calls["n"] += 1
+        raise litellm.exceptions.RateLimitError(
+            "429 Too Many Requests", llm_provider="openai", model="test-model"
+        )
+
+    pipeline.execution_stage.execute_tool_loop = AsyncMock(side_effect=fake_tool_loop)
+
+    res = await pipeline.resume_from_checkpoint(checkpoint=chk, tool_result="OK", user_id="U_USER")
+    assert isinstance(res, dict)
+    assert res.get("retry_scheduled") is True
+    assert "agent-10001" in thread_state_manager.get_retry_queue(channel_id, thread_ts)
+    after = turn_checkpoint_store.get_checkpoint(chk.checkpoint_id)
+    assert after is not None and after.status == "ACTIVE"  # claim released, NOT abandoned
+    assert after.messages  # post-tool messages preserved for the retry
+
+    # The retried bot-triggered turn must delegate to resume_from_checkpoint with the ACTIVE checkpoint
+    pipeline2 = TurnPipeline(llm_executor=AsyncMock(), skill_registry=MagicMock())
+    pipeline2.validation_stage.stage_validate_and_parse = AsyncMock(return_value=None)
+    resume_spy = AsyncMock(return_value={"ok": True, "agent_key": "agent-10001"})
+    pipeline2.resume_from_checkpoint = resume_spy
+
+    ctx = TurnContext(
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        raw_text="",
+        is_bot_trigger=True,
+        target_agent_override="agent-10001",
+        my_generation=gen,
+    )
+    ctx.agent_key = "agent-10001"
+    out = await pipeline2._run_in_scope(ctx)
+    assert out.get("ok") is True
+    resume_spy.assert_awaited_once()
+    call_kwargs = resume_spy.await_args.kwargs
+    assert call_kwargs["checkpoint"].checkpoint_id == chk.checkpoint_id
+    assert call_kwargs["user_id"] == "U_USER"  # checkpoint initiator principal, not the retry caller
+    assert tool_calls["n"] == 1  # the original failing call only; the retry delegated, not re-executed
+
+
+@pytest.mark.anyio
+async def test_da1_10_second_503_marks_failed_resume_and_no_retry_scheduled():
+    """DA1-10 (DEEP-214): the first 503 on a resumed checkpoint schedules a retry (claim released);
+    a second 503 on the same agent returns retry_scheduled=False and cleanly abandons the resume."""
+    import litellm
+
+    channel_id, thread_ts = "C_DA110_503", "1700001200.0001"
+    thread_state_manager.reset_all()
+    gen = thread_state_manager.increment_generation(channel_id, thread_ts)
+    chk = _save_hitl_checkpoint(channel_id, thread_ts, gen=gen, request_id="req_da110_503")
+
+    pipeline = TurnPipeline(llm_executor=AsyncMock(), skill_registry=MagicMock())
+
+    async def fake_tool_loop_503(*args, **kwargs):
+        raise litellm.exceptions.ServiceUnavailableError(
+            "503 Service Unavailable", llm_provider="openai", model="test-model"
+        )
+
+    pipeline.execution_stage.execute_tool_loop = AsyncMock(side_effect=fake_tool_loop_503)
+
+    res1 = await pipeline.resume_from_checkpoint(checkpoint=chk, tool_result="OK", user_id="U_USER")
+    assert res1.get("retry_scheduled") is True
+    after1 = turn_checkpoint_store.get_checkpoint(chk.checkpoint_id)
+    assert after1 is not None and after1.status == "ACTIVE"  # released for retry
+    assert thread_state_manager.has_agent_503_errored(channel_id, thread_ts, "agent-10001") is True
+
+    # Second attempt: agent already 503-errored -> no new retry scheduled -> FAILED_RESUME path
+    res2 = await pipeline.resume_from_checkpoint(checkpoint=chk, tool_result="OK", user_id="U_USER")
+    assert res2.get("retry_scheduled") is False
+    after2 = turn_checkpoint_store.get_checkpoint(chk.checkpoint_id)
+    assert after2 is not None and after2.status == "ABANDONED"

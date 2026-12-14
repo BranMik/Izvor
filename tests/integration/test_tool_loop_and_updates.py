@@ -338,3 +338,41 @@ async def test_tool_loop_timeout_after_gathering_evidence_runs_final_synthesis()
     assert res is None
     assert ctx.output.final_text == "Synthesized answer from Iteration 1 Pinecone pricing evidence."
     assert mock_retry_fn.call_count == 3
+
+
+@pytest.mark.anyio
+async def test_da1_13_hitl_checkpoint_persists_intermediate_msg_ts_and_initiator():
+    """DA1-13/DA1-07 (DEEP-221 + DEEP-311): save_execution_checkpoint persists
+    ctx.intermediate_msg_ts and ctx.input.user_id (initiator) onto the durable checkpoint so a
+    later resume can update the same Slack status message instead of posting a duplicate."""
+    from orchestration.stages.tool_loop_runner import ToolLoopRunner
+    from orchestration.thread_state import thread_state_manager
+    from services.turn_checkpoint_store import turn_checkpoint_store
+
+    channel_id = "C_DA113_SAVE"
+    thread_ts = "55555.0001"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+    ctx = TurnContext(
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        raw_text="run tool",
+        user_id="U_USER",
+        is_bot_trigger=False,
+    )
+    ctx.agent_key = "agent-10001"
+    ctx.agent_cfg = {"model": "test-model", "username": "Visionary", "skills": []}
+    ctx.messages = [{"role": "user", "content": "run tool"}]
+    ctx.intermediate_msg_ts = "1700000000.9999"
+    ctx.my_generation = thread_state_manager.get_generation(channel_id, thread_ts)
+
+    runner = ToolLoopRunner(TurnPipeline().deps)
+    chk_id = runner.save_execution_checkpoint(ctx, "hitl", pending_tool_call={"id": "c1", "name": "t", "args": {}})
+    assert chk_id
+
+    chk = turn_checkpoint_store.get_checkpoint(chk_id)
+    assert chk is not None
+    assert chk.intermediate_msg_ts == "1700000000.9999"
+    assert chk.initiator_user_id == "U_USER"
+    assert chk.pause_reason == "hitl"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)

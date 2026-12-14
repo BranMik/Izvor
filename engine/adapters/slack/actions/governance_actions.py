@@ -175,6 +175,12 @@ async def _handle_resume_sequence(
         chk = turn_checkpoint_store.get_latest_checkpoint_for_thread(
             channel_id, thread_ts, pause_reason="circuit_breaker"
         )
+        # DA1-07 (DEEP-311): the admin clicker (user_id) is only the audit actor; the resumed
+        # turn runs as the thread's initiator principal (never escalated to the admin).
+        principal_user_id = (
+            (getattr(chk, "initiator_user_id", None) if chk else None)
+            or thread_state_manager.get_initiator_user_id(channel_id, thread_ts)
+        )
         resumed_history: list[dict[str, Any]] | None = None
         if chk and chk.pause_reason == "circuit_breaker":
             resume_prompt = (
@@ -190,15 +196,19 @@ async def _handle_resume_sequence(
                     turn_res = await pipeline.resume_from_checkpoint(
                         checkpoint=chk,
                         tool_result=None,
-                        user_id=user_id,
+                        user_id=principal_user_id,
                     )
                     if not isinstance(turn_res, dict) or turn_res.get("reason") == "checkpoint_already_claimed":
+                        return
+                    # DA1-08 (DEEP-212): while sibling branches are still paused on checkpoints,
+                    # wait for their cards — the last sibling advances the remaining chain.
+                    if turn_res.get("waiting_sibling_checkpoints"):
                         return
                     await continue_discussion_from_turn_result(
                         channel_id=channel_id,
                         thread_ts=thread_ts,
                         turn_res=turn_res,
-                        user_id=user_id,
+                        user_id=principal_user_id,
                         accumulated_history=chk.accumulated_history,
                     )
 
@@ -232,7 +242,7 @@ async def _handle_resume_sequence(
             "channel_id": channel_id,
             "thread_ts": thread_ts,
             "raw_text": resume_prompt,
-            "user_id": user_id,
+            "user_id": principal_user_id,
             "bot_user_id": None,
             "target_agent_override": target_agent,
             "is_bot_trigger": True,

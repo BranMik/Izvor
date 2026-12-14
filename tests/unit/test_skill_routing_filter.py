@@ -26,7 +26,7 @@ async def test_pure_skill_task_filters_unauthorized_agents_when_enabled():
     """Verifies that in pure skill tasks with toggle ON, unauthorized agents are filtered out and orchestrator notice is posted."""
     channel_id = "C_SKILL_ROUTING_1"
     thread_ts = "100000.0001"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     # Set up initial pool: agent-10001 (unauthorized for document_reader), agent-10002 (authorized for document_reader)
     thread_state_manager.set_remaining_agents(channel_id, thread_ts, ["agent-10002"])
@@ -80,7 +80,7 @@ async def test_zero_authorized_agents_halts_cleanly_with_notice_and_hint():
     """Verifies that when 0 agents in the chain possess the skill, system halts cleanly without calling LLM."""
     channel_id = "C_SKILL_ROUTING_2"
     thread_ts = "100000.0002"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     # agent-10001 and agent-10003 both lack document_reader
     thread_state_manager.set_remaining_agents(channel_id, thread_ts, ["agent-10003"])
@@ -133,7 +133,7 @@ async def test_toggle_off_prioritizes_authorized_agent_first_and_keeps_unauthori
     """Verifies that with toggle OFF, authorized agents are reordered to speak first, followed by unauthorized ones."""
     channel_id = "C_SKILL_ROUTING_3"
     thread_ts = "100000.0003"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     set_filter_unauthorized_skill_agents_enabled(False)
 
@@ -246,7 +246,7 @@ async def test_human_prompt_reinitializes_exhausted_empty_remaining_agents_queue
     """Verifies that a new human prompt clears stale remaining_agents=[] and re-initializes from round_sequence."""
     channel_id = "C_EMPTY_REINIT_1"
     thread_ts = "100000.0010"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     # Simulate completed/halted prior state where remaining_agents was left as [] while round_sequence persists
     thread_state_manager.set_round_sequence(channel_id, thread_ts, ["agent-10001", "agent-10002", "agent-10003"])
@@ -295,7 +295,7 @@ async def test_bot_trigger_with_empty_remaining_agents_still_halts_cleanly():
     """Verifies that internal bot-triggered turns still treat remaining_agents=[] as an exhausted round."""
     channel_id = "C_EMPTY_BOT_1"
     thread_ts = "100000.0011"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
     thread_state_manager.set_round_sequence(channel_id, thread_ts, ["agent-10001", "agent-10002"])
     thread_state_manager.set_remaining_agents(channel_id, thread_ts, [])
 
@@ -326,7 +326,7 @@ async def test_standalone_revoke_directive_does_not_become_initial_prompt():
     """Verifies standalone slash commands (like /revoke-skill-for-all) are not recorded as initial_prompt."""
     channel_id = "C_REVOKE_INIT_1"
     thread_ts = "100000.0012"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     posted_sys_messages = []
 
@@ -368,7 +368,7 @@ async def test_human_turn_no_agents_available_posts_slack_notice():
     """Verifies human prompts with no eligible agents (e.g., all excluded) emit a Slack notice instead of silent halt."""
     channel_id = "C_NO_AGENT_NOTICE_1"
     thread_ts = "100000.0013"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
     thread_state_manager.add_excluded_agent(channel_id, thread_ts, "agent-10001")
 
     posted_sys_messages = []
@@ -408,7 +408,7 @@ async def test_round2_updates_active_prompt_and_hydrates_pure_skill_for_bot_turn
     """Verifies Round 2 updates active_prompt (preserving initial_prompt) and hydrates is_pure_skill_task on bot turns."""
     channel_id = "C_ACTIVE_PROMPT_1"
     thread_ts = "100000.0020"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     # Round 1 recorded initial_prompt
     thread_state_manager.set_initial_prompt(channel_id, thread_ts, "From 01_Maturity.pdf /grant-for-all document_reader")
@@ -483,7 +483,7 @@ async def test_execution_short_circuits_missing_skill_pure_task_with_zero_llm_ca
     """Verifies pure-skill turns lacking required skill with no prior verified output short-circuit deterministically (0 LLM tokens) with a short notice."""
     channel_id = "C_SHORT_CIRCUIT_1"
     thread_ts = "100000.0021"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
     thread_state_manager.set_max_words(channel_id, thread_ts, 10)
 
     mock_llm = AsyncMock()
@@ -542,7 +542,7 @@ async def test_execution_uses_shared_evidence_instead_of_short_circuiting_with_t
     """Verifies downstream agents execute LLM using shared round evidence even under max_words=50/10 and get deterministic attribution footer."""
     channel_id = "C_SHARED_EVIDENCE_EXEC"
     thread_ts = "100000.0023"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
     thread_state_manager.set_max_words(channel_id, thread_ts, 50)
 
     mock_resp = MagicMock()
@@ -601,7 +601,7 @@ async def test_multi_skill_mixed_task_reorders_full_and_file_authorized_agents_f
 
     channel_id = "C_MULTI_SKILL_1"
     thread_ts = "100000.0020"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
     thread_skills_manager.revoke_skills(channel_id, thread_ts)
     thread_skills_manager.grant_skills(channel_id, thread_ts, ["document_authoring"])
 

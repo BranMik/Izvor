@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import threading
 import time
 from typing import Any
 
@@ -34,6 +35,9 @@ class ThreadStateManager:
         self.evidence = RoundEvidenceStore()
 
         self.thread_last_activity: dict[tuple[str, str], float] = {}
+        # DA1-06 (DEEP-211): guards every read/write/iteration of thread_last_activity so
+        # concurrent tasks and the off-loop "izvor-db-writer" thread never race the dict.
+        self._activity_lock = threading.RLock()
         self._cleanup_hooks: list[Any] = []
         self._reset_hooks: list[Any] = []
 
@@ -91,21 +95,33 @@ class ThreadStateManager:
         return int(os.getenv("MAX_TRACKED_THREADS", "500"))
 
     def _check_capacity(self) -> None:
-        if len(self.thread_last_activity) > self.max_tracked_threads:
-            self.cleanup_expired_threads(self.ttl_seconds)
-            if len(self.thread_last_activity) > self.max_tracked_threads:
-                sorted_threads = sorted(self.thread_last_activity.items(), key=lambda item: item[1])
-                for (c_id, t_ts), _ in sorted_threads:
-                    if len(self.thread_last_activity) <= self.max_tracked_threads:
-                        break
-                    task = self.get_active_task(c_id, t_ts)
-                    if task and not task.done():
-                        continue
-                    self.cleanup_thread(c_id, t_ts)
+        with self._activity_lock:
+            over_capacity = len(self.thread_last_activity) > self.max_tracked_threads
+            if not over_capacity:
+                return
+        self.cleanup_expired_threads(self.ttl_seconds)
+        with self._activity_lock:
+            if len(self.thread_last_activity) <= self.max_tracked_threads:
+                return
+            # DA1-09 (DEEP-213): snapshot candidates under the lock, then evict outside it so
+            # cleanup_thread (which takes SQLite locks) can never invert lock order.
+            sorted_threads = sorted(self.thread_last_activity.items(), key=lambda item: item[1])
+        for (c_id, t_ts), _ in sorted_threads:
+            with self._activity_lock:
+                if len(self.thread_last_activity) <= self.max_tracked_threads:
+                    break
+            # Never evict a thread with a live task or an active/paused/checkpointed discussion.
+            if self.is_discussion_active(c_id, t_ts):
+                continue
+            task = self.get_active_task(c_id, t_ts)
+            if task and not task.done():
+                continue
+            self.cleanup_thread(c_id, t_ts)
 
     def _touch(self, channel_id: str, thread_ts: str, sync_db: bool = False) -> None:
         now = time.time()
-        self.thread_last_activity[(channel_id, thread_ts)] = now
+        with self._activity_lock:
+            self.thread_last_activity[(channel_id, thread_ts)] = now
         if sync_db:
             try:
                 with get_db_transaction(immediate=True) as conn:
@@ -121,8 +137,9 @@ class ThreadStateManager:
         self._touch(channel_id, thread_ts, sync_db=True)
 
     def get_last_activity(self, channel_id: str, thread_ts: str) -> float | None:
-        if (channel_id, thread_ts) in self.thread_last_activity:
-            return self.thread_last_activity[(channel_id, thread_ts)]
+        with self._activity_lock:
+            if (channel_id, thread_ts) in self.thread_last_activity:
+                return self.thread_last_activity[(channel_id, thread_ts)]
         try:
             with get_connection() as conn:
                 cursor = conn.cursor()
@@ -133,7 +150,8 @@ class ThreadStateManager:
                 row = cursor.fetchone()
                 if row:
                     act = float(row["last_activity"])
-                    self.thread_last_activity[(channel_id, thread_ts)] = act
+                    with self._activity_lock:
+                        self.thread_last_activity[(channel_id, thread_ts)] = act
                     return act
         except Exception as e:  # noqa: BLE001
             logger.debug("Thread session get_last_activity DB error: %s", e)
@@ -462,17 +480,76 @@ class ThreadStateManager:
     def clear_workflow_snapshot(self, channel_id: str, thread_ts: str) -> None:
         self.discussion.clear_workflow_snapshot(channel_id, thread_ts)
 
+    # --- DA1-07 / DA1-12: initiator principal & monotonic user-event timestamp ---
+    def set_initiator_user_id(self, channel_id: str, thread_ts: str, user_id: str | None) -> None:
+        self._touch(channel_id, thread_ts)
+        self.discussion.set_initiator_user_id(channel_id, thread_ts, user_id)
+
+    def get_initiator_user_id(self, channel_id: str, thread_ts: str) -> str | None:
+        return self.discussion.get_initiator_user_id(channel_id, thread_ts)
+
+    def get_last_user_event_ts(self, channel_id: str, thread_ts: str) -> float | None:
+        return self.discussion.get_last_user_event_ts(channel_id, thread_ts)
+
+    def record_user_event_ts_if_newer(self, channel_id: str, thread_ts: str, event_ts: float) -> float | None:
+        """Monotonically records the newest Slack event ts for the thread (DA1-12 DEEP-218)."""
+        self._touch(channel_id, thread_ts)
+        return self.discussion.record_user_event_ts_if_newer(channel_id, thread_ts, event_ts)
+
+    async def record_user_event_ts_if_newer_async(self, channel_id: str, thread_ts: str, event_ts: float) -> float | None:
+        """Off-loop variant of record_user_event_ts_if_newer for the "izvor-db-writer" path."""
+        from core.database import run_db_write
+
+        self._touch(channel_id, thread_ts, sync_db=False)
+        return await run_db_write(
+            lambda _conn: self.discussion.record_user_event_ts_if_newer(channel_id, thread_ts, event_ts)
+        )
+
     # --- Cross-Store Coordination & Lifecycle ---
-    def _invalidate_thread_pauses(self, channel_id: str, thread_ts: str) -> None:
-        """Abandons open turn checkpoints and expires pending HITL requests for the thread."""
+    def _invalidate_thread_pauses(self, channel_id: str, thread_ts: str) -> list[tuple[str, str]]:
+        """Abandons open turn checkpoints and expires pending HITL requests for the thread.
+
+        DA1-13 (DEEP-221): returns the (channel_id, intermediate_msg_ts) pairs of orphaned HITL
+        status messages captured BEFORE abandonment. Never schedules tasks itself — this runs on
+        the off-loop "izvor-db-writer" thread where no event loop exists; callers on the event loop
+        schedule the cancellation via _schedule_orphan_cancel().
+        """
         try:
             from services.hitl import expire_thread_requests
             from services.turn_checkpoint_store import turn_checkpoint_store
 
+            orphaned_msgs = turn_checkpoint_store.list_hitl_intermediate_msgs(channel_id, thread_ts)
             turn_checkpoint_store.abandon_thread_checkpoints(channel_id, thread_ts)
             expire_thread_requests(channel_id, thread_ts)
+            return orphaned_msgs
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[THREAD STATE] Failed invalidating thread pauses for {(channel_id, thread_ts)}: {e}")
+            return []
+
+    def _schedule_orphan_cancel(self, channel_id: str, thread_ts: str, orphaned_msgs: list[tuple[str, str]]) -> None:
+        """Best-effort event-loop scheduling of orphaned HITL message cancellation (DA1-13)."""
+        if not orphaned_msgs:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # No running loop on this thread (e.g. off-loop DB writer) — skip; the messages are
+            # already abandoned in the DB, this is only a Slack cosmetics update.
+            logger.debug(f"[THREAD STATE] No running event loop; skipping orphan msg cancel for {(channel_id, thread_ts)}")
+            return
+
+        from core.task_utils import safe_create_task
+
+        async def _cancel_orphaned_msgs() -> None:
+            from services.slack import update_slack_message
+
+            for ch_id, msg_ts in orphaned_msgs:
+                try:
+                    await update_slack_message(channel_id=ch_id, ts=msg_ts, text="_⏹️ Cancelled._")
+                except Exception as upd_err:  # noqa: BLE001
+                    logger.debug(f"[THREAD STATE] Failed cancelling orphaned msg {msg_ts}: {upd_err}")
+
+        safe_create_task(_cancel_orphaned_msgs(), name=f"cancel_orphaned_hitl:{channel_id}:{thread_ts}")
 
     def is_discussion_active(self, channel_id: str, thread_ts: str) -> bool:
         if self.discussion.is_active(channel_id, thread_ts) or self.retry.has_pending_retries(
@@ -498,7 +575,7 @@ class ThreadStateManager:
         self.discussion.cancel_active_task(channel_id, thread_ts)
         logger.info(f"[THREAD STATE] Thread {(channel_id, thread_ts)} suspended. Routing queue preserved.")
 
-    def _interrupt_discussion_db(self, channel_id: str, thread_ts: str) -> None:
+    def _interrupt_discussion_db(self, channel_id: str, thread_ts: str) -> list[tuple[str, str]]:
         from core.database import get_db_transaction
 
         with get_db_transaction(immediate=True) as conn:
@@ -506,7 +583,7 @@ class ThreadStateManager:
             logger.info(
                 f"[THREAD STATE] Interrupting discussion for thread {(channel_id, thread_ts)}. New generation: {new_gen}"
             )
-            self._invalidate_thread_pauses(channel_id, thread_ts)
+            orphaned_msgs = self._invalidate_thread_pauses(channel_id, thread_ts)
             snap_updates: dict[str, Any] = {}
             existing_snap = self.discussion.get_workflow_snapshot(channel_id, thread_ts)
             if not is_workflow_override(existing_snap):
@@ -534,7 +611,6 @@ class ThreadStateManager:
             self.retry.clear_retry_queue(channel_id, thread_ts)
             self.retry.clear_already_retried(channel_id, thread_ts)
             self.retry.clear_503_errored_agents(channel_id, thread_ts)
-            self.evidence.clear_thread_evidence(channel_id, thread_ts)
             conn.execute(
                 "UPDATE thread_sessions SET last_activity = ? WHERE channel_id = ? AND thread_ts = ?",
                 (time.time(), channel_id, thread_ts),
@@ -542,11 +618,18 @@ class ThreadStateManager:
             logger.info(
                 f"[THREAD STATE] Stop persisted for thread {(channel_id, thread_ts)}. New generation: {new_gen}"
             )
+            return orphaned_msgs
+        return []
 
     def interrupt_discussion(self, channel_id: str, thread_ts: str) -> None:
         self._touch(channel_id, thread_ts, sync_db=False)
         self.discussion.cancel_active_task(channel_id, thread_ts)
-        self._interrupt_discussion_db(channel_id, thread_ts)
+        orphaned = self._interrupt_discussion_db(channel_id, thread_ts)
+        # DA1-06 (DEEP-211): in-memory evidence eviction runs OUTSIDE the SQLite
+        # stop/interrupt transaction to avoid holding DB locks during store mutation.
+        self.evidence.clear_thread_evidence(channel_id, thread_ts)
+        # DA1-13: best-effort orphan-message cancel on the event loop (if one is running here).
+        self._schedule_orphan_cancel(channel_id, thread_ts, orphaned)
 
     async def interrupt_discussion_async(self, channel_id: str, thread_ts: str) -> None:
         """DAR-12: cancels asyncio task on the event loop, then runs DB mutations off-loop."""
@@ -554,14 +637,18 @@ class ThreadStateManager:
 
         self._touch(channel_id, thread_ts, sync_db=False)
         self.discussion.cancel_active_task(channel_id, thread_ts)
-        await run_db_write(lambda _conn: self._interrupt_discussion_db(channel_id, thread_ts))
+        orphaned = await run_db_write(lambda _conn: self._interrupt_discussion_db(channel_id, thread_ts))
+        # DA1-06 (DEEP-211): clear evidence outside the SQLite transaction.
+        self.evidence.clear_thread_evidence(channel_id, thread_ts)
+        # DA1-13 (DEEP-221): schedule orphaned HITL message updates on THIS event loop.
+        self._schedule_orphan_cancel(channel_id, thread_ts, orphaned or [])
 
-    def _request_stop_db(self, channel_id: str, thread_ts: str) -> None:
+    def _request_stop_db(self, channel_id: str, thread_ts: str) -> list[tuple[str, str]]:
         from core.database import get_db_transaction
 
         with get_db_transaction(immediate=True) as conn:
             new_gen = self.retry.increment_generation(channel_id, thread_ts)
-            self._invalidate_thread_pauses(channel_id, thread_ts)
+            orphaned_msgs = self._invalidate_thread_pauses(channel_id, thread_ts)
             snap_updates: dict[str, Any] = {}
             existing_snap = self.discussion.get_workflow_snapshot(channel_id, thread_ts)
             if not is_workflow_override(existing_snap):
@@ -589,7 +676,6 @@ class ThreadStateManager:
             self.retry.clear_retry_queue(channel_id, thread_ts)
             self.retry.clear_already_retried(channel_id, thread_ts)
             self.retry.clear_503_errored_agents(channel_id, thread_ts)
-            self.evidence.clear_thread_evidence(channel_id, thread_ts)
             conn.execute(
                 "UPDATE thread_sessions SET last_activity = ? WHERE channel_id = ? AND thread_ts = ?",
                 (time.time(), channel_id, thread_ts),
@@ -597,6 +683,8 @@ class ThreadStateManager:
             logger.info(
                 f"[THREAD STATE] Stop persisted for thread {(channel_id, thread_ts)}. New generation: {new_gen}"
             )
+            return orphaned_msgs
+        return []
 
     def _trigger_stop_notifications(self, channel_id: str, thread_ts: str) -> None:
         logger.info(f"[THREAD STATE] Stop requested for thread {(channel_id, thread_ts)}. Queues and limits cleared.")
@@ -611,7 +699,11 @@ class ThreadStateManager:
     def request_stop(self, channel_id: str, thread_ts: str) -> None:
         self._touch(channel_id, thread_ts, sync_db=False)
         self.discussion.cancel_active_task(channel_id, thread_ts)
-        self._request_stop_db(channel_id, thread_ts)
+        orphaned = self._request_stop_db(channel_id, thread_ts)
+        # DA1-06 (DEEP-211): clear evidence outside the SQLite transaction.
+        self.evidence.clear_thread_evidence(channel_id, thread_ts)
+        # DA1-13: best-effort orphan-message cancel on the event loop (if one is running here).
+        self._schedule_orphan_cancel(channel_id, thread_ts, orphaned)
         self._trigger_stop_notifications(channel_id, thread_ts)
 
     async def request_stop_async(self, channel_id: str, thread_ts: str) -> None:
@@ -620,7 +712,11 @@ class ThreadStateManager:
 
         self._touch(channel_id, thread_ts, sync_db=False)
         self.discussion.cancel_active_task(channel_id, thread_ts)
-        await run_db_write(lambda _conn: self._request_stop_db(channel_id, thread_ts))
+        orphaned = await run_db_write(lambda _conn: self._request_stop_db(channel_id, thread_ts))
+        # DA1-06 (DEEP-211): clear evidence outside the SQLite transaction.
+        self.evidence.clear_thread_evidence(channel_id, thread_ts)
+        # DA1-13 (DEEP-221): schedule orphaned HITL message updates on THIS event loop.
+        self._schedule_orphan_cancel(channel_id, thread_ts, orphaned or [])
         self._trigger_stop_notifications(channel_id, thread_ts)
 
     def register_cleanup_hook(self, hook: Any) -> None:
@@ -633,7 +729,7 @@ class ThreadStateManager:
         if hook not in self._reset_hooks:
             self._reset_hooks.append(hook)
 
-    def clear_round_execution_state(self, channel_id: str, thread_ts: str) -> None:
+    def clear_round_execution_state(self, channel_id: str, thread_ts: str, preserve_stop: bool = False) -> None:
         """
         Clears ephemeral execution queue and tasks when a round or discussion concludes, preserving persistent context.
 
@@ -642,6 +738,10 @@ class ThreadStateManager:
         earlier in the thread. Evidence remains bounded by TTL (3600s), per-thread cap (32 items),
         and global LRU cap (256 entries), and is only wiped on interrupt_discussion(), request_stop(),
         cleanup_thread(), and reset_all().
+
+        DA1-09 (DEEP-213): with ``preserve_stop=True`` the ``stop_requested`` flag survives the
+        cleanup (used on loop-stop exit) while ``thread_generations``, ``thread_context``, and
+        ``source="thread_override"`` workflow snapshots remain intact.
         """
         self._touch(channel_id, thread_ts)
         self._invalidate_thread_pauses(channel_id, thread_ts)
@@ -656,7 +756,7 @@ class ThreadStateManager:
             remaining_agents=None,
             custom_flow=0,
             open_debate=0,
-            stop_requested=0,
+            stop_requested=0 if not preserve_stop else 1,
             rounds=0,
             is_pure_skill_task=0,
             consensus_reached=0,
@@ -682,22 +782,21 @@ class ThreadStateManager:
         self.retry.clear_thread(channel_id, thread_ts)
         self.context.clear_thread(channel_id, thread_ts)
         self.evidence.clear_thread_evidence(channel_id, thread_ts)
-        self.thread_last_activity.pop((channel_id, thread_ts), None)
+        with self._activity_lock:
+            self.thread_last_activity.pop((channel_id, thread_ts), None)
         for hook in list(self._cleanup_hooks):
             try:
                 hook(channel_id, thread_ts)
             except Exception as e:  # noqa: BLE001 - Error boundary isolates third-party hook failure from thread cleanup
                 logger.debug(f"[THREAD STATE] Error executing cleanup hook for {(channel_id, thread_ts)}: {e}")
 
-    def clear_state(self, channel_id: str, thread_ts: str) -> None:
-        self.cleanup_thread(channel_id, thread_ts)
-
     def reset_all(self) -> None:
         self.discussion.reset()
         self.retry.reset()
         self.context.reset()
         self.evidence.reset_all()
-        self.thread_last_activity.clear()
+        with self._activity_lock:
+            self.thread_last_activity.clear()
         for hook in list(self._reset_hooks):
             try:
                 hook()
@@ -793,17 +892,22 @@ class ThreadStateManager:
         for k in done_keys:
             self.discussion.active_thread_tasks.pop(k, None)
 
-        # Prune inactive threads exceeding TTL (only skip if task is currently running)
-        candidates = [key for key, last_time in list(self.thread_last_activity.items()) if (now - last_time) > ttl_seconds]
+        # Prune inactive threads exceeding TTL (only skip if task is currently running or the
+        # discussion is active/paused/checkpointed/HITL-pending — DA1-09 DEEP-213 protection)
+        with self._activity_lock:
+            candidates = [key for key, last_time in list(self.thread_last_activity.items()) if (now - last_time) > ttl_seconds]
         for channel_id, thread_ts in candidates:
             task = self.get_active_task(channel_id, thread_ts)
             if task and not task.done():
+                continue
+            if self.is_discussion_active(channel_id, thread_ts):
                 continue
             self.cleanup_thread(channel_id, thread_ts)
             evicted_count += 1
 
         # Purge from SQLite thread_sessions & thread_context for any inactive threads exceeding TTL
-        # Only delete threads that do not have an active in-memory task running
+        # Only delete threads that do not have an active in-memory task running, are not paused,
+        # and have no unexpired active checkpoints or pending HITL requests (DA1-09 DEEP-213)
         cutoff = now - ttl_seconds
         active_running_keys = {
             (c_id, t_ts)
@@ -813,7 +917,25 @@ class ThreadStateManager:
         try:
             with get_db_transaction(immediate=True) as conn:
                 cursor = conn.cursor()
-                cursor.execute("SELECT channel_id, thread_ts FROM thread_sessions WHERE last_activity < ?", (cutoff,))
+                cursor.execute(
+                    """
+                    SELECT ts.channel_id, ts.thread_ts
+                    FROM thread_sessions ts
+                    WHERE ts.last_activity < ?
+                      AND ts.status != 'paused'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM turn_checkpoints tc
+                          WHERE tc.channel_id = ts.channel_id AND tc.thread_ts = ts.thread_ts
+                            AND tc.status IN ('PENDING', 'ACTIVE', 'RESUMING') AND tc.expires_at > ?
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM hitl_approvals ha
+                          WHERE ha.channel_id = ts.channel_id AND ha.thread_ts = ts.thread_ts
+                            AND ha.status = 'PENDING' AND ha.expires_at > ?
+                      )
+                    """,
+                    (cutoff, now, now),
+                )
                 expired_rows = cursor.fetchall()
                 to_delete = [
                     (row[0], row[1])
@@ -833,9 +955,19 @@ class ThreadStateManager:
                         "DELETE FROM thread_retry_state WHERE channel_id = ? AND thread_ts = ?",
                         to_delete,
                     )
+                    # thread_generations survives whenever an unexpired checkpoint exists so a
+                    # resumed checkpoint still sees its original my_generation (DA1-09).
                     cursor.executemany(
-                        "DELETE FROM thread_generations WHERE channel_id = ? AND thread_ts = ?",
-                        to_delete,
+                        """
+                        DELETE FROM thread_generations WHERE channel_id = ? AND thread_ts = ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM turn_checkpoints tc
+                              WHERE tc.channel_id = thread_generations.channel_id
+                                AND tc.thread_ts = thread_generations.thread_ts
+                                AND tc.status IN ('PENDING', 'ACTIVE', 'RESUMING') AND tc.expires_at > ?
+                          )
+                        """,
+                        [(row[0], row[1], now) for row in to_delete],
                     )
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[THREAD STATE] SQLite cleanup error: {e}")

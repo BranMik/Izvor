@@ -165,6 +165,7 @@ class TurnContext:
     eligible_remaining_agents: list[str]
     next_designated_agent: str | None
     target_agent_override: str | None
+    has_sibling_pauses: bool  # DA1-08: another scatter-gather branch is still paused on a checkpoint
 
     # LLM & Conversation Context
     effective_history: list[dict[str, Any]]
@@ -292,6 +293,7 @@ class TurnContext:
         self.eligible_remaining_agents: list[str] = list(kwargs.get("eligible_remaining_agents", []))
         self.next_designated_agent: str | None = kwargs.get("next_designated_agent")
         self.target_agent_override: str | None = kwargs.get("target_agent_override", self.input.target_agent_override)
+        self.has_sibling_pauses: bool = bool(kwargs.get("has_sibling_pauses", False))
 
         # LLM & Conversation Context
         self.effective_history: list[dict[str, Any]] = list(kwargs.get("effective_history", []))
@@ -516,6 +518,33 @@ class TurnPipeline:
             if halt:
                 return halt
 
+            # DA1-10 (DEEP-214): a bot-triggered retry of an agent that still has an unexpired
+            # ACTIVE checkpoint (e.g. after a 429/503 released claim) resumes directly from the
+            # post-tool checkpoint instead of re-running the turn from scratch or re-triggering HITL.
+            if ctx.input.is_bot_trigger and not ctx.input.isolated_branch and ctx.agent_key:
+                from services.turn_checkpoint_store import turn_checkpoint_store
+
+                retry_chk = turn_checkpoint_store.get_latest_checkpoint_for_thread(
+                    ctx.input.channel_id,
+                    ctx.input.thread_ts,
+                    agent_key=ctx.agent_key,
+                    status="ACTIVE",
+                )
+                if (
+                    retry_chk is not None
+                    and retry_chk.my_generation == ctx.my_generation
+                    and retry_chk.messages
+                ):
+                    logger.info(
+                        f"[ROUTER] Bot-triggered retry for {ctx.agent_key} on {ctx.thread_key} routes through "
+                        f"ACTIVE checkpoint {retry_chk.checkpoint_id} instead of a fresh turn."
+                    )
+                    return await self.resume_from_checkpoint(
+                        checkpoint=retry_chk,
+                        tool_result=None,
+                        user_id=retry_chk.initiator_user_id or ctx.input.user_id,
+                    )
+
             # Stage 2: Resolve agent config & spend governance (circuit breaker)
             t0 = time.time()
             halt = await self.resolution_stage.stage_resolve_agent_and_governance(ctx)
@@ -668,6 +697,7 @@ class TurnPipeline:
                 f"[CHECKPOINT] Thread {chk.channel_id}:{chk.thread_ts} was stopped; abandoning checkpoint '{chk.checkpoint_id}'."
             )
             turn_checkpoint_store.mark_abandoned(chk.checkpoint_id)
+            await self._mark_intermediate_msg_cancelled(chk, "_⏹️ Request cancelled (thread stopped)._")
             return {"ok": False, "cancelled": True, "reason": "stopped"}
 
         current_gen = thread_state_manager.get_generation(chk.channel_id, chk.thread_ts)
@@ -678,6 +708,7 @@ class TurnPipeline:
                 f"is superseded by thread generation ({current_gen}). Aborting resume."
             )
             turn_checkpoint_store.mark_abandoned(chk.checkpoint_id)
+            await self._mark_intermediate_msg_cancelled(chk, "_⏹️ Superseded by a newer message._")
             return {"ok": False, "cancelled": True, "reason": "superseded"}
 
         # DA-209: re-run the same budget gate as resolution stage before resuming; if still
@@ -724,12 +755,27 @@ class TurnPipeline:
         reset_turn_web_budget()
 
         with active_thread_scope(chk.channel_id, chk.thread_ts):
-            return await self._resume_in_scope(
-                chk,
-                tool_result=tool_result,
-                user_id=user_id,
-                tool_result_already_screened=tool_result_already_screened,
-            )
+            # DA1-11 (DEEP-217): mark the claim live and heartbeat claimed_at for the whole
+            # resume so periodic recover_stale_resuming never reclaims an in-flight resume.
+            with turn_checkpoint_store.live_claim_scope(chk.checkpoint_id):
+                heartbeat_task = asyncio.create_task(
+                    self._run_claim_heartbeat(chk.checkpoint_id), name=f"claim-heartbeat:{chk.checkpoint_id}"
+                )
+                try:
+                    return await self._resume_in_scope(
+                        chk,
+                        tool_result=tool_result,
+                        user_id=user_id,
+                        tool_result_already_screened=tool_result_already_screened,
+                    )
+                finally:
+                    heartbeat_task.cancel()
+                    try:
+                        await heartbeat_task
+                    except asyncio.CancelledError:
+                        pass
+                    except Exception as hb_err:  # noqa: BLE001
+                        logger.debug(f"[CHECKPOINT] Claim heartbeat ended with error: {hb_err}")
 
     async def _resume_in_scope(
         self,
@@ -749,11 +795,14 @@ class TurnPipeline:
 
         ctx: Any = None
         try:
+            # DA1-07 (DEEP-311): the checkpoint's initiator principal wins over the clicker's
+            # user_id so resumed turns never escalate to the admin who approved/resumed.
+            effective_user_id = getattr(chk, "initiator_user_id", None) or user_id
             ctx = TurnContext(
                 channel_id=chk.channel_id,
                 thread_ts=chk.thread_ts,
                 raw_text="",
-                user_id=user_id,
+                user_id=effective_user_id,
                 is_bot_trigger=True,
                 in_memory_history=list(chk.accumulated_history or []),
             )
@@ -764,8 +813,17 @@ class TurnPipeline:
             ctx.messages = list(chk.messages or [])
             ctx.turn_token_mapping = dict(chk.token_mapping or {})
             ctx.output.skills_used = list(chk.skills_used or [])
+            # DEEP-316 (DA1-07): restore BOTH total and persisted token counters from the
+            # checkpoint so mid-turn budget checks never double-count pre-pause spend.
             ctx.output.total_prompt_tokens = chk.prompt_tokens
             ctx.output.total_completion_tokens = chk.completion_tokens
+            ctx.output.persisted_prompt_tokens = chk.prompt_tokens
+            ctx.output.persisted_completion_tokens = chk.completion_tokens
+            # DA1-13 (DEEP-221): restore the intermediate status message ts only for HITL pauses —
+            # a circuit_breaker pause must never overwrite the mid-turn "Continue Sequence" card.
+            ctx.intermediate_msg_ts = (
+                getattr(chk, "intermediate_msg_ts", None) if chk.pause_reason == "hitl" else None
+            )
             ctx.output.checkpoint_id = chk.checkpoint_id
             ctx.token_recorder = getattr(self.deps, "token_recorder", None) or record_thread_tokens
             ctx.thread_language = thread_state_manager.get_language(chk.channel_id, chk.thread_ts) or "English"
@@ -926,6 +984,17 @@ class TurnPipeline:
                     turn_checkpoint_store.mark_abandoned(chk.checkpoint_id)
                 return halt
 
+            # DA1-08 (DEEP-212): before posting/finalizing, check whether sibling scatter-gather
+            # branches are still paused on their own checkpoints — completion and round cleanup
+            # must wait for the last sibling so sibling cards/history are never wiped mid-pause.
+            sibling_checkpoints = turn_checkpoint_store.list_active_checkpoints_for_thread(
+                chk.channel_id,
+                chk.thread_ts,
+                exclude_checkpoint_id=chk.checkpoint_id,
+                my_generation=chk.my_generation,
+            )
+            ctx.has_sibling_pauses = bool(sibling_checkpoints)
+
             slack_res = await self.post_record_stage.stage_post_and_record(ctx)
             # Revisor barrier first, ephemeral-state cleanup afterwards (same ordering as run()).
             try:
@@ -933,6 +1002,26 @@ class TurnPipeline:
             finally:
                 self.post_record_stage.finalize_completed_round(ctx)
             turn_checkpoint_store.mark_resumed(chk.checkpoint_id)
+            if ctx.has_sibling_pauses and isinstance(slack_res, dict):
+                # Fold this branch's final assistant message (and any revisor warning) into every
+                # remaining sibling checkpoint so the last sibling sees the full branch history.
+                agent_label = ctx.agent_cfg.get("username", ctx.agent_key) if ctx.agent_cfg else ctx.agent_key
+                updated_entry: dict[str, Any] = {
+                    "role": "assistant",
+                    "content": f"[{agent_label}]: {ctx.output.final_text}",
+                }
+                for sib in sibling_checkpoints:
+                    sib_history = list(sib.accumulated_history or [])
+                    sib_history.append(updated_entry)
+                    if ctx.output.revisor_warning:
+                        sib_history.append(
+                            {
+                                "role": "user",
+                                "content": f"[System Notification — Internal Revisor Warning]: {ctx.output.revisor_warning}",
+                            }
+                        )
+                    turn_checkpoint_store.update_accumulated_history(sib.checkpoint_id, sib_history)
+                slack_res["waiting_sibling_checkpoints"] = True
             return slack_res
         except asyncio.CancelledError:
             if ctx is not None and (
@@ -945,13 +1034,10 @@ class TurnPipeline:
         except Exception as exc:  # noqa: BLE001
             if ctx is not None:
                 result = await self.post_record_stage.handle_error(ctx, exc)
-                # DA-209: if handle_error scheduled a retry (rate-limit queue or 503 skip),
-                # release the claim instead of destroying the checkpoint so the retry can resume it.
-                retry_scheduled = thread_state_manager.has_pending_retries(
-                    chk.channel_id, chk.thread_ts
-                ) or thread_state_manager.has_agent_503_errored(
-                    chk.channel_id, chk.thread_ts, getattr(ctx, "agent_key", "") or ""
-                )
+                # DA1-10 (DEEP-214) / DA-209: trust handle_error's explicit retry_scheduled flag —
+                # release the claim (checkpoint stays ACTIVE with persisted messages) so the retry
+                # can resume it; otherwise the resume is unrecoverable and gets abandoned.
+                retry_scheduled = bool(result.get("retry_scheduled", False)) if isinstance(result, dict) else False
                 if retry_scheduled:
                     turn_checkpoint_store.release_claim(chk.checkpoint_id)
                 else:
@@ -959,6 +1045,28 @@ class TurnPipeline:
                 return result
             turn_checkpoint_store.mark_failed_resume(chk.checkpoint_id)
             raise
+
+    async def _run_claim_heartbeat(self, checkpoint_id: str, interval_secs: float = 60.0) -> None:
+        """DA1-11 (DEEP-217): periodically refreshes claimed_at on a RESUMING checkpoint."""
+        from services.turn_checkpoint_store import turn_checkpoint_store
+
+        while True:
+            await asyncio.sleep(interval_secs)
+            turn_checkpoint_store.touch_claim(checkpoint_id)
+
+    async def _mark_intermediate_msg_cancelled(self, chk: Any, text: str) -> None:
+        """DA1-13 (DEEP-221): best-effort update of an orphaned HITL status message."""
+        mid_ts = getattr(chk, "intermediate_msg_ts", None)
+        if chk.pause_reason != "hitl" or not mid_ts:
+            return
+        try:
+            await self.post_record_stage.workspace_adapter.update_agent_turn(
+                channel_id=chk.channel_id,
+                message_ts=mid_ts,
+                text=text,
+            )
+        except Exception as upd_err:  # noqa: BLE001
+            logger.debug(f"[CHECKPOINT] Failed updating orphaned intermediate message {mid_ts}: {upd_err}")
 
     async def _execute_revisor_barrier(self, ctx: TurnContext, slack_res: Any) -> None:
         """Executes InternalRevisor within the configured system-agent timeout barrier."""

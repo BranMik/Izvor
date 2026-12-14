@@ -5,11 +5,13 @@ Persists in-flight agent turn state across HITL approval and circuit-breaker pau
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import json
 import logging
+import threading
 import time
 import uuid
-from typing import Any
+from typing import Any, Iterator
 
 from core.database import get_connection, get_db_transaction
 from core.domain import TurnCheckpoint
@@ -19,6 +21,29 @@ logger = logging.getLogger(__name__)
 
 class TurnCheckpointStore:
     """ACID SQLite store for in-flight turn execution checkpoints."""
+
+    def __init__(self) -> None:
+        # DA1-11 (DEEP-217): checkpoint_ids currently claimed by a LIVE event-loop task.
+        # recover_stale_resuming must never reclaim these, no matter how old claimed_at is.
+        self._live_claims_lock = threading.Lock()
+        self._live_claim_ids: set[str] = set()
+
+    def mark_claim_live(self, checkpoint_id: str) -> None:
+        with self._live_claims_lock:
+            self._live_claim_ids.add(checkpoint_id)
+
+    def unmark_claim_live(self, checkpoint_id: str) -> None:
+        with self._live_claims_lock:
+            self._live_claim_ids.discard(checkpoint_id)
+
+    @contextmanager
+    def live_claim_scope(self, checkpoint_id: str) -> Iterator[None]:
+        """Marks a checkpoint claim as live for the duration of the block (L2-clean DI)."""
+        self.mark_claim_live(checkpoint_id)
+        try:
+            yield
+        finally:
+            self.unmark_claim_live(checkpoint_id)
 
     def save_checkpoint(self, checkpoint: TurnCheckpoint) -> str:
         """Persists a TurnCheckpoint to SQLite."""
@@ -43,8 +68,9 @@ class TurnCheckpointStore:
                         pause_reason, hitl_request_id, messages_json, pending_tool_call_json,
                         active_tools_json, skills_used_json, token_mapping_json,
                         accumulated_history_json, prompt_tokens, completion_tokens,
-                        status, prompt, my_generation, created_at, expires_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        status, prompt, my_generation, created_at, expires_at,
+                        initiator_user_id, intermediate_msg_ts
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(checkpoint_id) DO UPDATE SET
                         session_id = excluded.session_id,
                         channel_id = excluded.channel_id,
@@ -64,7 +90,9 @@ class TurnCheckpointStore:
                         prompt = excluded.prompt,
                         my_generation = excluded.my_generation,
                         created_at = excluded.created_at,
-                        expires_at = excluded.expires_at;
+                        expires_at = excluded.expires_at,
+                        initiator_user_id = excluded.initiator_user_id,
+                        intermediate_msg_ts = excluded.intermediate_msg_ts;
                     """,
                     (
                         checkpoint.checkpoint_id,
@@ -87,6 +115,8 @@ class TurnCheckpointStore:
                         checkpoint.my_generation,
                         checkpoint.created_at,
                         checkpoint.expires_at,
+                        checkpoint.initiator_user_id,
+                        checkpoint.intermediate_msg_ts,
                     ),
                 )
             logger.info(
@@ -101,6 +131,8 @@ class TurnCheckpointStore:
     def _row_to_checkpoint(self, row: Any) -> TurnCheckpoint:
         row_keys = row.keys() if hasattr(row, "keys") else ()
         raw_gen = row["my_generation"] if "my_generation" in row_keys else None
+        raw_init = row["initiator_user_id"] if "initiator_user_id" in row_keys else None
+        raw_mid = row["intermediate_msg_ts"] if "intermediate_msg_ts" in row_keys else None
         return TurnCheckpoint(
             checkpoint_id=row["checkpoint_id"],
             session_id=row["session_id"],
@@ -120,6 +152,8 @@ class TurnCheckpointStore:
             status=row["status"],
             prompt=str(row["prompt"] or "") if "prompt" in row_keys else "",
             my_generation=int(raw_gen) if raw_gen is not None else None,
+            initiator_user_id=str(raw_init) if raw_init else None,
+            intermediate_msg_ts=str(raw_mid) if raw_mid else None,
             created_at=float(row["created_at"]),
             expires_at=float(row["expires_at"]),
         )
@@ -163,8 +197,9 @@ class TurnCheckpointStore:
         thread_ts: str,
         status: str | None = None,
         pause_reason: str | None = None,
+        agent_key: str | None = None,
     ) -> TurnCheckpoint | None:
-        """Retrieves the latest checkpoint for a given thread, optionally filtered by status and pause_reason."""
+        """Retrieves the latest checkpoint for a given thread, optionally filtered by status, pause_reason and agent_key."""
         now = time.time()
         try:
             with get_connection() as conn:
@@ -178,6 +213,9 @@ class TurnCheckpointStore:
                 if pause_reason is not None:
                     clauses.append("pause_reason = ?")
                     params.append(pause_reason)
+                if agent_key is not None:
+                    clauses.append("agent_key = ?")
+                    params.append(agent_key)
                 clauses.append("expires_at > ?")
                 params.append(now)
                 sql = f"SELECT * FROM turn_checkpoints WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT 1;"
@@ -187,6 +225,57 @@ class TurnCheckpointStore:
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[CHECKPOINT] Failed reading checkpoint for thread {channel_id}:{thread_ts}: {e}")
         return None
+
+    def list_active_checkpoints_for_thread(
+        self,
+        channel_id: str,
+        thread_ts: str,
+        *,
+        exclude_checkpoint_id: str | None = None,
+        my_generation: int | None = None,
+    ) -> list[TurnCheckpoint]:
+        """DA1-08 (DEEP-212): lists unexpired PENDING/ACTIVE/RESUMING checkpoints of a thread."""
+        now = time.time()
+        try:
+            with get_connection() as conn:
+                clauses = [
+                    "channel_id = ?",
+                    "thread_ts = ?",
+                    "status IN ('PENDING', 'ACTIVE', 'RESUMING')",
+                    "expires_at > ?",
+                ]
+                params: list[Any] = [channel_id, thread_ts, now]
+                if exclude_checkpoint_id is not None:
+                    clauses.append("checkpoint_id != ?")
+                    params.append(exclude_checkpoint_id)
+                if my_generation is not None:
+                    clauses.append("my_generation = ?")
+                    params.append(my_generation)
+                sql = (
+                    f"SELECT * FROM turn_checkpoints WHERE {' AND '.join(clauses)} ORDER BY created_at ASC;"
+                )
+                return [self._row_to_checkpoint(row) for row in conn.execute(sql, tuple(params)).fetchall()]
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[CHECKPOINT] Failed listing active checkpoints for {channel_id}:{thread_ts}: {e}")
+            return []
+
+    def has_other_active_checkpoints(
+        self,
+        channel_id: str,
+        thread_ts: str,
+        *,
+        exclude_checkpoint_id: str,
+        my_generation: int | None = None,
+    ) -> bool:
+        """DA1-08 (DEEP-212): True when sibling checkpoints besides the given one are still pausing."""
+        return bool(
+            self.list_active_checkpoints_for_thread(
+                channel_id,
+                thread_ts,
+                exclude_checkpoint_id=exclude_checkpoint_id,
+                my_generation=my_generation,
+            )
+        )
 
     def claim_for_resume(self, checkpoint_id: str) -> bool:
         """
@@ -231,8 +320,30 @@ class TurnCheckpointStore:
             logger.debug(f"[CHECKPOINT] Failed releasing claim for {checkpoint_id}: {e}")
             return False
 
+    def touch_claim(self, checkpoint_id: str) -> bool:
+        """DA1-11 (DEEP-217): heartbeats claimed_at on a RESUMING checkpoint; False on non-RESUMING rows."""
+        now = time.time()
+        try:
+            with get_db_transaction(immediate=True) as conn:
+                cur = conn.execute(
+                    """
+                    UPDATE turn_checkpoints
+                    SET claimed_at = ?
+                    WHERE checkpoint_id = ? AND status = 'RESUMING';
+                    """,
+                    (now, checkpoint_id),
+                )
+                return cur.rowcount > 0
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[CHECKPOINT] Failed touching claim for {checkpoint_id}: {e}")
+            return False
+
     def recover_stale_resuming(
-        self, older_than_seconds: float, *, include_null_claimed_at: bool = False
+        self,
+        older_than_seconds: float,
+        *,
+        include_null_claimed_at: bool = False,
+        exclude_threads: set[tuple[str, str]] | None = None,
     ) -> int:
         """
         Reclaims RESUMING checkpoints whose claim is older than the cutoff back to ACTIVE.
@@ -240,6 +351,10 @@ class TurnCheckpointStore:
         At startup (older_than_seconds <= 0, include_null_claimed_at=True) this reclaims all
         orphaned RESUMING rows regardless of how quickly the process restarted; periodically
         (older_than_seconds=300.0) it reclaims only claims older than the cutoff.
+
+        DA1-11 (DEEP-217): when older_than_seconds > 0, rows claimed by a LIVE event-loop task
+        (registered via live_claim_scope) or belonging to threads in ``exclude_threads`` are
+        never reclaimed. Startup recovery (older_than_seconds <= 0) reclaims unconditionally.
         """
         try:
             with get_db_transaction(immediate=True) as conn:
@@ -262,27 +377,34 @@ class TurnCheckpointStore:
                         )
                 else:
                     cutoff = time.time() - older_than_seconds
+                    with self._live_claims_lock:
+                        live_ids = set(self._live_claim_ids)
+                    exclude = exclude_threads or set()
+                    base_clauses = ["status = 'RESUMING'"]
+                    params: list[Any] = []
                     if include_null_claimed_at:
-                        cur = conn.execute(
-                            """
-                            UPDATE turn_checkpoints
-                            SET status = 'ACTIVE', claimed_at = NULL
-                            WHERE status = 'RESUMING'
-                              AND (claimed_at IS NULL OR claimed_at < ?);
-                            """,
-                            (cutoff,),
-                        )
+                        base_clauses.append("(claimed_at IS NULL OR claimed_at < ?)")
                     else:
-                        cur = conn.execute(
-                            """
-                            UPDATE turn_checkpoints
-                            SET status = 'ACTIVE', claimed_at = NULL
-                            WHERE status = 'RESUMING'
-                              AND claimed_at IS NOT NULL
-                              AND claimed_at < ?;
-                            """,
-                            (cutoff,),
+                        base_clauses.append("claimed_at IS NOT NULL")
+                        base_clauses.append("claimed_at < ?")
+                    params.append(cutoff)
+                    if live_ids:
+                        base_clauses.append(f"checkpoint_id NOT IN ({', '.join('?' for _ in live_ids)})")
+                        params.extend(sorted(live_ids))
+                    if exclude:
+                        base_clauses.append(
+                            f"(channel_id, thread_ts) NOT IN ({', '.join('(?, ?)' for _ in exclude)})"
                         )
+                        for c_id, t_ts in sorted(exclude):
+                            params.extend([c_id, t_ts])
+                    cur = conn.execute(
+                        f"""
+                        UPDATE turn_checkpoints
+                        SET status = 'ACTIVE', claimed_at = NULL
+                        WHERE {' AND '.join(base_clauses)};
+                        """,
+                        tuple(params),
+                    )
                 recovered = cur.rowcount
                 if recovered:
                     logger.warning(
@@ -300,27 +422,34 @@ class TurnCheckpointStore:
         messages: list[dict[str, Any]],
         token_mapping: dict[str, Any] | None = None,
     ) -> bool:
-        """Persists updated messages (and optional token_mapping) on an active or resuming checkpoint."""
+        """Persists updated messages (and optional token_mapping) on an active or resuming checkpoint.
+
+        DA1-11 (DEEP-217): also refreshes claimed_at on RESUMING rows so a live resume is never
+        reclaimed by periodic recover_stale_resuming while it is actively writing progress.
+        """
         try:
             messages_json = json.dumps(messages, default=str)
+            now = time.time()
             with get_db_transaction(immediate=True) as conn:
                 if token_mapping is not None:
                     cur = conn.execute(
                         """
                         UPDATE turn_checkpoints
-                        SET messages_json = ?, token_mapping_json = ?
+                        SET messages_json = ?, token_mapping_json = ?,
+                            claimed_at = CASE WHEN status = 'RESUMING' THEN ? ELSE claimed_at END
                         WHERE checkpoint_id = ? AND status IN ('PENDING', 'ACTIVE', 'RESUMING');
                         """,
-                        (messages_json, json.dumps(token_mapping, default=str), checkpoint_id),
+                        (messages_json, json.dumps(token_mapping, default=str), now, checkpoint_id),
                     )
                 else:
                     cur = conn.execute(
                         """
                         UPDATE turn_checkpoints
-                        SET messages_json = ?
+                        SET messages_json = ?,
+                            claimed_at = CASE WHEN status = 'RESUMING' THEN ? ELSE claimed_at END
                         WHERE checkpoint_id = ? AND status IN ('PENDING', 'ACTIVE', 'RESUMING');
                         """,
-                        (messages_json, checkpoint_id),
+                        (messages_json, now, checkpoint_id),
                     )
                 return cur.rowcount > 0
         except Exception as e:  # noqa: BLE001
@@ -438,6 +567,28 @@ class TurnCheckpointStore:
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[CHECKPOINT] Failed checking active checkpoint for {channel_id}:{thread_ts}: {e}")
             return False
+
+    def list_hitl_intermediate_msgs(self, channel_id: str, thread_ts: str) -> list[tuple[str, str]]:
+        """DA1-13 (DEEP-221): returns (channel_id, intermediate_msg_ts) pairs of HITL-paused
+        checkpoints for the thread, so callers can update orphaned status messages before abandoning."""
+        now = time.time()
+        try:
+            with get_connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT channel_id, intermediate_msg_ts FROM turn_checkpoints
+                    WHERE channel_id = ? AND thread_ts = ?
+                      AND pause_reason = 'hitl'
+                      AND intermediate_msg_ts IS NOT NULL AND intermediate_msg_ts != ''
+                      AND status IN ('PENDING', 'ACTIVE', 'RESUMING')
+                      AND expires_at > ?
+                    """,
+                    (channel_id, thread_ts, now),
+                ).fetchall()
+                return [(str(r["channel_id"]), str(r["intermediate_msg_ts"])) for r in rows]
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[CHECKPOINT] Failed listing HITL intermediate msgs for {channel_id}:{thread_ts}: {e}")
+            return []
 
     def abandon_thread_checkpoints(self, channel_id: str, thread_ts: str) -> int:
         """Marks all PENDING/ACTIVE checkpoints for a thread as ABANDONED and redacts payloads."""

@@ -288,7 +288,7 @@ async def test_sandwich_exclusion_and_bot_turn_not_stopped():
     configure_llm_completion_fn(mock_acompletion)
 
     thread_key = ("C_TEST", "77777.0001")
-    thread_state_manager.clear_state(thread_key[0], thread_key[1])
+    thread_state_manager.cleanup_thread(thread_key[0], thread_key[1])
 
     # Turn 1: User prompt
     res_1 = await process_and_respond(
@@ -337,7 +337,7 @@ async def test_validation_stage_locks_language_from_unified_intent_extractor():
 
     channel_id = "C_LANG_TEST"
     thread_ts = "12345.6789"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     ctx = TurnContext(
         channel_id=channel_id,

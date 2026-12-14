@@ -785,7 +785,7 @@ async def test_pre_stage3_error_preserves_sqlite_remaining_agents():
 
     ch = "C_ERR_PRE3"
     ts = "1700008888.0001"
-    thread_state_manager.clear_state(ch, ts)
+    thread_state_manager.cleanup_thread(ch, ts)
     thread_state_manager.set_remaining_agents(ch, ts, ["agent-10001", "agent-10002", "agent-10003"])
 
     ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="Topic")

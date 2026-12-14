@@ -191,6 +191,8 @@ class TurnCheckpoint:
     hitl_request_id: str | None = None
     prompt: str = ""
     my_generation: int | None = None
+    initiator_user_id: str | None = None
+    intermediate_msg_ts: str | None = None
     created_at: float = field(default_factory=time.time)
     expires_at: float = field(default_factory=lambda: time.time() + 86400.0)
 
@@ -205,6 +207,8 @@ class TurnCheckpoint:
             "hitl_request_id": self.hitl_request_id,
             "prompt": self.prompt,
             "my_generation": self.my_generation,
+            "initiator_user_id": self.initiator_user_id,
+            "intermediate_msg_ts": self.intermediate_msg_ts,
             "messages": self.messages,
             "pending_tool_call": self.pending_tool_call,
             "active_tools": self.active_tools,

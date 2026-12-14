@@ -86,6 +86,10 @@ class ValidationStage:
 
             # Record initial prompt once for thread flat history/notes naming, and always update active prompt/pure-skill flag for the current round
             if has_substantive_prompt(ctx.raw_text_cleaned):
+                # DA1-07 (DEEP-311): persist the human initiator principal so HITL/CB resumptions
+                # never escalate to the admin who clicked Approve/Continue Sequence.
+                if ctx.input.user_id:
+                    thread_state_manager.set_initiator_user_id(ctx.input.channel_id, ctx.input.thread_ts, ctx.input.user_id)
                 if not thread_state_manager.get_initial_prompt(ctx.input.channel_id, ctx.input.thread_ts):
                     thread_state_manager.set_initial_prompt(ctx.input.channel_id, ctx.input.thread_ts, ctx.input.raw_text)
                 thread_state_manager.set_active_prompt(

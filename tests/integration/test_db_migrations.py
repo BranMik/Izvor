@@ -193,6 +193,25 @@ def test_migration_v6_to_v7_adds_turn_checkpoints_prompt(tmp_path):
     db_file = tmp_path / "v6_checkpoints.db"
     conn = sqlite3.connect(db_file)
     conn.execute("PRAGMA user_version = 6;")
+    # v5's table rebuild reads FROM thread_sessions, so a v6 fixture must include it
+    conn.execute(
+        """
+        CREATE TABLE thread_sessions (
+            channel_id TEXT NOT NULL,
+            thread_ts TEXT NOT NULL,
+            status TEXT NOT NULL,
+            remaining_agents TEXT DEFAULT NULL,
+            custom_flow INTEGER NOT NULL DEFAULT 0,
+            stop_requested INTEGER NOT NULL DEFAULT 0,
+            rounds INTEGER NOT NULL DEFAULT 0,
+            round_sequence TEXT NOT NULL DEFAULT '[]',
+            initial_prompt TEXT,
+            created_at REAL NOT NULL,
+            last_activity REAL NOT NULL,
+            PRIMARY KEY (channel_id, thread_ts)
+        );
+        """
+    )
     conn.execute(
         """
         CREATE TABLE turn_checkpoints (
@@ -257,3 +276,117 @@ def test_migration_v6_to_v7_adds_turn_checkpoints_prompt(tmp_path):
     finally:
         db_manager.configure_paths(orig_db_path)
 
+
+
+def test_migration_v14_to_v15_adds_principal_event_ts_and_intermediate_msg_columns(tmp_path: Path):
+    """DA1-07/DA1-12/DA1-13: Migration 15 (v14 -> v15) adds last_user_event_ts + initiator_user_id
+    to thread_sessions and initiator_user_id + intermediate_msg_ts to turn_checkpoints, idempotently."""
+    import sqlite3
+    from core.database import db_manager
+
+    db_file = tmp_path / "v14_principal.db"
+    conn = sqlite3.connect(db_file)
+    conn.execute("PRAGMA user_version = 14;")
+    conn.execute(
+        """
+        CREATE TABLE thread_sessions (
+            channel_id TEXT NOT NULL,
+            thread_ts TEXT NOT NULL,
+            status TEXT NOT NULL,
+            remaining_agents TEXT DEFAULT NULL,
+            custom_flow INTEGER NOT NULL DEFAULT 0,
+            stop_requested INTEGER NOT NULL DEFAULT 0,
+            rounds INTEGER NOT NULL DEFAULT 0,
+            round_sequence TEXT NOT NULL DEFAULT '[]',
+            initial_prompt TEXT,
+            created_at REAL NOT NULL,
+            last_activity REAL NOT NULL,
+            workflow_snapshot TEXT DEFAULT NULL,
+            open_debate BOOLEAN NOT NULL DEFAULT 0,
+            consensus_reached BOOLEAN NOT NULL DEFAULT 0,
+            convergence_speakers TEXT NOT NULL DEFAULT '[]',
+            active_prompt TEXT DEFAULT NULL,
+            is_pure_skill_task INTEGER NOT NULL DEFAULT 0,
+            PRIMARY KEY (channel_id, thread_ts)
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE turn_checkpoints (
+            checkpoint_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            thread_ts TEXT NOT NULL,
+            agent_key TEXT NOT NULL,
+            pause_reason TEXT NOT NULL,
+            hitl_request_id TEXT,
+            messages_json TEXT NOT NULL,
+            pending_tool_call_json TEXT,
+            active_tools_json TEXT,
+            skills_used_json TEXT,
+            token_mapping_json TEXT,
+            accumulated_history_json TEXT,
+            prompt_tokens INTEGER DEFAULT 0,
+            completion_tokens INTEGER DEFAULT 0,
+            status TEXT NOT NULL,
+            prompt TEXT NOT NULL DEFAULT '',
+            my_generation INTEGER DEFAULT NULL,
+            claimed_at REAL DEFAULT NULL,
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO thread_sessions (channel_id, thread_ts, status, created_at, last_activity) VALUES ('C_V14', 't.1', 'active', 1.0, 2.0);"
+    )
+    conn.commit()
+    conn.close()
+
+    orig_db_path = db_manager.db_path
+    try:
+        db_manager.configure_paths(db_file)
+        with db_manager.get_connection() as migrated_conn:
+            ver = migrated_conn.execute("PRAGMA user_version;").fetchone()[0]
+            assert ver == MIGRATIONS[-1][0]
+            assert ver >= 15
+
+            session_cols = {
+                row["name"] for row in migrated_conn.execute("PRAGMA table_info(thread_sessions)").fetchall()
+            }
+            chk_cols = {
+                row["name"] for row in migrated_conn.execute("PRAGMA table_info(turn_checkpoints)").fetchall()
+            }
+            assert "last_user_event_ts" in session_cols
+            assert "initiator_user_id" in session_cols
+            assert "initiator_user_id" in chk_cols
+            assert "intermediate_msg_ts" in chk_cols
+
+            # Pre-existing rows survive with NULL defaults
+            row = migrated_conn.execute(
+                "SELECT last_user_event_ts, initiator_user_id FROM thread_sessions WHERE channel_id = 'C_V14';"
+            ).fetchone()
+            assert row["last_user_event_ts"] is None
+            assert row["initiator_user_id"] is None
+
+        # Idempotent: a brand-new manager over the same file is a no-op at the current version
+        mgr2 = DatabaseManager(db_path=db_file)
+        mgr2.init_db()
+        with mgr2.get_connection() as again:
+            ver2 = again.execute("PRAGMA user_version;").fetchone()[0]
+            assert ver2 == MIGRATIONS[-1][0]
+    finally:
+        db_manager.configure_paths(orig_db_path)
+
+
+def test_fresh_baseline_schema_includes_v15_columns(tmp_path: Path):
+    """Fresh DBs (baseline CREATE TABLE) must expose the same v15 columns as migrated DBs."""
+    db_file = tmp_path / "fresh_v15.db"
+    mgr = DatabaseManager(db_path=db_file)
+    mgr.init_db()
+    with mgr.get_connection() as conn:
+        session_cols = {row["name"] for row in conn.execute("PRAGMA table_info(thread_sessions)").fetchall()}
+        chk_cols = {row["name"] for row in conn.execute("PRAGMA table_info(turn_checkpoints)").fetchall()}
+    assert {"last_user_event_ts", "initiator_user_id"} <= session_cols
+    assert {"initiator_user_id", "intermediate_msg_ts"} <= chk_cols

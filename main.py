@@ -98,7 +98,15 @@ async def periodic_thread_state_cleanup():
             cleaned = thread_state_manager.cleanup_expired_threads()
             if cleaned > 0:
                 logger.info(f"[CLEANUP] Pruned {cleaned} inactive thread state(s)")
-            await asyncio.to_thread(turn_checkpoint_store.recover_stale_resuming, 300.0)
+            # DA1-11 (DEEP-217): never reclaim claims of threads with a live in-process task.
+            active_keys = {
+                (k, t)
+                for (k, t), task in list(thread_state_manager.discussion.active_thread_tasks.items())
+                if task and not task.done()
+            }
+            await asyncio.to_thread(
+                turn_checkpoint_store.recover_stale_resuming, 300.0, exclude_threads=active_keys
+            )
             downloads_hours = system_settings_manager.get_retention_downloads_hours()
             if downloads_hours > 0:
                 await asyncio.to_thread(cleanup_old_downloads, float(downloads_hours) * 3600.0)

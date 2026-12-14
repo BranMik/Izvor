@@ -245,7 +245,7 @@ async def test_control_plane_errored_or_denied_tools_do_not_mutate_state():
 
     ch = "C_C6_GUARD"
     ts = "1700000900.0001"
-    thread_state_manager.clear_state(ch, ts)
+    thread_state_manager.cleanup_thread(ch, ts)
 
     ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="Check state", is_bot_trigger=False)
     ctx.agent_key = "agent-10001"

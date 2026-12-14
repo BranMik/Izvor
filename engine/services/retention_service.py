@@ -191,11 +191,29 @@ def prune_expired_records(
             pruned_counts["thread_skills"] = c_skills.rowcount
 
             # 6. Inactive thread_sessions cascade (when sessions_days > 0)
+            # DA1-09 (DEEP-213): retention sweeps never delete paused sessions or threads with
+            # unexpired active checkpoints / pending HITL requests (protects thread_generations).
             if sessions_days > 0:
                 sessions_cutoff = now - (sessions_days * 86400.0)
                 stale_sessions = conn.execute(
-                    "SELECT channel_id, thread_ts FROM thread_sessions WHERE last_activity < ? AND status != 'active';",
-                    (sessions_cutoff,),
+                    """
+                    SELECT ts.channel_id, ts.thread_ts
+                    FROM thread_sessions ts
+                    WHERE ts.last_activity < ?
+                      AND ts.status != 'active'
+                      AND ts.status != 'paused'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM turn_checkpoints tc
+                          WHERE tc.channel_id = ts.channel_id AND tc.thread_ts = ts.thread_ts
+                            AND tc.status IN ('PENDING', 'ACTIVE', 'RESUMING') AND tc.expires_at > ?
+                      )
+                      AND NOT EXISTS (
+                          SELECT 1 FROM hitl_approvals ha
+                          WHERE ha.channel_id = ts.channel_id AND ha.thread_ts = ts.thread_ts
+                            AND ha.status = 'PENDING' AND ha.expires_at > ?
+                      )
+                    """,
+                    (sessions_cutoff, now, now),
                 ).fetchall()
                 if stale_sessions:
                     stale_keys = [(row["channel_id"], row["thread_ts"]) for row in stale_sessions]

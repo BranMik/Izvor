@@ -16,7 +16,7 @@ async def test_revisor_warning_injected_into_accumulated_history_before_next_spe
     """Verifies TKT-820: InternalRevisor verdict is attached to slack_res and injected into accumulated_history before next speaker."""
     channel_id = "C_REVISOR_TEST"
     thread_ts = "88888.0001"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     ctx = TurnContext(
         channel_id=channel_id,
@@ -78,7 +78,7 @@ async def test_revisor_skips_on_pure_missing_skill_notice():
 
     channel_id = "C_REVISOR_SKIP_TEST"
     thread_ts = "99999.0001"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     ctx = TurnContext(
         channel_id=channel_id,
@@ -113,7 +113,7 @@ async def test_revisor_executes_on_partial_prompt_continuation():
 
     channel_id = "C_REVISOR_PARTIAL_TEST"
     thread_ts = "99999.0002"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     ctx = TurnContext(
         channel_id=channel_id,
@@ -161,7 +161,7 @@ async def test_revisor_runs_on_terminating_single_agent_rag_turn():
 
     channel_id = "C_REVISOR_SINGLE_AGENT"
     thread_ts = "99999.0003"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
     thread_state_manager.set_remaining_agents(channel_id, thread_ts, [])
 
     ctx = TurnContext(
@@ -198,7 +198,7 @@ async def test_revisor_hydrates_from_evidence_store_and_isolates_candidates():
 
     channel_id = "C_REVISOR_HYDRATE"
     thread_ts = "99999.0004"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     doc_content = json.dumps({
         "status": "success",
@@ -293,7 +293,7 @@ async def test_revisor_runs_on_odd_terminating_turn():
 
     channel_id = "C_REVISOR_ODD_TERM"
     thread_ts = "99999.0005"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     ctx = TurnContext(
         channel_id=channel_id,
@@ -339,7 +339,7 @@ async def test_revisor_two_stage_confirmation_overturns_false_positive():
 
     channel_id = "C_REVISOR_STAGE2_OVERTURN"
     thread_ts = "99999.0006"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     doc_content = json.dumps({
         "document": "01_AI_Maturity_Assessment.pdf",
@@ -418,7 +418,7 @@ async def test_revisor_two_stage_confirmation_confirms_true_hallucination():
 
     channel_id = "C_REVISOR_STAGE2_CONFIRM"
     thread_ts = "99999.0007"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     ctx = TurnContext(
         channel_id=channel_id,
@@ -502,7 +502,7 @@ async def test_revisor_falls_back_when_key_missing_and_appends_slack_footer():
 
     channel_id = "C_REVISOR_FALLBACK"
     thread_ts = "77777.0001"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
     thread_state_manager.set_initial_prompt(channel_id, thread_ts, "Verify Q4 revenue.")
 
     ctx = TurnContext(
@@ -555,7 +555,7 @@ async def test_pipeline_runs_revisor_barrier_before_finalize_completed_round():
     both readable during the revisor; afterwards file_context is cleared while evidence persists."""
     channel_id = "C_REVISOR_LIFECYCLE"
     thread_ts = "99999.0101"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     file_ctx = {"file_name": "sys_spec.txt", "content": "Target throughput: 5000 rps", "size": 100}
     thread_state_manager.set_file_context(channel_id, thread_ts, file_ctx)
@@ -617,7 +617,7 @@ async def test_pipeline_finalize_clears_file_context_but_preserves_evidence():
     """After a terminating turn, file_context is cleared while verified evidence_store entries remain."""
     channel_id = "C_REVISOR_FINALIZE"
     thread_ts = "99999.0102"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     thread_state_manager.set_file_context(
         channel_id, thread_ts, {"file_name": "sys_spec.txt", "content": "Target throughput: 5000 rps"}
@@ -681,7 +681,7 @@ async def test_revisor_logs_and_skips_on_superseded_turn(caplog):
 
     channel_id = "C_REVISOR_SUPERSEDED"
     thread_ts = "99999.0103"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
     # Bump generation so a ctx carrying my_generation=0 is superseded
     thread_state_manager.increment_generation(channel_id, thread_ts)
 
@@ -727,7 +727,7 @@ async def test_revisor_hydrates_passive_file_evidence_across_turns():
 
     channel_id = "C_REVISOR_XTRURN"
     thread_ts = "99999.0104"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     # Turn 1 passively loaded sys_spec.txt; its full payload was persisted to evidence_store
     thread_state_manager.add_round_evidence(
@@ -797,7 +797,7 @@ async def test_revisor_open_ended_scope_and_stage2_prompt_allow_domain_analysis(
 
     channel_id = "C_REVISOR_OPEN_ENDED"
     thread_ts = "99999.0105"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     ctx = TurnContext(
         channel_id=channel_id,
@@ -878,7 +878,7 @@ async def test_revisor_citation_gating_injects_only_cited_prior_speaker():
 
     channel_id = "C_REVISOR_CITED"
     thread_ts = "99999.0106"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     ctx = TurnContext(
         channel_id=channel_id,
@@ -959,7 +959,7 @@ async def test_revisor_citation_gating_aliases_and_prev_speaker_visibility():
 
     channel_id = "C_REVISOR_ALIASES"
     thread_ts = "99999.0107"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     # Even turn (turn_count == 4): verifies prev_speaker (Tactician) and curr_speaker (Innovator)
     ctx = TurnContext(
@@ -1024,7 +1024,7 @@ async def test_revisor_citation_gating_omits_block_when_no_peer_referenced():
 
     channel_id = "C_REVISOR_NO_CITE"
     thread_ts = "99999.0108"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     ctx = TurnContext(
         channel_id=channel_id,

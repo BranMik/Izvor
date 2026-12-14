@@ -82,3 +82,51 @@ async def test_safe_create_task_exception_logged():
         mock_logger_error.assert_called_once()
         assert "Controlled test exception" in str(mock_logger_error.call_args)
         assert "test_failing" in str(mock_logger_error.call_args)
+
+
+def test_da1_12_thread_ingress_locks_bounded_and_resettable():
+    """DA1-12 (DEEP-218): the per-thread ingress lock registry is bounded (evicts oldest entries at
+    the cap) and reset_thread_ingress_locks() clears it for test isolation."""
+    from adapters.slack.events import (
+        _THREAD_INGRESS_LOCKS,
+        _THREAD_INGRESS_LOCKS_MAX,
+        _get_thread_ingress_lock,
+        reset_thread_ingress_locks,
+    )
+
+    reset_thread_ingress_locks()
+    try:
+        first = _get_thread_ingress_lock("C_A", "1.1")
+        assert _get_thread_ingress_lock("C_A", "1.1") is first  # same lock returned
+        for i in range(_THREAD_INGRESS_LOCKS_MAX + 10):
+            _get_thread_ingress_lock("C_X", f"{i}.0")
+        assert len(_THREAD_INGRESS_LOCKS) <= _THREAD_INGRESS_LOCKS_MAX
+        # The original entry may have been evicted under pressure, but the registry stays bounded
+        _get_thread_ingress_lock("C_B", "2.2")
+        assert len(_THREAD_INGRESS_LOCKS) <= _THREAD_INGRESS_LOCKS_MAX
+    finally:
+        reset_thread_ingress_locks()
+    assert len(_THREAD_INGRESS_LOCKS) == 0
+
+
+@pytest.mark.anyio
+async def test_da1_12_thread_ingress_lock_serializes_concurrent_holders():
+    """DA1-12: two coroutines acquiring the same thread's ingress lock never overlap."""
+    from adapters.slack.events import _get_thread_ingress_lock, reset_thread_ingress_locks
+
+    reset_thread_ingress_locks()
+    lock = _get_thread_ingress_lock("C_SER", "3.3")
+    order: list[str] = []
+
+    async def holder(name: str, delay: float) -> None:
+        async with lock:
+            order.append(f"{name}-in")
+            await asyncio.sleep(delay)
+            order.append(f"{name}-out")
+
+    try:
+        await asyncio.gather(holder("a", 0.05), holder("b", 0.0))
+        # Strict serialization: one holder fully inside before the other enters
+        assert order in (["a-in", "a-out", "b-in", "b-out"], ["b-in", "b-out", "a-in", "a-out"])
+    finally:
+        reset_thread_ingress_locks()

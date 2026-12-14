@@ -875,7 +875,7 @@ async def test_da1_02_non_prompt_modifier_and_admin_mods_injected_nowhere():
 
     ch = "C_DA1_02_NEG"
     ts = "1730000000.0001"
-    thread_state_manager.clear_state(ch, ts)
+    thread_state_manager.cleanup_thread(ch, ts)
     malicious_modifiers = {
         "web_research": "INJECT_WEB_RESEARCH_TRUE",
         "grant_skill": "INJECT_GRANT_SKILL_TRUE",
@@ -912,7 +912,7 @@ async def test_da1_02_non_prompt_modifier_and_admin_mods_injected_nowhere():
             persisted = thread_state_manager.get_format_modifiers(ch, ts) or {}
             assert persisted == {}, f"admin={admin}: unexpected persisted modifiers {persisted}"
     finally:
-        thread_state_manager.clear_state(ch, ts)
+        thread_state_manager.cleanup_thread(ch, ts)
 
 
 @pytest.mark.anyio
@@ -937,7 +937,7 @@ async def test_da1_02_admin_prompt_modifier_requires_explicit_slash_origin():
 
     ch = "C_DA1_02_ADMIN"
     ts = "1730000100.0001"
-    thread_state_manager.clear_state(ch, ts)
+    thread_state_manager.cleanup_thread(ch, ts)
     audit_events: list[dict] = []
 
     def _capture_audit(**kwargs):
@@ -977,7 +977,7 @@ async def test_da1_02_admin_prompt_modifier_requires_explicit_slash_origin():
             assert persisted2.get("admin_only_mod") == "hello"
     finally:
         skill_registry.remove_skill_definition_for_tests("admin_only_mod")
-        thread_state_manager.clear_state(ch, ts)
+        thread_state_manager.cleanup_thread(ch, ts)
 
 
 @pytest.mark.anyio
@@ -1004,7 +1004,7 @@ async def test_da1_02_custom_modifier_sanitized_render_and_per_key_revoke():
 
     ch = "C_DA1_02_POS"
     ts = "1730000200.0001"
-    thread_state_manager.clear_state(ch, ts)
+    thread_state_manager.cleanup_thread(ch, ts)
     dirty_value = "x" * 200 + "<script>alert(1)</script>" + "\r\n\x00"
     try:
         # 1. build_agent_prompt renders the modifier sanitized
@@ -1045,4 +1045,4 @@ async def test_da1_02_custom_modifier_sanitized_render_and_per_key_revoke():
         assert "Unknown Revoke Target" not in posted_text2
     finally:
         skill_registry.remove_skill_definition_for_tests("custom_tone_mod")
-        thread_state_manager.clear_state(ch, ts)
+        thread_state_manager.cleanup_thread(ch, ts)

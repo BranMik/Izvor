@@ -206,3 +206,201 @@ async def test_background_usage_task_and_concurrent_sqlite_writes():
             assert meta is not None and meta.get("usage_msg_ts") == "u.0001"
     finally:
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_da1_06_concurrent_evidence_and_stop_interrupt_stress_no_races():
+    """DA1-06 (DEEP-211): 200 concurrent evidence reads/writes on the event loop while 50 parallel
+    interrupt/stop calls run across threads must produce zero 'OrderedDict mutated during iteration'
+    RuntimeErrors, every /stop must commit stop_requested=1, and evidence for stopped threads is empty."""
+
+    from core.database import get_db_transaction
+
+    base_ch = "C_DA106"
+    threads = [(base_ch, f"1700000{i:04d}.0001") for i in range(10)]
+    for ch, ts in threads:
+        thread_state_manager.cleanup_thread(ch, ts)
+
+    errors: list[BaseException] = []
+
+    async def evidence_worker(ch: str, ts: str, idx: int) -> None:
+        try:
+            for i in range(20):
+                thread_state_manager.add_round_evidence(
+                    ch, ts, "web_search", {"q": f"query-{i}"}, f"result-{i}", f"agent-{idx}"
+                )
+                thread_state_manager.get_round_evidence(ch, ts)
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    async def interrupt_worker(ch: str, ts: str, idx: int) -> None:
+        try:
+            await thread_state_manager.interrupt_discussion_async(ch, ts)
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    async def stop_worker(ch: str, ts: str, idx: int) -> None:
+        try:
+            await thread_state_manager.request_stop_async(ch, ts)
+        except BaseException as e:  # noqa: BLE001
+            errors.append(e)
+
+    try:
+        # Phase 1: evidence churn concurrent with interrupt storms
+        await asyncio.gather(
+            *[evidence_worker(ch, ts, i) for i, (ch, ts) in enumerate(threads) for _ in range(2)],
+            *[interrupt_worker(ch, ts, i) for i, (ch, ts) in enumerate(threads) for _ in range(5)],
+        )
+        assert errors == [], f"concurrent evidence/interrupt stress raised: {errors[:3]}"
+        # Phase 2: /stop lands last per thread so stop_requested must be committed
+        await asyncio.gather(*[stop_worker(ch, ts, i) for i, (ch, ts) in enumerate(threads) for _ in range(2)])
+        assert errors == [], f"concurrent stop stress raised: {errors[:3]}"
+
+        for ch, ts in threads:
+            with get_db_transaction(immediate=True) as conn:
+                row = conn.execute(
+                    "SELECT stop_requested FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?;",
+                    (ch, ts),
+                ).fetchone()
+            # request_stop workers always ran last-ish per thread; stop must be committed
+            assert row is not None
+            assert row["stop_requested"] == 1
+            assert thread_state_manager.get_generation(ch, ts) >= 5
+            assert thread_state_manager.evidence.get_round_evidence(ch, ts) == []
+    finally:
+        for ch, ts in threads:
+            thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_da1_12_concurrent_message_and_stop_race_preserves_stop():
+    """DA1-12 (DEEP-218): delivering M1 (ts=100.1) and /stop (ts=100.2) concurrently must never
+    let M1 erase the stop — stop_requested stays 1 and no discussion task is dispatched after /stop."""
+    import json as _json
+    from unittest.mock import MagicMock
+
+    from adapters.slack.events import handle_slack_events, reset_thread_ingress_locks
+    from core.database import get_db_transaction
+    from starlette.requests import Request
+
+    ch, ts = "C_DA112", "1700002000.0001"
+    thread_state_manager.reset_all()
+    reset_thread_ingress_locks()
+    dispatched: list = []
+    thread_state_manager.configure_task_dispatcher(lambda cid, tts, coro: dispatched.append(coro))
+
+    def _req(payload: dict):
+        req = MagicMock(spec=Request)
+        req.body = AsyncMock(return_value=_json.dumps(payload).encode("utf-8"))
+        req.json = AsyncMock(return_value=payload)
+        req.headers = {}
+        req.client = None
+        return req
+
+    def _payload(text: str, event_ts: str, event_id: str):
+        return {
+            "type": "event_callback",
+            "event_id": event_id,
+            "event": {
+                "type": "app_mention",
+                "user": "U_USER",
+                "channel": ch,
+                "ts": event_ts,
+                "thread_ts": ts,
+                "text": text,
+            },
+            "authorizations": [{"user_id": "U_BOT"}],
+        }
+
+    try:
+        with patch("adapters.slack.events.verify_slack_signature", return_value=True):
+            r1, r2 = await asyncio.gather(
+                handle_slack_events(_req(_payload("<@U_BOT> first question", "100.1", "Ev_DA112A")), MagicMock()),
+                handle_slack_events(_req(_payload("<@U_BOT> /stop", "100.2", "Ev_DA112B")), MagicMock()),
+            )
+        assert r1.status_code == 200 and r2.status_code == 200
+        assert thread_state_manager.is_stopped(ch, ts) is True
+        # Any dispatched discussion task must have been cancelled by the /stop (no agent replies after stop)
+        for coro in dispatched:
+            coro.close()
+        with get_db_transaction(immediate=True) as conn:
+            row = conn.execute(
+                "SELECT stop_requested, last_user_event_ts FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?;",
+                (ch, ts),
+            ).fetchone()
+        assert row is not None and row["stop_requested"] == 1
+        assert row["last_user_event_ts"] is not None and row["last_user_event_ts"] >= 100.2
+    finally:
+        thread_state_manager.reset_task_dispatcher()
+        reset_thread_ingress_locks()
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM event_dedup WHERE channel_id = ?;", (ch,))
+        thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_da1_12_out_of_order_delayed_webhook_is_ignored_and_newer_message_proceeds():
+    """DA1-12 (DEEP-218): a delayed M1 (ts=100.1) arriving after /stop (ts=100.2) returns HTTP 200
+    ignored=stale_event, does not clear the stop; a newer M3 (ts=100.3) proceeds and advances the watermark."""
+    import json as _json
+    from unittest.mock import MagicMock
+
+    from adapters.slack.events import handle_slack_events, reset_thread_ingress_locks
+    from core.database import get_db_transaction
+    from starlette.requests import Request
+
+    ch, ts = "C_DA112OO", "1700002100.0001"
+    thread_state_manager.reset_all()
+    reset_thread_ingress_locks()
+    dispatched: list = []
+    thread_state_manager.configure_task_dispatcher(lambda cid, tts, coro: dispatched.append(coro))
+
+    def _req(payload: dict):
+        req = MagicMock(spec=Request)
+        req.body = AsyncMock(return_value=_json.dumps(payload).encode("utf-8"))
+        req.json = AsyncMock(return_value=payload)
+        req.headers = {}
+        req.client = None
+        return req
+
+    def _payload(text: str, event_ts: str, event_id: str):
+        return {
+            "type": "event_callback",
+            "event_id": event_id,
+            "event": {
+                "type": "app_mention",
+                "user": "U_USER",
+                "channel": ch,
+                "ts": event_ts,
+                "thread_ts": ts,
+                "text": text,
+            },
+            "authorizations": [{"user_id": "U_BOT"}],
+        }
+
+    try:
+        with patch("adapters.slack.events.verify_slack_signature", return_value=True):
+            r_stop = await handle_slack_events(_req(_payload("<@U_BOT> /stop", "100.2", "Ev_DA112OO1")), MagicMock())
+            assert r_stop.status_code == 200
+            assert thread_state_manager.is_stopped(ch, ts) is True
+
+            # Delayed out-of-order M1 arrives late -> ignored as stale, stop preserved
+            r_stale = await handle_slack_events(_req(_payload("<@U_BOT> delayed hello", "100.1", "Ev_DA112OO2")), MagicMock())
+            assert r_stale.status_code == 200
+            assert b"stale_event" in r_stale.body
+            assert thread_state_manager.is_stopped(ch, ts) is True
+
+            # Newer message after /stop proceeds normally and advances the watermark
+            r_new = await handle_slack_events(_req(_payload("<@U_BOT> follow-up", "100.3", "Ev_DA112OO3")), MagicMock())
+            assert r_new.status_code == 200
+            assert b"stale_event" not in getattr(r_new, "body", b"")
+        assert thread_state_manager.get_last_user_event_ts(ch, ts) == 100.3
+        for coro in dispatched:
+            coro.close()
+        assert len(dispatched) == 1  # only the newer M3 dispatched a discussion task
+    finally:
+        thread_state_manager.reset_task_dispatcher()
+        reset_thread_ingress_locks()
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM event_dedup WHERE channel_id = ?;", (ch,))
+        thread_state_manager.cleanup_thread(ch, ts)

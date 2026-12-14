@@ -479,3 +479,94 @@ def test_prune_extended_sessions_spend_archives_and_audit_anchors(tmp_path):
     finally:
         rst_flat()
         rst_notes()
+
+
+def test_da1_09_retention_prune_preserves_paused_and_checkpointed_threads():
+    """DA1-09 (DEEP-213): the retention sweep must never delete a paused session or a thread with an
+    unexpired active checkpoint / pending HITL request — including their thread_generations rows."""
+    from core.database import get_db_transaction
+    from services.retention_service import prune_expired_records
+
+    now = time.time()
+    day = 86400.0
+
+    with get_db_transaction(immediate=True) as conn:
+        # Paused stale session WITH an unexpired ACTIVE checkpoint -> fully preserved
+        conn.execute(
+            "INSERT OR REPLACE INTO thread_sessions (channel_id, thread_ts, status, created_at, last_activity) VALUES ('C_PAUSED', '1.1', 'paused', ?, ?);",
+            (now - 100 * day, now - 95 * day),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO thread_generations (channel_id, thread_ts, generation, updated_at) VALUES ('C_PAUSED', '1.1', 7, ?);",
+            (now - 95 * day,),
+        )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO turn_checkpoints (
+                checkpoint_id, session_id, channel_id, thread_ts, agent_key,
+                pause_reason, messages_json, status, created_at, expires_at
+            ) VALUES ('chk_da109_keep', 'S', 'C_PAUSED', '1.1', 'A1', 'circuit_breaker', '[]', 'ACTIVE', ?, ?);
+            """,
+            (now - 95 * day, now + 1000),
+        )
+        # Completed stale session with an unexpired ACTIVE checkpoint -> also preserved (checkpoint guard)
+        conn.execute(
+            "INSERT OR REPLACE INTO thread_sessions (channel_id, thread_ts, status, created_at, last_activity) VALUES ('C_CHK', '2.2', 'completed', ?, ?);",
+            (now - 100 * day, now - 95 * day),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO thread_generations (channel_id, thread_ts, generation, updated_at) VALUES ('C_CHK', '2.2', 3, ?);",
+            (now - 95 * day,),
+        )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO turn_checkpoints (
+                checkpoint_id, session_id, channel_id, thread_ts, agent_key,
+                pause_reason, messages_json, status, created_at, expires_at
+            ) VALUES ('chk_da109_keep2', 'S', 'C_CHK', '2.2', 'A1', 'hitl', '[]', 'PENDING', ?, ?);
+            """,
+            (now - 95 * day, now + 1000),
+        )
+        # Completed stale session with a PENDING HITL request -> preserved
+        conn.execute(
+            "INSERT OR REPLACE INTO thread_sessions (channel_id, thread_ts, status, created_at, last_activity) VALUES ('C_HITL', '3.3', 'completed', ?, ?);",
+            (now - 100 * day, now - 95 * day),
+        )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO hitl_approvals (
+                request_id, channel_id, thread_ts, agent_name, skill_name,
+                fn_name, fn_args, args_hash, status, created_at, expires_at
+            ) VALUES ('req_da109', 'C_HITL', '3.3', 'A', 's', 'f', '{}', 'h', 'PENDING', ?, ?);
+            """,
+            (now - 95 * day, now + 1000),
+        )
+        # Plain completed stale session with NO checkpoint/hitl -> must be cascaded away
+        conn.execute(
+            "INSERT OR REPLACE INTO thread_sessions (channel_id, thread_ts, status, created_at, last_activity) VALUES ('C_GONE', '4.4', 'completed', ?, ?);",
+            (now - 100 * day, now - 95 * day),
+        )
+        conn.execute(
+            "INSERT OR REPLACE INTO thread_generations (channel_id, thread_ts, generation, updated_at) VALUES ('C_GONE', '4.4', 9, ?);",
+            (now - 95 * day,),
+        )
+
+    prune_expired_records(retention_thread_sessions_days=30, retention_checkpoints_days=3650)
+
+    with get_db_transaction(immediate=True) as conn:
+        def has(table, ch, ts):
+            return conn.execute(
+                f"SELECT 1 FROM {table} WHERE channel_id = ? AND thread_ts = ?;", (ch, ts)
+            ).fetchone() is not None
+
+        assert has("thread_sessions", "C_PAUSED", "1.1") is True
+        assert has("thread_generations", "C_PAUSED", "1.1") is True
+        assert conn.execute(
+            "SELECT generation FROM thread_generations WHERE channel_id = 'C_PAUSED' AND thread_ts = '1.1';"
+        ).fetchone()[0] == 7
+        assert has("turn_checkpoints", "C_PAUSED", "1.1") is True
+        assert has("thread_sessions", "C_CHK", "2.2") is True
+        assert has("thread_generations", "C_CHK", "2.2") is True
+        assert has("thread_sessions", "C_HITL", "3.3") is True
+        assert has("thread_sessions", "C_GONE", "4.4") is False
+        assert has("thread_generations", "C_GONE", "4.4") is False

@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import threading
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
@@ -63,6 +64,10 @@ class RoundEvidenceStore:
         self.max_entries = max_entries
         self.max_items_per_thread = max_items_per_thread
         self.ttl_seconds = ttl_seconds
+        # DA1-06 (DEEP-211): guard all cache/thread-items access so concurrent
+        # event-loop tasks and the off-loop "izvor-db-writer" thread can never
+        # mutate the OrderedDict/dict mid-iteration.
+        self._lock = threading.RLock()
 
     @staticmethod
     def _compute_args_hash(arguments: dict[str, Any] | str | None) -> str:
@@ -91,16 +96,17 @@ class RoundEvidenceStore:
     ) -> EvidenceItem | None:
         if not self.is_cacheable_tool(tool_name):
             return None
-        args_hash = self._compute_args_hash(arguments)
-        scope_key = agent_key if (agent_key and tool_name in AGENT_SCOPED_CACHEABLE_TOOLS) else "*"
-        key = (channel_id, thread_ts, scope_key, tool_name, args_hash)
-        item = self._cache.get(key)
-        if item is not None:
-            if (time.time() - item.timestamp) > self.ttl_seconds:
-                self._cache.pop(key, None)
-                return None
-            self._cache.move_to_end(key)
-        return item
+        with self._lock:
+            args_hash = self._compute_args_hash(arguments)
+            scope_key = agent_key if (agent_key and tool_name in AGENT_SCOPED_CACHEABLE_TOOLS) else "*"
+            key = (channel_id, thread_ts, scope_key, tool_name, args_hash)
+            item = self._cache.get(key)
+            if item is not None:
+                if (time.time() - item.timestamp) > self.ttl_seconds:
+                    self._cache.pop(key, None)
+                    return None
+                self._cache.move_to_end(key)
+            return item
 
     def add_evidence(
         self,
@@ -122,63 +128,65 @@ class RoundEvidenceStore:
         if is_tool_error_payload(result):
             return None
 
-        args_dict = (
-            arguments
-            if isinstance(arguments, dict)
-            else (json.loads(arguments) if isinstance(arguments, str) and arguments.startswith("{") else {"raw": arguments})
-        )
-        args_hash = self._compute_args_hash(arguments)
-        scope_key = agent_key if tool_name in AGENT_SCOPED_CACHEABLE_TOOLS else "*"
+        with self._lock:
+            args_dict = (
+                arguments
+                if isinstance(arguments, dict)
+                else (json.loads(arguments) if isinstance(arguments, str) and arguments.startswith("{") else {"raw": arguments})
+            )
+            args_hash = self._compute_args_hash(arguments)
+            scope_key = agent_key if tool_name in AGENT_SCOPED_CACHEABLE_TOOLS else "*"
 
-        item = EvidenceItem(
-            channel_id=channel_id,
-            thread_ts=thread_ts,
-            tool_name=tool_name,
-            arguments=args_dict if isinstance(args_dict, dict) else {"raw": str(args_dict)},
-            result=result,
-            agent_key=agent_key,
-            round_index=round_index,
-            scope_key=scope_key,
-        )
-        cache_key = (channel_id, thread_ts, scope_key, tool_name, args_hash)
+            item = EvidenceItem(
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                tool_name=tool_name,
+                arguments=args_dict if isinstance(args_dict, dict) else {"raw": str(args_dict)},
+                result=result,
+                agent_key=agent_key,
+                round_index=round_index,
+                scope_key=scope_key,
+            )
+            cache_key = (channel_id, thread_ts, scope_key, tool_name, args_hash)
 
-        # LRU eviction if full
-        if len(self._cache) >= self.max_entries and cache_key not in self._cache:
-            self._cache.popitem(last=False)
+            # LRU eviction if full
+            if len(self._cache) >= self.max_entries and cache_key not in self._cache:
+                self._cache.popitem(last=False)
 
-        self._cache[cache_key] = item
-        self._cache.move_to_end(cache_key)
+            self._cache[cache_key] = item
+            self._cache.move_to_end(cache_key)
 
-        thread_key = (channel_id, thread_ts)
-        if thread_key not in self._thread_items:
-            self._thread_items[thread_key] = []
-        # Update or append
-        existing_idx = next(
-            (i for i, x in enumerate(self._thread_items[thread_key])
-             if x.tool_name == tool_name and x.args_hash == args_hash and x.scope_key == scope_key),
-            None,
-        )
-        if existing_idx is not None:
-            self._thread_items[thread_key][existing_idx] = item
-        else:
-            self._thread_items[thread_key].append(item)
-            if len(self._thread_items[thread_key]) > self.max_items_per_thread:
-                self._thread_items[thread_key].pop(0)
+            thread_key = (channel_id, thread_ts)
+            if thread_key not in self._thread_items:
+                self._thread_items[thread_key] = []
+            # Update or append
+            existing_idx = next(
+                (i for i, x in enumerate(self._thread_items[thread_key])
+                 if x.tool_name == tool_name and x.args_hash == args_hash and x.scope_key == scope_key),
+                None,
+            )
+            if existing_idx is not None:
+                self._thread_items[thread_key][existing_idx] = item
+            else:
+                self._thread_items[thread_key].append(item)
+                if len(self._thread_items[thread_key]) > self.max_items_per_thread:
+                    self._thread_items[thread_key].pop(0)
 
-        logger.info(
-            f"[EVIDENCE STORE] Cached evidence for thread {thread_key}, tool '{tool_name}' (agent {agent_key}, scope {scope_key})"
-        )
-        return item
+            logger.info(
+                f"[EVIDENCE STORE] Cached evidence for thread {thread_key}, tool '{tool_name}' (agent {agent_key}, scope {scope_key})"
+            )
+            return item
 
     def get_round_evidence(
         self, channel_id: str, thread_ts: str, round_index: int | None = None
     ) -> list[EvidenceItem]:
-        items = self._thread_items.get((channel_id, thread_ts), [])
-        now = time.time()
-        valid_items = [x for x in items if (now - x.timestamp) <= self.ttl_seconds]
-        if round_index is not None:
-            return [x for x in valid_items if x.round_index == round_index]
-        return list(valid_items)
+        with self._lock:
+            items = self._thread_items.get((channel_id, thread_ts), [])
+            now = time.time()
+            valid_items = [x for x in items if (now - x.timestamp) <= self.ttl_seconds]
+            if round_index is not None:
+                return [x for x in valid_items if x.round_index == round_index]
+            return list(valid_items)
 
     @staticmethod
     def _item_file_name(item: EvidenceItem) -> str | None:
@@ -292,13 +300,15 @@ class RoundEvidenceStore:
         return "\n".join(lines)
 
     def clear_thread_evidence(self, channel_id: str, thread_ts: str) -> None:
-        thread_key = (channel_id, thread_ts)
-        self._thread_items.pop(thread_key, None)
-        keys_to_remove = [k for k in self._cache if k[0] == channel_id and k[1] == thread_ts]
-        for k in keys_to_remove:
-            self._cache.pop(k, None)
+        with self._lock:
+            thread_key = (channel_id, thread_ts)
+            self._thread_items.pop(thread_key, None)
+            keys_to_remove = [k for k in self._cache if k[0] == channel_id and k[1] == thread_ts]
+            for k in keys_to_remove:
+                self._cache.pop(k, None)
 
     def reset_all(self) -> None:
-        self._cache.clear()
-        self._thread_items.clear()
+        with self._lock:
+            self._cache.clear()
+            self._thread_items.clear()
 

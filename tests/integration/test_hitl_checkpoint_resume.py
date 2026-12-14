@@ -1,4 +1,6 @@
 import json
+import asyncio
+
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -24,7 +26,7 @@ async def test_hitl_pause_creates_durable_turn_checkpoint():
     """Verifies TKT-809: when a destructive tool requires human approval, execution pauses and saves a durable checkpoint."""
     channel_id = "C_HITL_TEST"
     thread_ts = "99999.0001"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     ctx = TurnContext(
         channel_id=channel_id,
@@ -94,7 +96,7 @@ async def test_hitl_approve_restores_checkpoint_and_continues_remaining_agents()
     """Verifies TKT-810: resume_from_checkpoint restores context, completes execution, and marks checkpoint RESUMED."""
     channel_id = "C_HITL_RESUME"
     thread_ts = "99999.0002"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     initial_messages = [
         {"role": "user", "content": "Run the dangerous migration."},
@@ -161,7 +163,7 @@ async def test_hitl_resume_generation_mismatch_fixed():
 
     channel_id = "C_HITL_GEN"
     thread_ts = "99999.0003"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     # Simulate 3 previous turns in the thread so current generation is 3
     thread_state_manager.increment_generation(channel_id, thread_ts)
@@ -256,7 +258,7 @@ async def test_hitl_pause_synthesizes_deferred_sibling_responses():
     """Verifies TKT-904: multi-tool batches pausing on HITL synthesize deferred tool responses for remaining sibling calls."""
     channel_id = "C_HITL_BATCH"
     thread_ts = "99999.0004"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     ctx = TurnContext(
         channel_id=channel_id,
@@ -339,7 +341,7 @@ async def test_resume_from_checkpoint_enforces_hitl_gate_on_subsequent_mutating_
     """TKT-1201 (C1): Resumed turns use ExecutionStage.execute_tool_loop() and pause again for unapproved HITL tools."""
     channel_id = f"C_NESTED_{initial_outcome}"
     thread_ts = "99999.0010"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     chk = TurnCheckpoint(
         checkpoint_id=f"chk_nested_{initial_outcome}",
@@ -424,7 +426,7 @@ async def test_resume_from_checkpoint_unlocks_skills_control_plane_and_claims_at
 
     channel_id = "C_RESUME_ATOM"
     thread_ts = "99999.0011"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
     thread_state_manager.set_remaining_agents(channel_id, thread_ts, ["agent-10002"])
 
     chk = TurnCheckpoint(
@@ -503,7 +505,7 @@ async def test_dispatch_discussion_task_cancels_previous_task_and_stop_invalidat
 
     channel_id = "C_DISP_CANCEL"
     thread_ts = "99999.0012"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     cancelled_flag = False
     started_evt = asyncio.Event()
@@ -584,7 +586,7 @@ async def test_graceful_shutdown_cancel_releases_checkpoint_claim_and_superseded
 
     ch = "C_SHUTDOWN_CHK"
     ts = "99999.0020"
-    thread_state_manager.clear_state(ch, ts)
+    thread_state_manager.cleanup_thread(ch, ts)
 
     chk = TurnCheckpoint(
         checkpoint_id="chk_shutdown_rel",
@@ -627,7 +629,7 @@ async def test_graceful_shutdown_cancel_releases_checkpoint_claim_and_superseded
     # Part 2: ToolLoopRunner supersession returns dict instead of raising CancelledError
     ch_s = "C_SUPER_TOOL"
     ts_s = "99999.0021"
-    thread_state_manager.clear_state(ch_s, ts_s)
+    thread_state_manager.cleanup_thread(ch_s, ts_s)
     ctx = TurnContext(channel_id=ch_s, thread_ts=ts_s, raw_text="test")
     ctx.agent_key = "agent-10001"
     ctx.agent_cfg = {"model": "test-model", "skills": []}
@@ -666,7 +668,7 @@ async def test_checkpoint_remasking_preserves_provider_thought_signature_and_wor
 
     ch = "C_CHK_REMASK"
     ts = "99999.0030"
-    thread_state_manager.clear_state(ch, ts)
+    thread_state_manager.cleanup_thread(ch, ts)
 
     sig_gemini = "Eu4SCusSAVjVB3tJD99wiT8erCSEao/r6XYMst6/JDjayzA85=="
     sig_anthropic = "Ev4PCvsPAVjVB3tJDxyz123456=="
@@ -734,7 +736,7 @@ async def test_cancelled_turn_cleans_up_intermediate_hourglass_message():
 
     ch = "C_CANCEL_HOURGLASS"
     ts = "99999.0031"
-    thread_state_manager.clear_state(ch, ts)
+    thread_state_manager.cleanup_thread(ch, ts)
 
     ws = InMemoryWorkspaceAdapter()
     started = asyncio.Event()
@@ -769,3 +771,147 @@ async def test_cancelled_turn_cleans_up_intermediate_hourglass_message():
     thread_state_manager.cleanup_thread(ch, ts)
 
 
+
+
+@pytest.mark.anyio
+async def test_da1_07_hitl_resume_uses_initiator_principal_and_restores_persisted_tokens():
+    """DA1-07 (DEEP-311 + DEEP-316): an admin (U_ADMIN) approving a HITL pause initiated by U_USER
+    must NOT escalate the resumed turn — ctx.input.user_id stays U_USER, and both total AND persisted
+    token counters are restored from the checkpoint so mid-turn budget checks never double-count."""
+    from core.config import set_internal_revisor_enabled_override
+    set_internal_revisor_enabled_override(False)
+    channel_id = "C_DA107_PRIN"
+    thread_ts = "99999.0101"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    thread_state_manager.set_initiator_user_id(channel_id, thread_ts, "U_USER")
+    gen = thread_state_manager.get_generation(channel_id, thread_ts)
+
+    chk = TurnCheckpoint(
+        checkpoint_id="chk_da107_prin",
+        session_id=f"{channel_id}:{thread_ts}",
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        agent_key="agent-10001",
+        pause_reason="hitl",
+        hitl_request_id="req_da107_prin",
+        messages=[{"role": "user", "content": "do it"}],
+        pending_tool_call={"id": "call_1", "name": "run_migration", "args": {}},
+        accumulated_history=[{"role": "user", "content": "do it"}],
+        prompt_tokens=321,
+        completion_tokens=123,
+        my_generation=gen,
+        initiator_user_id="U_USER",
+    )
+    turn_checkpoint_store.save_checkpoint(chk)
+
+    captured: dict = {}
+
+    pipeline = TurnPipeline(llm_executor=AsyncMock(), skill_registry=MagicMock())
+
+    async def capture_tool_loop(ctx, **kwargs):
+        captured["user_id"] = ctx.input.user_id
+        captured["total_prompt"] = ctx.output.total_prompt_tokens
+        captured["total_completion"] = ctx.output.total_completion_tokens
+        captured["persisted_prompt"] = ctx.output.persisted_prompt_tokens
+        captured["persisted_completion"] = ctx.output.persisted_completion_tokens
+        return None
+
+    pipeline.execution_stage.execute_tool_loop = AsyncMock(side_effect=capture_tool_loop)
+    pipeline.post_record_stage.stage_post_and_record = AsyncMock(return_value={"ok": True, "final_text": "done"})
+
+    res = await pipeline.resume_from_checkpoint(checkpoint=chk, tool_result="OK", user_id="U_ADMIN")
+    assert isinstance(res, dict) and res.get("ok") is True
+    assert captured["user_id"] == "U_USER"  # initiator principal, NOT the approving admin
+    assert captured["total_prompt"] == 321 and captured["total_completion"] == 123
+    assert captured["persisted_prompt"] == 321 and captured["persisted_completion"] == 123
+
+
+@pytest.mark.anyio
+async def test_da1_13_resume_restores_intermediate_msg_ts_only_for_hitl_pause():
+    """DA1-13 (DEEP-221): on resume, ctx.intermediate_msg_ts is restored from the checkpoint for
+    pause_reason == "hitl" and forced to None for "circuit_breaker" (never clobber the Continue card)."""
+    from core.config import set_internal_revisor_enabled_override
+    set_internal_revisor_enabled_override(False)
+    channel_id = "C_DA113_IMTS"
+    thread_ts = "99999.0102"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    gen = thread_state_manager.get_generation(channel_id, thread_ts)
+
+    def _mk(chk_id: str, reason: str) -> TurnCheckpoint:
+        c = TurnCheckpoint(
+            checkpoint_id=chk_id,
+            session_id=f"{channel_id}:{thread_ts}",
+            channel_id=channel_id,
+            thread_ts=thread_ts,
+            agent_key="agent-10001",
+            pause_reason=reason,
+            messages=[{"role": "user", "content": "hi"}],
+            my_generation=gen,
+            initiator_user_id="U_USER",
+            intermediate_msg_ts="1700000000.5555",
+        )
+        turn_checkpoint_store.save_checkpoint(c)
+        return c
+
+    chk_hitl = _mk("chk_da113_hitl", "hitl")
+    chk_cb = _mk("chk_da113_cb", "circuit_breaker")
+
+    seen: dict[str, str | None] = {}
+
+    pipeline = TurnPipeline(llm_executor=AsyncMock(), skill_registry=MagicMock())
+
+    async def capture_tool_loop(ctx, **kwargs):
+        seen[ctx.output.checkpoint_id or ""] = ctx.intermediate_msg_ts
+        return None
+
+    pipeline.execution_stage.execute_tool_loop = AsyncMock(side_effect=capture_tool_loop)
+    pipeline.post_record_stage.stage_post_and_record = AsyncMock(return_value={"ok": True, "final_text": "done"})
+
+    await pipeline.resume_from_checkpoint(checkpoint=chk_hitl, tool_result="OK", user_id="U_USER")
+    await pipeline.resume_from_checkpoint(checkpoint=chk_cb, tool_result=None, user_id="U_USER")
+
+    assert seen["chk_da113_hitl"] == "1700000000.5555"
+    assert seen["chk_da113_cb"] is None
+
+
+@pytest.mark.anyio
+async def test_da1_13_stop_cancels_orphaned_hitl_waiting_message():
+    """DA1-13 (DEEP-221): /stop while a HITL checkpoint is paused updates the orphaned
+    'Waiting for human approval' Slack message to a cancelled status instead of leaving it."""
+    channel_id = "C_DA113_ORPH"
+    thread_ts = "99999.0103"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    gen = thread_state_manager.increment_generation(channel_id, thread_ts)
+
+    chk = TurnCheckpoint(
+        checkpoint_id="chk_da113_orph",
+        session_id=f"{channel_id}:{thread_ts}",
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        agent_key="agent-10001",
+        pause_reason="hitl",
+        messages=[{"role": "user", "content": "hi"}],
+        my_generation=gen,
+        initiator_user_id="U_USER",
+        intermediate_msg_ts="1700000000.7777",
+    )
+    turn_checkpoint_store.save_checkpoint(chk)
+
+    updates: list[dict] = []
+
+    async def fake_update_slack_message(channel_id, ts, text, **kwargs):
+        updates.append({"channel_id": channel_id, "ts": ts, "text": text})
+        return {"ok": True}
+
+    with patch("services.slack.update_slack_message", new=fake_update_slack_message):
+        thread_state_manager.request_stop(channel_id, thread_ts)
+        # The orphan-cancel task is scheduled on the event loop; let it run
+        for _ in range(50):
+            if updates:
+                break
+            await asyncio.sleep(0.02)
+
+    assert any(u["ts"] == "1700000000.7777" and "Cancelled" in u["text"] for u in updates)
+    after = turn_checkpoint_store.get_checkpoint("chk_da113_orph")
+    assert after is not None and after.status == "ABANDONED"
+    assert thread_state_manager.is_stopped(channel_id, thread_ts) is True

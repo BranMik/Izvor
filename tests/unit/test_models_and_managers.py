@@ -173,7 +173,7 @@ def test_thread_state_manager():
     mgr.request_stop(channel_id, thread_ts)
     assert mgr.is_stopped(channel_id, thread_ts) is True
 
-    mgr.clear_state(channel_id, thread_ts)
+    mgr.cleanup_thread(channel_id, thread_ts)
     assert mgr.get_history_limit(channel_id, thread_ts) is None
     assert mgr.get_max_words(channel_id, thread_ts) is None
     assert mgr.get_file_context(channel_id, thread_ts) is None

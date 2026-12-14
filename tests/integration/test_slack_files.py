@@ -395,7 +395,7 @@ async def test_context_prep_populates_shared_evidence_sources_and_respects_expli
 
     channel_id = "C_CTX_SHARED_EVIDENCE"
     thread_ts = "1700000000.7777"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
     try:
         thread_state_manager.add_round_evidence(

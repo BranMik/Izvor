@@ -53,7 +53,7 @@ def test_sandwich_orchestration_simplification():
 
     channel = "C_P3_TEST"
     ts = "200.001"
-    thread_state_manager.clear_state(channel, ts)
+    thread_state_manager.cleanup_thread(channel, ts)
     thread_state_manager.discussion.set_remaining_agents(channel, ts, ["agent-10001", "agent-10002"])
 
     settings_manager.set_orchestration_mode(OrchestrationMode.SANDWICH, save=False)
@@ -61,7 +61,7 @@ def test_sandwich_orchestration_simplification():
     assert agent == "agent-10001"
     assert was_explicit is False
 
-    thread_state_manager.clear_state(channel, ts)
+    thread_state_manager.cleanup_thread(channel, ts)
 
 
 def test_background_worker_coroutine_closure():

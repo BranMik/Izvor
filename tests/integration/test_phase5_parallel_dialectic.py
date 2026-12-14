@@ -5,7 +5,8 @@ Unit tests for Parallel Scatter-Gather Dialectical Topology (PrePublish 8 Phase 
 from __future__ import annotations
 
 import asyncio
-from unittest.mock import patch
+import time
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -22,7 +23,9 @@ from config_store.agent_settings import (
     set_orchestration_mode,
     set_sandwich_config,
 )
+from orchestration.thread_state import thread_state_manager
 from services.slack_home import build_app_home_view
+from services.turn_checkpoint_store import turn_checkpoint_store
 
 
 def test_orchestration_mode_scatter_gather_and_parallel_dialectic():
@@ -507,3 +510,219 @@ async def test_scatter_branch_suppresses_nominations_in_prompt_and_post_record()
         if orig_sandwich:
             set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False)
         thread_state_manager.cleanup_thread(ch, ts)
+
+
+def _da1_08_scatter_setup(ch: str, ts: str, end_chain: list[str]):
+    """Configures scatter-gather mode with SpecB/SpecC scatter branches and an end_chain."""
+    from config_store.agent_settings import set_orchestration_mode, set_sandwich_config
+
+    set_orchestration_mode("scatter_gather", save=False)
+    set_sandwich_config(["agent-10001"], list(end_chain), save=False)
+    thread_state_manager.set_remaining_agents(ch, ts, ["agent-10002", "agent-10003"] + list(end_chain))
+
+
+def _da1_08_paused_executor(chk_b: str, chk_c: str):
+    """Mocked scatter executor: turn 1 completes, SpecB and SpecC both pause on HITL checkpoints."""
+
+    async def _exec(**kwargs):
+        target = kwargs.get("target_agent_override") or "agent-10001"
+        if target == "agent-10001":
+            return {"ok": True, "agent_key": "agent-10001", "displayname": "Architect", "final_text": "Frame"}
+        if target == "agent-10002":
+            return {
+                "ok": True, "agent_key": "agent-10002", "displayname": "SpecB",
+                "waiting_hitl": True, "halted": True, "checkpoint_id": chk_b, "final_text": "SpecB paused",
+            }
+        if target == "agent-10003":
+            return {
+                "ok": True, "agent_key": "agent-10003", "displayname": "SpecC",
+                "waiting_hitl": True, "halted": True, "checkpoint_id": chk_c, "final_text": "SpecC paused",
+            }
+        return {"ok": True, "agent_key": target, "final_text": f"Done by {target}"}
+
+    return _exec
+
+
+def _da1_08_make_checkpoint(ch: str, ts: str, chk_id: str, agent_key: str, gen: int, initiator: str = "U_USER"):
+    from core.domain import TurnCheckpoint
+
+    chk = TurnCheckpoint(
+        checkpoint_id=chk_id,
+        session_id=f"{ch}:{ts}",
+        channel_id=ch,
+        thread_ts=ts,
+        agent_key=agent_key,
+        pause_reason="hitl",
+        messages=[{"role": "user", "content": "approve please"}],
+        accumulated_history=[{"role": "user", "content": "topic"}],
+        my_generation=gen,
+        initiator_user_id=initiator,
+        expires_at=time.time() + 3600.0,
+    )
+    turn_checkpoint_store.save_checkpoint(chk)
+    return chk
+
+
+@pytest.mark.anyio
+async def test_da1_08_case_a_approve_branch0_then_branch1_runs_synth_with_both_histories():
+    """DA1-08 (DEEP-212) Case A: both SpecB and SpecC pause during SCATTER_GATHER with end_chain=[Synth].
+    Approving SpecB first runs only SpecB (folds its output into SpecC's checkpoint, waits for siblings);
+    approving SpecC then runs and the last sibling sees no remaining siblings."""
+    from unittest.mock import MagicMock
+
+    from core.llm_utils import configure_llm_completion_fn, reset_llm_completion_fn
+    from orchestration.discussion_loop import DiscussionLoop
+    from orchestration.turn_pipeline import TurnPipeline
+    from services.slack.messages import configure_post_agent_response, reset_post_agent_response
+
+    from core.config import set_internal_revisor_enabled_override
+    set_internal_revisor_enabled_override(False)
+    ch, ts = "C_DA108_A", "1700010001.0001"
+    orig_mode = get_orchestration_mode()
+    orig_sandwich = get_sandwich_config()
+    thread_state_manager.cleanup_thread(ch, ts)
+
+    async def _noop_sleep(_sec: float) -> None:
+        return None
+
+    posted: list[str] = []
+
+    async def _capture_post(channel_id, thread_ts, text, username, icon_url=None, blocks=None):
+        posted.append(str(username))
+        return {"ok": True, "ts": f"900.{len(posted)}"}
+
+    async def _mock_llm(*args, **kwargs):
+        return MagicMock(
+            choices=[MagicMock(message=MagicMock(content="Branch contribution.", tool_calls=None))],
+            usage=MagicMock(prompt_tokens=10, completion_tokens=5),
+        )
+
+    try:
+        _da1_08_scatter_setup(ch, ts, ["agent-10006"])
+        gen = thread_state_manager.get_generation(ch, ts)
+        chk_b = _da1_08_make_checkpoint(ch, ts, "chk_da108_b", "agent-10002", gen)
+        chk_c = _da1_08_make_checkpoint(ch, ts, "chk_da108_c", "agent-10003", gen)
+
+        loop = DiscussionLoop(turn_executor=_da1_08_paused_executor("chk_da108_b", "chk_da108_c"), sleep_fn=_noop_sleep)
+        with patch("orchestration.discussion_loop.fetch_thread_history", AsyncMock(return_value=[])):
+            pause_res = await loop.run(channel_id=ch, thread_ts=ts, initial_raw_text="Topic")
+        assert pause_res.get("waiting_hitl") is True
+        # Both checkpointed halted branches pruned; only Synth remains; session paused
+        assert thread_state_manager.get_remaining_agents(ch, ts) == ["agent-10006"]
+        assert thread_state_manager.discussion.is_paused(ch, ts) is True
+
+        configure_llm_completion_fn(_mock_llm)
+        configure_post_agent_response(_capture_post)
+
+        pipeline = TurnPipeline(llm_executor=AsyncMock(side_effect=_mock_llm), slack_poster=_capture_post)
+
+        # Approve Branch 0 (SpecB) first: runs SpecB only, folds output into SpecC checkpoint
+        res_b = await pipeline.resume_from_checkpoint(checkpoint=chk_b, tool_result="SpecB tool ok", user_id="U_ADMIN")
+        assert isinstance(res_b, dict) and res_b.get("waiting_sibling_checkpoints") is True
+        assert res_b.get("agent_key") == "agent-10002"
+        assert "agent-10006" in thread_state_manager.get_remaining_agents(ch, ts)  # Synth not run yet
+        chk_c_after = turn_checkpoint_store.get_checkpoint("chk_da108_c")
+        assert chk_c_after is not None and chk_c_after.status == "ACTIVE"  # not expired/abandoned
+        assert any("Branch contribution." in str(m.get("content", "")) for m in chk_c_after.accumulated_history)
+        assert turn_checkpoint_store.get_checkpoint("chk_da108_b").status == "RESUMED"
+
+        # Approve Branch 1 (SpecC) second: no siblings remain
+        res_c = await pipeline.resume_from_checkpoint(checkpoint=chk_c, tool_result="SpecC tool ok", user_id="U_ADMIN")
+        assert isinstance(res_c, dict)
+        assert not res_c.get("waiting_sibling_checkpoints")
+        assert res_c.get("agent_key") == "agent-10003"
+        assert turn_checkpoint_store.get_checkpoint("chk_da108_c").status == "RESUMED"
+    finally:
+        reset_llm_completion_fn()
+        reset_post_agent_response()
+        set_orchestration_mode(orig_mode, save=False)
+        if orig_sandwich:
+            set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False)
+        thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_da1_08_case_b_reverse_approval_order_and_case_c_no_end_chain():
+    """DA1-08 Case B: approving SpecC first must not skip/abandon SpecB. Case C: with no end_chain,
+    approving one of two paused branches must not clear round state or expire the sibling's card."""
+    from unittest.mock import MagicMock
+
+    from core.llm_utils import configure_llm_completion_fn, reset_llm_completion_fn
+    from orchestration.discussion_loop import DiscussionLoop
+    from orchestration.turn_pipeline import TurnPipeline
+    from services.slack.messages import configure_post_agent_response, reset_post_agent_response
+
+    orig_mode = get_orchestration_mode()
+    orig_sandwich = get_sandwich_config()
+
+    async def _noop_sleep(_sec: float) -> None:
+        return None
+
+    async def _capture_post(channel_id, thread_ts, text, username, icon_url=None, blocks=None):
+        return {"ok": True, "ts": "901.1"}
+
+    async def _mock_llm(*args, **kwargs):
+        return MagicMock(
+            choices=[MagicMock(message=MagicMock(content="Sibling branch output.", tool_calls=None))],
+            usage=MagicMock(prompt_tokens=8, completion_tokens=4),
+        )
+
+    try:
+        # --- Case B: reverse approval order ---
+        from core.config import set_internal_revisor_enabled_override
+        set_internal_revisor_enabled_override(False)
+        ch, ts = "C_DA108_B", "1700010002.0001"
+        thread_state_manager.cleanup_thread(ch, ts)
+        _da1_08_scatter_setup(ch, ts, ["agent-10006"])
+        gen = thread_state_manager.get_generation(ch, ts)
+        chk_b = _da1_08_make_checkpoint(ch, ts, "chk_da108b_b", "agent-10002", gen)
+        chk_c = _da1_08_make_checkpoint(ch, ts, "chk_da108b_c", "agent-10003", gen)
+        loop = DiscussionLoop(turn_executor=_da1_08_paused_executor("chk_da108b_b", "chk_da108b_c"), sleep_fn=_noop_sleep)
+        with patch("orchestration.discussion_loop.fetch_thread_history", AsyncMock(return_value=[])):
+            await loop.run(channel_id=ch, thread_ts=ts, initial_raw_text="Topic")
+        assert thread_state_manager.get_remaining_agents(ch, ts) == ["agent-10006"]
+
+        configure_llm_completion_fn(_mock_llm)
+        configure_post_agent_response(_capture_post)
+        pipeline = TurnPipeline(llm_executor=AsyncMock(side_effect=_mock_llm), slack_poster=_capture_post)
+
+        res_c = await pipeline.resume_from_checkpoint(checkpoint=chk_c, tool_result="C ok", user_id="U_ADMIN")
+        assert res_c.get("waiting_sibling_checkpoints") is True
+        assert res_c.get("agent_key") == "agent-10003"
+        # SpecB's checkpoint untouched and still resumable
+        chk_b_after = turn_checkpoint_store.get_checkpoint("chk_da108b_b")
+        assert chk_b_after is not None and chk_b_after.status == "ACTIVE"
+        assert any("Sibling branch output." in str(m.get("content", "")) for m in chk_b_after.accumulated_history)
+
+        res_b = await pipeline.resume_from_checkpoint(checkpoint=chk_b, tool_result="B ok", user_id="U_ADMIN")
+        assert not res_b.get("waiting_sibling_checkpoints")
+        assert res_b.get("agent_key") == "agent-10002"
+        thread_state_manager.cleanup_thread(ch, ts)
+
+        # --- Case C: no end_chain, two paused branches ---
+        ch2, ts2 = "C_DA108_C", "1700010003.0001"
+        thread_state_manager.cleanup_thread(ch2, ts2)
+        _da1_08_scatter_setup(ch2, ts2, [])
+        gen2 = thread_state_manager.get_generation(ch2, ts2)
+        chk_b2 = _da1_08_make_checkpoint(ch2, ts2, "chk_da108c_b", "agent-10002", gen2)
+        _da1_08_make_checkpoint(ch2, ts2, "chk_da108c_c", "agent-10003", gen2)
+        loop2 = DiscussionLoop(turn_executor=_da1_08_paused_executor("chk_da108c_b", "chk_da108c_c"), sleep_fn=_noop_sleep)
+        with patch("orchestration.discussion_loop.fetch_thread_history", AsyncMock(return_value=[])):
+            await loop2.run(channel_id=ch2, thread_ts=ts2, initial_raw_text="Topic")
+        assert thread_state_manager.get_remaining_agents(ch2, ts2) == []
+        assert thread_state_manager.discussion.is_paused(ch2, ts2) is True
+
+        res_b2 = await pipeline.resume_from_checkpoint(checkpoint=chk_b2, tool_result="B2 ok", user_id="U_ADMIN")
+        assert res_b2.get("waiting_sibling_checkpoints") is True
+        # Sibling card not expired/abandoned; round state not cleared while sibling is paused
+        chk_c2_after = turn_checkpoint_store.get_checkpoint("chk_da108c_c")
+        assert chk_c2_after is not None and chk_c2_after.status == "ACTIVE"
+        assert turn_checkpoint_store.has_active_checkpoint(ch2, ts2) is True
+    finally:
+        reset_llm_completion_fn()
+        reset_post_agent_response()
+        set_orchestration_mode(orig_mode, save=False)
+        if orig_sandwich:
+            set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False)
+        thread_state_manager.cleanup_thread("C_DA108_B", "1700010002.0001")
+        thread_state_manager.cleanup_thread("C_DA108_C", "1700010003.0001")

@@ -351,7 +351,7 @@ async def test_hitl_strict_privacy_threads_token_mapping_and_masks_stored_args(s
     orig_strict = system_settings_manager.is_strict_privacy_mode_enabled()
     channel_id = "C_HITL_PII"
     thread_ts = "88888.0001"
-    thread_state_manager.clear_state(channel_id, thread_ts)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
     thread_state_manager.set_remaining_agents(channel_id, thread_ts, [])
     thread_skills_manager.grant_skills(channel_id, thread_ts, ["db_skill_pii_e2e"])
 

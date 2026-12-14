@@ -182,7 +182,7 @@ async def test_discussion_loop_max_turns_cleanup_and_excludes_error_banners():
     """
     ch = "C_MAX_TURNS"
     ts = "1000.0099"
-    thread_state_manager.clear_state(ch, ts)
+    thread_state_manager.cleanup_thread(ch, ts)
     thread_state_manager.set_remaining_agents(ch, ts, ["agent-10001", "agent-10002", "agent-10003"])
 
     seen_histories: list[list[dict]] = []
@@ -224,7 +224,7 @@ async def test_discussion_loop_max_turns_cleanup_and_excludes_error_banners():
     # Part 2: ok=False error banner must not enter accumulated_history
     ch_e = "C_ERR_HIST"
     ts_e = "1000.0100"
-    thread_state_manager.clear_state(ch_e, ts_e)
+    thread_state_manager.cleanup_thread(ch_e, ts_e)
     hist_captured: list[dict] = []
 
     async def _err_exec(**kwargs):
@@ -246,3 +246,51 @@ async def test_discussion_loop_max_turns_cleanup_and_excludes_error_banners():
         )
     assert hist_captured == []
 
+
+
+@pytest.mark.anyio
+async def test_da1_09_loop_stop_exit_preserves_stop_generation_override_and_modifiers():
+    """DA1-09 (DEEP-213): on loop-stop exit the discussion loop must preserve stop_requested=1,
+    thread_generations, the source="thread_override" workflow snapshot, and /max_words context
+    instead of wiping the whole thread state via clear_state."""
+    from unittest.mock import AsyncMock, patch
+
+    ch = "C_DA1_09_STOP"
+    ts = "1000.0200"
+    thread_state_manager.cleanup_thread(ch, ts)
+    try:
+        thread_state_manager.set_workflow_snapshot(
+            ch, ts, {"source": "thread_override", "workflow_id": "custom_wf", "mode": "fixed"}
+        )
+        thread_state_manager.set_max_words(ch, ts, 50)
+        gen = thread_state_manager.increment_generation(ch, ts)
+        assert gen >= 1
+        # /stop lands before the next internal turn starts
+        thread_state_manager.discussion.request_stop(ch, ts)
+        assert thread_state_manager.is_stopped(ch, ts) is True
+
+        async def _turn_exec(**kwargs):
+            return {
+                "ok": True,
+                "agent_key": "agent-10001",
+                "username": "Architect",
+                "final_text": "Initial response",
+                "is_completed": False,
+            }
+
+        loop = DiscussionLoop(turn_executor=_turn_exec)
+        with (
+            patch("orchestration.discussion_loop.fetch_thread_history", AsyncMock(return_value=[])),
+            patch("orchestration.discussion_loop.get_orchestration_mode", return_value="fixed"),
+        ):
+            await loop.run(channel_id=ch, thread_ts=ts, initial_raw_text="Start", max_turns=3)
+
+        # Stop flag, generation, override snapshot, and word-limit context all survive
+        assert thread_state_manager.is_stopped(ch, ts) is True
+        assert thread_state_manager.get_generation(ch, ts) == gen
+        snap = thread_state_manager.get_workflow_snapshot(ch, ts)
+        assert snap is not None and snap.get("source") == "thread_override"
+        assert snap.get("workflow_id") == "custom_wf"
+        assert thread_state_manager.get_max_words(ch, ts) == 50
+    finally:
+        thread_state_manager.cleanup_thread(ch, ts)

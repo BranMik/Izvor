@@ -272,7 +272,7 @@ async def test_forget_thread_through_pipeline_with_active_task_and_trace_buffer_
     tts = "1712345888.00123"
     flat_dir = tmp_path / "flat_e2e"
     flat_history_recorder.configure_paths(flat_dir)
-    thread_state_manager.clear_state(ch, tts)
+    thread_state_manager.cleanup_thread(ch, tts)
 
     try:
         # Populate RAM RoundEvidenceStore + buffered turn trace before purge

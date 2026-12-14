@@ -31,7 +31,7 @@ class DiscussionStateStore:
                 cursor.execute(
                     "SELECT status, remaining_agents, custom_flow, stop_requested, rounds, round_sequence, initial_prompt, "
                     "active_prompt, is_pure_skill_task, workflow_snapshot, open_debate, consensus_reached, convergence_speakers, "
-                    "created_at, last_activity "
+                    "created_at, last_activity, last_user_event_ts, initiator_user_id "
                     "FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?",
                     (channel_id, thread_ts),
                 )
@@ -55,7 +55,7 @@ class DiscussionStateStore:
                 cursor.execute(
                     "SELECT status, remaining_agents, custom_flow, stop_requested, rounds, round_sequence, "
                     "initial_prompt, active_prompt, is_pure_skill_task, workflow_snapshot, open_debate, "
-                    "consensus_reached, convergence_speakers, created_at "
+                    "consensus_reached, convergence_speakers, created_at, last_user_event_ts, initiator_user_id "
                     "FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?",
                     (channel_id, thread_ts),
                 )
@@ -76,6 +76,8 @@ class DiscussionStateStore:
                     "consensus_reached": 0,
                     "convergence_speakers": "[]",
                     "created_at": now,
+                    "last_user_event_ts": None,
+                    "initiator_user_id": None,
                 }
                 data, result = mutator(data)
 
@@ -103,6 +105,8 @@ class DiscussionStateStore:
                         # (language lock, exclusions, file context) intentionally survives,
                         # and both pruners discover stale keys via thread_sessions — deleting
                         # the session row here would orphan thread_context forever.
+                        # DA1-07 (DEEP-218): last_user_event_ts is deliberately NOT cleared
+                        # here so the monotonic event watermark survives tombstoned rows.
                         conn.execute(
                             """
                             UPDATE thread_sessions
@@ -125,8 +129,9 @@ class DiscussionStateStore:
                             channel_id, thread_ts, status, remaining_agents, custom_flow,
                             stop_requested, rounds, round_sequence, initial_prompt,
                             active_prompt, is_pure_skill_task, workflow_snapshot, open_debate,
-                            consensus_reached, convergence_speakers, created_at, last_activity
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            consensus_reached, convergence_speakers, created_at, last_activity,
+                            last_user_event_ts, initiator_user_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(channel_id, thread_ts) DO UPDATE SET
                             status = excluded.status,
                             remaining_agents = excluded.remaining_agents,
@@ -141,7 +146,9 @@ class DiscussionStateStore:
                             open_debate = excluded.open_debate,
                             consensus_reached = excluded.consensus_reached,
                             convergence_speakers = excluded.convergence_speakers,
-                            last_activity = excluded.last_activity;
+                            last_activity = excluded.last_activity,
+                            last_user_event_ts = excluded.last_user_event_ts,
+                            initiator_user_id = excluded.initiator_user_id;
                         """,
                         (
                             channel_id,
@@ -161,6 +168,8 @@ class DiscussionStateStore:
                             data["convergence_speakers"],
                             data["created_at"],
                             now,
+                            data.get("last_user_event_ts"),
+                            data.get("initiator_user_id"),
                         ),
                     )
                 return result
@@ -513,6 +522,43 @@ class DiscussionStateStore:
             except (json.JSONDecodeError, TypeError):
                 pass
         return False
+
+    def set_initiator_user_id(self, channel_id: str, thread_ts: str, user_id: str | None) -> None:
+        """DA1-07 (DEEP-311): persists the thread initiator principal for HITL/CB resumptions."""
+        self._update_fields(channel_id, thread_ts, initiator_user_id=user_id)
+
+    def get_initiator_user_id(self, channel_id: str, thread_ts: str) -> str | None:
+        row = self._get_row(channel_id, thread_ts)
+        return str(row["initiator_user_id"]) if row and row.get("initiator_user_id") else None
+
+    def get_last_user_event_ts(self, channel_id: str, thread_ts: str) -> float | None:
+        """DA1-12 (DEEP-218): returns the monotonic last user event watermark for the thread."""
+        row = self._get_row(channel_id, thread_ts)
+        if row and row.get("last_user_event_ts") is not None:
+            try:
+                return float(row["last_user_event_ts"])
+            except (TypeError, ValueError):
+                return None
+        return None
+
+    def record_user_event_ts_if_newer(
+        self, channel_id: str, thread_ts: str, event_ts: float
+    ) -> float | None:
+        """Atomically records event_ts only when it is newer than the stored watermark."""
+
+        def _mutator(data: dict[str, Any]) -> tuple[dict[str, Any], float | None]:
+            current = data.get("last_user_event_ts")
+            try:
+                current_f = float(current) if current is not None else None
+            except (TypeError, ValueError):
+                current_f = None
+            new_f = float(event_ts)
+            if current_f is None or new_f > current_f:
+                data["last_user_event_ts"] = new_f
+                return data, new_f
+            return data, current_f
+
+        return self._mutate_fields(channel_id, thread_ts, _mutator, default_result=None)
 
     def set_consensus_reached(self, channel_id: str, thread_ts: str, reached: bool = True) -> None:
         self._update_fields(channel_id, thread_ts, consensus_reached=1 if reached else 0)
