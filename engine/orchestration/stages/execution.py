@@ -47,7 +47,7 @@ def should_allow_immediate_503_retry(ctx: TurnContext, *, already_503_errored: b
     challenger = settings_manager.get_challenger_agent()
     arbitrator = settings_manager.get_arbitrator_agent()
     other_candidates = [
-        a for a in ctx.remaining
+        a for a in (ctx.remaining or ())
         if a != ctx.agent_key and a != challenger and a != arbitrator
     ]
     return len(other_candidates) == 0

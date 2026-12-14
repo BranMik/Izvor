@@ -912,43 +912,58 @@ async def test_execute_llm_with_retry_retries_bad_gateway_502():
 
 @pytest.mark.anyio
 async def test_execute_llm_with_retry_single_agent_502_retries_immediately():
-    """Plan 269: single-agent turn (force_termination=True, remaining=[]) retries 502 immediately."""
-    from orchestration.stages.execution import should_allow_immediate_503_retry
-    from orchestration.turn_pipeline import TurnContext
+    """Plan 269/270: full single-agent process_and_respond() turn recovers from a transient
+    BadGatewayError on attempt 1 and succeeds on attempt 2, posting the recovered text."""
+    import litellm
 
-    ctx = TurnContext(channel_id="C_502_SA", thread_ts="502.0001", raw_text="test")
-    ctx.agent_key = "agent-10001"
-    ctx.force_termination = True
-    ctx.remaining = []
+    thread_state_manager.reset_all()
+    channel_id = "C_502_SA"
+    thread_ts = "502.0001"
 
-    assert should_allow_immediate_503_retry(ctx, already_503_errored=False) is True
+    posted = []
+    total_call_count = 0
 
-    call_count = 0
-
-    async def mock_502(*args, **kwargs):
-        nonlocal call_count
-        call_count += 1
-        raise RuntimeError("BadGatewayError: 502 Authentication service unreachable")
-
-    configure_llm_sleep_fn(async_noop_sleep)
-    try:
-        with pytest.raises(RuntimeError, match="502"):
-            await execute_llm_with_retry(
-                mock_502,
-                {},
-                agent_key="agent-10001",
-                thread_key=("C_502_SA", "502.0001"),
-                allow_503_immediate_retry=True,
-                max_attempts=3,
+    async def mock_502_then_success(*args, **kwargs):
+        nonlocal total_call_count
+        total_call_count += 1
+        if total_call_count == 1:
+            raise litellm.exceptions.BadGatewayError(
+                message='{"detail":"Authentication service unreachable"}',
+                llm_provider="mistral",
+                model="mistral/mistral-large-latest",
             )
-        assert call_count == 3
-    finally:
-        configure_llm_sleep_fn(None)
+        choice = MagicMock()
+        choice.message.content = "Single-agent recovered."
+        choice.message.tool_calls = None
+        resp = MagicMock(choices=[choice], usage=None)
+        return resp
+
+    async def mock_post(channel_id, thread_ts, text, username, icon_url=None):
+        posted.append({"text": text, "username": username})
+        return {"ok": True, "ts": "502.0001"}
+
+    configure_llm_completion_fn(mock_502_then_success)
+    configure_post_agent_response(mock_post)
+    configure_fetch_thread_history(AsyncMock(return_value=[]))
+
+    await process_and_respond(
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        raw_text="/[LegalAdvisor] Quick single-agent check",
+        is_bot_trigger=False,
+    )
+
+    # First call (intent_extractor attempt 1) raises 502; all subsequent calls succeed
+    assert total_call_count >= 2
+    assert len(posted) == 1
+    assert "Single-agent recovered." in posted[0]["text"]
+    assert "API KEY NOT FOUND" not in posted[0]["text"]
 
 
 @pytest.mark.anyio
 async def test_should_allow_immediate_503_retry_multi_agent_skips_when_candidates_exist():
-    """Plan 269: multi-agent turn with eligible remaining speakers still skips immediate retry."""
+    """Plan 269/270: multi-agent turn with eligible remaining speakers skips immediate retry;
+    also covers isolated_branch, standby-only remaining, and None remaining edge cases."""
     from orchestration.stages.execution import should_allow_immediate_503_retry
     from orchestration.turn_pipeline import TurnContext
 
@@ -959,4 +974,24 @@ async def test_should_allow_immediate_503_retry_multi_agent_skips_when_candidate
 
     assert should_allow_immediate_503_retry(ctx, already_503_errored=False) is False
     assert should_allow_immediate_503_retry(ctx, already_503_errored=True) is True
+
+    # Edge case 1: isolated_branch=True returns True even with other agents in remaining
+    ctx_iso = TurnContext(
+        channel_id="C_503_ISO", thread_ts="503.0002", raw_text="test", isolated_branch=True
+    )
+    ctx_iso.agent_key = "agent-10011"
+    ctx_iso.remaining = ["agent-10002", "DeepSeek_Challenger"]
+    ctx_iso.force_termination = False
+    assert should_allow_immediate_503_retry(ctx_iso, already_503_errored=False) is True
+
+    # Edge case 2: remaining contains only standby agents (challenger/arbitrator) or ctx.agent_key
+    from config_store.agent_settings import settings_manager
+    challenger = settings_manager.get_challenger_agent()
+    arbitrator = settings_manager.get_arbitrator_agent()
+    ctx.remaining = [challenger, arbitrator, ctx.agent_key]
+    assert should_allow_immediate_503_retry(ctx, already_503_errored=False) is True
+
+    # Edge case 3: remaining = None (manually constructed TurnContext)
+    ctx.remaining = None
+    assert should_allow_immediate_503_retry(ctx, already_503_errored=False) is True
 

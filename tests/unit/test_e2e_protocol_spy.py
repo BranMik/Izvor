@@ -486,9 +486,11 @@ async def test_da1_25_mock_fetch_thread_history_matches_production_shape():
 
 @pytest.mark.anyio
 async def test_synthetic_dm_channel_ids_do_not_forward_to_live_slack():
-    """Plan 269: in live_mode=True, mock_post_agent_response / mock_update_slack_message /
-    mock_post_system_message with synthetic DM channel IDs (D_TEST_DM_*) must NOT call
-    the raw Slack client — they record cleanly on the bus instead."""
+    """Plan 269/270: in live_mode=True with all _sc overrides wired, synthetic DM channel IDs
+    (D_TEST_DM_*) must NOT call the raw Slack client (negative), while a real channel ID
+    (C_LIVE) DOES forward to the raw client (positive contrast)."""
+    import services.slack as _sc
+
     raw_double = AsyncMock()
     raw_double.chat_postMessage = AsyncMock(return_value=MockSlackResponse({"ok": True, "ts": "1700.001"}))
     raw_double.chat_update = AsyncMock(return_value=MockSlackResponse({"ok": True, "ts": "1700.001"}))
@@ -499,10 +501,14 @@ async def test_synthetic_dm_channel_ids_do_not_forward_to_live_slack():
         bot_token="xoxb-fake-live-test-token",
     )
 
+    _sc.configure_post_agent_response(client.mock_post_agent_response)
+    _sc.configure_post_system_message(client.mock_post_system_message)
+    _sc.configure_slack_async_client(client.slack_client_double)
+    _sc.configure_token("xoxb-fake-live-test-token")
     try:
         synthetic_dm = "D_TEST_DM_U_ADMIN_TESTER"
 
-        # mock_post_agent_response with synthetic DM — must not hit raw Slack
+        # --- Negative checks: synthetic DM must NOT hit raw Slack ---
         res = await client.mock_post_agent_response(
             channel_id=synthetic_dm, thread_ts="1700.000", text="admin alert", username="Security Audit Guard"
         )
@@ -510,16 +516,30 @@ async def test_synthetic_dm_channel_ids_do_not_forward_to_live_slack():
         assert len(client.bus.posted_messages) == 1
         raw_double.chat_postMessage.assert_not_called()
 
-        # mock_update_slack_message with synthetic DM — must not hit raw Slack
         await client.mock_update_slack_message(channel_id=synthetic_dm, ts="1700.001", text="updated")
         assert len(client.bus.updated_messages) == 1
         raw_double.chat_update.assert_not_called()
 
-        # mock_post_system_message with synthetic DM — must not hit raw Slack
         await client.mock_post_system_message(
             channel_id=synthetic_dm, thread_ts="1700.000", text="system notice"
         )
         assert len(client.bus.system_messages) == 1
         assert raw_double.chat_postMessage.call_count == 0
+        assert raw_double.chat_update.call_count == 0
+
+        # --- Positive checks: real channel C_LIVE DOES forward to raw Slack ---
+        await client.mock_post_agent_response(
+            channel_id="C_LIVE", thread_ts="1700.000", text="live agent post", username="Visionary"
+        )
+        await client.mock_update_slack_message(channel_id="C_LIVE", ts="1700.001", text="live update")
+        await client.mock_post_system_message(
+            channel_id="C_LIVE", thread_ts="1700.000", text="live system notice"
+        )
+        assert raw_double.chat_postMessage.call_count == 2
+        assert raw_double.chat_update.call_count == 1
     finally:
+        _sc.reset_token()
+        _sc.reset_post_agent_response()
+        _sc.reset_post_system_message()
+        _sc.reset_slack_async_client()
         await client.aclose()

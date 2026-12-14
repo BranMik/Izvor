@@ -950,14 +950,49 @@ async def test_rubric_judge_system_prompt_restricts_fatal_flaws_to_severe_failur
     assert "mild cross-domain framing" in system_prompt
 
 
-def test_debate_suite_passes_copy_guardrail_signatures_true():
-    """Plan 269: run_debate_suite must invoke eval_isolation with copy_guardrail_signatures=True
-    so the guardrail service points at the real 203-signature lancedb, not an empty temp dir."""
-    import inspect
+@pytest.mark.anyio
+async def test_debate_suite_passes_copy_guardrail_signatures_true(tmp_path: Path):
+    """Plan 269/270: run_debate_suite must invoke eval_isolation with copy_guardrail_signatures=True
+    so the guardrail service points at the real 203-signature lancedb, not an empty temp dir.
+    Verified behaviorally by spying on the runtime kwarg instead of inspecting source."""
+    import json
+    from unittest.mock import MagicMock, patch
 
+    from tests.evals.isolation import eval_isolation as real_eval_isolation
     from tests.evals.suites.debate_eval import run_debate_suite
 
-    source = inspect.getsource(run_debate_suite)
-    assert "copy_guardrail_signatures=True" in source
+    case_file = tmp_path / "debate_one_case.jsonl"
+    case_file.write_text(
+        json.dumps({
+            "id": "DEB-TEST-01",
+            "title": "Test Case",
+            "topology": "fixed",
+            "enabled_agents": ["agent-10001"],
+            "fixed_chain": ["agent-10001"],
+            "prompt": "Test prompt.",
+            "rubric_dimensions": ["rigor"],
+        }),
+        encoding="utf-8",
+    )
+
+    captured_kwargs: list[bool] = []
+
+    def spy_eval_isolation(*args, **kwargs):
+        captured_kwargs.append(kwargs.get("copy_guardrail_signatures"))
+        return real_eval_isolation(*args, **kwargs)
+
+    spend_tracker = SpendTracker(max_cost_usd=1.0)
+    judge = MagicMock()
+
+    with patch("tests.evals.suites.debate_eval.eval_isolation", spy_eval_isolation):
+        summary = await run_debate_suite(
+            spend_tracker=spend_tracker,
+            judge=judge,
+            dataset_path=case_file,
+            live_slack=False,
+        )
+
+    assert captured_kwargs == [True]
+    assert len(summary.cases) == 1
 
 

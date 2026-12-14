@@ -1136,8 +1136,9 @@ def test_plan249_revisor_speaker_aliases_hyphenated_and_unambiguous_tokens():
 
 @pytest.mark.anyio
 async def test_revisor_stage1_and_stage2_use_bounded_retry_on_503():
-    """Plan 269: both InternalRevisor Stage 1 and Stage 2 pass max_attempts=2,
-    allow_503_immediate_retry=True, and is_superseded_fn to execute_llm_with_retry."""
+    """Plan 269/270: both InternalRevisor Stage 1 and Stage 2 pass max_attempts=2,
+    allow_503_immediate_retry=True, and is_superseded_fn=ctx.is_superseded to
+    execute_llm_with_retry. Uses a single candidate so Stage 2 is actually invoked."""
     from orchestration.revisor_service import run_internal_revisor
 
     channel_id = "C_REVISOR_269_RETRY"
@@ -1152,20 +1153,21 @@ async def test_revisor_stage1_and_stage2_use_bounded_retry_on_503():
     )
     ctx.full_history = [
         {"role": "user", "content": "Summarize Q1 revenue ($2M)."},
-        {"role": "assistant", "content": "[Visionary]: Q1 revenue was $2M."},
     ]
     ctx.agent_key = "agent-10014"
     ctx.agent_cfg = {"model": "test-model", "username": "Tactician", "skills": []}
-    ctx.output.skills_used = []
-    ctx.output.final_text = "Q1 revenue reached $2M."
-
-    captured_kwargs: list[dict] = []
+    ctx.output.skills_used = ["knowledge_base_rag"]
+    ctx.output.final_text = "Q1 revenue reached $50M."
+    ctx.force_termination = True
 
     async def mock_llm(**call_kwargs):
-        captured_kwargs.append(call_kwargs)
+        agent_key = call_kwargs.get("agent_key")
         resp = MagicMock()
         resp.usage = MagicMock(prompt_tokens=10, completion_tokens=5)
-        resp.choices = [MagicMock(message=MagicMock(content="NO_HALLUCINATION"))]
+        if agent_key == "InternalRevisor":
+            resp.choices = [MagicMock(message=MagicMock(content="ATTENTION: revenue mismatch"))]
+        else:
+            resp.choices = [MagicMock(message=MagicMock(content="NO_HALLUCINATION"))]
         return resp
 
     try:
@@ -1173,22 +1175,26 @@ async def test_revisor_stage1_and_stage2_use_bounded_retry_on_503():
             result = await run_internal_revisor(ctx)
 
         assert result is None
-        assert mock_exec.call_count >= 1
+        agent_keys = [c.kwargs.get("agent_key") for c in mock_exec.call_args_list]
+        assert "InternalRevisor" in agent_keys
+        assert "InternalRevisorConfirm" in agent_keys
         for call in mock_exec.call_args_list:
             assert call.kwargs.get("max_attempts") == 2
             assert call.kwargs.get("allow_503_immediate_retry") is True
-            assert call.kwargs.get("is_superseded_fn") is not None
+            assert callable(call.kwargs.get("is_superseded_fn"))
     finally:
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
 
 @pytest.mark.anyio
 async def test_revisor_stage2_recovers_from_transient_502():
-    """Plan 269: Stage 2 recovers and posts ATTENTION alert when attempt 1 raises
-    transient BadGatewayError and attempt 2 succeeds."""
+    """Plan 269/270: Stage 2 recovers via the REAL execute_llm_with_retry loop when
+    attempt 1 raises transient BadGatewayError and attempt 2 succeeds."""
     import litellm
 
+    from core.llm_utils import configure_llm_completion_fn, configure_llm_sleep_fn
     from orchestration.revisor_service import run_internal_revisor
+    from conftest import async_noop_sleep
 
     channel_id = "C_REVISOR_269_502"
     thread_ts = "269.0002"
@@ -1202,55 +1208,50 @@ async def test_revisor_stage2_recovers_from_transient_502():
     )
     ctx.full_history = [
         {"role": "user", "content": "Summarize Q1 revenue ($2M)."},
-        {"role": "assistant", "content": "[Visionary]: Q1 revenue was $2M."},
     ]
     ctx.agent_key = "agent-10014"
     ctx.agent_cfg = {"model": "test-model", "username": "Tactician", "skills": []}
-    ctx.output.skills_used = []
+    ctx.output.skills_used = ["knowledge_base_rag"]
     ctx.output.final_text = "Q1 revenue reached $50M."
+    ctx.force_termination = True
 
     confirmed_msg = (
         'ATTENTION: Agent [Tactician] hallucinated the following fact: "Q1 revenue reached $50M.". '
         "The correct information based on the original context is: Q1 revenue is $2M."
     )
-    call_counts: dict[str, int] = {}
+    call_count = 0
 
-    async def mock_llm(**call_kwargs):
-        agent_key = call_kwargs.get("agent_key")
-        call_counts[agent_key] = call_counts.get(agent_key, 0) + 1
+    async def injected_completion(**kwargs):
+        nonlocal call_count
+        call_count += 1
         resp = MagicMock()
         resp.usage = MagicMock(prompt_tokens=25, completion_tokens=15)
-        if agent_key == "InternalRevisor":
+        if call_count == 1:
+            # Stage 1: returns confirmed_msg so Stage 2 is triggered
             resp.choices = [MagicMock(message=MagicMock(content=confirmed_msg))]
-        elif agent_key == "InternalRevisorConfirm":
-            if call_counts[agent_key] == 1:
-                raise litellm.exceptions.BadGatewayError(
-                    message='{"detail":"Authentication service unreachable"}',
-                    llm_provider="mistral",
-                    model="mistral/mistral-large-latest",
-                )
-            resp.choices = [MagicMock(message=MagicMock(content=confirmed_msg))]
+        elif call_count == 2:
+            # Stage 2 attempt 1: raises transient BadGatewayError
+            raise litellm.exceptions.BadGatewayError(
+                message='{"detail":"Authentication service unreachable"}',
+                llm_provider="mistral",
+                model="mistral/mistral-large-latest",
+            )
         else:
-            resp.choices = [MagicMock(message=MagicMock(content="NO_HALLUCINATION"))]
+            # Stage 2 attempt 2 (genuine retry inside execute_llm_with_retry): succeeds
+            resp.choices = [MagicMock(message=MagicMock(content=confirmed_msg))]
         return resp
 
+    configure_llm_completion_fn(injected_completion)
+    configure_llm_sleep_fn(async_noop_sleep)
     try:
-        with (
-            patch("orchestration.revisor_service.execute_llm_with_retry", side_effect=mock_llm) as mock_exec,
-            patch("orchestration.revisor_service.post_agent_response", AsyncMock()) as mock_post,
-        ):
+        with patch("orchestration.revisor_service.post_agent_response", AsyncMock()) as mock_post:
             result = await run_internal_revisor(ctx)
 
+        assert call_count == 3  # 1 Stage 1 + 2 Stage 2 attempts
         assert result == confirmed_msg
         mock_post.assert_called_once()
-        confirm_calls = [
-            c for c in mock_exec.call_args_list if c.kwargs.get("agent_key") == "InternalRevisorConfirm"
-        ]
-        # Stage 2 called twice: first raises BadGatewayError, second succeeds (bounded retry)
-        assert len(confirm_calls) == 2
-        for c in confirm_calls:
-            assert c.kwargs.get("allow_503_immediate_retry") is True
-            assert c.kwargs.get("max_attempts") == 2
     finally:
+        configure_llm_completion_fn(None)
+        configure_llm_sleep_fn(None)
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
