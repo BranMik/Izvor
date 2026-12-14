@@ -601,3 +601,139 @@ def test_agent_settings_save_rolls_back_raw_data_on_write_error(tmp_path: Path):
     assert ok is False
     assert mgr._state_raw_data == original_raw
     assert json.loads(state_file.read_text(encoding="utf-8")) == original_raw
+
+
+# ---------------------------------------------------------------------------
+# DA1-14 (DEEP-216) required tests: atomic workflow persistence, reserved
+# preset guard, active-preset deletion reload, and RAM/disk parity.
+# ---------------------------------------------------------------------------
+
+
+def _da1_14_manager(tmp_path: Path) -> AgentSettingsManager:
+    wf_dir = tmp_path / "workflows"
+    mgr = AgentSettingsManager(
+        settings_file=tmp_path / "agent_settings.json",
+        agent_state_file=tmp_path / "agent_state.json",
+        auto_load=False,
+        workflows_dir=wf_dir,
+    )
+    mgr.save()
+    return mgr
+
+
+def test_da1_14_custom_preset_mutation_roundtrips_through_disk_after_load(tmp_path):
+    """Positive: chain/mode mutations on a custom preset persist to disk and RAM after reload."""
+    mgr = _da1_14_manager(tmp_path)
+    mgr.workflow_manager.save_workflow(
+        name="Custom P1",
+        mode=OrchestrationMode.SANDWICH.value,
+        sandwich_config={"start_chain": ["agent-10001"], "end_chain": ["agent-10002"]},
+        workflow_id="custom_p1",
+    )
+    assert mgr.apply_workflow("custom_p1", save=True) is True
+
+    ok = mgr.mutate_and_persist_active_workflow(
+        lambda m: m.set_sandwich_config(["agent-10003"], ["agent-10004"], save=False)
+    )
+    assert ok is True
+
+    # Simulate a full restart: reload everything from disk.
+    mgr.load()
+    assert mgr.get_active_workflow_id() == "custom_p1"
+    assert mgr.get_sandwich_config() == {"start_chain": ["agent-10003"], "end_chain": ["agent-10004"]}
+
+    ok_mode = mgr.mutate_and_persist_active_workflow(
+        lambda m: m.set_orchestration_mode(OrchestrationMode.FIXED.value, save=False)
+    )
+    assert ok_mode is True
+    mgr.load()
+    assert mgr.get_orchestration_mode() == OrchestrationMode.FIXED.value
+
+
+def test_da1_14_persist_oserror_rolls_back_ram(tmp_path):
+    """Negative: OSError while saving the workflow file rolls RAM back and returns False."""
+    from config_store.workflow_manager import WorkflowManager
+
+    class _FailingWorkflowManager(WorkflowManager):
+        def save_workflow(self, *args, **kwargs):  # noqa: ANN001, ANN202
+            raise OSError("ENOSPC")
+
+    mgr = _da1_14_manager(tmp_path)
+    mgr.workflow_manager.save_workflow(
+        name="Custom P2",
+        mode=OrchestrationMode.SANDWICH.value,
+        sandwich_config={"start_chain": ["agent-10001"], "end_chain": ["agent-10002"]},
+        workflow_id="custom_p2",
+    )
+    assert mgr.apply_workflow("custom_p2", save=True) is True
+    before = mgr.get_sandwich_config()
+
+    # Inject a failing workflow writer via DI (no monkeypatch, no private mutation).
+    mgr.workflow_manager = _FailingWorkflowManager(workflows_dir=tmp_path / "workflows")
+    ok = mgr.mutate_and_persist_active_workflow(
+        lambda m: m.set_sandwich_config(["agent-10009"], ["agent-10010"], save=False)
+    )
+    assert ok is False
+    assert mgr.get_sandwich_config() == before  # RAM rolled back, no split-brain
+
+
+def test_da1_14_reserved_preset_persist_is_skipped_and_returns_false(tmp_path):
+    """Negative: mutating a reserved default preset never writes its reserved file."""
+    mgr = _da1_14_manager(tmp_path)
+    assert mgr.apply_workflow("default_review_flow", save=True) is True
+    reserved_file = mgr.workflow_manager.get_workflow_file_path("default_review_flow")
+    before_mtime = reserved_file.stat().st_mtime if reserved_file and reserved_file.exists() else None
+
+    ok = mgr.mutate_and_persist_active_workflow(
+        lambda m: m.set_sandwich_config(["agent-10001"], ["agent-10002"], save=False)
+    )
+    assert ok is False  # persist_active_workflow skips reserved presets -> rollback
+    after_mtime = reserved_file.stat().st_mtime if reserved_file and reserved_file.exists() else None
+    assert after_mtime == before_mtime
+
+
+def test_da1_14_delete_active_custom_preset_reloads_default(tmp_path):
+    """Positive: deleting the active custom preset falls back to default_review_flow."""
+    mgr = _da1_14_manager(tmp_path)
+    mgr.workflow_manager.save_workflow(
+        name="Custom P3",
+        mode=OrchestrationMode.FIXED.value,
+        fixed_config={"chain": ["agent-10001", "agent-10002"]},
+        workflow_id="custom_p3",
+    )
+    assert mgr.apply_workflow("custom_p3", save=True) is True
+    assert mgr.get_active_workflow_id() == "custom_p3"
+
+    assert mgr.workflow_manager.delete_workflow("custom_p3") is True
+    # Mirror the Slack delete handler behavior (DA1-14): reload default preset.
+    assert mgr.apply_workflow("default_review_flow", save=True) is True
+
+    assert mgr.get_active_workflow_id() == "default_review_flow"
+    assert mgr.get_orchestration_mode() == OrchestrationMode.FIXED.value
+    default_chain = mgr.get_fixed_config()["chain"]
+    expected = mgr.workflow_manager.get_workflow("default_review_flow").fixed_config.get("chain", [])
+    assert default_chain == expected
+
+    # sync_if_modified must not drift after the external deletion + reload.
+    assert mgr.sync_if_modified() is False
+
+
+def test_da1_14_sync_if_modified_reloads_when_active_preset_file_deleted(tmp_path):
+    """Positive: sync_if_modified detects external deletion of the active preset file."""
+    mgr = _da1_14_manager(tmp_path)
+    mgr.workflow_manager.save_workflow(
+        name="Custom P4",
+        mode=OrchestrationMode.SANDWICH.value,
+        sandwich_config={"start_chain": ["agent-10001"], "end_chain": ["agent-10002"]},
+        workflow_id="custom_p4",
+    )
+    assert mgr.apply_workflow("custom_p4", save=True) is True
+    assert mgr.get_active_workflow_id() == "custom_p4"
+
+    # Externally delete the active preset file from disk.
+    wf_file = mgr.workflow_manager.get_workflow_file_path("custom_p4")
+    assert wf_file is not None and wf_file.exists()
+    wf_file.unlink()
+
+    assert mgr.sync_if_modified() is True
+    assert mgr.get_active_workflow_id() == "default_review_flow"

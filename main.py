@@ -19,8 +19,8 @@ from skills.registry import skill_registry
 from core.logging_filters import setup_credential_redaction_filters
 from core.config import get_admin_password, get_app_version
 from adapters.slack.workspace_adapter import SlackWorkspaceAdapter
-from agents.thread_notes_agent import clear_thread_note
-from agents.usage_agent import cleanup_thread_usage, record_thread_tokens
+from agents.thread_notes_agent import clear_thread_note, drain_thread_note_task
+from agents.usage_agent import cleanup_thread_usage, record_thread_tokens, usage_tracker
 from config_store.agent_settings import (
     load_enabled_agents,
     register_on_agents_changed,
@@ -47,7 +47,7 @@ from prompts.builder import build_agent_prompt
 from services.audit_logger import log_audit_event
 from services.pricing_service import pricing_service
 from services.rag.sync_engine import rag_sync_engine
-from services.retention_service import register_thread_purge_hook
+from services.retention_service import register_thread_drain_hook, register_thread_purge_hook
 from services.security.pii_masker import pii_masker
 from services.security import scan_output_for_secrets
 
@@ -65,6 +65,10 @@ set_thread_state_provider(lambda: thread_state_manager)
 register_thread_purge_hook("usage_tracker", cleanup_thread_usage)
 register_thread_purge_hook("thread_notes", clear_thread_note)
 register_thread_purge_hook("thread_state", thread_state_manager.cleanup_thread)
+# DA1-15 (DEEP-219): async drain hooks cancel+await live tasks on the event loop before purge.
+register_thread_drain_hook("thread_state", thread_state_manager.drain_thread_task)
+register_thread_drain_hook("thread_notes", drain_thread_note_task)
+register_thread_drain_hook("usage_tracker", usage_tracker.drain_thread_usage_task)
 
 # Configure logging format
 dynamic_log_level = getattr(logging, system_settings_manager.get_log_level(), logging.INFO)

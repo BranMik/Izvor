@@ -790,6 +790,22 @@ class ThreadStateManager:
             except Exception as e:  # noqa: BLE001 - Error boundary isolates third-party hook failure from thread cleanup
                 logger.debug(f"[THREAD STATE] Error executing cleanup hook for {(channel_id, thread_ts)}: {e}")
 
+    async def drain_thread_task(
+        self,
+        channel_id: str,
+        thread_ts: str,
+        caller_task: asyncio.Task[Any] | None = None,
+    ) -> None:
+        """DA1-15 (DEEP-219): pops the live discussion task and cancels+awaits it on the event loop."""
+        key = (channel_id, thread_ts)
+        task = self.discussion.active_thread_tasks.pop(key, None)
+        if task is not None and task is not caller_task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception) as exc:  # noqa: BLE001
+                logger.debug("[DRAIN] cancelled task ended (%s)", type(exc).__name__)
+
     def reset_all(self) -> None:
         self.discussion.reset()
         self.retry.reset()

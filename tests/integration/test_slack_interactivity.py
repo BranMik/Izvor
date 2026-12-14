@@ -205,52 +205,123 @@ async def test_chain_mutation_rejects_unknown_agent_keys():
 @pytest.mark.anyio
 async def test_newly_audited_actions_emit_audit_log():
     """Verifies that select_orchestration_mode and expiry preset emit ADMIN_CONFIG_CHANGE."""
+    from config_store.agent_settings import apply_workflow, get_active_workflow_id
+    from config_store.workflow_manager import delete_workflow, save_workflow
+    from core.models import OrchestrationMode
+
     set_admin_slack_user_ids_override("U_ADMIN")
+    orig_wf = get_active_workflow_id() or "default_review_flow"
+    custom_wf_id = "custom_mode_audit_tmp"
 
     logged_events = []
 
     def record_event(**kwargs):
         logged_events.append(kwargs)
 
-    with patch("adapters.slack.interactivity.verify_slack_signature", return_value=True), \
-         patch("services.slack.views.publish_app_home", AsyncMock()), \
-         patch("adapters.slack.actions.governance_actions.log_audit_event_async", AsyncMock(side_effect=record_event)), \
-         patch("adapters.slack.actions.workflow_presets.log_audit_event_async", AsyncMock(side_effect=record_event)), \
-         patch("services.audit_logger.log_audit_event", side_effect=record_event):
+    try:
+        with patch("adapters.slack.interactivity.verify_slack_signature", return_value=True), \
+             patch("services.slack.views.publish_app_home", AsyncMock()), \
+             patch("adapters.slack.actions.governance_actions.log_audit_event_async", AsyncMock(side_effect=record_event)), \
+             patch("adapters.slack.actions.workflow_presets.log_audit_event_async", AsyncMock(side_effect=record_event)), \
+             patch("services.audit_logger.log_audit_event", side_effect=record_event):
 
-        # 1. select_orchestration_mode
-        payload_mode = {
-            "type": "block_actions",
-            "user": {"id": "U_ADMIN"},
-            "actions": [
-                {
-                    "action_id": "select_orchestration_mode",
-                    "selected_option": {"value": "mode:sandwich"},
-                }
-            ],
-        }
-        req1 = MagicMock(spec=Request)
-        req1.body = AsyncMock(return_value=json.dumps(payload_mode).encode("utf-8"))
-        req1.headers = {}
-        await handle_slack_interactivity(req1, BackgroundTasks())
+            # DA1-14 (DEEP-216): select_orchestration_mode is blocked on reserved presets,
+            # so activate a custom non-reserved preset first.
+            save_workflow(
+                name="Custom Mode Audit",
+                mode=OrchestrationMode.FIXED.value,
+                fixed_config={"chain": ["agent-10001", "agent-10002"]},
+                workflow_id=custom_wf_id,
+            )
+            assert apply_workflow(custom_wf_id) is True
 
-        mode_audit = next((e for e in logged_events if e.get("action") == "select_orchestration_mode"), None)
-        assert mode_audit is not None
-        assert mode_audit["event_type"] == "ADMIN_CONFIG_CHANGE"
-        assert mode_audit["details"]["mode"] == "sandwich"
+            # 1. select_orchestration_mode
+            payload_mode = {
+                "type": "block_actions",
+                "user": {"id": "U_ADMIN"},
+                "actions": [
+                    {
+                        "action_id": "select_orchestration_mode",
+                        "selected_option": {"value": "mode:sandwich"},
+                    }
+                ],
+            }
+            req1 = MagicMock(spec=Request)
+            req1.body = AsyncMock(return_value=json.dumps(payload_mode).encode("utf-8"))
+            req1.headers = {}
+            await handle_slack_interactivity(req1, BackgroundTasks())
 
-        # 2. set_thread_skill_expiry_preset
-        payload_expiry = {
-            "type": "block_actions",
-            "user": {"id": "U_ADMIN"},
-            "actions": [{"action_id": "set_thread_skill_expiry_preset:24"}],
-        }
-        req2 = MagicMock(spec=Request)
-        req2.body = AsyncMock(return_value=json.dumps(payload_expiry).encode("utf-8"))
-        req2.headers = {}
-        await handle_slack_interactivity(req2, BackgroundTasks())
+            mode_audit = next((e for e in logged_events if e.get("action") == "select_orchestration_mode"), None)
+            assert mode_audit is not None
+            assert mode_audit["event_type"] == "ADMIN_CONFIG_CHANGE"
+            assert mode_audit["details"]["mode"] == "sandwich"
+            assert mode_audit.get("status") == "SUCCESS"
 
-        expiry_audit = next((e for e in logged_events if e.get("action") == "set_thread_skill_expiry_preset"), None)
-        assert expiry_audit is not None
-        assert expiry_audit["event_type"] == "ADMIN_CONFIG_CHANGE"
-        assert expiry_audit["details"]["hours"] == 24.0
+            # 2. set_thread_skill_expiry_preset
+            payload_expiry = {
+                "type": "block_actions",
+                "user": {"id": "U_ADMIN"},
+                "actions": [{"action_id": "set_thread_skill_expiry_preset:24"}],
+            }
+            req2 = MagicMock(spec=Request)
+            req2.body = AsyncMock(return_value=json.dumps(payload_expiry).encode("utf-8"))
+            req2.headers = {}
+            await handle_slack_interactivity(req2, BackgroundTasks())
+
+            expiry_audit = next((e for e in logged_events if e.get("action") == "set_thread_skill_expiry_preset"), None)
+            assert expiry_audit is not None
+            assert expiry_audit["event_type"] == "ADMIN_CONFIG_CHANGE"
+            assert expiry_audit["details"]["hours"] == 24.0
+    finally:
+        apply_workflow(orig_wf)
+        delete_workflow(custom_wf_id)
+        set_admin_slack_user_ids_override(None)
+
+
+@pytest.mark.anyio
+async def test_da1_14_select_orchestration_mode_blocked_on_reserved_preset():
+    """DA1-14 negative: select_orchestration_mode on a reserved default preset is BLOCKED and mode unchanged."""
+    from config_store.agent_settings import apply_workflow, get_active_workflow_id, get_orchestration_mode
+
+    set_admin_slack_user_ids_override("U_ADMIN")
+    orig_wf = get_active_workflow_id() or "default_review_flow"
+    logged_events = []
+
+    def record_event(**kwargs):
+        logged_events.append(kwargs)
+
+    try:
+        apply_workflow("default_review_flow")
+        mode_before = get_orchestration_mode()
+        with patch("adapters.slack.interactivity.verify_slack_signature", return_value=True), \
+             patch("services.slack.views.publish_app_home", AsyncMock()), \
+             patch("adapters.slack.actions.workflow_presets.open_dm_channel", AsyncMock(return_value="D_ADM")), \
+             patch("adapters.slack.actions.workflow_presets.log_audit_event_async", AsyncMock(side_effect=record_event)), \
+             patch("services.audit_logger.log_audit_event", side_effect=record_event):
+
+            payload = {
+                "type": "block_actions",
+                "user": {"id": "U_ADMIN"},
+                "actions": [
+                    {
+                        "action_id": "select_orchestration_mode",
+                        "selected_option": {"value": "mode:sandwich"},
+                    }
+                ],
+            }
+            req = MagicMock(spec=Request)
+            req.body = AsyncMock(return_value=json.dumps(payload).encode("utf-8"))
+            req.headers = {}
+            resp = await handle_slack_interactivity(req, BackgroundTasks())
+            assert resp.status_code == 200
+
+        blocked = next(
+            (e for e in logged_events if e.get("action") == "select_orchestration_mode" and e.get("status") == "BLOCKED"),
+            None,
+        )
+        assert blocked is not None
+        assert blocked.get("details", {}).get("reason") == "reserved_default_preset"
+        assert get_orchestration_mode() == mode_before  # mode unchanged
+    finally:
+        apply_workflow(orig_wf)
+        set_admin_slack_user_ids_override(None)

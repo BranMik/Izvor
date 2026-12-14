@@ -24,6 +24,43 @@ logger = logging.getLogger(__name__)
 _HEADER_TITLE = "# Izvor Startup Warnings"
 _SECTION_HEADING_RE = re.compile(r"(?m)^## ")
 
+# DA1-17 (DEEP-317): structure-preserving redaction of credential-bearing archive bytes.
+_ENV_REF_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
+_SECRET_BLOCK_RE = re.compile(r'"(?:headers|env)"\s*:\s*\{(?:[^{}]|\$\{[^}]*\})*\}')
+_JSON_PAIR_RE = re.compile(r'("(?:[^"\\]|\\.)*")\s*:\s*("(?:[^"\\]|\\.)*")')
+
+
+def _redact_secret_blocks(text: str) -> str:
+    """Redacts literal string values inside "headers"/"env" JSON-text blocks, preserving ${VAR} refs."""
+
+    def _redact_block(match: re.Match[str]) -> str:
+        block = match.group(0)
+
+        def _repl(pair: re.Match[str]) -> str:
+            key, val = pair.group(1), pair.group(2)
+            inner = val[1:-1]
+            if _ENV_REF_RE.match(inner):
+                return pair.group(0)
+            return f'{key}: "[REDACTED]"'
+
+        return _JSON_PAIR_RE.sub(_repl, block)
+
+    return _SECRET_BLOCK_RE.sub(_redact_block, text)
+
+
+def _redact_archive_bytes(raw_bytes: bytes) -> bytes:
+    """
+    DA1-17 (DEEP-317): returns redacted archive bytes — secret-scrubbed via logging_filters
+    plus literal mcp_servers.*.{headers,env} values replaced with "[REDACTED]". Works on
+    broken/duplicate-key JSON and leaves non-secret files byte-identical.
+    """
+    from core.logging_filters import redact_text
+
+    text = raw_bytes.decode("utf-8", errors="replace")
+    text = redact_text(text)
+    text = _redact_secret_blocks(text)
+    return text.encode("utf-8")
+
 
 @dataclass(frozen=True)
 class StartupWarning:
@@ -144,7 +181,7 @@ class StartupDiagnosticsManager:
         with self._lock:
             return [w.to_dict() for w in self._session_warnings]
 
-    def _atomic_write_bytes(self, target_path: Path, data: bytes) -> None:
+    def _atomic_write_bytes(self, target_path: Path, data: bytes, *, mode: int | None = None) -> None:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         fd, tmp_path_str = tempfile.mkstemp(
             dir=target_path.parent,
@@ -155,6 +192,11 @@ class StartupDiagnosticsManager:
                 f.write(data)
                 f.flush()
                 os.fsync(f.fileno())
+            if mode is not None:
+                try:
+                    os.chmod(tmp_path_str, mode)
+                except OSError:
+                    pass
             os.replace(tmp_path_str, target_path)
         except Exception:
             if os.path.exists(tmp_path_str):
@@ -197,7 +239,9 @@ class StartupDiagnosticsManager:
             logger.warning("[STARTUP DIAGNOSTICS] Failed reading '%s' for archiving: %s", src, err)
             return None
 
-        sha12 = hashlib.sha256(raw_bytes).hexdigest()[:12]
+        # DA1-17 (DEEP-317): redact credentials before archiving; dedup over redacted bytes.
+        redacted_bytes = _redact_archive_bytes(raw_bytes)
+        sha12 = hashlib.sha256(redacted_bytes).hexdigest()[:12]
         with self._lock:
             self.invalid_settings_dir.mkdir(parents=True, exist_ok=True)
             existing = sorted(self.invalid_settings_dir.glob(f"{src.stem}_*_{sha12}{src.suffix}"))
@@ -207,7 +251,7 @@ class StartupDiagnosticsManager:
             timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
             dest = self.invalid_settings_dir / f"{src.stem}_{timestamp}_{sha12}{src.suffix}"
             try:
-                self._atomic_write_bytes(dest, raw_bytes)
+                self._atomic_write_bytes(dest, redacted_bytes, mode=0o600)
                 self._prune_old_archives()
             except OSError as err:
                 logger.warning("[STARTUP DIAGNOSTICS] Failed archiving '%s' to '%s': %s", src, dest, err)

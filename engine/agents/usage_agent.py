@@ -71,6 +71,24 @@ class ThreadUsageTracker:
         self.pending_usage_updates.clear()
         self.pending_usage_completed.clear()
 
+    async def drain_thread_usage_task(
+        self,
+        channel_id: str,
+        thread_ts: str,
+        caller_task: asyncio.Task | None = None,
+    ) -> None:
+        """DA1-15 (DEEP-219): clears pending flags, pops the running usage task, and cancels+awaits it on the event loop."""
+        thread_key = (channel_id, thread_ts)
+        self.pending_usage_updates.pop(thread_key, None)
+        self.pending_usage_completed.pop(thread_key, None)
+        task = self.running_usage_tasks.pop(thread_key, None)
+        if task is not None and task is not caller_task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception) as exc:  # noqa: BLE001
+                logger.debug("[DRAIN] cancelled task ended (%s)", type(exc).__name__)
+
     def get_thread_meta(self, channel_id: str, thread_ts: str) -> dict[str, Any] | None:
         """Fetches thread usage metadata directly from SQLite thread_usage_meta."""
         try:

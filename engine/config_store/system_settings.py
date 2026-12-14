@@ -196,6 +196,7 @@ class SystemSettingsModel(BaseModel):
     retention_downloads_hours: int = 24
     retention_flat_histories_days: int = 0
     retention_audit_anchors_compact_enabled: bool = True
+    retention_invalid_settings_days: int = Field(default=30, ge=0, le=3650)
     retention_prune_interval_seconds: float = 86400.0
     mcp_servers: dict[str, Any] = Field(default_factory=dict)
 
@@ -315,6 +316,7 @@ class SystemSettingsManager:
         self.retention_downloads_hours: int = 24
         self.retention_flat_histories_days: int = 0
         self.retention_audit_anchors_compact_enabled: bool = True
+        self.retention_invalid_settings_days: int = 30
         self.retention_prune_interval_seconds: float = 86400.0
         self.mcp_servers: dict[str, dict[str, Any]] = {}
         self._raw_data: dict[str, Any] = {}
@@ -527,6 +529,7 @@ class SystemSettingsManager:
         self.retention_audit_anchors_compact_enabled = bool(
             getattr(model, "retention_audit_anchors_compact_enabled", True)
         )
+        self.retention_invalid_settings_days = int(getattr(model, "retention_invalid_settings_days", 30))
         self.retention_prune_interval_seconds = float(
             getattr(model, "retention_prune_interval_seconds", 86400.0)
         )
@@ -755,6 +758,7 @@ class SystemSettingsManager:
             "retention_downloads_hours": self.retention_downloads_hours,
             "retention_flat_histories_days": self.retention_flat_histories_days,
             "retention_audit_anchors_compact_enabled": self.retention_audit_anchors_compact_enabled,
+            "retention_invalid_settings_days": self.retention_invalid_settings_days,
             "retention_prune_interval_seconds": self.retention_prune_interval_seconds,
             "mcp_servers": copy.deepcopy(self.mcp_servers),
         })
@@ -1455,6 +1459,15 @@ class SystemSettingsManager:
         if save:
             self.save()
 
+    def get_retention_invalid_settings_days(self) -> int:
+        self.load()
+        return int(self.retention_invalid_settings_days)
+
+    def set_retention_invalid_settings_days(self, days: int, save: bool = True) -> None:
+        self.retention_invalid_settings_days = max(0, min(3650, int(days)))
+        if save:
+            self.save()
+
     def get_retention_prune_interval_seconds(self) -> float:
         self.load()
         return float(self.retention_prune_interval_seconds)
@@ -1813,6 +1826,10 @@ def get_retention_flat_histories_days() -> int:
 
 def get_retention_audit_anchors_compact_enabled() -> bool:
     return system_settings_manager.get_retention_audit_anchors_compact_enabled()
+
+
+def get_retention_invalid_settings_days() -> int:
+    return system_settings_manager.get_retention_invalid_settings_days()
 
 
 def get_retention_prune_interval_seconds() -> float:

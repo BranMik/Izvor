@@ -5,6 +5,7 @@ Tests for the centralized AppIntegrityValidator in core/integrity_checks.py.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 from config_store.agent_settings import AgentSettingsManager
@@ -1028,5 +1029,57 @@ class TestAgentCountVsMaxTurns:
             w["category"] == "agent_settings" and "exceeds max_discussion_turns" in w["message"]
             for w in startup_diagnostics.get_session_warnings()
         )
+
+
+# ---------------------------------------------------------------------------
+# DA1-17 (DEEP-317) required tests: credential redaction in invalid_settings
+# archives (0o600) while preserving ${VAR} refs and non-secret files.
+# ---------------------------------------------------------------------------
+
+
+class TestDA1_17ArchiveRedaction:
+    def test_da1_17_mcp_servers_headers_env_redacted_but_env_ref_preserved(self, tmp_path):
+        """Broken system_settings.json with mcp_servers headers/env -> literals [REDACTED], ${VAR} kept."""
+        invalid_dir = tmp_path / "invalid_settings"
+        mgr = StartupDiagnosticsManager(
+            invalid_settings_dir=invalid_dir,
+            warnings_file=tmp_path / "warnings.md",
+        )
+        src = tmp_path / "system_settings.json"
+        # Intentionally broken/duplicate-key JSON to prove structure-preserving redaction.
+        raw = (
+            b'{"mcp_servers": {"crm": {"headers": {"Authorization": "Bearer secret123", '
+            b'"X-Custom": "raw-token", "X-Templated": "${CRM_KEY}"}, '
+            b'"env": {"API_TOKEN": "literal-key"}}}, "mcp_servers": {"crm": {}}}'
+        )
+        src.write_bytes(raw)
+
+        archived = mgr.archive_file(src, reason="broken_json")
+        assert archived is not None
+        text = archived.read_text(encoding="utf-8")
+
+        assert "secret123" not in text
+        assert "raw-token" not in text
+        assert "literal-key" not in text
+        assert "[REDACTED]" in text
+        assert "${CRM_KEY}" in text  # env-ref template preserved
+        # Archive is written with owner-only 0o600 permissions (POSIX; Windows maps chmod to read-only).
+        if os.name == "posix":
+            assert (archived.stat().st_mode & 0o777) == 0o600
+
+    def test_da1_17_non_secret_file_stays_byte_identical(self, tmp_path):
+        """Non-secret duplicate-key payload is archived byte-identical (no over-redaction)."""
+        invalid_dir = tmp_path / "invalid_settings"
+        mgr = StartupDiagnosticsManager(
+            invalid_settings_dir=invalid_dir,
+            warnings_file=tmp_path / "warnings.md",
+        )
+        src = tmp_path / "agent_settings.json"
+        raw = b'{"agents": {"agent-10001": {}, "agent-10001": {}}}'
+        src.write_bytes(raw)
+
+        archived = mgr.archive_file(src, reason="duplicate_json_keys")
+        assert archived is not None
+        assert archived.read_bytes() == raw
 
 

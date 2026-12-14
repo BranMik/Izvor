@@ -291,3 +291,113 @@ def test_dar10_all_corrupt_newest_file_quarantined_and_lf_anchor_size_exact(tmp_
         assert verify_audit_log_integrity(audit_dir=test_dir, check_anchors=False).valid is True
     finally:
         audit_logger.reset_paths()
+
+
+# ---------------------------------------------------------------------------
+# DA1-16 (DEEP-220) required tests: audit_anchors reconciliation on failed
+# JSONL writes and corrupt-tail / full-file quarantine.
+# ---------------------------------------------------------------------------
+
+
+def _da1_16_anchor_seqs(test_dir: Path) -> list[int]:
+    f = audit_logger.get_month_file_path()
+    month = f.stem.removeprefix("audit_")
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT seq FROM audit_anchors WHERE month = ? ORDER BY seq ASC;", (month,)
+        ).fetchall()
+    return [int(r["seq"]) for r in rows]
+
+
+def test_da1_16_failed_jsonl_write_rolls_back_anchor(tmp_path):
+    """Negative: a 0-byte failed JSONL append removes the pre-inserted anchor (seq_eq)."""
+    import builtins
+
+    test_dir = _audit_dir_fixture(tmp_path)
+    try:
+        audit_logger.log_event(
+            event_type="TEST_EVENT", actor={"type": "system", "id": "s"}, action="a", target="t"
+        )
+        f = audit_logger.get_month_file_path()
+        real_open = builtins.open
+
+        def failing_open(file, *args, **kwargs):
+            mode = args[0] if args else kwargs.get("mode", "r")
+            if str(file) == str(f) and "a" in mode:
+                raise OSError("ENOSPC")
+            return real_open(file, *args, **kwargs)
+
+        with patch("builtins.open", side_effect=failing_open):
+            with pytest.raises(OSError):
+                audit_logger.log_event(
+                    event_type="TEST_EVENT", actor={"type": "system", "id": "s"}, action="a", target="t"
+                )
+
+        seqs = _da1_16_anchor_seqs(test_dir)
+        assert 1 in seqs  # seq 1 anchor retained
+        assert 2 not in seqs  # failed seq 2 anchor rolled back
+        result = verify_audit_log_integrity(audit_dir=test_dir, check_anchors=True)
+        assert result.valid is True
+    finally:
+        audit_logger.reset_paths()
+
+
+def test_da1_16_corrupt_tail_quarantine_reconciles_orphaned_anchors(tmp_path):
+    """Positive: quarantining a multi-line corrupt tail deletes orphaned anchors seq > resume_seq."""
+    test_dir = _audit_dir_fixture(tmp_path)
+    try:
+        for _ in range(4):
+            audit_logger.log_event(
+                event_type="TEST_EVENT", actor={"type": "system", "id": "s"}, action="a", target="t"
+            )
+        assert _da1_16_anchor_seqs(test_dir) == [1, 2, 3, 4]
+
+        f = audit_logger.get_month_file_path()
+        lines = f.read_bytes().splitlines(keepends=True)
+        # Corrupt original lines 3 and 4 (0-indexed 2, 3).
+        f.write_bytes(b"".join(lines[:2]) + b"corrupt-line-3\n" + b"corrupt-line-4\n")
+        audit_logger.invalidate_cached_state_for_tests()
+
+        r = audit_logger.log_event(
+            event_type="TEST_EVENT", actor={"type": "system", "id": "s"}, action="a", target="t"
+        )
+        assert r["seq"] == 3  # resumes from last valid seq 2 -> next seq 3
+
+        corrupt_text = (test_dir / (f.name + ".corrupt")).read_text(encoding="utf-8")
+        assert "corrupt-line-3" in corrupt_text
+        assert "corrupt-line-4" in corrupt_text
+
+        seqs = _da1_16_anchor_seqs(test_dir)
+        assert seqs == [1, 2, 3]  # old seq 3/4 orphans removed; new seq 3 anchored
+        result = verify_audit_log_integrity(audit_dir=test_dir, check_anchors=True)
+        assert result.valid is True
+    finally:
+        audit_logger.reset_paths()
+
+
+def test_da1_16_full_file_corrupt_quarantine_clears_all_anchors(tmp_path):
+    """Positive: full-file corrupt quarantine removes every orphaned anchor for the partition."""
+    test_dir = _audit_dir_fixture(tmp_path)
+    try:
+        for _ in range(3):
+            audit_logger.log_event(
+                event_type="TEST_EVENT", actor={"type": "system", "id": "s"}, action="a", target="t"
+            )
+        assert _da1_16_anchor_seqs(test_dir) == [1, 2, 3]
+
+        f = audit_logger.get_month_file_path()
+        f.write_bytes(b"not-json-at-all\nalso-not-json\n")
+        audit_logger.invalidate_cached_state_for_tests()
+
+        r = audit_logger.log_event(
+            event_type="TEST_EVENT", actor={"type": "system", "id": "s"}, action="a", target="t"
+        )
+        assert r["seq"] == 1  # file reset to empty -> chain restarts at seq 1
+        assert (test_dir / (f.name + ".corrupt")).exists()
+
+        seqs = _da1_16_anchor_seqs(test_dir)
+        assert seqs == [1]  # all old anchors cleared; only the new seq 1 anchor remains
+        result = verify_audit_log_integrity(audit_dir=test_dir, check_anchors=True)
+        assert result.valid is True
+    finally:
+        audit_logger.reset_paths()

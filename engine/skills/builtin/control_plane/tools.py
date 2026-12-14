@@ -141,14 +141,15 @@ def handle_nominate_next_speaker(
     agent_name: str = "",
     **kwargs: Any,
 ) -> str:
-    logger.info(
-        "[CONTROL PLANE] handle_nominate_next_speaker called with args=%r, agent_name=%r, kwargs=%r",
-        args,
-        agent_name,
-        kwargs,
-    )
     nominated_raw = str(args.get("agent_name", "")).strip()
     rationale = str(args.get("rationale", "")).strip()
+    # DA1-18 (DEEP-318): never log raw args/rationale/kwargs (may contain unmasked PII).
+    logger.debug(
+        "[CONTROL PLANE] handle_nominate_next_speaker invoked by=%s target=%s rationale_len=%d",
+        agent_name,
+        nominated_raw,
+        len(rationale),
+    )
 
     if not nominated_raw:
         return json.dumps({

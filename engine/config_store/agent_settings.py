@@ -598,7 +598,9 @@ class AgentSettingsManager:
         If the file is missing or invalid, falls back to default preset or dynamic fallback.
         """
         preset = None
-        clean_ref = slugify(wf_ref) if wf_ref else None
+        # DA1-14 (DEEP-216): normalize an empty/None ref to the default preset so
+        # engine/workflows/default_review_flow.json is actually loaded into RAM.
+        clean_ref = slugify(wf_ref) if wf_ref else DEFAULT_WORKFLOW_ID
 
         if clean_ref:
             try:
@@ -695,14 +697,19 @@ class AgentSettingsManager:
             }
             fixed_cfg = None
 
-        saved = self.workflow_manager.save_workflow(
-            name=name,
-            mode=self.orchestration_mode,
-            sandwich_config=sandwich_cfg,
-            fixed_config=fixed_cfg,
-            description=desc,
-            workflow_id=clean_id,
-        )
+        try:
+            saved = self.workflow_manager.save_workflow(
+                name=name,
+                mode=self.orchestration_mode,
+                sandwich_config=sandwich_cfg,
+                fixed_config=fixed_cfg,
+                description=desc,
+                workflow_id=clean_id,
+            )
+        except (OSError, ValueError, TypeError) as e:
+            # DA1-14 (DEEP-216): fail cleanly instead of raising through callers.
+            logger.error(f"[SETTINGS] Failed persisting active workflow '{clean_id}': {e}")
+            return False
         self.workflow_config = saved.id
         self.active_workflow_id = saved.id
         wf_file = self.workflow_manager.get_workflow_file_path(saved.id)
@@ -711,6 +718,19 @@ class AgentSettingsManager:
                 self._last_workflow_mtime = wf_file.stat().st_mtime
             except OSError as e:
                 logger.debug(f"[SETTINGS] Error checking workflow mtime: {e}")
+        return True
+
+    def mutate_and_persist_active_workflow(self, mutator_fn: Callable[["AgentSettingsManager"], None]) -> bool:
+        """
+        DA1-14 (DEEP-216): atomically applies a RAM mutation to the active workflow and
+        persists it to both the workflow JSON file and agent_settings.json. If either
+        write fails, the RAM state is rolled back so RAM and disk never split-brain.
+        """
+        snap = self._snapshot_mutable_state()
+        mutator_fn(self)
+        if not self.persist_active_workflow() or not self.save():
+            self._restore_mutable_state(snap)
+            return False
         return True
 
     def _load_and_validate_system_agent_settings(self) -> None:
@@ -1592,6 +1612,11 @@ class AgentSettingsManager:
                         return True
                 except (OSError, RuntimeError) as e:
                     logger.debug(f"[SETTINGS] Error checking workflow mtime: {e}")
+            elif wf_file is None:
+                # DA1-14 (DEEP-216): active preset file no longer exists on disk (externally
+                # deleted) — reload so RAM falls back to default_review_flow instead of drifting.
+                self.load()
+                return True
 
         return False
 
@@ -2158,6 +2183,10 @@ def get_workflow_snapshot() -> dict[str, Any]:
 
 def persist_active_workflow() -> bool:
     return settings_manager.persist_active_workflow()
+
+
+def mutate_and_persist_active_workflow(mutator_fn: Callable[[Any], None]) -> bool:
+    return settings_manager.mutate_and_persist_active_workflow(mutator_fn)
 
 
 def get_challenger_agent() -> str:

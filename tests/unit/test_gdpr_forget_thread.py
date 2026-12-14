@@ -603,3 +603,140 @@ def test_dead_action_py_removed_skill_registry_intact():
     assert skill_def.requires_admin is True
     assert len(skill_registry.list_skills()) >= 27
 
+
+# ---------------------------------------------------------------------------
+# DA1-15 (DEEP-219) required tests: event-loop drain hooks cancel/await live
+# tasks before the DB/file purge; drain errors surface as PARTIAL_FAILURE.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_da1_15_drain_hook_cancels_live_task_before_purge(tmp_path: Path):
+    """Positive: a live task is cancelled and finished before deletion completes; zero re-population."""
+    import asyncio
+
+    from services.retention_service import (
+        execute_gdpr_thread_erasure,
+        register_thread_drain_hook,
+        unregister_thread_drain_hook,
+    )
+
+    flat_dir = tmp_path / "flat"
+    notes_dir = tmp_path / "notes"
+    dl_dir = tmp_path / "downloads"
+    flat_history_recorder.configure_paths(flat_dir)
+    thread_notes_writer.configure_paths(thread_notes_dir=notes_dir)
+    set_downloads_dir_override(dl_dir)
+
+    cid = "C_DRAIN_POS"
+    tts = "1712346200.00333"
+    cancelled: list[bool] = []
+    repopulated: list[bool] = []
+
+    async def live_task() -> None:
+        try:
+            await asyncio.sleep(5)
+            repopulated.append(True)  # would re-populate state after deletion if not cancelled
+        except asyncio.CancelledError:
+            cancelled.append(True)
+            raise
+
+    task = asyncio.create_task(live_task())
+
+    async def drain(c: str, t: str, caller_task) -> None:
+        if task is not caller_task and not task.done():
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+
+    register_thread_drain_hook("test_drain_pos", drain)
+    try:
+        result = await execute_gdpr_thread_erasure(
+            cid, tts, actor={"type": "admin_user", "id": "U_ADMIN"}
+        )
+        assert result.is_complete is True
+        assert result.status == "forgotten"
+        assert result.errors == {}
+        assert task.done() is True
+        assert cancelled == [True]  # cancelled before it could re-populate
+        assert repopulated == []  # zero re-population after cancellation
+    finally:
+        unregister_thread_drain_hook("test_drain_pos")
+        if not task.done():
+            task.cancel()
+        flat_history_recorder.reset_paths()
+        thread_notes_writer.reset_paths()
+        set_downloads_dir_override(None)
+
+
+@pytest.mark.anyio
+async def test_da1_15_failing_drain_hook_surfaces_partial_failure(tmp_path: Path):
+    """Negative: a failing drain hook still allows DB/file purge but reports PARTIAL_FAILURE."""
+    from services.retention_service import (
+        execute_gdpr_thread_erasure,
+        register_thread_drain_hook,
+        unregister_thread_drain_hook,
+    )
+
+    flat_dir = tmp_path / "flat"
+    flat_history_recorder.configure_paths(flat_dir)
+    set_downloads_dir_override(tmp_path / "downloads")
+    cid = "C_DRAIN_NEG"
+    tts = "1712346300.00444"
+
+    async def bad_drain(c: str, t: str, caller_task) -> None:
+        raise RuntimeError("drain boom")
+
+    register_thread_drain_hook("bad_drain", bad_drain)
+    try:
+        result = await execute_gdpr_thread_erasure(
+            cid, tts, actor={"type": "admin_user", "id": "U_ADMIN"}, drain_timeout=2.0
+        )
+        # DB/file purge still executed...
+        assert result.deleted.get("thread_sessions") is not None
+        # ...but the drain error surfaces as partial failure.
+        assert result.is_complete is False
+        assert result.status == "partial"
+        assert "drain:bad_drain" in result.errors
+        assert "RuntimeError" in result.errors["drain:bad_drain"]
+    finally:
+        unregister_thread_drain_hook("bad_drain")
+        flat_history_recorder.reset_paths()
+        set_downloads_dir_override(None)
+
+
+@pytest.mark.anyio
+async def test_da1_15_drain_timeout_surfaces_partial_failure(tmp_path: Path):
+    """Negative: a slow drain hook exceeding drain_timeout surfaces as drain:timeout PARTIAL_FAILURE."""
+    import asyncio
+
+    from services.retention_service import (
+        execute_gdpr_thread_erasure,
+        register_thread_drain_hook,
+        unregister_thread_drain_hook,
+    )
+
+    flat_history_recorder.configure_paths(tmp_path / "flat")
+    set_downloads_dir_override(tmp_path / "downloads")
+    cid = "C_DRAIN_TIMEOUT"
+    tts = "1712346400.00555"
+
+    async def slow_drain(c: str, t: str, caller_task) -> None:
+        await asyncio.sleep(5)
+
+    register_thread_drain_hook("slow_drain", slow_drain)
+    try:
+        result = await execute_gdpr_thread_erasure(
+            cid, tts, actor={"type": "admin_user", "id": "U_ADMIN"}, drain_timeout=0.05
+        )
+        assert result.is_complete is False
+        assert result.status == "partial"
+        assert "drain:timeout" in result.errors
+        assert "TimeoutError" in result.errors["drain:timeout"]
+    finally:
+        unregister_thread_drain_hook("slow_drain")
+        flat_history_recorder.reset_paths()
+        set_downloads_dir_override(None)
+

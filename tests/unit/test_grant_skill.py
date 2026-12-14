@@ -606,3 +606,132 @@ def test_loader_authorizations_with_agent_grant():
     auth_map = skill_registry.get_skill_agent_mapping(channel_id, thread_ts)
     wr_agents = auth_map.get("web_research", {}).get("authorized_agents", [])
     assert any("agent-10008" in a for a in wr_agents)
+
+
+# ---------------------------------------------------------------------------
+# DA1-18 (DEEP-318) required tests: ADMIN_DIRECTIVE_EXECUTED / THREAD_SKILL_*
+# admin-actor attribution for grant/revoke/off directives, and fail-fast on DB error.
+# ---------------------------------------------------------------------------
+
+
+def _actor_id(actor) -> str | None:
+    return actor.get("id") if isinstance(actor, dict) else getattr(actor, "id", None)
+
+
+def _actor_type(actor) -> str | None:
+    return actor.get("type") if isinstance(actor, dict) else getattr(actor, "type", None)
+
+
+async def _run_directive(raw_text: str, thread_ts: str):
+    pipeline = TurnPipeline()
+    post_mock = AsyncMock()
+    pipeline.post_system_message_fn = post_mock
+    ctx = TurnContext(
+        channel_id="C_DA18",
+        thread_ts=thread_ts,
+        user_id="U_ADMIN",
+        raw_text=raw_text,
+    )
+    directives = await directive_parser.parse(ctx.input.raw_text)
+    ctx.actions = directives.actions
+    ctx.raw_text_cleaned = directives.cleaned_prompt
+    res = await pipeline.validation_stage.stage_validate_and_parse(ctx)
+    return res, post_mock
+
+
+@pytest.mark.anyio
+async def test_da1_18_grant_skill_for_all_emits_admin_and_skill_audits_with_actor():
+    with patch("services.audit_logger.log_audit_event") as mock_audit:
+        res, post_mock = await _run_directive("/grant_skill_for_all web_research", "1726000100.1")
+    assert res is not None and res.get("halted") is True
+    assert any("Thread-Global Skills Granted" in c.kwargs.get("text", "") for c in post_mock.await_args_list)
+
+    admin = [c for c in mock_audit.call_args_list if c.kwargs.get("event_type") == "ADMIN_DIRECTIVE_EXECUTED"]
+    assert any(
+        c.kwargs.get("action") == "grant_skill_for_all"
+        and c.kwargs.get("status") == "SUCCESS"
+        and _actor_id(c.kwargs.get("actor")) == "U_ADMIN"
+        for c in admin
+    )
+    granted = [c for c in mock_audit.call_args_list if c.kwargs.get("event_type") == "THREAD_SKILL_GRANTED"]
+    assert any(_actor_id(c.kwargs.get("actor")) == "U_ADMIN" for c in granted)
+
+
+@pytest.mark.anyio
+async def test_da1_18_grant_skill_emits_admin_audit_with_actor():
+    with patch("services.audit_logger.log_audit_event") as mock_audit:
+        res, _post = await _run_directive("/grant_skill web_research SecurityArchitect", "1726000100.2")
+    assert res is not None and res.get("halted") is True
+    admin = [c for c in mock_audit.call_args_list if c.kwargs.get("event_type") == "ADMIN_DIRECTIVE_EXECUTED"]
+    assert any(
+        c.kwargs.get("action") == "grant_skill"
+        and c.kwargs.get("status") == "SUCCESS"
+        and _actor_id(c.kwargs.get("actor")) == "U_ADMIN"
+        for c in admin
+    )
+    granted = [c for c in mock_audit.call_args_list if c.kwargs.get("event_type") == "THREAD_SKILL_GRANTED"]
+    assert any(_actor_id(c.kwargs.get("actor")) == "U_ADMIN" for c in granted)
+
+
+@pytest.mark.anyio
+async def test_da1_18_revoke_skill_for_all_emits_admin_and_revoked_audits_with_actor():
+    with patch("services.audit_logger.log_audit_event") as mock_audit:
+        res, _post = await _run_directive("/revoke_skill_for_all web_research", "1726000100.3")
+    assert res is not None and res.get("halted") is True
+    admin = [c for c in mock_audit.call_args_list if c.kwargs.get("event_type") == "ADMIN_DIRECTIVE_EXECUTED"]
+    assert any(
+        c.kwargs.get("action") == "revoke_skill_for_all"
+        and c.kwargs.get("status") == "SUCCESS"
+        and _actor_id(c.kwargs.get("actor")) == "U_ADMIN"
+        for c in admin
+    )
+    revoked = [c for c in mock_audit.call_args_list if c.kwargs.get("event_type") == "THREAD_SKILL_REVOKED"]
+    assert any(_actor_id(c.kwargs.get("actor")) == "U_ADMIN" for c in revoked)
+
+
+@pytest.mark.anyio
+async def test_da1_18_max_words_off_emits_admin_directive_off_audit():
+    with patch("services.audit_logger.log_audit_event") as mock_audit:
+        res, _post = await _run_directive("/max_words off", "1726000100.4")
+    assert res is not None and res.get("halted") is True
+    admin = [c for c in mock_audit.call_args_list if c.kwargs.get("event_type") == "ADMIN_DIRECTIVE_EXECUTED"]
+    assert any(
+        c.kwargs.get("action") == "max_words_off"
+        and c.kwargs.get("status") == "SUCCESS"
+        and _actor_id(c.kwargs.get("actor")) == "U_ADMIN"
+        and c.kwargs.get("details", {}).get("constraint") == "max_words"
+        for c in admin
+    )
+
+
+@pytest.mark.anyio
+async def test_da1_18_grant_skill_for_all_db_failure_fails_fast_no_false_success():
+    """Negative: SQLite failure in grant_skills -> FAILED audits, exception contained, no 'Skills Granted'."""
+    import sqlite3
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _fail_txn(*_a, **_k):
+        raise sqlite3.OperationalError("disk I/O error")
+        yield
+
+    with patch("services.thread_skills_store.get_db_transaction", _fail_txn), patch(
+        "services.audit_logger.log_audit_event"
+    ) as mock_audit:
+        res, post_mock = await _run_directive("/grant_skill_for_all web_research", "1726000100.5")
+
+    assert res is not None and res.get("ok") is False and res.get("halted") is True
+    posted = [c.kwargs.get("text", "") for c in post_mock.await_args_list]
+    assert not any("Thread-Global Skills Granted" in t for t in posted)
+    assert any("Failed to grant" in t for t in posted)
+
+    granted = [c for c in mock_audit.call_args_list if c.kwargs.get("event_type") == "THREAD_SKILL_GRANTED"]
+    assert any(
+        c.kwargs.get("status") == "FAILED" and c.kwargs.get("severity") == "ERROR"
+        and _actor_id(c.kwargs.get("actor")) == "U_ADMIN"
+        for c in granted
+    )
+    admin = [c for c in mock_audit.call_args_list if c.kwargs.get("event_type") == "ADMIN_DIRECTIVE_EXECUTED"]
+    assert any(
+        c.kwargs.get("action") == "grant_skill_for_all" and c.kwargs.get("status") == "FAILURE" for c in admin
+    )

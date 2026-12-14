@@ -6,7 +6,7 @@ Provides lifecycle pruning of expired records and GDPR-compliant thread data era
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 import logging
 import shutil
@@ -21,6 +21,7 @@ from config_store.system_settings import (
     get_retention_event_dedup_days,
     get_retention_expired_grace_days,
     get_retention_flat_histories_days,
+    get_retention_invalid_settings_days,
     get_retention_spend_ledger_days,
     get_retention_thread_sessions_days,
     get_retention_traces_days,
@@ -43,6 +44,24 @@ def unregister_thread_purge_hook(name: str) -> None:
     """Unregisters a previously registered thread purge hook."""
     with _purge_hooks_lock:
         _thread_purge_hooks.pop(name, None)
+
+
+# DA1-15 (DEEP-219): async drain hooks run on the event loop BEFORE the worker-thread
+# DB/file purge so live satellite/owner tasks are cancelled and awaited before deletion.
+_drain_hooks_lock = threading.Lock()
+_thread_drain_hooks: dict[str, Callable[[str, str, Any | None], Awaitable[None]]] = {}
+
+
+def register_thread_drain_hook(name: str, hook: Callable[[str, str, Any | None], Awaitable[None]]) -> None:
+    """Registers an async drain callback invoked on the event loop inside execute_gdpr_thread_erasure."""
+    with _drain_hooks_lock:
+        _thread_drain_hooks[name] = hook
+
+
+def unregister_thread_drain_hook(name: str) -> None:
+    """Unregisters a previously registered thread drain hook."""
+    with _drain_hooks_lock:
+        _thread_drain_hooks.pop(name, None)
 
 
 def _prune_old_markdown_files(directory: Any, cutoff_ts: float) -> int:
@@ -86,6 +105,7 @@ def prune_expired_records(
     retention_spend_ledger_days: int | None = None,
     retention_downloads_hours: int | None = None,
     retention_flat_histories_days: int | None = None,
+    retention_invalid_settings_days: int | None = None,
     compact_audit_anchors: bool | None = None,
 ) -> dict[str, int]:
     """
@@ -126,6 +146,11 @@ def prune_expired_records(
         if retention_flat_histories_days is not None
         else get_retention_flat_histories_days()
     )
+    invalid_settings_days = (
+        retention_invalid_settings_days
+        if retention_invalid_settings_days is not None
+        else get_retention_invalid_settings_days()
+    )
     compact_anchors = (
         compact_audit_anchors
         if compact_audit_anchors is not None
@@ -151,6 +176,7 @@ def prune_expired_records(
         "downloads": 0,
         "flat_histories": 0,
         "thread_notes": 0,
+        "invalid_settings": 0,
     }
 
     try:
@@ -278,6 +304,7 @@ def prune_expired_records(
             + ", ".join(f"{k}={v}" for k, v in pruned_counts.items() if k in {
                 "turn_checkpoints", "turn_traces", "event_dedup", "hitl_approvals",
                 "thread_skills", "thread_sessions", "spend_ledger", "test_spend_ledger", "audit_anchors",
+                "invalid_settings",
             })
         )
     except Exception as e:  # noqa: BLE001
@@ -306,6 +333,24 @@ def prune_expired_records(
             pruned_counts["thread_notes"] = _prune_old_markdown_files(get_thread_notes_dir(), flat_cutoff)
         except Exception as tn_err:  # noqa: BLE001
             logger.debug(f"[RETENTION] Error pruning thread notes: {tn_err}")
+
+    # DA1-17 (DEEP-317): prune redacted invalid_settings archives older than retention_invalid_settings_days.
+    if invalid_settings_days > 0:
+        invalid_cutoff = now - (invalid_settings_days * 86400.0)
+        try:
+            from config_store.startup_diagnostics import startup_diagnostics
+
+            invalid_dir = startup_diagnostics.invalid_settings_dir
+            if invalid_dir.exists() and invalid_dir.is_dir():
+                for p in list(invalid_dir.iterdir()):
+                    try:
+                        if p.is_file() and not p.name.endswith(".tmp_") and p.stat().st_mtime < invalid_cutoff:
+                            p.unlink(missing_ok=True)
+                            pruned_counts["invalid_settings"] += 1
+                    except OSError as exc:
+                        logger.debug(f"[RETENTION] Failed pruning invalid_settings archive {p}: {exc}")
+        except Exception as is_err:  # noqa: BLE001
+            logger.debug(f"[RETENTION] Error pruning invalid_settings archives: {is_err}")
 
     return pruned_counts
 
@@ -511,15 +556,40 @@ async def execute_gdpr_thread_erasure(
     *,
     actor: dict[str, Any],
     caller_task: Any | None = None,
+    drain_timeout: float = 10.0,
 ) -> ThreadPurgeResult:
     """
-    Executes forget_thread in a worker thread and emits a single canonical
-    GDPR_THREAD_FORGOTTEN audit event (SUCCESS / PARTIAL_FAILURE / FAILED).
+    DA1-15 (DEEP-219): cancels and awaits live thread/satellite tasks on the event loop,
+    then executes forget_thread in a worker thread, and emits a single canonical
+    GDPR_THREAD_FORGOTTEN audit event (SUCCESS / PARTIAL_FAILURE / FAILED). Drain
+    failures surface as PARTIAL_FAILURE without blocking DB/file erasure.
     """
     cid = str(channel_id).strip()
     tts = str(thread_ts).strip()
     target = f"{cid}:{tts}"
 
+    # 1. Pre-purge event-loop drain of live owner/satellite tasks (continue-on-error).
+    drain_errors: dict[str, str] = {}
+    with _drain_hooks_lock:
+        hooks_snapshot = list(_thread_drain_hooks.items())
+    if hooks_snapshot:
+        async def _run_one(hook_name: str, hook_fn: Callable[[str, str, Any | None], Awaitable[None]]) -> None:
+            try:
+                await hook_fn(cid, tts, caller_task)
+            except Exception as exc:  # noqa: BLE001
+                drain_errors[f"drain:{hook_name}"] = _format_purge_error(exc)
+
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(_run_one(name, fn) for name, fn in hooks_snapshot)),
+                timeout=drain_timeout,
+            )
+        except (asyncio.TimeoutError, TimeoutError):
+            drain_errors["drain:timeout"] = f"TimeoutError: Drain exceeded {drain_timeout}s"
+        except Exception as exc:  # noqa: BLE001
+            drain_errors["drain:timeout"] = _format_purge_error(exc)
+
+    # 2. Worker-thread DB/file purge (preserves Plan 265 FAILED-audit + re-raise semantics).
     try:
         result = await asyncio.to_thread(forget_thread, cid, tts, caller_task=caller_task)
     except Exception as e:
@@ -538,6 +608,15 @@ async def execute_gdpr_thread_erasure(
         except Exception as ae:  # noqa: BLE001
             logger.warning(f"[RETENTION] Failed emitting GDPR failure audit for {target}: {ae}")
         raise
+
+    # 3. Post-drain telemetry sweep + merge drain errors before the canonical audit.
+    try:
+        from services.telemetry import clear_turn_traces
+
+        clear_turn_traces(session_id=target)
+    except Exception as te:  # noqa: BLE001
+        result.errors.setdefault("telemetry", _format_purge_error(te))
+    result.errors.update(drain_errors)
 
     from services.audit_logger import log_audit_event_async
 

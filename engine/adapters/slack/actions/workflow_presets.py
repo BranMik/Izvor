@@ -8,16 +8,16 @@ from typing import Any
 from fastapi import BackgroundTasks, Response
 
 from config_store.agent_settings import (
+    DEFAULT_WORKFLOW_ID,
     apply_workflow,
     get_active_workflow_id,
     get_agents_config,
     get_fixed_config,
     get_orchestration_mode,
     get_sandwich_config,
-    persist_active_workflow,
+    mutate_and_persist_active_workflow,
     set_active_workflow_id,
     set_fixed_config,
-    set_orchestration_mode,
     set_sandwich_config,
 )
 from config_store.app_settings import get_workspace_context
@@ -146,7 +146,8 @@ async def _handle_delete_workflow_preset_button(
 
         deleted = bool(delete_workflow(selected_wf_id))
         if deleted and get_active_workflow_id() == selected_wf_id:
-            set_active_workflow_id(None)
+            # DA1-14 (DEEP-216): reload the default preset instead of clearing the active id.
+            apply_workflow(DEFAULT_WORKFLOW_ID, save=True)
         await log_audit_event_async(
             event_type="WORKFLOW_PRESET_MUTATION",
             actor={"type": "slack_admin", "id": user_id or "unknown"},
@@ -282,15 +283,30 @@ async def _handle_select_orchestration_mode(
     val = selected_option.get("value", "")
     if val.startswith("mode:"):
         mode = val.split(":", 1)[1]
-        set_orchestration_mode(mode)
+        if await _reject_if_reserved_preset(
+            user_id, action_name="select_orchestration_mode", target="orchestration.mode"
+        ):
+            return None
+        # DA1-14 (DEEP-216): persist mode to RAM + disk atomically with rollback on failure.
+        ok = mutate_and_persist_active_workflow(
+            lambda mgr: mgr.set_orchestration_mode(mode, save=False)
+        )
         await log_audit_event_async(
             event_type="ADMIN_CONFIG_CHANGE",
             actor={"type": "slack_admin", "id": user_id or "unknown"},
             action="select_orchestration_mode",
             target="orchestration.mode",
-            details={"mode": mode},
-            severity="INFO",
+            details={"mode": mode, "persisted": ok},
+            severity="INFO" if ok else "ERROR",
+            status="SUCCESS" if ok else "FAILURE",
         )
+        if not ok and user_id:
+            dm_id = await open_dm_channel(user_id)
+            if dm_id:
+                await post_message_to_slack(
+                    channel_id=dm_id,
+                    text="⚠️ *Failed to persist orchestration mode change.* The change was rolled back.",
+                )
     return None
 
 
@@ -354,9 +370,9 @@ async def _handle_save_sandwich_chains_button(
             f"[INTERACTIVITY] Unknown agent keys rejected in sandwich chains: "
             f"start_invalid={start_invalid}, end_invalid={end_invalid}"
         )
-    saved = bool(set_sandwich_config(start_valid, end_valid))
-    persisted = bool(persist_active_workflow()) if saved else False
-    ok = saved and persisted
+    ok = mutate_and_persist_active_workflow(
+        lambda mgr: mgr.set_sandwich_config(start_valid, end_valid, save=False)
+    )
     await log_audit_event_async(
         event_type="ADMIN_CONFIG_CHANGE",
         actor={"type": "slack_admin", "id": user_id or "unknown"},
@@ -366,8 +382,7 @@ async def _handle_save_sandwich_chains_button(
             "start_chain": start_valid,
             "end_chain": end_valid,
             "invalid_keys": start_invalid + end_invalid,
-            "saved": saved,
-            "persisted": persisted,
+            "persisted": ok,
         },
         severity="INFO" if ok else "ERROR",
         status="SUCCESS" if ok else "FAILURE",
@@ -386,15 +401,15 @@ async def _handle_clear_sandwich_chains_button(
         user_id, action_name="clear_sandwich_chains_button", target="orchestration.sandwich_config"
     ):
         return None
-    saved = bool(set_sandwich_config([], []))
-    persisted = bool(persist_active_workflow()) if saved else False
-    ok = saved and persisted
+    ok = mutate_and_persist_active_workflow(
+        lambda mgr: mgr.set_sandwich_config([], [], save=False)
+    )
     await log_audit_event_async(
         event_type="ADMIN_CONFIG_CHANGE",
         actor={"type": "slack_admin", "id": user_id or "unknown"},
         action="clear_sandwich_chains_button",
         target="orchestration.sandwich_config",
-        details={"cleared": ok, "saved": saved, "persisted": persisted},
+        details={"cleared": ok, "persisted": ok},
         severity="INFO" if ok else "ERROR",
         status="SUCCESS" if ok else "FAILURE",
     )
@@ -417,13 +432,15 @@ async def _handle_set_start_chain_input(
     valid, invalid = _validate_chain_agent_keys(val_str)
     if invalid:
         logger.warning(f"[INTERACTIVITY] Unknown agent keys rejected in start_chain: {invalid}")
-    saved = bool(set_sandwich_config(valid, curr_sandwich.get("end_chain", [])))
+    saved = mutate_and_persist_active_workflow(
+        lambda mgr: mgr.set_sandwich_config(valid, curr_sandwich.get("end_chain", []), save=False)
+    )
     await log_audit_event_async(
         event_type="ADMIN_CONFIG_CHANGE",
         actor={"type": "slack_admin", "id": user_id or "unknown"},
         action="set_start_chain_input",
         target="orchestration.sandwich_config.start_chain",
-        details={"start_chain": valid, "invalid_keys": invalid, "saved": saved},
+        details={"start_chain": valid, "invalid_keys": invalid, "persisted": saved},
         severity="INFO" if saved else "ERROR",
         status="SUCCESS" if saved else "FAILURE",
     )
@@ -446,13 +463,15 @@ async def _handle_set_end_chain_input(
     valid, invalid = _validate_chain_agent_keys(val_str)
     if invalid:
         logger.warning(f"[INTERACTIVITY] Unknown agent keys rejected in end_chain: {invalid}")
-    saved = bool(set_sandwich_config(curr_sandwich.get("start_chain", []), valid))
+    saved = mutate_and_persist_active_workflow(
+        lambda mgr: mgr.set_sandwich_config(curr_sandwich.get("start_chain", []), valid, save=False)
+    )
     await log_audit_event_async(
         event_type="ADMIN_CONFIG_CHANGE",
         actor={"type": "slack_admin", "id": user_id or "unknown"},
         action="set_end_chain_input",
         target="orchestration.sandwich_config.end_chain",
-        details={"end_chain": valid, "invalid_keys": invalid, "saved": saved},
+        details={"end_chain": valid, "invalid_keys": invalid, "persisted": saved},
         severity="INFO" if saved else "ERROR",
         status="SUCCESS" if saved else "FAILURE",
     )
@@ -478,15 +497,15 @@ async def _handle_save_fixed_chain_button(
     valid, invalid = _validate_chain_agent_keys(fixed_val)
     if invalid:
         logger.warning(f"[INTERACTIVITY] Unknown agent keys rejected in fixed chain: {invalid}")
-    saved = bool(set_fixed_config(valid))
-    persisted = bool(persist_active_workflow()) if saved else False
-    ok = saved and persisted
+    ok = mutate_and_persist_active_workflow(
+        lambda mgr: mgr.set_fixed_config(valid, save=False)
+    )
     await log_audit_event_async(
         event_type="ADMIN_CONFIG_CHANGE",
         actor={"type": "slack_admin", "id": user_id or "unknown"},
         action="save_fixed_chain_button",
         target="orchestration.fixed_config",
-        details={"fixed_chain": valid, "invalid_keys": invalid, "saved": saved, "persisted": persisted},
+        details={"fixed_chain": valid, "invalid_keys": invalid, "persisted": ok},
         severity="INFO" if ok else "ERROR",
         status="SUCCESS" if ok else "FAILURE",
     )
@@ -504,15 +523,15 @@ async def _handle_clear_fixed_chain_button(
         user_id, action_name="clear_fixed_chain_button", target="orchestration.fixed_config"
     ):
         return None
-    saved = bool(set_fixed_config([]))
-    persisted = bool(persist_active_workflow()) if saved else False
-    ok = saved and persisted
+    ok = mutate_and_persist_active_workflow(
+        lambda mgr: mgr.set_fixed_config([], save=False)
+    )
     await log_audit_event_async(
         event_type="ADMIN_CONFIG_CHANGE",
         actor={"type": "slack_admin", "id": user_id or "unknown"},
         action="clear_fixed_chain_button",
         target="orchestration.fixed_config",
-        details={"cleared": ok, "saved": saved, "persisted": persisted},
+        details={"cleared": ok, "persisted": ok},
         severity="INFO" if ok else "ERROR",
         status="SUCCESS" if ok else "FAILURE",
     )
@@ -534,13 +553,15 @@ async def _handle_set_fixed_chain_input(
     valid, invalid = _validate_chain_agent_keys(val_str)
     if invalid:
         logger.warning(f"[INTERACTIVITY] Unknown agent keys rejected in set_fixed_chain_input: {invalid}")
-    saved = bool(set_fixed_config(valid))
+    saved = mutate_and_persist_active_workflow(
+        lambda mgr: mgr.set_fixed_config(valid, save=False)
+    )
     await log_audit_event_async(
         event_type="ADMIN_CONFIG_CHANGE",
         actor={"type": "slack_admin", "id": user_id or "unknown"},
         action="set_fixed_chain_input",
         target="orchestration.fixed_config",
-        details={"fixed_chain": valid, "invalid_keys": invalid, "saved": saved},
+        details={"fixed_chain": valid, "invalid_keys": invalid, "persisted": saved},
         severity="INFO" if saved else "ERROR",
         status="SUCCESS" if saved else "FAILURE",
     )

@@ -570,3 +570,43 @@ def test_da1_09_retention_prune_preserves_paused_and_checkpointed_threads():
         assert has("thread_sessions", "C_HITL", "3.3") is True
         assert has("thread_sessions", "C_GONE", "4.4") is False
         assert has("thread_generations", "C_GONE", "4.4") is False
+
+
+# ---------------------------------------------------------------------------
+# DA1-17 (DEEP-317) required tests: TTL pruning of data/invalid_settings/ archives.
+# ---------------------------------------------------------------------------
+
+
+def test_da1_17_retention_prunes_old_invalid_settings_archives(tmp_path):
+    """Old archives (>retention_invalid_settings_days) are pruned; fresh ones preserved; 0 disables."""
+    import os
+
+    from config_store.startup_diagnostics import startup_diagnostics
+    from services.retention_service import prune_expired_records
+
+    invalid_dir = tmp_path / "invalid_settings"
+    invalid_dir.mkdir(parents=True, exist_ok=True)
+    startup_diagnostics.configure_paths(invalid_settings_dir=invalid_dir)
+
+    now = time.time()
+    day = 86400.0
+    old_file = invalid_dir / "system_settings_20200101_000000_abcdef123456.json"
+    fresh_file = invalid_dir / "system_settings_20990101_000000_abcdef654321.json"
+    old_file.write_text('{"old": true}', encoding="utf-8")
+    fresh_file.write_text('{"fresh": true}', encoding="utf-8")
+    os.utime(old_file, (now - 45 * day, now - 45 * day))
+    os.utime(fresh_file, (now - 1 * day, now - 1 * day))
+
+    try:
+        # Default 30-day TTL: old (45d) pruned, fresh (1d) kept.
+        res = prune_expired_records(retention_invalid_settings_days=30)
+        assert res["invalid_settings"] == 1
+        assert not old_file.exists()
+        assert fresh_file.exists()
+
+        # TTL = 0 disables pruning entirely.
+        res_disabled = prune_expired_records(retention_invalid_settings_days=0)
+        assert res_disabled["invalid_settings"] == 0
+        assert fresh_file.exists()
+    finally:
+        startup_diagnostics.reset_paths()

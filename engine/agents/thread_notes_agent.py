@@ -383,6 +383,24 @@ def clear_thread_note(channel_id: str, thread_ts: str) -> None:
         logger.debug(f"[THREAD NOTES] Failed deleting notes state from SQLite: {e}")
 
 
+async def drain_thread_note_task(
+    channel_id: str,
+    thread_ts: str,
+    caller_task: asyncio.Task | None = None,
+) -> None:
+    """DA1-15 (DEEP-219): clears pending flags, pops the running notes task, and cancels+awaits it on the event loop."""
+    thread_key = (channel_id, thread_ts)
+    _PENDING_UPDATES.pop(thread_key, None)
+    _PENDING_COMPLETED.pop(thread_key, None)
+    task = _RUNNING_TASKS.pop(thread_key, None)
+    if task is not None and task is not caller_task and not task.done():
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception) as exc:  # noqa: BLE001
+            logger.debug("[DRAIN] cancelled task ended (%s)", type(exc).__name__)
+
+
 def set_pending_update_for_tests(thread_key: tuple[str, str], value: bool = True) -> None:
     """Test-only setter for _PENDING_UPDATES (DI instead of mutating the module private)."""
     _PENDING_UPDATES[thread_key] = value

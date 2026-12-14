@@ -14,6 +14,45 @@ from core.database import get_connection, get_db_transaction
 logger = logging.getLogger(__name__)
 
 
+def _build_skill_actor(actor_user_id: str | None):
+    """DA1-18 (DEEP-318): attributes skill-grant audits to the acting admin when known."""
+    from services.audit_logger import AuditActor
+
+    if actor_user_id:
+        return AuditActor(type="slack_admin", id=actor_user_id)
+    return AuditActor(type="system", id="thread_skills_manager")
+
+
+def _emit_skill_audit(
+    event_type: str,
+    actor: Any,
+    action: str,
+    target: str,
+    details: dict[str, Any],
+    *,
+    status: str | None = None,
+    severity: str | None = None,
+) -> None:
+    try:
+        from services.audit_logger import log_audit_event
+
+        kwargs: dict[str, Any] = {}
+        if status is not None:
+            kwargs["status"] = status
+        if severity is not None:
+            kwargs["severity"] = severity
+        log_audit_event(
+            event_type=event_type,
+            actor=actor,
+            action=action,
+            target=target,
+            details=details,
+            **kwargs,
+        )
+    except Exception as ae:  # noqa: BLE001
+        logger.debug(f"[THREAD_SKILLS] Audit event emission error: {ae}")
+
+
 class ThreadSkillsManager:
     """
     Manages runtime thread-scoped skill grants and expiration.
@@ -45,7 +84,7 @@ class ThreadSkillsManager:
         return max(0.1, ttl_hours) * 3600.0
 
     def grant_skills(
-        self, channel_id: str, thread_ts: str, skills: list[str]
+        self, channel_id: str, thread_ts: str, skills: list[str], *, actor_user_id: str | None = None
     ) -> tuple[list[str], float]:
         self._maybe_run_cleanup()
         clean_skills = [s.strip() for s in skills if isinstance(s, str) and s.strip()]
@@ -55,6 +94,13 @@ class ThreadSkillsManager:
         now = time.time()
         ttl = self.get_ttl_seconds()
         exp_ts = now + ttl
+        actor = _build_skill_actor(actor_user_id)
+        details = {
+            "skills": clean_skills,
+            "agent_id": "*",
+            "ttl_hours": ttl / 3600.0,
+            "expires_at": exp_ts,
+        }
 
         try:
             with get_db_transaction(immediate=True) as conn:
@@ -67,31 +113,38 @@ class ThreadSkillsManager:
                         (channel_id, thread_ts, s, now, exp_ts),
                     )
         except Exception as e:  # noqa: BLE001
+            # DA1-18 (DEEP-318): fail fast — audit FAILED and re-raise, never a false SUCCESS.
             logger.error(f"[THREAD_SKILLS] SQLite grant_skills failed: {e}")
+            _emit_skill_audit(
+                "THREAD_SKILL_GRANTED",
+                actor,
+                "grant_skills",
+                f"{channel_id}:{thread_ts}",
+                {**details, "error": str(e)[:200]},
+                status="FAILED",
+                severity="ERROR",
+            )
+            raise
 
         active = self.get_active_skills(channel_id, thread_ts)
-        try:
-            from services.audit_logger import AuditActor, log_audit_event
-
-            log_audit_event(
-                event_type="THREAD_SKILL_GRANTED",
-                actor=AuditActor(type="system", id="thread_skills_manager"),
-                action="grant_skills",
-                target=f"{channel_id}:{thread_ts}",
-                details={
-                    "skills": clean_skills,
-                    "agent_id": "*",
-                    "ttl_hours": ttl / 3600.0,
-                    "expires_at": exp_ts,
-                },
-            )
-        except Exception as ae:  # noqa: BLE001
-            logger.debug(f"[THREAD_SKILLS] Audit event emission error: {ae}")
+        _emit_skill_audit(
+            "THREAD_SKILL_GRANTED",
+            actor,
+            "grant_skills",
+            f"{channel_id}:{thread_ts}",
+            details,
+        )
 
         return active, exp_ts
 
     def grant_agent_skills(
-        self, channel_id: str, thread_ts: str, skill: str, agents: list[str]
+        self,
+        channel_id: str,
+        thread_ts: str,
+        skill: str,
+        agents: list[str],
+        *,
+        actor_user_id: str | None = None,
     ) -> tuple[dict[str, list[str]], float]:
         self._maybe_run_cleanup()
         clean_skill = skill.strip() if isinstance(skill, str) else ""
@@ -101,6 +154,13 @@ class ThreadSkillsManager:
         now = time.time()
         ttl = self.get_ttl_seconds()
         exp_ts = now + ttl
+        actor = _build_skill_actor(actor_user_id)
+        details = {
+            "skill": clean_skill,
+            "agents": agents,
+            "ttl_hours": ttl / 3600.0,
+            "expires_at": exp_ts,
+        }
 
         try:
             with get_db_transaction(immediate=True) as conn:
@@ -116,25 +176,25 @@ class ThreadSkillsManager:
                         )
         except Exception as e:  # noqa: BLE001
             logger.error(f"[THREAD_SKILLS] SQLite grant_agent_skills failed: {e}")
+            _emit_skill_audit(
+                "THREAD_SKILL_GRANTED",
+                actor,
+                "grant_agent_skills",
+                f"{channel_id}:{thread_ts}",
+                {**details, "error": str(e)[:200]},
+                status="FAILED",
+                severity="ERROR",
+            )
+            raise
 
         active_map = self.get_all_active_agent_skills(channel_id, thread_ts)
-        try:
-            from services.audit_logger import AuditActor, log_audit_event
-
-            log_audit_event(
-                event_type="THREAD_SKILL_GRANTED",
-                actor=AuditActor(type="system", id="thread_skills_manager"),
-                action="grant_agent_skills",
-                target=f"{channel_id}:{thread_ts}",
-                details={
-                    "skill": clean_skill,
-                    "agents": agents,
-                    "ttl_hours": ttl / 3600.0,
-                    "expires_at": exp_ts,
-                },
-            )
-        except Exception as ae:  # noqa: BLE001
-            logger.debug(f"[THREAD_SKILLS] Audit event emission error: {ae}")
+        _emit_skill_audit(
+            "THREAD_SKILL_GRANTED",
+            actor,
+            "grant_agent_skills",
+            f"{channel_id}:{thread_ts}",
+            details,
+        )
 
         return active_map, exp_ts
 
@@ -250,8 +310,11 @@ class ThreadSkillsManager:
         thread_ts: str,
         skills: list[str] | None = None,
         agent_key: str | None = None,
+        *,
+        actor_user_id: str | None = None,
     ) -> list[str]:
         self._maybe_run_cleanup()
+        actor = _build_skill_actor(actor_user_id)
         try:
             with get_db_transaction(immediate=True) as conn:
                 if agent_key is not None:
@@ -282,19 +345,24 @@ class ThreadSkillsManager:
                         )
         except Exception as e:  # noqa: BLE001
             logger.error(f"[THREAD_SKILLS] SQLite revoke_skills failed: {e}")
-
-        try:
-            from services.audit_logger import AuditActor, log_audit_event
-
-            log_audit_event(
-                event_type="THREAD_SKILL_REVOKED",
-                actor=AuditActor(type="system", id="thread_skills_manager"),
-                action="revoke_skills",
-                target=f"{channel_id}:{thread_ts}",
-                details={"skills": skills, "agent_key": agent_key},
+            _emit_skill_audit(
+                "THREAD_SKILL_REVOKED",
+                actor,
+                "revoke_skills",
+                f"{channel_id}:{thread_ts}",
+                {"skills": skills, "agent_key": agent_key, "error": str(e)[:200]},
+                status="FAILED",
+                severity="ERROR",
             )
-        except Exception as ae:  # noqa: BLE001
-            logger.debug(f"[THREAD_SKILLS] Audit event emission error: {ae}")
+            raise
+
+        _emit_skill_audit(
+            "THREAD_SKILL_REVOKED",
+            actor,
+            "revoke_skills",
+            f"{channel_id}:{thread_ts}",
+            {"skills": skills, "agent_key": agent_key},
+        )
 
         if agent_key is not None:
             return self.get_active_agent_skills(channel_id, thread_ts, agent_key)

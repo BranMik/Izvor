@@ -311,6 +311,25 @@ def _persist_audit_anchor(
         logger.error(f"[AUDIT] Failed to persist audit anchor (seq={seq}, month={month}): {e}")
 
 
+def _delete_audit_anchors(month: str, *, seq_gt: int | None = None, seq_eq: int | None = None) -> None:
+    """
+    DA1-16 (DEEP-220): removes orphaned head anchors inside a transaction.
+    seq_eq deletes a single anchor, seq_gt deletes all anchors above a seq, otherwise all for the month.
+    """
+    try:
+        from core.database import db_manager
+
+        with db_manager.transaction(immediate=True) as conn:
+            if seq_eq is not None:
+                conn.execute("DELETE FROM audit_anchors WHERE month = ? AND seq = ?", (month, seq_eq))
+            elif seq_gt is not None:
+                conn.execute("DELETE FROM audit_anchors WHERE month = ? AND seq > ?", (month, seq_gt))
+            else:
+                conn.execute("DELETE FROM audit_anchors WHERE month = ?", (month,))
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"[AUDIT] Failed to delete audit anchors (month={month}, seq_gt={seq_gt}, seq_eq={seq_eq}): {e}")
+
+
 def _dispatch_security_alert(record: AuditRecord | dict[str, Any]) -> None:
     """
     Dispatches an asynchronous security alert (CRITICAL or WARNING).
@@ -516,6 +535,8 @@ class AuditLogger:
             logger.error(f"[AUDIT] Failed reading {file_path.name} for corrupt-tail quarantine: {e}")
             return None
 
+        # DA1-16 (DEEP-220): month key for reconciling orphaned audit_anchors.
+        month_str = file_path.stem.removeprefix("audit_")
         lines = data.splitlines(keepends=True)
         last_valid_idx = -1
         last_valid: tuple[int, str] | None = None
@@ -538,6 +559,7 @@ class AuditLogger:
                     with open(corrupt_path, "ab") as cf:
                         cf.write(data)
                     file_path.write_bytes(b"")
+                    _delete_audit_anchors(month_str)
                     logger.critical(
                         f"[AUDIT] Entire audit file {file_path.name} is corrupt; quarantined to "
                         f"{corrupt_path.name} and reset to empty."
@@ -563,6 +585,7 @@ class AuditLogger:
                 with open(corrupt_path, "ab") as cf:
                     cf.write(corrupt_tail)
                 file_path.write_bytes(b"".join(lines[: last_valid_idx + 1]))
+                _delete_audit_anchors(month_str, seq_gt=last_valid[0])
                 logger.critical(
                     f"[AUDIT] Corrupt tail ({len(corrupt_tail)} bytes) in {file_path.name} quarantined to "
                     f"{corrupt_path.name}; chain resumes from seq {last_valid[0]}."
@@ -730,10 +753,18 @@ class AuditLogger:
             _persist_audit_anchor(
                 month_str, record.seq, record.entry_hash, record.timestamp, file_size=current_size + line_bytes
             )
-            with open(target_file, "a", encoding="utf-8", newline="\n") as f:
-                f.write(line_str)
-                f.flush()
-                os.fsync(f.fileno())
+            try:
+                with open(target_file, "a", encoding="utf-8", newline="\n") as f:
+                    f.write(line_str)
+                    f.flush()
+                    os.fsync(f.fileno())
+            except OSError:
+                # DA1-16 (DEEP-220): roll back the pre-inserted anchor when the append
+                # wrote 0 bytes, so no phantom anchor survives a failed JSONL write.
+                actual_size = target_file.stat().st_size if target_file.exists() else 0
+                if actual_size <= current_size:
+                    _delete_audit_anchors(month_str, seq_eq=record.seq)
+                raise
 
             self._cached_file_size = target_file.stat().st_size
             self._cached_file_path = target_file

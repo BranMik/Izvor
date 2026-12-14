@@ -15,6 +15,7 @@ Unit and integration tests for Phase P1 Privilege Boundaries & Integrity Alignme
 """
 
 import json
+import logging
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -1046,3 +1047,18 @@ async def test_da1_02_custom_modifier_sanitized_render_and_per_key_revoke():
     finally:
         skill_registry.remove_skill_definition_for_tests("custom_tone_mod")
         thread_state_manager.cleanup_thread(ch, ts)
+
+
+def test_da1_18_nominate_next_speaker_does_not_log_pii(caplog):
+    """DA1-18 negative (log hygiene): raw rationale/kwargs PII never appears in DEBUG/INFO logs."""
+    from skills.builtin.control_plane.tools import handle_nominate_next_speaker
+
+    with caplog.at_level(logging.DEBUG):
+        handle_nominate_next_speaker(
+            {"agent_name": "Strategist", "rationale": "Alice Smith (alice@secret.com) requested review"},
+            agent_name="Visionary",
+            token_mapping={"<PERSON_0>": "Alice Smith"},
+        )
+    assert "Alice Smith" not in caplog.text
+    assert "alice@secret.com" not in caplog.text
+    assert "requested review" not in caplog.text

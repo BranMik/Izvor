@@ -339,7 +339,27 @@ async def handle_slash_directives(
                 )
 
             if valid_skills:
-                active_skills, _exp_ts = thread_skills_manager.grant_skills(ctx.input.channel_id, ctx.input.thread_ts, valid_skills)
+                try:
+                    active_skills, _exp_ts = thread_skills_manager.grant_skills(
+                        ctx.input.channel_id,
+                        ctx.input.thread_ts,
+                        valid_skills,
+                        actor_user_id=getattr(ctx.input, "user_id", None),
+                    )
+                    _log_admin_directive_audit(
+                        ctx, "grant_skill_for_all", details={"skills": valid_skills}, status="SUCCESS"
+                    )
+                except Exception as ge:  # noqa: BLE001
+                    _log_admin_directive_audit(
+                        ctx,
+                        "grant_skill_for_all",
+                        details={"skills": valid_skills, "error": str(ge)[:200]},
+                        status="FAILURE",
+                    )
+                    await _safe_post_sys_msg(
+                        "⚠️ *Failed to grant thread-global skills*: command failed. Check logs for details."
+                    )
+                    return {"ok": False, "halted": True, "action": "grant_skill_for_all", "error": str(ge)[:200]}
                 ttl_hours = app_settings_manager.get_thread_skill_expiration_time()
                 skills_str = ", ".join(f"`{s}`" for s in valid_skills)
                 active_str = ", ".join(f"`{s}`" for s in active_skills)
@@ -424,7 +444,31 @@ async def handle_slash_directives(
             )
 
         if is_valid_skill and resolved_agents:
-            thread_skills_manager.grant_agent_skills(ctx.input.channel_id, ctx.input.thread_ts, requested_skill, resolved_agents)
+            try:
+                thread_skills_manager.grant_agent_skills(
+                    ctx.input.channel_id,
+                    ctx.input.thread_ts,
+                    requested_skill,
+                    resolved_agents,
+                    actor_user_id=getattr(ctx.input, "user_id", None),
+                )
+                _log_admin_directive_audit(
+                    ctx,
+                    "grant_skill",
+                    details={"skill": requested_skill, "agents": resolved_agents},
+                    status="SUCCESS",
+                )
+            except Exception as ge:  # noqa: BLE001
+                _log_admin_directive_audit(
+                    ctx,
+                    "grant_skill",
+                    details={"skill": requested_skill, "agents": resolved_agents, "error": str(ge)[:200]},
+                    status="FAILURE",
+                )
+                await _safe_post_sys_msg(
+                    "⚠️ *Failed to grant agent skill*: command failed. Check logs for details."
+                )
+                return {"ok": False, "halted": True, "action": "grant_skill", "error": str(ge)[:200]}
             ttl_hours = app_settings_manager.get_thread_skill_expiration_time()
             agents_str = ", ".join(f"`{entity_resolver.get_username(a)}`" for a in resolved_agents)
             lines.append(
@@ -449,7 +493,27 @@ async def handle_slash_directives(
             await _safe_post_sys_msg(msg)
             return {"ok": True, "halted": True, "action": "revoke_skill_for_all"}
         else:
-            remaining = thread_skills_manager.revoke_skills(ctx.input.channel_id, ctx.input.thread_ts, skills_to_revoke)
+            try:
+                remaining = thread_skills_manager.revoke_skills(
+                    ctx.input.channel_id,
+                    ctx.input.thread_ts,
+                    skills_to_revoke,
+                    actor_user_id=getattr(ctx.input, "user_id", None),
+                )
+                _log_admin_directive_audit(
+                    ctx, "revoke_skill_for_all", details={"skills": skills_to_revoke}, status="SUCCESS"
+                )
+            except Exception as re:  # noqa: BLE001
+                _log_admin_directive_audit(
+                    ctx,
+                    "revoke_skill_for_all",
+                    details={"skills": skills_to_revoke, "error": str(re)[:200]},
+                    status="FAILURE",
+                )
+                await _safe_post_sys_msg(
+                    "⚠️ *Failed to revoke thread-global skills*: command failed. Check logs for details."
+                )
+                return {"ok": False, "halted": True, "action": "revoke_skill_for_all", "error": str(re)[:200]}
             if not remaining or any(s.lower() == "all" for s in skills_to_revoke):
                 msg = "🗑️ *Revoked all thread-global skills* for this thread."
             else:
@@ -530,6 +594,7 @@ async def handle_slash_directives(
             ctx.modifiers.pop("max_words", None)
         if is_admin:
             thread_state_manager.clear_max_words(ctx.input.channel_id, ctx.input.thread_ts)
+            _log_admin_directive_audit(ctx, "max_words_off", details={"constraint": "max_words"}, status="SUCCESS")
         else:
             logger.warning(f"[VALIDATION] Non-admin '{ctx.input.user_id}' attempted to turn off max_words")
     else:
@@ -544,6 +609,7 @@ async def handle_slash_directives(
             ctx.modifiers.pop("min_words", None)
         if is_admin:
             thread_state_manager.clear_min_words(ctx.input.channel_id, ctx.input.thread_ts)
+            _log_admin_directive_audit(ctx, "min_words_off", details={"constraint": "min_words"}, status="SUCCESS")
         else:
             logger.warning(f"[VALIDATION] Non-admin '{ctx.input.user_id}' attempted to turn off min_words")
     else:
@@ -563,6 +629,7 @@ async def handle_slash_directives(
             ctx.modifiers.pop("scribe_max_words", None)
         if is_admin:
             thread_state_manager.clear_scribe_max_words(ctx.input.channel_id, ctx.input.thread_ts)
+            _log_admin_directive_audit(ctx, "scribe_max_words_off", details={"constraint": "scribe_max_words"}, status="SUCCESS")
         else:
             logger.warning(f"[VALIDATION] Non-admin '{ctx.input.user_id}' attempted to turn off scribe_max_words")
     else:
@@ -582,6 +649,7 @@ async def handle_slash_directives(
             ctx.modifiers.pop("scribe_min_words", None)
         if is_admin:
             thread_state_manager.clear_scribe_min_words(ctx.input.channel_id, ctx.input.thread_ts)
+            _log_admin_directive_audit(ctx, "scribe_min_words_off", details={"constraint": "scribe_min_words"}, status="SUCCESS")
         else:
             logger.warning(f"[VALIDATION] Non-admin '{ctx.input.user_id}' attempted to turn off scribe_min_words")
     else:
@@ -604,6 +672,7 @@ async def handle_slash_directives(
     if exclude_off:
         if is_admin:
             thread_state_manager.clear_excluded_agents(ctx.input.channel_id, ctx.input.thread_ts)
+            _log_admin_directive_audit(ctx, "exclude_off", details={"constraint": "exclude"}, status="SUCCESS")
         else:
             logger.warning(f"[VALIDATION] Non-admin '{ctx.input.user_id}' attempted to turn off agent exclusions")
     elif ctx.excluded_agents:
@@ -614,6 +683,7 @@ async def handle_slash_directives(
     if include_off:
         if is_admin:
             thread_state_manager.clear_included_agents(ctx.input.channel_id, ctx.input.thread_ts)
+            _log_admin_directive_audit(ctx, "include_off", details={"constraint": "include"}, status="SUCCESS")
         else:
             logger.warning(f"[VALIDATION] Non-admin '{ctx.input.user_id}' attempted to turn off agent inclusions")
     elif ctx.included_agents:

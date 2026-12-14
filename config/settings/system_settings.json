@@ -84,6 +84,7 @@
   "retention_downloads_hours": 24,
   "retention_flat_histories_days": 0,
   "retention_audit_anchors_compact_enabled": true,
+  "retention_invalid_settings_days": 30,
   "retention_prune_interval_seconds": 86400.0,
   "mcp_servers": {}
 }

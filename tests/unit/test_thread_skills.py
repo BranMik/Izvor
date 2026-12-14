@@ -168,3 +168,80 @@ def test_thread_skills_sqlite_persistence():
         assert set(global_skills) == {"pdf_reader", "web_research"}
         agent_skills = [r["skill_name"] for r in rows if r["agent_id"] == "agent-10001"]
         assert agent_skills == ["secret_scanner"]
+
+
+# ---------------------------------------------------------------------------
+# DA1-18 (DEEP-318) required tests: admin actor attribution + fail-fast on DB error.
+# ---------------------------------------------------------------------------
+
+
+def test_da1_18_grant_skills_success_audits_admin_actor():
+    """Positive: grant_skills attributes THREAD_SKILL_GRANTED to the acting admin."""
+    captured: list[dict] = []
+
+    def _audit(**kw):
+        captured.append(kw)
+
+    mgr = ThreadSkillsManager()
+    with patch("services.audit_logger.log_audit_event", side_effect=_audit):
+        mgr.grant_skills("C_DA18_ACTOR", "1.1", ["web_research"], actor_user_id="U_ADMIN")
+    granted = [c for c in captured if c.get("event_type") == "THREAD_SKILL_GRANTED"]
+    assert any(getattr(c.get("actor"), "id", None) == "U_ADMIN" and getattr(c.get("actor"), "type", None) == "slack_admin" for c in granted)
+
+
+def test_da1_18_grant_skills_db_failure_reraises_and_audits_failed():
+    """Negative: a SQLite failure in grant_skills re-raises and audits THREAD_SKILL_GRANTED FAILED."""
+    import sqlite3
+    from contextlib import contextmanager
+
+    mgr = ThreadSkillsManager()
+
+    @contextmanager
+    def _fail_txn(*_a, **_k):
+        raise sqlite3.OperationalError("disk I/O error")
+        yield
+
+    captured: list[dict] = []
+
+    def _audit(**kw):
+        captured.append(kw)
+
+    with patch("services.thread_skills_store.get_db_transaction", _fail_txn), patch(
+        "services.audit_logger.log_audit_event", side_effect=_audit
+    ):
+        with pytest.raises(sqlite3.OperationalError):
+            mgr.grant_skills("C_DA18_FAIL", "2.2", ["web_research"], actor_user_id="U_ADMIN")
+
+    granted = [c for c in captured if c.get("event_type") == "THREAD_SKILL_GRANTED"]
+    assert any(
+        c.get("status") == "FAILED" and c.get("severity") == "ERROR" and getattr(c.get("actor"), "id", None) == "U_ADMIN"
+        for c in granted
+    )
+
+
+def test_da1_18_revoke_skills_db_failure_reraises_and_audits_failed():
+    """Negative: a SQLite failure in revoke_skills re-raises and audits THREAD_SKILL_REVOKED FAILED."""
+    import sqlite3
+    from contextlib import contextmanager
+
+    mgr = ThreadSkillsManager()
+    mgr.grant_skills("C_DA18_REV", "3.3", ["web_research"])
+
+    @contextmanager
+    def _fail_txn(*_a, **_k):
+        raise sqlite3.OperationalError("db locked")
+        yield
+
+    captured: list[dict] = []
+
+    def _audit(**kw):
+        captured.append(kw)
+
+    with patch("services.thread_skills_store.get_db_transaction", _fail_txn), patch(
+        "services.audit_logger.log_audit_event", side_effect=_audit
+    ):
+        with pytest.raises(sqlite3.OperationalError):
+            mgr.revoke_skills("C_DA18_REV", "3.3", ["web_research"], actor_user_id="U_ADMIN")
+
+    revoked = [c for c in captured if c.get("event_type") == "THREAD_SKILL_REVOKED"]
+    assert any(c.get("status") == "FAILED" and c.get("severity") == "ERROR" for c in revoked)
