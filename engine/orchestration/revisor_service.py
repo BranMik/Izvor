@@ -495,6 +495,7 @@ async def _confirm_hallucination(
     fallback_footers: list[str] | None = None,
     has_verified_evidence: bool = True,
     has_cited_prior_statements: bool = False,
+    turn_token_mapping: dict[str, str] | None = None,
 ) -> str | None:
     """Stage 2 confirmation using a stronger reasoning model to filter out Stage 1 false positives."""
     from core.model_catalog import format_model_fallback_footer, resolve_model_with_fallback
@@ -568,6 +569,7 @@ async def _confirm_hallucination(
         max_attempts=2,
         allow_503_immediate_retry=True,
         is_superseded_fn=ctx.is_superseded,
+        turn_token_mapping=turn_token_mapping,
     )
     _record_revisor_usage(ctx, confirm_model, confirm_res)
 
@@ -601,6 +603,11 @@ async def _verify_single_candidate(
     """Verifies a single candidate message independently (Stage 1 + Stage 2 confirmation on flag)."""
     if not cleaned_message:
         return None
+
+    # Isolated per-candidate snapshot so concurrent candidates (asyncio.gather on even turns)
+    # share one consistent token vocabulary across Stage 1 and Stage 2 without mutating
+    # ctx.turn_token_mapping or racing with sibling candidates.
+    candidate_mapping: dict[str, str] = dict(getattr(ctx, "turn_token_mapping", None) or {})
 
     from core.model_catalog import format_model_fallback_footer, resolve_model_with_fallback
 
@@ -643,6 +650,7 @@ async def _verify_single_candidate(
         max_attempts=2,
         allow_503_immediate_retry=True,
         is_superseded_fn=ctx.is_superseded,
+        turn_token_mapping=candidate_mapping,
     )
     _record_revisor_usage(ctx, active_stage1_model, res)
 
@@ -662,6 +670,7 @@ async def _verify_single_candidate(
         fallback_footers=fallback_footers,
         has_verified_evidence=has_verified_evidence,
         has_cited_prior_statements=bool(cited_prior_statements),
+        turn_token_mapping=candidate_mapping,
     )
 
 

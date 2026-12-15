@@ -1255,3 +1255,176 @@ async def test_revisor_stage2_recovers_from_transient_502():
         configure_llm_sleep_fn(None)
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
+
+@pytest.mark.anyio
+async def test_revisor_verify_single_candidate_shares_per_candidate_mapping_across_stages():
+    """Plan 272 Phase 3: _verify_single_candidate passes one shared per-candidate
+    turn_token_mapping copy to both Stage 1 and Stage 2 execute_llm_with_retry calls,
+    seeded from ctx.turn_token_mapping without mutating it."""
+    from orchestration.revisor_service import run_internal_revisor
+
+    channel_id = "C_REVISOR_272_MAPPING"
+    thread_ts = "272.0001"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+    ctx = TurnContext(
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        raw_text="Summarize the owner approval status.",
+        is_bot_trigger=True,
+        turn_token_mapping={"<PERSON_9>": "Prior Person"},
+    )
+    ctx.full_history = [
+        {"role": "user", "content": "Summarize the owner approval status."},
+    ]
+    ctx.agent_key = "agent-10014"
+    ctx.agent_cfg = {"model": "test-model", "username": "Tactician", "skills": []}
+    ctx.output.skills_used = ["knowledge_base_rag"]
+    ctx.output.final_text = "The owner approved the merge."
+    ctx.force_termination = True
+
+    captured: list[dict[str, Any]] = []
+
+    async def mock_llm(**call_kwargs):
+        agent_key = call_kwargs.get("agent_key")
+        mapping = call_kwargs.get("turn_token_mapping")
+        captured.append({"agent_key": agent_key, "mapping": mapping})
+        if isinstance(mapping, dict):
+            # Simulate the real execute_llm_with_retry discovering a new token in this call
+            mapping["<PERSON_0>"] = "Elena Vance"
+        resp = MagicMock()
+        resp.usage = MagicMock(prompt_tokens=10, completion_tokens=5)
+        if agent_key == "InternalRevisor":
+            resp.choices = [MagicMock(message=MagicMock(content="ATTENTION: possible mismatch"))]
+        else:
+            resp.choices = [MagicMock(message=MagicMock(content="NO_HALLUCINATION"))]
+        return resp
+
+    try:
+        with (
+            patch("orchestration.revisor_service.execute_llm_with_retry", side_effect=mock_llm),
+            patch("orchestration.revisor_service.post_agent_response", AsyncMock()) as mock_post,
+        ):
+            result = await run_internal_revisor(ctx)
+
+        assert result is None  # Stage 2 overturned the Stage 1 flag
+        mock_post.assert_not_called()
+
+        stage1 = next(c for c in captured if c["agent_key"] == "InternalRevisor")
+        stage2 = next(c for c in captured if c["agent_key"] == "InternalRevisorConfirm")
+
+        # Both stages received the SAME shared per-candidate mapping object
+        assert stage1["mapping"] is not None
+        assert stage2["mapping"] is not None
+        assert stage1["mapping"] is stage2["mapping"]
+
+        # It is an isolated copy seeded from ctx.turn_token_mapping, not the ctx dict itself
+        assert stage1["mapping"] is not ctx.turn_token_mapping
+        assert stage1["mapping"]["<PERSON_9>"] == "Prior Person"
+
+        # A token discovered during Stage 1 is visible to Stage 2 (consistent vocabulary)
+        assert stage1["mapping"]["<PERSON_0>"] == "Elena Vance"
+        assert stage2["mapping"]["<PERSON_0>"] == "Elena Vance"
+
+        # ctx.turn_token_mapping was never mutated by the candidate verification
+        assert ctx.turn_token_mapping == {"<PERSON_9>": "Prior Person"}
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+@pytest.mark.presidio
+async def test_revisor_payload_masks_evidence_and_backtick_target_to_same_person_token():
+    """Plan 272 Phase 3: a Revisor user payload containing 'Elena Vance' in
+    <retrieved_evidence> and '`Elena Vance`' in <target_message_to_verify> is masked
+    by the real execute_llm_with_retry pipeline so BOTH occurrences become the same
+    <PERSON_0> token, with markdown backticks preserved and no plaintext leak."""
+    from core.llm_utils import (
+        configure_llm_completion_fn,
+        configure_llm_sleep_fn,
+        set_privacy_mode_provider,
+    )
+    from orchestration.revisor_service import run_internal_revisor
+    from conftest import async_noop_sleep
+
+    channel_id = "C_REVISOR_272_PRESIDIO"
+    thread_ts = "272.0002"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+    doc_content = json.dumps({
+        "document": "owners.md",
+        "content": "Owner: Elena Vance\nNotes: Verify approval before merge.",
+    })
+    thread_state_manager.add_round_evidence(
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        tool_name="read_document",
+        arguments={"rel_path": "owners.md"},
+        result=doc_content,
+        agent_key="agent-10001",
+    )
+
+    ctx = TurnContext(
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        raw_text="Who owns the merge approval?",
+        is_bot_trigger=True,
+    )
+    ctx.full_history = [
+        {"role": "user", "content": "Who owns the merge approval?"},
+    ]
+    ctx.agent_key = "agent-10014"
+    ctx.agent_cfg = {"model": "test-model", "username": "Tactician", "skills": []}
+    ctx.output.skills_used = ["knowledge_base_rag"]
+    ctx.output.final_text = "Please confirm the `Elena Vance` approval before merging."
+    ctx.force_termination = True
+
+    captured_user_msgs: list[str] = []
+
+    async def injected_completion(**kwargs):
+        user_msg = next(
+            m["content"] for m in kwargs["messages"] if m["role"] == "user"
+        )
+        captured_user_msgs.append(user_msg)
+        resp = MagicMock()
+        resp.usage = MagicMock(prompt_tokens=10, completion_tokens=5)
+        resp.choices = [MagicMock(message=MagicMock(content="NO_HALLUCINATION"))]
+        return resp
+
+    configure_llm_completion_fn(injected_completion)
+    configure_llm_sleep_fn(async_noop_sleep)
+    set_privacy_mode_provider(lambda: True)
+    try:
+        with patch("orchestration.revisor_service.post_agent_response", AsyncMock()) as mock_post:
+            result = await run_internal_revisor(ctx)
+
+        assert result is None
+        mock_post.assert_not_called()
+        assert len(captured_user_msgs) == 1  # Stage 1 only; NO_HALLUCINATION skips Stage 2
+
+        user_msg = captured_user_msgs[0]
+
+        # No plaintext leak of the person name anywhere in the payload sent to the LLM
+        assert "Elena Vance" not in user_msg
+        assert "<PERSON_0>" in user_msg
+        # Both occurrences share a single token (no duplicate <PERSON_1>)
+        assert "<PERSON_1>" not in user_msg
+
+        # <retrieved_evidence> occurrence masked to <PERSON_0>
+        evidence_section = user_msg.split("<retrieved_evidence>")[1].split("</retrieved_evidence>")[0]
+        assert "<PERSON_0>" in evidence_section
+        assert "Elena Vance" not in evidence_section
+
+        # <target_message_to_verify> backticked occurrence masked identically, backticks intact
+        target_section = user_msg.split("<target_message_to_verify")[1].split("</target_message_to_verify>")[0]
+        assert "`<PERSON_0>`" in target_section
+        assert "`Elena Vance`" not in target_section
+
+        # The shared per-candidate mapping carried the token, ctx mapping itself untouched
+        assert ctx.turn_token_mapping == {}
+    finally:
+        set_privacy_mode_provider(None)
+        configure_llm_completion_fn(None)
+        configure_llm_sleep_fn(None)
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
