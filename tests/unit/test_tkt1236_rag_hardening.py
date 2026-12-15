@@ -281,3 +281,148 @@ async def test_rag_dynamic_dim_batch_size_top_k_chunk_sizes_and_table_reset(tmp_
         system_settings_manager.set_rag_setting("min_chunk_chars", prev_min_chunk, save=False)
 
 
+@pytest.mark.presidio
+@pytest.mark.anyio
+async def test_rag_retrieval_backpass_remasks_earlier_chunks_with_later_tokens():
+    """Plan 272 (Phase 4): when a later retrieved chunk discovers a PII token, the retrieval
+    back-pass remasks earlier chunks so every result chunk shares one token vocabulary."""
+    from unittest.mock import MagicMock
+
+    from services.rag.service import RAGService
+
+    prev_mode = system_settings_manager.get_rag_setting("pii_masking", "AT_RETRIEVAL")
+    system_settings_manager.set_rag_setting("pii_masking", "AT_RETRIEVAL", save=False)
+    try:
+        fake_store = MagicMock()
+        fake_store.search.return_value = [
+            {"doc_id": "doc1.md", "section_header": "A", "text": "Escalate to `Elena Vance` if needed."},
+            {"doc_id": "doc2.md", "section_header": "B", "text": "Owner: Elena Vance"},
+        ]
+
+        class _StaticEmbedder:
+            async def get_embeddings(self, texts: list[str]) -> list[list[float]]:
+                return [[0.1, 0.2] for _ in texts]
+
+        rag = RAGService(store=fake_store, embedder=_StaticEmbedder())
+        turn_mapping: dict[str, str] = {}
+        out = await rag.search("owner", agent_name="agent-10001", token_mapping=turn_mapping)
+
+        assert "Elena Vance" not in out
+        assert "<PERSON_0>" in out
+        assert "<PERSON_1>" not in out
+        assert turn_mapping.get("<PERSON_0>") == "Elena Vance"
+    finally:
+        system_settings_manager.set_rag_setting("pii_masking", prev_mode, save=False)
+
+
+@pytest.mark.presidio
+@pytest.mark.anyio
+async def test_rag_retrieval_reuses_turn_token_mapping_without_spawning_new_tokens():
+    """Plan 272 (Phase 4): a retrieved chunk mentioning an entity already present in the
+    turn's token_mapping is remasked to the existing token instead of creating <PERSON_1>."""
+    from unittest.mock import MagicMock
+
+    from services.rag.service import RAGService
+
+    prev_mode = system_settings_manager.get_rag_setting("pii_masking", "AT_RETRIEVAL")
+    system_settings_manager.set_rag_setting("pii_masking", "AT_RETRIEVAL", save=False)
+    try:
+        fake_store = MagicMock()
+        fake_store.search.return_value = [
+            {"doc_id": "doc1.md", "section_header": "A", "text": "Ping `Elena Vance` now."},
+        ]
+
+        class _StaticEmbedder:
+            async def get_embeddings(self, texts: list[str]) -> list[list[float]]:
+                return [[0.1, 0.2] for _ in texts]
+
+        rag = RAGService(store=fake_store, embedder=_StaticEmbedder())
+        turn_mapping = {"<PERSON_0>": "Elena Vance"}
+        out = await rag.search("ping", agent_name="agent-10001", token_mapping=turn_mapping)
+
+        assert "Elena Vance" not in out
+        assert "<PERSON_0>" in out
+        assert "<PERSON_1>" not in out
+        assert turn_mapping == {"<PERSON_0>": "Elena Vance"}
+    finally:
+        system_settings_manager.set_rag_setting("pii_masking", prev_mode, save=False)
+
+
+@pytest.mark.anyio
+async def test_rag_retrieval_masking_disabled_preserves_plaintext():
+    """Plan 272 (Phase 4) negative: with pii_masking=NONE the retrieval path must not mask
+    or remask anything, leaving chunk text untouched."""
+    from unittest.mock import MagicMock
+
+    from services.rag.service import RAGService
+
+    prev_mode = system_settings_manager.get_rag_setting("pii_masking", "AT_RETRIEVAL")
+    system_settings_manager.set_rag_setting("pii_masking", "NONE", save=False)
+    try:
+        fake_store = MagicMock()
+        fake_store.search.return_value = [
+            {"doc_id": "doc1.md", "section_header": "A", "text": "Owner: Elena Vance"},
+        ]
+
+        class _StaticEmbedder:
+            async def get_embeddings(self, texts: list[str]) -> list[list[float]]:
+                return [[0.1, 0.2] for _ in texts]
+
+        rag = RAGService(store=fake_store, embedder=_StaticEmbedder())
+        turn_mapping: dict[str, str] = {}
+        out = await rag.search("owner", agent_name="agent-10001", token_mapping=turn_mapping)
+
+        assert "Owner: Elena Vance" in out
+        assert "<PERSON_" not in out
+        assert turn_mapping == {}
+    finally:
+        system_settings_manager.set_rag_setting("pii_masking", prev_mode, save=False)
+
+
+@pytest.mark.presidio
+def test_document_parser_ingestion_backpass_remasks_earlier_chunks(tmp_path: Path):
+    """Plan 272 (Phase 4): at ingestion, chunks parsed before a PII token was discovered in a
+    later section are back-remasked so the whole document uses one token vocabulary."""
+    orig_mode = system_settings_manager.get_rag_setting("pii_masking", "AT_RETRIEVAL")
+    system_settings_manager.set_rag_setting("pii_masking", "AT_INGESTION", save=False)
+    try:
+        md_file = tmp_path / "pii_backpass.md"
+        md_file.write_text(
+            "# Section One\n\nEscalate to `Elena Vance` if needed.\n\n"
+            "# Section Two\n\nOwner: Elena Vance approved the change.\n",
+            encoding="utf-8",
+        )
+        chunks = DocumentParser(max_chunk_chars=250, chunk_overlap_chars=0, min_chunk_chars=20).parse_file(
+            md_file, "shared/pii_backpass.md", "shared"
+        )
+        assert len(chunks) == 2
+        for chunk in chunks:
+            assert "Elena Vance" not in chunk.text
+            assert "<PERSON_1>" not in chunk.text
+        assert any("<PERSON_0>" in chunk.text for chunk in chunks)
+    finally:
+        system_settings_manager.set_rag_setting("pii_masking", orig_mode, save=False)
+
+
+def test_document_parser_ingestion_masking_disabled_preserves_plaintext(tmp_path: Path):
+    """Plan 272 (Phase 4) negative: with pii_masking=NONE ingestion must not mask or remask,
+    leaving the original plaintext in every chunk."""
+    orig_mode = system_settings_manager.get_rag_setting("pii_masking", "AT_RETRIEVAL")
+    system_settings_manager.set_rag_setting("pii_masking", "NONE", save=False)
+    try:
+        md_file = tmp_path / "plain.md"
+        md_file.write_text(
+            "# Section One\n\nEscalate to Elena Vance if needed.\n\n"
+            "# Section Two\n\nOwner: Elena Vance approved the change.\n",
+            encoding="utf-8",
+        )
+        chunks = DocumentParser(max_chunk_chars=250, chunk_overlap_chars=0, min_chunk_chars=20).parse_file(
+            md_file, "shared/plain.md", "shared"
+        )
+        assert len(chunks) == 2
+        assert any("Elena Vance" in chunk.text for chunk in chunks)
+        assert all("<PERSON_" not in chunk.text for chunk in chunks)
+    finally:
+        system_settings_manager.set_rag_setting("pii_masking", orig_mode, save=False)
+
+

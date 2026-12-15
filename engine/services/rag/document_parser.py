@@ -187,6 +187,14 @@ class DocumentParser:
                 )
                 chunk_idx += 1
 
+        # Back-pass: remasks earlier chunks with tokens discovered in later chunks so
+        # every chunk of one document shares a single consistent token vocabulary.
+        from services.security.pii_masker import pii_masker
+
+        if pii_masker.should_mask_at_ingestion() and doc_token_mapping:
+            for chunk in chunks:
+                chunk.text = pii_masker.remask_with_mapping(chunk.text, doc_token_mapping)
+
         return chunks
 
     def _parse_pdf(
@@ -229,6 +237,13 @@ class DocumentParser:
         except Exception as e:
             logger.error(f"[RAG Parser] Failed to parse PDF {file_path}: {e}")
             raise
+
+        # Back-pass: remasks earlier chunks with tokens discovered in later pages/chunks.
+        from services.security.pii_masker import pii_masker
+
+        if pii_masker.should_mask_at_ingestion() and doc_token_mapping:
+            for chunk in chunks:
+                chunk.text = pii_masker.remask_with_mapping(chunk.text, doc_token_mapping)
 
         return chunks
 

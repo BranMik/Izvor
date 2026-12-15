@@ -116,16 +116,28 @@ class RAGService:
         output_blocks = [f'### Knowledge Base Search Results for: *"{cleaned_query}"*\n']
         from services.security.pii_masker import pii_masker
 
+        masking_active = pii_masker.should_mask_at_retrieval()
         active_mapping: dict[str, str] = token_mapping if token_mapping is not None else {}
-        for idx, item in enumerate(results, start=1):
+        collected: list[tuple[str, str, str]] = []
+        for item in results:
             doc_id = item.get("doc_id", "Unknown")
             section = item.get("section_header", "Overview")
             text = item.get("text", "").strip()
-            if pii_masker.should_mask_at_retrieval():
+            if masking_active:
                 text, new_map = await pii_masker.async_mask(text, existing_mapping=active_mapping)
                 if new_map:
                     active_mapping.update(new_map)
+            collected.append((doc_id, section, text))
 
+        # Back-pass: remasks earlier chunks with tokens discovered in later chunks so
+        # every retrieved chunk shares one consistent token vocabulary.
+        if masking_active and active_mapping:
+            collected = [
+                (doc_id, section, pii_masker.remask_with_mapping(text, active_mapping))
+                for doc_id, section, text in collected
+            ]
+
+        for idx, (doc_id, section, text) in enumerate(collected, start=1):
             output_blocks.append(f"**[{idx}] `{doc_id}` — {section}**\n> {text.replace(chr(10), chr(10) + '> ')}\n")
 
         instructions = _load_citation_instructions()

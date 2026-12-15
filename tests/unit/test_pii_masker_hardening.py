@@ -4,6 +4,7 @@ Tests for Prompt File mtime Invalidation and PIIMasker Hardening (TKT-932).
 
 from __future__ import annotations
 
+import json
 import os
 import tempfile
 import time
@@ -735,3 +736,80 @@ def test_pii_masker_existing_mapping_consistency_across_messages():
     assert map2["<PERSON_0>"] == "Elena Vance"
     assert "Elena Vance" not in masked1
     assert "Elena Vance" not in masked2
+
+
+@pytest.mark.presidio
+@pytest.mark.anyio
+async def test_outbound_mcp_sanitize_reuses_existing_mapping_for_consistent_tokens():
+    """Plan 272 (Phase 4): outbound MCP args reuse the caller's existing_mapping, so an entity
+    already tokenized in the turn keeps the same token instead of spawning a new one."""
+    from services.mcp.security_bridge import async_sanitize_outbound_mcp_arguments
+
+    existing = {"<PERSON_0>": "Elena Vance"}
+    result = await async_sanitize_outbound_mcp_arguments(
+        {"owner": "Elena Vance"},
+        mask_enabled=True,
+        existing_mapping=existing,
+    )
+
+    assert result["owner"] == "<PERSON_0>"
+    assert "Elena Vance" not in result["owner"]
+    # The caller-supplied mapping is not mutated; the bridge works on a local copy.
+    assert existing == {"<PERSON_0>": "Elena Vance"}
+
+
+@pytest.mark.presidio
+@pytest.mark.anyio
+async def test_outbound_mcp_sanitize_sibling_fields_share_one_token_vocabulary():
+    """Plan 272 (Phase 4): sibling fields are masked with one shared outbound mapping plus a
+    recursive back-pass, so every nested string uses <PERSON_0> and no <PERSON_1> appears."""
+    from services.mcp.security_bridge import async_sanitize_outbound_mcp_arguments
+
+    args = {
+        "owner": "Elena Vance",
+        "notes": "Owner: Elena Vance",
+        "history": ["Ping `Elena Vance` please", {"cc": "Elena Vance"}],
+        "count": 7,
+    }
+    result = await async_sanitize_outbound_mcp_arguments(args, mask_enabled=True)
+
+    assert result["owner"] == "<PERSON_0>"
+    assert result["notes"] == "Owner: <PERSON_0>"
+    assert result["history"][0] == "Ping `<PERSON_0>` please"
+    assert result["history"][1]["cc"] == "<PERSON_0>"
+    assert result["count"] == 7
+    assert "<PERSON_1>" not in json.dumps(result)
+    assert "Elena Vance" not in json.dumps(result)
+
+
+@pytest.mark.presidio
+def test_outbound_mcp_sanitize_sync_reuses_existing_mapping():
+    """Plan 272 (Phase 4): the synchronous outbound sanitizer honors existing_mapping so
+    sibling fields collapse onto the pre-existing token."""
+    from services.mcp.security_bridge import sanitize_outbound_mcp_arguments
+
+    result = sanitize_outbound_mcp_arguments(
+        {"owner": "Elena Vance", "notes": "Owner: Elena Vance"},
+        mask_enabled=True,
+        existing_mapping={"<PERSON_0>": "Elena Vance"},
+    )
+
+    assert result["owner"] == "<PERSON_0>"
+    assert result["notes"] == "Owner: <PERSON_0>"
+    assert "<PERSON_1>" not in json.dumps(result)
+
+
+def test_outbound_mcp_sanitize_mask_disabled_and_empty_passthrough():
+    """Plan 272 (Phase 4) negative: mask_enabled=False returns an unchanged deep copy and
+    empty arguments short-circuit to {} without invoking the masker."""
+    from services.mcp.security_bridge import sanitize_outbound_mcp_arguments
+
+    args = {"owner": "Elena Vance", "nested": {"note": "Elena Vance"}}
+    out = sanitize_outbound_mcp_arguments(args, mask_enabled=False)
+    assert out == args
+    assert out is not args
+    assert out["nested"] is not args["nested"]
+    assert "Elena Vance" in out["owner"]
+
+    assert sanitize_outbound_mcp_arguments({}, mask_enabled=True) == {}
+    assert sanitize_outbound_mcp_arguments({}, mask_enabled=False) == {}

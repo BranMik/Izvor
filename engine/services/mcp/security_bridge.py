@@ -22,22 +22,42 @@ from services.mcp.schema_translator import parse_mcp_tool_name
 logger = logging.getLogger(__name__)
 
 
+def _remask_nested_strings(val: Any, token_mapping: dict[str, str]) -> Any:
+    """Recursively remasks plaintext occurrences of already-mapped entities in nested structures."""
+    from services.security.pii_masker import pii_masker
+
+    if isinstance(val, str):
+        return pii_masker.remask_with_mapping(val, token_mapping)
+    if isinstance(val, dict):
+        return {k: _remask_nested_strings(v, token_mapping) for k, v in val.items()}
+    if isinstance(val, list):
+        return [_remask_nested_strings(item, token_mapping) for item in val]
+    return val
+
+
 def sanitize_outbound_mcp_arguments(
     arguments: dict[str, Any],
     mask_enabled: bool = True,
+    existing_mapping: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """
     Recursively scans and masks PII/secrets from arguments before passing them
     to an external MCP server process or network endpoint.
+    A shared outbound mapping is maintained across all sibling fields, and a final
+    back-pass remasks every nested string so all fields use one token vocabulary.
     """
     if not mask_enabled or not arguments:
         return copy.deepcopy(arguments) if arguments else {}
 
     from services.security.pii_masker import pii_masker
 
+    outbound_mapping: dict[str, str] = dict(existing_mapping or {})
+
     def _sanitize(val: Any) -> Any:
         if isinstance(val, str):
-            masked, _ = pii_masker.mask(val)
+            masked, new_map = pii_masker.mask(val, existing_mapping=outbound_mapping)
+            if new_map:
+                outbound_mapping.update(new_map)
             return masked
         elif isinstance(val, dict):
             return {k: _sanitize(v) for k, v in val.items()}
@@ -45,7 +65,10 @@ def sanitize_outbound_mcp_arguments(
             return [_sanitize(item) for item in val]
         return val
 
-    return {k: _sanitize(v) for k, v in arguments.items()}
+    sanitized = {k: _sanitize(v) for k, v in arguments.items()}
+    if outbound_mapping:
+        sanitized = _remask_nested_strings(sanitized, outbound_mapping)
+    return sanitized
 
 
 def sanitize_inbound_mcp_result(
@@ -89,16 +112,23 @@ def sanitize_inbound_mcp_result(
 async def async_sanitize_outbound_mcp_arguments(
     arguments: dict[str, Any],
     mask_enabled: bool = True,
+    existing_mapping: dict[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Asynchronously masks PII/secrets in outbound MCP arguments off the event loop."""
+    """Asynchronously masks PII/secrets in outbound MCP arguments off the event loop.
+    Shares one outbound mapping across all sibling fields and back-masks every
+    nested string afterwards so all fields use one consistent token vocabulary."""
     if not mask_enabled or not arguments:
         return copy.deepcopy(arguments) if arguments else {}
 
     from services.security.pii_masker import pii_masker
 
+    outbound_mapping: dict[str, str] = dict(existing_mapping or {})
+
     async def _sanitize(val: Any) -> Any:
         if isinstance(val, str):
-            masked, _ = await pii_masker.async_mask(val)
+            masked, new_map = await pii_masker.async_mask(val, existing_mapping=outbound_mapping)
+            if new_map:
+                outbound_mapping.update(new_map)
             return masked
         if isinstance(val, dict):
             return {k: await _sanitize(v) for k, v in val.items()}
@@ -106,7 +136,10 @@ async def async_sanitize_outbound_mcp_arguments(
             return [await _sanitize(item) for item in val]
         return val
 
-    return {k: await _sanitize(v) for k, v in arguments.items()}
+    sanitized = {k: await _sanitize(v) for k, v in arguments.items()}
+    if outbound_mapping:
+        sanitized = _remask_nested_strings(sanitized, outbound_mapping)
+    return sanitized
 
 
 async def async_sanitize_inbound_mcp_result(
@@ -211,6 +244,7 @@ async def execute_external_mcp_tool(
     sanitized_args = await async_sanitize_outbound_mcp_arguments(
         raw_args,
         mask_enabled=server_cfg.outbound_pii_masking,
+        existing_mapping=token_mapping,
     )
 
     # 4. Dispatch invocation to McpClientManager
