@@ -620,3 +620,118 @@ def test_pii_masker_does_not_allowlist_split_displayname_words():
     assert "john smith" in masker._global_allowlist
     assert "john" not in masker._global_allowlist
     assert "smith" not in masker._global_allowlist
+
+
+@pytest.mark.presidio
+def test_pii_masker_splits_multiline_ner_spans_both_directions():
+    """Plan 272 (Phase 1): newline-crossing PERSON/LOCATION NER spans are re-analyzed per line,
+    so 'Elena Vance\\nNotes' never bleeds into one token in either direction."""
+    masker = PIIMasker()
+
+    text1 = "Owner: Elena Vance\nNotes: Verify approval."
+    masked1, map1 = masker.mask(text1)
+    assert masker._presidio_analyzer is not None
+    assert masked1 == "Owner: <PERSON_0>\nNotes: Verify approval."
+    assert map1["<PERSON_0>"] == "Elena Vance"
+    assert "Notes" in masked1
+    assert all("\n" not in v and "\r" not in v for v in map1.values())
+
+    text2 = "Notes:\nElena Vance"
+    masked2, map2 = masker.mask(text2)
+    assert masked2 == "Notes:\n<PERSON_0>"
+    assert map2["<PERSON_0>"] == "Elena Vance"
+    assert "Notes:" in masked2
+
+
+@pytest.mark.presidio
+def test_pii_masker_trims_markdown_delimiters_and_remasks_backtick_duplicates():
+    """Plan 272 (Phase 1): leading/trailing markdown delimiters are trimmed inward so
+    backticked/starred duplicates of a name reuse the same token and unmask round-trips."""
+    masker = PIIMasker()
+    text = "Owner: Elena Vance\nNotes: Verify `Elena Vance` and *Elena Vance* approval."
+    masked, mapping = masker.mask(text)
+
+    assert masker._presidio_analyzer is not None
+    assert masked == "Owner: <PERSON_0>\nNotes: Verify `<PERSON_0>` and *<PERSON_0>* approval."
+    assert mapping == {"<PERSON_0>": "Elena Vance"}
+    assert "<PERSON_1>" not in masked
+    assert "`" in masked and "*" in masked
+    assert "Elena Vance" not in masked
+    assert masker.unmask(masked, mapping) == text
+
+    # Negative: snake_case identifier must not be corrupted when 'Elena Vance' is masked
+    text_id = "Owner: Elena Vance\nid: elena_vance_id"
+    masked_id, map_id = masker.mask(text_id)
+    assert "elena_vance_id" in masked_id
+    assert "Elena Vance" not in masked_id
+    assert map_id["<PERSON_0>"] == "Elena Vance"
+
+
+@pytest.mark.presidio
+def test_pii_masker_remask_excludes_contextual_secrets_and_preserves_sentence_start_keywords():
+    """Plan 272 (Phase 1): remask_with_mapping never remasks <REDACTED_SECRET_*>/<TOKEN_HASH_*>
+    values onto bare occurrences, and preserves sentence-start directive keywords."""
+    masker = PIIMasker()
+    masker.sync_skill_exclusions()
+    assert "max" in masker._sentence_start_allowlist
+
+    bare_commit = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    mapping = {
+        "<TOKEN_HASH_0>": bare_commit,
+        "<REDACTED_SECRET_0>": "supersecret",
+        "<PERSON_0>": "Max",
+    }
+    text = (
+        f"commit {bare_commit} and password: supersecret. "
+        "Max summary: please ask Max about the budget."
+    )
+    remasked = masker.remask_with_mapping(text, mapping)
+
+    # Negative: contextual secret tokens are excluded from remasking
+    assert bare_commit in remasked
+    assert "password: supersecret" in remasked
+    assert "<TOKEN_HASH_0>" not in remasked
+    assert "<REDACTED_SECRET_0>" not in remasked
+
+    # Negative: sentence-start 'Max' preserved, mid-sentence 'Max' remasked
+    assert "Max summary:" in remasked
+    assert "please ask <PERSON_0> about the budget." in remasked
+
+
+@pytest.mark.presidio
+def test_pii_masker_allows_aurora_postgresql_but_masks_bare_aurora():
+    """Plan 272 (Phase 1): 'Aurora PostgreSQL' is allowlisted as an unambiguous DB product,
+    while bare 'Aurora' (a real person name / city) stays masked."""
+    masker = PIIMasker()
+    sys_spec = Path(__file__).resolve().parents[2] / "agents_resources" / "sys_spec.txt"
+    masked_spec, map_spec = masker.mask(sys_spec.read_text(encoding="utf-8"))
+
+    assert masker._presidio_analyzer is not None
+    assert "Aurora PostgreSQL" in masked_spec
+    assert map_spec == {}
+
+    masked_bare, map_bare = masker.mask("Please contact Aurora in Berlin.")
+    assert "Aurora" not in masked_bare
+    assert any(v == "Aurora" for v in map_bare.values())
+    assert "Berlin" not in masked_bare
+    assert any(v == "Berlin" for v in map_bare.values())
+
+
+@pytest.mark.presidio
+def test_pii_masker_existing_mapping_consistency_across_messages():
+    """Plan 272 (Phase 1): a later message reusing existing_mapping masks backticked duplicates
+    to the same <PERSON_0> token with markdown delimiters intact (no <PERSON_1> split)."""
+    masker = PIIMasker()
+    msg1 = "Please notify Elena Vance."
+    msg2 = "Confirmed `Elena Vance` signed off."
+
+    masked1, map1 = masker.mask(msg1)
+    masked2, map2 = masker.mask(msg2, existing_mapping=map1)
+
+    assert masker._presidio_analyzer is not None
+    assert masked1 == "Please notify <PERSON_0>."
+    assert masked2 == "Confirmed `<PERSON_0>` signed off."
+    assert "<PERSON_1>" not in masked2
+    assert map2["<PERSON_0>"] == "Elena Vance"
+    assert "Elena Vance" not in masked1
+    assert "Elena Vance" not in masked2

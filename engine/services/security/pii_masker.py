@@ -1,5 +1,6 @@
 import json
 import logging
+from dataclasses import dataclass
 from pathlib import Path
 import re
 import threading
@@ -195,7 +196,42 @@ _STATIC_GLOBAL_ALLOWLIST_LOWER: frozenset[str] = frozenset({
     "int_or_off",
     "target_file",
     "file_use",
+    # Unambiguous infrastructure / database / cloud product names (never bare "aurora",
+    # which is also a real person name and city)
+    "postgresql",
+    "postgres",
+    "aurora postgresql",
+    "mysql",
+    "redis",
+    "mongodb",
+    "elasticsearch",
+    "kubernetes",
+    "eks",
+    "aws",
+    "gcp",
+    "azure",
+    "kafka",
+    "nginx",
+    "terraform",
+    "graphql",
+    "grpc",
 })
+
+# Characters trimmed inward from PERSON/LOCATION span edges so markdown delimiters
+# and punctuation stay intact and duplicate occurrences deduplicate to one token.
+_SPAN_EDGE_TRIM_CHARS: str = " \t\n\r`'\".,;:!?()[]{}<>/*_"
+
+# Token prefixes whose raw values must never be consistency-remasked onto bare
+# occurrences (e.g. bare Git commit SHAs or generic words after password:/token:).
+_CONTEXTUAL_SECRET_TOKEN_PREFIXES: tuple[str, ...] = ("<REDACTED_SECRET_", "<TOKEN_HASH_")
+
+
+@dataclass(frozen=True)
+class _EntitySpan:
+    start: int
+    end: int
+    entity_type: str
+    score: float
 
 _STATIC_SENTENCE_START_ALLOWLIST_LOWER: frozenset[str] = frozenset({
     # Non-skill generic syntax and directive vocabulary
@@ -826,24 +862,23 @@ class PIIMasker:
         if self._ner_enabled and self._presidio_analyzer:
             try:
                 supported_langs = getattr(self, "_supported_languages", None) or ["en"]
-                results = []
+                results: list[tuple[str, Any]] = []
                 for lang in supported_langs:
-                    results.extend(
-                        self._presidio_analyzer.analyze(
-                            text=masked_text,
-                            entities=[
-                                "PERSON",
-                                "LOCATION",
-                                "PHONE_NUMBER",
-                                "EMAIL_ADDRESS",
-                                "IP_ADDRESS",
-                                "US_SSN",
-                                "CREDIT_CARD",
-                                "IBAN_CODE",
-                            ],
-                            language=lang,
-                        )
-                    )
+                    for res in self._presidio_analyzer.analyze(
+                        text=masked_text,
+                        entities=[
+                            "PERSON",
+                            "LOCATION",
+                            "PHONE_NUMBER",
+                            "EMAIL_ADDRESS",
+                            "IP_ADDRESS",
+                            "US_SSN",
+                            "CREDIT_CARD",
+                            "IBAN_CODE",
+                        ],
+                        language=lang,
+                    ):
+                        results.append((lang, res))
                 if results:
                     # Pre-compute protected spans to avoid false positives or re-slicing
                     protected_intervals: list[tuple[int, int]] = []
@@ -851,16 +886,28 @@ class PIIMasker:
                         for m in p_pat.finditer(masked_text):
                             protected_intervals.append((m.start(), m.end()))
 
-                    filtered_results = []
-                    for res in results:
-                        original_str = masked_text[res.start : res.end]
+                    filtered_spans: list[_EntitySpan] = []
+                    for span in self._normalize_presidio_spans(results, masked_text):
+                        start, end = span.start, span.end
+
+                        # Inward delimiter trimming for named entities: keep markdown
+                        # delimiters intact and give duplicate occurrences exact inner offsets
+                        if span.entity_type in ("PERSON", "LOCATION"):
+                            while start < end and masked_text[start] in _SPAN_EDGE_TRIM_CHARS:
+                                start += 1
+                            while end > start and masked_text[end - 1] in _SPAN_EDGE_TRIM_CHARS:
+                                end -= 1
+                            if start >= end:
+                                continue
+
+                        original_str = masked_text[start:end]
                         # Reject span if it overlaps any protected pattern interval
-                        if any(res.start < end and res.end > start for start, end in protected_intervals):
+                        if any(start < p_end and end > p_start for p_start, p_end in protected_intervals):
                             continue
 
                         # For named entities (PERSON, LOCATION), apply syntactic & semantic guards
-                        if res.entity_type in ("PERSON", "LOCATION"):
-                            stripped = original_str.strip(" \t\n\r`'\".,;:!?()[]{}<>/")
+                        if span.entity_type in ("PERSON", "LOCATION"):
+                            stripped = original_str.strip(_SPAN_EDGE_TRIM_CHARS)
                             if len(stripped) <= 1 or (
                                 len(stripped) == 2 and stripped.isalpha() and stripped.isupper()
                             ):
@@ -875,17 +922,17 @@ class PIIMasker:
                                 continue
 
                             # 3. Check against static and dynamic allowlists
-                            clean_norm = original_str.lower().strip(" \t\n\r`'\".,;:!?()[]{}<>/")
+                            clean_norm = original_str.lower().strip(_SPAN_EDGE_TRIM_CHARS)
                             if clean_norm in self._global_allowlist:
                                 continue
-                            if clean_norm in self._sentence_start_allowlist and _is_at_sentence_or_clause_start(masked_text, res.start):
+                            if clean_norm in self._sentence_start_allowlist and _is_at_sentence_or_clause_start(masked_text, start):
                                 continue
 
-                        filtered_results.append(res)
+                        filtered_spans.append(_EntitySpan(start, end, span.entity_type, span.score))
 
-                    def custom_anonymize(res) -> str:
-                        entity_type = res.entity_type
-                        original_str = masked_text[res.start : res.end]
+                    def custom_anonymize(span: _EntitySpan) -> str:
+                        entity_type = span.entity_type
+                        original_str = masked_text[span.start : span.end]
                         for t, v in token_mapping.items():
                             if v == original_str and t.startswith(f"<{entity_type}_"):
                                 return t
@@ -896,7 +943,7 @@ class PIIMasker:
                         return token
 
                     # Deduplicate overlapping spans (keep longest/earliest)
-                    sorted_spans = sorted(filtered_results, key=lambda x: (x.start, -(x.end - x.start)))
+                    sorted_spans = sorted(filtered_spans, key=lambda x: (x.start, -(x.end - x.start)))
                     non_overlapping = []
                     last_end = -1
                     for r in sorted_spans:
@@ -904,16 +951,115 @@ class PIIMasker:
                             non_overlapping.append(r)
                             last_end = r.end
 
-                    # Sort non-overlapping results descending by start index to replace from end to start
+                    # Sort non-overlapping spans descending by start index to replace from end to start
                     non_overlapping.sort(key=lambda x: x.start, reverse=True)
-                    for res in non_overlapping:
-                        replacement = custom_anonymize(res)
-                        masked_text = masked_text[: res.start] + replacement + masked_text[res.end :]
+                    for span in non_overlapping:
+                        replacement = custom_anonymize(span)
+                        masked_text = masked_text[: span.start] + replacement + masked_text[span.end :]
 
             except Exception as e:  # noqa: BLE001
                 logger.debug(f"[PII Masker] Presidio NER processing error: {e}")
 
+        # Deterministic consistency pass: remask any remaining plaintext occurrences of
+        # already-mapped entities (e.g. NER misses inside backticks) with their existing tokens
+        if token_mapping:
+            masked_text = self.remask_with_mapping(masked_text, token_mapping)
+
         return masked_text, token_mapping
+
+    def _normalize_presidio_spans(self, results: list[tuple[str, Any]], text: str) -> list[_EntitySpan]:
+        """
+        Normalizes raw Presidio results into _EntitySpan entries. PERSON/LOCATION spans that
+        cross newline boundaries (NER bleeding a line-ending name into the next line's label)
+        are re-analyzed line by line so each single-line sub-span gets exact offsets.
+        """
+        spans: list[_EntitySpan] = []
+        line_cache: dict[tuple[str, int, int, str], list[Any]] = {}
+
+        # Full line bounds (excluding the newline chars) across the whole text
+        line_bounds: list[tuple[int, int]] = []
+        line_start = 0
+        for i, ch in enumerate(text):
+            if ch == "\n":
+                line_bounds.append((line_start, i))
+                line_start = i + 1
+        line_bounds.append((line_start, len(text)))
+
+        for lang, res in results:
+            raw_span = text[res.start : res.end]
+            if res.entity_type in ("PERSON", "LOCATION") and ("\n" in raw_span or "\r" in raw_span):
+                for ls, le in line_bounds:
+                    if ls >= res.end or le <= res.start:
+                        continue
+                    cache_key = (lang, ls, le, res.entity_type)
+                    if cache_key not in line_cache:
+                        line_cache[cache_key] = list(
+                            self._presidio_analyzer.analyze(
+                                text=text[ls:le],
+                                entities=[res.entity_type],
+                                language=lang,
+                            )
+                        )
+                    for sub in line_cache[cache_key]:
+                        sub_start, sub_end = sub.start + ls, sub.end + ls
+                        sub_text = text[sub_start:sub_end]
+                        if "\n" in sub_text or "\r" in sub_text:
+                            continue
+                        spans.append(_EntitySpan(sub_start, sub_end, res.entity_type, sub.score))
+            else:
+                spans.append(_EntitySpan(res.start, res.end, res.entity_type, res.score))
+        return spans
+
+    def remask_with_mapping(self, text: str, token_mapping: dict[str, str]) -> str:
+        """
+        Deterministic single-pass consistency remasking: replaces every remaining plaintext
+        occurrence of an already-mapped entity with its existing token, without re-running NER.
+        Contextual secret tokens (<REDACTED_SECRET_*>, <TOKEN_HASH_*>) are excluded so bare
+        Git commit SHAs and generic words after password:/token: are never over-redacted.
+        Protected spans and sentence-start directive keywords are preserved.
+        """
+        if not text or not token_mapping:
+            return text
+
+        raw_to_token: dict[str, str] = {}
+        for token, raw_str in token_mapping.items():
+            if token.startswith(_CONTEXTUAL_SECRET_TOKEN_PREFIXES):
+                continue
+            if not isinstance(raw_str, str):
+                continue
+            if len(raw_str) <= 1 or "\n" in raw_str or "\r" in raw_str:
+                continue
+            if raw_str not in raw_to_token:
+                raw_to_token[raw_str] = token
+        if not raw_to_token:
+            return text
+
+        alternatives = sorted(raw_to_token.keys(), key=len, reverse=True)
+        parts: list[str] = []
+        for raw in alternatives:
+            esc = re.escape(raw)
+            if raw[0].isalnum() or raw[0] == "_":
+                esc = r"(?<!\w)" + esc
+            if raw[-1].isalnum() or raw[-1] == "_":
+                esc = esc + r"(?!\w)"
+            parts.append(esc)
+        pattern = re.compile("|".join(parts))
+
+        protected_intervals: list[tuple[int, int]] = []
+        for p_pat in _PROTECTED_SPAN_PATTERNS:
+            for m in p_pat.finditer(text):
+                protected_intervals.append((m.start(), m.end()))
+
+        def _sub(m: re.Match) -> str:
+            s, e = m.start(), m.end()
+            if any(s < p_end and e > p_start for p_start, p_end in protected_intervals):
+                return m.group(0)
+            clean_norm = m.group(0).lower().strip(_SPAN_EDGE_TRIM_CHARS)
+            if clean_norm in self._sentence_start_allowlist and _is_at_sentence_or_clause_start(text, s):
+                return m.group(0)
+            return raw_to_token[m.group(0)]
+
+        return pattern.sub(_sub, text)
 
     async def async_mask(self, text: str, existing_mapping: dict[str, str] | None = None) -> tuple[str, dict[str, str]]:
         """
