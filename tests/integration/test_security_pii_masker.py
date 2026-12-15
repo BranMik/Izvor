@@ -221,6 +221,9 @@ async def test_execute_llm_with_retry_caches_masked_messages_across_turn_calls()
             self.calls.append(text)
             return await self._inner.async_mask(text, existing_mapping=existing_mapping)
 
+        def remask_with_mapping(self, text: str, token_mapping: dict[str, str]) -> str:
+            return self._inner.remask_with_mapping(text, token_mapping)
+
         def unmask(self, text: str, token_mapping: dict[str, str]) -> str:
             return self._inner.unmask(text, token_mapping)
 
@@ -297,6 +300,94 @@ async def test_execute_llm_with_retry_caches_masked_messages_across_turn_calls()
             )
         assert len(spy_masker.calls) == 4
         assert "dave@backup.org" in turn_mapping.values()
+    finally:
+        set_pii_masker_instance(default_masker)
+        set_privacy_mode_provider(None)
+
+
+@pytest.mark.presidio
+@pytest.mark.anyio
+async def test_execute_llm_with_retry_backpatches_earlier_and_cached_messages():
+    """Plan 272 Phase 2: entities first detected in a later message of the same call must be
+    consistently remasked in earlier (possibly cache-hit) messages without a redundant NER scan."""
+    from core.llm_utils import set_pii_masker_instance
+    from services.security.pii_masker import pii_masker as default_masker
+
+    class _BacktickMissMasker:
+        """Simulates a Presidio NER miss on backtick-wrapped names in the first scanned message:
+        the first async_mask call runs with NER disabled (names not detected), later calls use NER."""
+
+        def __init__(self) -> None:
+            self._ner_off = PIIMasker(enable_ner=False)
+            self._ner_on = PIIMasker(enable_ner=True)
+            self.ner_enabled = True
+            self.calls: list[str] = []
+
+        async def async_mask(self, text: str, existing_mapping: dict[str, str] | None = None):
+            self.calls.append(text)
+            inner = self._ner_off if len(self.calls) == 1 else self._ner_on
+            return await inner.async_mask(text, existing_mapping=existing_mapping)
+
+        def remask_with_mapping(self, text: str, token_mapping: dict[str, str]) -> str:
+            return self._ner_on.remask_with_mapping(text, token_mapping)
+
+        def unmask(self, text: str, token_mapping: dict[str, str]) -> str:
+            return self._ner_on.unmask(text, token_mapping)
+
+    spy_masker = _BacktickMissMasker()
+    sent_payloads: list[dict] = []
+    set_privacy_mode_provider(lambda: True)
+    set_pii_masker_instance(spy_masker)
+    try:
+        turn_mapping: dict[str, str] = {}
+        turn_cache: dict[str, tuple[str, dict[str, str]]] = {}
+
+        async def mock_litellm(**call_kwargs):
+            sent_payloads.append(call_kwargs)
+            resp = MagicMock()
+            choice = MagicMock()
+            choice.message.content = "Acknowledged."
+            choice.message.tool_calls = None
+            resp.choices = [choice]
+            return resp
+
+        # Call 1: NER miss on backticks -> msg1 goes out (and is cached) with plaintext name.
+        msg1 = {"role": "user", "content": "Verify `Elena Vance` approved."}
+        await execute_llm_with_retry(
+            func=mock_litellm,
+            kwargs={"messages": [msg1]},
+            agent_key="test_agent",
+            thread_key=("C1", "T1"),
+            turn_token_mapping=turn_mapping,
+            masked_text_cache=turn_cache,
+        )
+        assert len(spy_masker.calls) == 1
+        assert "Elena Vance" in sent_payloads[0]["messages"][0]["content"]
+        assert "<PERSON_0>" not in turn_mapping
+
+        # Call 2: later tool message makes NER discover "Elena Vance" -> <PERSON_0>.
+        msg2 = {"role": "tool", "content": "Owner: Elena Vance"}
+        await execute_llm_with_retry(
+            func=mock_litellm,
+            kwargs={"messages": [msg1, msg2]},
+            agent_key="test_agent",
+            thread_key=("C1", "T1"),
+            turn_token_mapping=turn_mapping,
+            masked_text_cache=turn_cache,
+        )
+        # Cache hit preserved: only the new tool message triggered an NER scan.
+        assert len(spy_masker.calls) == 2
+        assert spy_masker.calls[1] == msg2["content"]
+        assert turn_mapping.get("<PERSON_0>") == "Elena Vance"
+
+        # The earlier (cache-hit) message must have been back-patched with <PERSON_0>,
+        # backticks preserved, no plaintext leak to the external LLM.
+        call2_messages = sent_payloads[1]["messages"]
+        assert call2_messages[0]["content"] == "Verify `<PERSON_0>` approved."
+        assert "Elena Vance" not in call2_messages[0]["content"]
+        assert "<PERSON_0>" in call2_messages[0]["content"]
+        assert call2_messages[1]["content"] == "Owner: <PERSON_0>"
+        assert "Elena Vance" not in call2_messages[1]["content"]
     finally:
         set_pii_masker_instance(default_masker)
         set_privacy_mode_provider(None)

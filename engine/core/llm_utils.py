@@ -484,6 +484,49 @@ async def _mask_text_with_cache(
     return str(masked_text)
 
 
+def _remask_payload_with_mapping(call_kwargs: dict[str, Any], masker: Any, active_mapping: dict[str, str]) -> None:
+    """Back-patches earlier/cached message strings with tokens discovered in later messages.
+
+    Runs a single deterministic consistency pass over the already-masked payload so entities
+    first detected in later messages (or tool outputs) are masked in earlier messages too,
+    without re-running NER on cache hits. System messages are never touched.
+    """
+    remask_fn = getattr(masker, "remask_with_mapping", None)
+    if not callable(remask_fn) or not active_mapping:
+        return
+    for msg in call_kwargs.get("messages", []):
+        if not isinstance(msg, dict) or msg.get("role") == "system":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            msg["content"] = remask_fn(content, active_mapping)
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
+                    part["text"] = remask_fn(part["text"], active_mapping)
+        tool_calls = msg.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for tc in tool_calls:
+                fn = tc.get("function") if isinstance(tc, dict) else getattr(tc, "function", None)
+                if fn is None:
+                    continue
+                if isinstance(fn, dict):
+                    args = fn.get("arguments")
+                    if isinstance(args, str):
+                        fn["arguments"] = remask_fn(args, active_mapping)
+                else:
+                    args = getattr(fn, "arguments", None)
+                    if isinstance(args, str):
+                        fn.arguments = remask_fn(args, active_mapping)
+    raw_input = call_kwargs.get("input")
+    if isinstance(raw_input, str):
+        call_kwargs["input"] = remask_fn(raw_input, active_mapping)
+    elif isinstance(raw_input, list):
+        call_kwargs["input"] = [
+            remask_fn(item, active_mapping) if isinstance(item, str) else item for item in raw_input
+        ]
+
+
 async def execute_llm_with_retry(
     func: Any,
     kwargs: dict[str, Any],
@@ -568,6 +611,11 @@ async def execute_llm_with_retry(
                 call_kwargs["input"] = masked_items
     else:
         call_kwargs = dict(kwargs)
+
+    # 2. Consistency remasking: back-patch earlier/cached messages with tokens discovered
+    # in later messages of this same call (no extra NER pass on cache hits).
+    if is_strict and masker and active_mapping:
+        _remask_payload_with_mapping(call_kwargs, masker, active_mapping)
 
     if turn_token_mapping is not None and active_mapping:
         turn_token_mapping.update(active_mapping)
