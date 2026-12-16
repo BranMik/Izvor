@@ -7,8 +7,7 @@ triggers:
   slash:
     - /stop
   auto_detect: false
-  terminal: true
-  arg_type: terminal_flag
+  arg_type: none
 requires_human_ITL: false
 requires_admin: false
 ---

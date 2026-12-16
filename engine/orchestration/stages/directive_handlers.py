@@ -177,7 +177,7 @@ async def handle_slash_directives(
         except Exception as post_err:  # noqa: BLE001
             logger.error(f"[VALIDATION] Failed posting directive system message: {post_err}")
 
-    # Check for stop_discussion or terminal action
+    # Check for stop_discussion action
     if directives.is_stop or any(a.name == "stop_discussion" for a in ctx.actions):
         logger.info(f"[ROUTER] Stop action triggered for thread {ctx.thread_key}.")
         thread_state_manager.request_stop(ctx.input.channel_id, ctx.input.thread_ts)

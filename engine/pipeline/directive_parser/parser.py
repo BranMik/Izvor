@@ -8,13 +8,13 @@ from core.models import INT_MODIFIER_BOUNDS, ActionDirective, ExtractedIntent, M
 from .slash_parser import (
     has_substantive_prompt,
     parse_agent_list,
+    parse_bare_flag,
     parse_create_workflow_fixed,
     parse_file_target,
     parse_grant_skill,
     parse_int_or_off,
     parse_list,
     parse_single_agent_directive,
-    parse_terminal_flag,
     parse_token,
     parse_token_list,
     parse_workflow_target,
@@ -33,10 +33,9 @@ _STANDALONE_EXCLUSIVE_ACTIONS = frozenset({
 logger = logging.getLogger(__name__)
 
 
-def is_stop_command(raw_text: str, is_mention_or_dm: bool = False) -> bool:
+def is_stop_command(raw_text: str) -> bool:
     """
-    Detects if raw_text contains an explicit terminal/stop command.
-    Driven dynamically by registered terminal skills from skill_registry.
+    Detects if raw_text contains an explicit stop slash command configured on the `stop_discussion` skill.
     """
     if not raw_text:
         return False
@@ -44,7 +43,7 @@ def is_stop_command(raw_text: str, is_mention_or_dm: bool = False) -> bool:
 
     skill_registry = get_skill_registry()
 
-    return skill_registry.is_stop_command(raw_text, is_mention_or_dm=is_mention_or_dm)
+    return skill_registry.is_stop_command(raw_text)
 
 
 _CONTROL_AND_ANGLE_RE = re.compile(r"[\r\n\x00-\x1f\x7f<>]")
@@ -239,14 +238,13 @@ class DirectiveParser:
         self,
         raw_text: str,
         available_files: list[dict[str, Any]] | None = None,
-        is_mention_or_dm: bool = False,
         thread_key: tuple[str, str] | None = None,
     ) -> ParsedDirectives:
         """
         Parses raw text and returns a clean prompt and extracted unified directives.
         """
         # 1. Stop command check (immediate short-circuit)
-        if is_stop_command(raw_text, is_mention_or_dm=is_mention_or_dm):
+        if is_stop_command(raw_text):
             return ParsedDirectives(
                 cleaned_prompt=raw_text,
                 actions=[ActionDirective(name="stop_discussion")],
@@ -277,12 +275,7 @@ class DirectiveParser:
                 arg_type = trg_cfg.get("arg_type")
                 param_name = trg_cfg.get("param_name")
 
-                if arg_type == "terminal_flag" or skill_def.is_terminal:
-                    matched, text_cleaned = parse_terminal_flag(slash_cmd, text_cleaned)
-                    if matched:
-                        actions.append(ActionDirective(name=skill_def.name, params={}))
-
-                elif arg_type in ("int", "integer", "int_or_off"):
+                if arg_type in ("int", "integer", "int_or_off"):
                     min_val: int | None = None
                     max_val: int | None = None
                     s_name = skill_def.name.lower()
@@ -448,7 +441,7 @@ class DirectiveParser:
                         )
 
                 elif arg_type in ("none", "flag"):
-                    matched, text_cleaned = parse_terminal_flag(slash_cmd, text_cleaned)
+                    matched, text_cleaned = parse_bare_flag(slash_cmd, text_cleaned)
                     if matched:
                         actions.append(ActionDirective(name=skill_def.name, params={}))
 

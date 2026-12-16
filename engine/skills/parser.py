@@ -59,7 +59,6 @@ class SkillDefinition:
     triggers: dict[str, Any] = field(default_factory=dict)
     action_handler: Callable[..., Any] | None = None
     is_global: bool = False
-    is_terminal: bool = False
     requires_human_ITL: bool = False
     requires_admin: bool = False
     extraction_rule: str = ""
@@ -191,7 +190,6 @@ def parse_skill_file(file_path: Path) -> SkillDefinition | None:
     if "{name}" in extraction_rule:
         extraction_rule = extraction_rule.replace("{name}", name)
     handles_files = bool(triggers.get("handles_files", False))
-    is_terminal = bool(triggers.get("terminal", False))
 
     custom_tool_schemas: list[dict[str, Any]] = []
     tool_handlers: dict[str, Callable[..., Any]] = {}
@@ -221,7 +219,6 @@ def parse_skill_file(file_path: Path) -> SkillDefinition | None:
         triggers=triggers,
         action_handler=action_handler,
         is_global=is_global,
-        is_terminal=is_terminal,
         requires_human_ITL=requires_human_ITL,
         requires_admin=requires_admin,
         extraction_rule=extraction_rule,

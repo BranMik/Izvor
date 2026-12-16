@@ -860,8 +860,6 @@ def reset_router_and_llm_di_for_tests(_session_skill_registry_baseline):
     reset_auth_failure_tracker()
     reset_readiness_state()
     reset_telemetry_state()
-    if "adapters.slack.events" in sys.modules:
-        sys.modules["adapters.slack.events"].reset_skills_slash_cache()
 
     yield
 
@@ -889,7 +887,6 @@ def reset_router_and_llm_di_for_tests(_session_skill_registry_baseline):
     ip_rate_limiter.reset()
 
     if "adapters.slack.events" in sys.modules:
-        sys.modules["adapters.slack.events"].reset_skills_slash_cache()
         sys.modules["adapters.slack.events"].reset_thread_ingress_locks()
     if "services.audit_logger" in sys.modules:
         sys.modules["services.audit_logger"].set_main_event_loop(None)

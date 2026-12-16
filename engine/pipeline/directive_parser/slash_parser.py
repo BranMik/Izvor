@@ -51,9 +51,9 @@ def remove_command_span(text: str, start: int, end: int) -> str:
     return res
 
 
-def parse_terminal_flag(slash_cmd: str, text: str) -> tuple[bool, str]:
+def parse_bare_flag(slash_cmd: str, text: str) -> tuple[bool, str]:
     """
-    Detects if raw_text contains an explicit terminal/stop command.
+    Detects if raw_text contains an explicit bare flag slash command with no arguments.
     Returns (matched: bool, cleaned_text: str).
     """
     if not text:
@@ -788,8 +788,8 @@ def strip_all_slash_commands(text: str) -> str:
             _, _, _, cleaned = parse_single_agent_directive(trigger, cleaned)
         elif arg_type in ("file_target", "file"):
             _, _, cleaned = parse_file_target(trigger, cleaned)
-        elif arg_type in ("terminal_flag", "flag", "none", None) or skill_def.is_terminal:
-            _, cleaned = parse_terminal_flag(trigger, cleaned)
+        elif arg_type in ("flag", "none", None):
+            _, cleaned = parse_bare_flag(trigger, cleaned)
         elif arg_type in ("token", "str"):
             _, _, cleaned = parse_token(trigger, cleaned)
         elif arg_type == "token_list":

@@ -103,7 +103,7 @@ async def test_directive_parser_slash_commands():
 @pytest.mark.anyio
 async def test_directive_parser_stop_command():
     parser = DirectiveParser()
-    directives = await parser.parse("/stop", is_mention_or_dm=True)
+    directives = await parser.parse("/stop")
     assert directives.is_stop is True
 
 

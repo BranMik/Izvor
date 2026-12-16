@@ -327,33 +327,30 @@ class SkillRegistry:
                     mapping[cleaned] = (skill, skill.triggers)
         return mapping
 
-    def get_terminal_slash_triggers(self) -> list[str]:
-        """Returns all slash triggers for skills configured with terminal: true."""
+    def get_stop_slash_triggers(self) -> list[str]:
+        """Returns normalized slash triggers configured on the built-in stop_discussion skill."""
         self.ensure_loaded()
-        skills_snapshot = self._skills
-        terminals: list[str] = []
-        for skill in skills_snapshot.values():
-            if skill.is_terminal:
-                slash_list = skill.triggers.get("slash") or []
-                if isinstance(slash_list, str):
-                    slash_list = [slash_list]
-                for cmd in slash_list:
-                    cleaned = str(cmd).strip().lower()
-                    if cleaned:
-                        if not cleaned.startswith("/"):
-                            cleaned = f"/{cleaned}"
-                        terminals.append(cleaned)
-        return terminals
+        stop_skill = self._skills.get("stop_discussion")
+        triggers: list[str] = []
+        if stop_skill is not None:
+            slash_list = stop_skill.triggers.get("slash") or []
+            if isinstance(slash_list, str):
+                slash_list = [slash_list]
+            for cmd in slash_list:
+                cleaned = str(cmd).strip().lower()
+                if cleaned:
+                    if not cleaned.startswith("/"):
+                        cleaned = f"/{cleaned}"
+                    triggers.append(cleaned)
+        return triggers or ["/stop"]
 
-    def is_stop_command(self, raw_text: str, is_mention_or_dm: bool = False) -> bool:
-        """Detects if raw_text contains an explicit terminal/stop command."""
+    def is_stop_command(self, raw_text: str) -> bool:
+        """Detects if raw_text contains an explicit stop slash command configured on the `stop_discussion` skill."""
         if not raw_text:
             return False
 
-        terminals = self.get_terminal_slash_triggers()
-        if not terminals:
-            terminals = ["/stop"]
-        for cmd in terminals:
+        stop_triggers = self.get_stop_slash_triggers()
+        for cmd in stop_triggers:
             pattern = rf"(?:^|\s){re.escape(cmd)}(?=[\s!.,;?]|$)"
             if re.search(pattern, raw_text, re.IGNORECASE):
                 return True

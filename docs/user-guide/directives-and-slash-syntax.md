@@ -25,7 +25,7 @@ Control verbosity and prevent runaway token expenditure. Clamping bounds are enf
 
 *Examples:*
 ```
-/max 120 Evaluate using Stripe vs. Adyen for international multi-currency processing.
+@Izvor /max 120 Evaluate using Stripe vs. Adyen for international multi-currency processing.
 ```
 ```
 @Izvor /max_words 120 /min_words 60 What are the tradeoffs between CockroachDB and Spanner?
@@ -81,7 +81,7 @@ Workspace administrators (`SLACK_ADMIN_USER_IDS`) can grant or revoke tool capab
 
 | Slash Command | Registered Slash Aliases | Scope | Effect |
 |---|---|---|---|
-| `/stop` | — | `orchestrator` (`terminal: true`) | Immediately halts automated agent debate turns in the thread. |
+| `/stop` | — | `orchestrator` (short-circuit stop) | Immediately halts automated agent debate turns in the thread. |
 | `/list_skills` | `/list-skills`, `/skills` | `orchestrator` | Deterministically posts a thread-aware directory of skills and authorized personas directly from `SkillRegistry` (no LLM call) and halts further agent turns. |
 | `/list_agents [thread\|workflow\|active\|system\|all] [detailed]` | `/list-agents`, `/agents` | `orchestrator` | Deterministically posts the agent roster for the requested scope (default `thread`) directly from thread state and workspace settings — with optional `detailed` model/skills/objective breakdown extracted from persona files (no LLM call) — and halts further agent turns. |
 | `/list_workflows [all\|active\|system\|custom] [detailed]` | `/list-workflows`, `/workflows` | `orchestrator` | Deterministically posts built-in and custom workflow presets with active thread override/snapshot status (default `all`) directly from the workflow manager (no LLM call) and halts further agent turns. |

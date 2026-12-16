@@ -263,38 +263,6 @@ def reset_thread_ingress_locks() -> None:
     """Clears the per-thread ingress lock registry for test isolation."""
     _THREAD_INGRESS_LOCKS.clear()
 
-_SKILLS_SLASH_CACHE: tuple[tuple[str, ...], re.Pattern] | None = None
-
-
-def reset_skills_slash_cache() -> None:
-    """Clears the cached compiled skills slash-command regex for test isolation."""
-    global _SKILLS_SLASH_CACHE
-    _SKILLS_SLASH_CACHE = None
-
-
-def _get_skills_slash_regex() -> re.Pattern | None:
-    global _SKILLS_SLASH_CACHE
-    try:
-        from core.registry import get_skill_registry
-
-        skill_registry = get_skill_registry()
-
-        triggers = tuple(sorted(skill_registry.get_slash_triggers()))
-        if not triggers:
-            return None
-        if _SKILLS_SLASH_CACHE is not None and _SKILLS_SLASH_CACHE[0] == triggers:
-            return _SKILLS_SLASH_CACHE[1]
-        pattern = re.compile(
-            r"(?:^|\s)(?:" + "|".join(re.escape(c) for c in triggers) + r")\b",
-            re.IGNORECASE,
-        )
-        _SKILLS_SLASH_CACHE = (triggers, pattern)
-        return pattern
-    except (ImportError, AttributeError, KeyError, TypeError, re.error) as e:
-        logger.debug(f"[WEBHOOK] Error checking skill_registry slash commands: {e}")
-        return None
-
-
 def is_explicit_app_mention(raw_text: str, bot_user_id: str | None = None) -> bool:
     """
     Checks if raw_text contains an explicit mention of the app.
@@ -430,13 +398,21 @@ async def handle_slack_events(request: Request, background_tasks: BackgroundTask
                 is_mention_or_dm = (
                     (event_type == "app_mention") or (channel_id and channel_id.startswith("D")) or is_app_name_mention
                 )
-                should_process = False
+
+                # Uniform ingress gate: only mention, DM, or valid /[Agent] tag triggers processing.
+                # No slash command (including /stop) triggers Izvor on its own in a channel.
+                should_process = bool(has_tag or is_mention_or_dm)
+
+                if not should_process:
+                    logger.info(f"Skipping plain user message in channel {channel_id} without mention/tag")
+                    logger.info("[WEBHOOK] Ignoring event - should_process evaluated to False")
+                    return Response(status_code=200)
 
                 # DA1-12 (DEEP-218): serialize the whole stop/normal dispatch block per thread so a
                 # concurrent M1 + /stop race can never erase the stop or reorder interrupt/dispatch.
                 async with _get_thread_ingress_lock(channel_id, thread_ts):
-                    # Check if the user message is a stop command directed at the bot
-                    if is_stop_command(raw_text, is_mention_or_dm=is_mention_or_dm):
+                    # Check if the user message is a stop command (highest-precedence immediate stop)
+                    if is_stop_command(raw_text):
                         claimed = await PROCESSED_EVENTS.claim_event_async(event_key, thread_ts=thread_ts)
                         if claimed is None:
                             logger.error(
@@ -467,71 +443,59 @@ async def handle_slack_events(request: Request, background_tasks: BackgroundTask
                             await thread_state_manager.record_user_event_ts_if_newer_async(channel_id, thread_ts, event_ts)
                         return Response(status_code=200)
 
-                    # User messages must either have a bracketed tag, be an app_mention/DM, or contain a recognized slash command
-                    skills_slash_re = _get_skills_slash_regex()
-                    has_slash_command = bool(skills_slash_re and skills_slash_re.search(raw_text))
-
-                    if has_tag or is_mention_or_dm or has_slash_command:
-                        should_process = True
-                    else:
-                        logger.info(f"Skipping plain user message in channel {channel_id} without mention/tag")
-
-                    if should_process:
-                        # Atomically claim event in processed events list to prevent double execution
-                        claimed = await PROCESSED_EVENTS.claim_event_async(event_key, thread_ts=thread_ts)
-                        if claimed is None:
-                            logger.error(
-                                f"[WEBHOOK] Dedup claim unavailable (DB error) for {event_type} in {channel_id}, ts {ts}; answering 503"
-                            )
-                            return Response(status_code=503)
-                        if not claimed:
-                            logger.info(
-                                f"[WEBHOOK] Deduplicated event {event_type} for channel {channel_id}, ts {ts} (ALREADY PROCESSED)"
-                            )
-                            return Response(status_code=200)
-
-                        # DA1-12 (DEEP-218): drop delayed out-of-order webhooks so they can never cancel
-                        # a newer message's task or clear a /stop that already landed.
-                        if event_ts is not None:
-                            last_ts = thread_state_manager.get_last_user_event_ts(channel_id, thread_ts)
-                            if last_ts is not None and event_ts < last_ts:
-                                logger.info(
-                                    f"[WEBHOOK] Ignoring stale out-of-order Slack event (ts={ts} < last={last_ts}) in {channel_id}"
-                                )
-                                return Response(
-                                    status_code=200,
-                                    content=json.dumps({"ok": True, "ignored": "stale_event"}),
-                                    media_type="application/json",
-                                )
-
-                        if thread_state_manager.is_discussion_active(channel_id, thread_ts):
-                            logger.info(
-                                f"[WEBHOOK] Ongoing discussion in thread {thread_ts} detected. Interrupting discussion for new query (len: {len(raw_text)})"
-                            )
-                            await thread_state_manager.interrupt_discussion_async(channel_id, thread_ts)
-
-                        if event_ts is not None:
-                            await thread_state_manager.record_user_event_ts_if_newer_async(channel_id, thread_ts, event_ts)
-
-                        logger.info(
-                            f"[WEBHOOK] DISPATCHING BackgroundTask for '{event_type}' - channel: {channel_id}, thread: {thread_ts}"
+                    # Atomically claim event in processed events list to prevent double execution
+                    claimed = await PROCESSED_EVENTS.claim_event_async(event_key, thread_ts=thread_ts)
+                    if claimed is None:
+                        logger.error(
+                            f"[WEBHOOK] Dedup claim unavailable (DB error) for {event_type} in {channel_id}, ts {ts}; answering 503"
                         )
-                        # Dispatch agent discussion loop asynchronously via thread_state_manager
-                        thread_state_manager.dispatch_discussion_task(
+                        return Response(status_code=503)
+                    if not claimed:
+                        logger.info(
+                            f"[WEBHOOK] Deduplicated event {event_type} for channel {channel_id}, ts {ts} (ALREADY PROCESSED)"
+                        )
+                        return Response(status_code=200)
+
+                    # DA1-12 (DEEP-218): drop delayed out-of-order webhooks so they can never cancel
+                    # a newer message's task or clear a /stop that already landed.
+                    if event_ts is not None:
+                        last_ts = thread_state_manager.get_last_user_event_ts(channel_id, thread_ts)
+                        if last_ts is not None and event_ts < last_ts:
+                            logger.info(
+                                f"[WEBHOOK] Ignoring stale out-of-order Slack event (ts={ts} < last={last_ts}) in {channel_id}"
+                            )
+                            return Response(
+                                status_code=200,
+                                content=json.dumps({"ok": True, "ignored": "stale_event"}),
+                                media_type="application/json",
+                            )
+
+                    if thread_state_manager.is_discussion_active(channel_id, thread_ts):
+                        logger.info(
+                            f"[WEBHOOK] Ongoing discussion in thread {thread_ts} detected. Interrupting discussion for new query (len: {len(raw_text)})"
+                        )
+                        await thread_state_manager.interrupt_discussion_async(channel_id, thread_ts)
+
+                    if event_ts is not None:
+                        await thread_state_manager.record_user_event_ts_if_newer_async(channel_id, thread_ts, event_ts)
+
+                    logger.info(
+                        f"[WEBHOOK] DISPATCHING BackgroundTask for '{event_type}' - channel: {channel_id}, thread: {thread_ts}"
+                    )
+                    # Dispatch agent discussion loop asynchronously via thread_state_manager
+                    thread_state_manager.dispatch_discussion_task(
+                        channel_id=channel_id,
+                        thread_ts=thread_ts,
+                        coro=process_and_respond(
                             channel_id=channel_id,
                             thread_ts=thread_ts,
-                            coro=process_and_respond(
-                                channel_id=channel_id,
-                                thread_ts=thread_ts,
-                                raw_text=raw_text,
-                                bot_user_id=bot_user_id,
-                                is_bot_trigger=False,
-                                run_internal_loop=True,
-                                user_id=event.get("user"),
-                            ),
-                        )
-                    else:
-                        logger.info("[WEBHOOK] Ignoring event - should_process evaluated to False")
+                            raw_text=raw_text,
+                            bot_user_id=bot_user_id,
+                            is_bot_trigger=False,
+                            run_internal_loop=True,
+                            user_id=event.get("user"),
+                        ),
+                    )
 
     logger.info("[WEBHOOK] Returning 200 OK immediately to Slack")
     return Response(status_code=200)

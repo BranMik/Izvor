@@ -715,9 +715,131 @@ def test_slack_interactivity_weekly_pricing_toggle():
         set_weekly_pricing_update_enabled(True)
 
 
+def test_unmentioned_slash_commands_in_channels_are_ignored():
+    """Plain channel message events with slash commands (no mention/tag) are ignored."""
+    from adapters.slack import events as slack_events
+
+    PROCESSED_EVENTS.clear()
+    slack_events.reset_thread_ingress_locks()
+    thread_state_manager.reset_all()
+
+    mock_process = AsyncMock(return_value={"ok": True})
+    with patch("adapters.slack.events.process_and_respond", mock_process):
+        payloads = [
+            ("/list_skills", "111111111.0001"),
+            ("please /max_words 50 analyze", "111111111.0002"),
+            ("GET /agents returned 500", "111111111.0003"),
+        ]
+        for text, ts in payloads:
+            payload = {
+                "type": "event_callback",
+                "event": {
+                    "type": "message",
+                    "channel": "C_IGNORE_SLASH",
+                    "ts": ts,
+                    "text": text,
+                },
+            }
+            response = client.post("/slack/events", json=payload)
+            assert response.status_code == 200
+            assert ("C_IGNORE_SLASH", ts) not in PROCESSED_EVENTS
+        mock_process.assert_not_called()
+    assert len(slack_events._THREAD_INGRESS_LOCKS) == 0
 
 
+def test_unmentioned_stop_in_channels_is_ignored():
+    """Plain channel message events with /stop (no mention/tag) are ignored."""
+    from adapters.slack import events as slack_events
 
+    PROCESSED_EVENTS.clear()
+    slack_events.reset_thread_ingress_locks()
+    thread_state_manager.reset_all()
+
+    thread_key = ("C_IGNORE_STOP", "222222222.0001")
+    thread_state_manager.set_remaining_agents(thread_key[0], thread_key[1], ["agent-10011", "agent-10002"])
+
+    mock_process = AsyncMock(return_value={"ok": True})
+    with patch("adapters.slack.events.process_and_respond", mock_process):
+        payloads = [
+            ("please /stop", "222222222.0001"),
+            ("hit /stop on the worker", "222222222.0002"),
+        ]
+        for text, ts in payloads:
+            payload = {
+                "type": "event_callback",
+                "event": {
+                    "type": "message",
+                    "channel": "C_IGNORE_STOP",
+                    "ts": ts,
+                    "text": text,
+                },
+            }
+            response = client.post("/slack/events", json=payload)
+            assert response.status_code == 200
+            assert ("C_IGNORE_STOP", ts) not in PROCESSED_EVENTS
+        assert thread_state_manager.is_stopped(thread_key[0], thread_key[1]) is False
+        assert thread_state_manager.get_remaining_agents(thread_key[0], thread_key[1]) == ["agent-10011", "agent-10002"]
+        mock_process.assert_not_called()
+    assert len(slack_events._THREAD_INGRESS_LOCKS) == 0
+
+
+def test_stop_works_uniformly_for_mention_dm_and_tag():
+    """/stop works uniformly for app_mention, @Izvor mention, DM, and /[Agent] tag."""
+    PROCESSED_EVENTS.clear()
+    thread_state_manager.reset_all()
+
+    mock_process = AsyncMock(return_value={"ok": True})
+    with patch("adapters.slack.events.process_and_respond", mock_process):
+        cases = [
+            # app_mention
+            ("app_mention", "C_STOP_UNI", "333333333.0001", "333333333.0001", "<@U12345> /stop"),
+            # @Izvor channel message
+            ("message", "C_STOP_UNI", "333333333.0002", "333333333.0002", "@Izvor /stop"),
+            # DM
+            ("message", "D_STOP_UNI", "333333333.0003", "333333333.0003", "/stop"),
+            # /[Agent] tag channel message
+            ("message", "C_STOP_UNI", "333333333.0004", "333333333.0004", "/[Visionary] /stop"),
+        ]
+        for event_type, channel, ts, thread_ts, text in cases:
+            thread_state_manager.set_remaining_agents(channel, thread_ts, ["agent-10011"])
+            payload = {
+                "type": "event_callback",
+                "event": {
+                    "type": event_type,
+                    "channel": channel,
+                    "ts": ts,
+                    "thread_ts": thread_ts,
+                    "text": text,
+                },
+            }
+            response = client.post("/slack/events", json=payload)
+            assert response.status_code == 200
+            assert (channel, ts) in PROCESSED_EVENTS
+            assert thread_state_manager.is_stopped(channel, thread_ts) is True
+            assert thread_state_manager.get_remaining_agents(channel, thread_ts) == []
+        mock_process.assert_not_called()
+
+
+def test_agent_tag_with_slash_directive_in_channel_dispatches():
+    """Channel message with /[Agent] tag + slash directive is dispatched."""
+    PROCESSED_EVENTS.clear()
+    thread_state_manager.reset_all()
+
+    mock_process = AsyncMock(return_value={"ok": True})
+    with patch("adapters.slack.events.process_and_respond", mock_process):
+        payload = {
+            "type": "event_callback",
+            "event": {
+                "type": "message",
+                "channel": "C_TAG_DISPATCH",
+                "ts": "444444444.0001",
+                "text": "/[Visionary] /max_words 50 analyze this",
+            },
+        }
+        response = client.post("/slack/events", json=payload)
+        assert response.status_code == 200
+        assert ("C_TAG_DISPATCH", "444444444.0001") in PROCESSED_EVENTS
+        mock_process.assert_called_once()
 
 
 

@@ -398,3 +398,42 @@ def test_filter_skills_for_caller():
         skill_registry.remove_skill_definition_for_tests("public_skill")
 
 
+def test_terminal_property_removed_and_stop_triggers_dynamic():
+    """Verifies terminal property removal and stop_discussion dynamic trigger lookup."""
+    from skills.registry import SkillDefinition
+    from pipeline.directive_parser import is_stop_command
+
+    stop_skill = skill_registry.get("stop_discussion")
+    assert stop_skill is not None
+    assert not hasattr(stop_skill, "is_terminal")
+    assert stop_skill.triggers.get("terminal") is None
+    assert stop_skill.triggers.get("arg_type") == "none"
+
+    assert not hasattr(skill_registry, "get_terminal_slash_triggers")
+    assert skill_registry.get_stop_slash_triggers() == ["/stop"]
+
+    # Dynamic trigger lookup: override stop_discussion with /halt
+    override = SkillDefinition(
+        name="stop_discussion",
+        display_name="Stop Discussion",
+        description="Override for test",
+        scope="orchestrator",
+        triggers={"slash": ["/stop", "/halt"], "auto_detect": False, "arg_type": "none"},
+        requires_admin=False,
+    )
+    skill_registry.register_skill_definition_for_tests(override)
+    try:
+        assert skill_registry.get_stop_slash_triggers() == ["/stop", "/halt"]
+        assert skill_registry.is_stop_command("please /halt") is True
+        assert is_stop_command("please /halt") is True
+    finally:
+        skill_registry.remove_skill_definition_for_tests("stop_discussion")
+
+    # Verify dead is_mention_or_dm parameter is completely gone
+    import pytest
+    with pytest.raises(TypeError):
+        skill_registry.is_stop_command("/stop", is_mention_or_dm=True)
+    with pytest.raises(TypeError):
+        is_stop_command("/stop", is_mention_or_dm=True)
+
+

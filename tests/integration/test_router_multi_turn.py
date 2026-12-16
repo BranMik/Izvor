@@ -238,7 +238,7 @@ def test_is_stop_command():
     assert is_stop_command("@Izvor /stop") is True
     assert is_stop_command("@app_mention /stop") is True
     assert is_stop_command("[agent-10001] /stop") is True
-    assert is_stop_command("/stop", is_mention_or_dm=True) is True
+    assert is_stop_command("/stop") is True
     assert is_stop_command("anything /stop bla") is True
     assert is_stop_command("/stop bla bla") is True
     assert is_stop_command("bla bla /stop") is True
