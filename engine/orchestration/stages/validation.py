@@ -9,8 +9,10 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from core.config import AGENTS_CONFIG
+from core.models import OrchestrationMode
 from nlp.language_detector import clean_system_and_tags, detect_language_llm, is_system_message
 from config_store.agent_settings import settings_manager
+from pipeline.orchestrator import SandwichOrchestrator
 from orchestration.nomination import (
     get_initial_agents,
     parse_agent_and_prompt,
@@ -37,6 +39,61 @@ from orchestration.stages.directive_handlers import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _build_skill_priority_tiers(
+    *,
+    full_chain: list[str],
+    agent_matched_skills: dict[str, set[str]],
+    required_agent_skills: set[str],
+    file_skill_name: str | None,
+    anchor_end_chain: set[str],
+) -> list[list[str]]:
+    """
+    Builds read-only skill-authorized priority tiers over a chain in pristine workflow order.
+
+    end_chain members stay anchored at the end unless they are the only holders of an
+    otherwise-uncovered required skill. Tier 0 holds fully authorized agents (matched skills
+    cover all required), tier 1 holds partial matches holding the file skill (when required),
+    and remaining partial matches are grouped by descending matched-skill count.
+    """
+    non_end_covered: set[str] = set()
+    for agent in full_chain:
+        if agent in anchor_end_chain:
+            continue
+        non_end_covered |= agent_matched_skills.get(agent, set())
+    uncovered_skills = required_agent_skills - non_end_covered
+
+    eligible: list[tuple[str, set[str]]] = []
+    for agent in full_chain:
+        matched = agent_matched_skills.get(agent, set())
+        if not matched:
+            continue
+        if agent in anchor_end_chain and not (matched & uncovered_skills):
+            continue
+        eligible.append((agent, matched))
+
+    tiers: list[list[str]] = []
+    fully_authorized = [a for a, matched in eligible if matched >= required_agent_skills]
+    if fully_authorized:
+        tiers.append(fully_authorized)
+
+    file_partial: list[str] = []
+    if file_skill_name is not None and file_skill_name in required_agent_skills:
+        file_partial = [a for a, matched in eligible if a not in fully_authorized and file_skill_name in matched]
+        if file_partial:
+            tiers.append(file_partial)
+
+    remaining_partial = [
+        (a, matched) for a, matched in eligible if a not in fully_authorized and a not in file_partial
+    ]
+    by_count: dict[int, list[str]] = {}
+    for agent, matched in remaining_partial:
+        by_count.setdefault(len(matched), []).append(agent)
+    for count in sorted(by_count, reverse=True):
+        tiers.append(by_count[count])
+
+    return [tier for tier in tiers if tier]
 
 
 class ValidationStage:
@@ -201,6 +258,16 @@ class ValidationStage:
                     f"[ROUTER] Clearing exhausted remaining_agents queue for new human prompt in thread {ctx.thread_key}."
                 )
                 thread_state_manager.clear_remaining_agents(ctx.input.channel_id, ctx.input.thread_ts)
+
+            # New human prompts reset any stale skill-priority tiers before routing
+            # (/first, /open_debate, tagged, and normal workflow turns); the skill routing
+            # block below re-populates them when the prompt requires agent skills.
+            if not ctx.input.isolated_branch:
+                thread_state_manager.clear_skill_priority_tiers(ctx.input.channel_id, ctx.input.thread_ts)
+
+            # Captured by the skill routing block below so round_sequence keeps the pristine
+            # workflow order instead of [first_speaker] + remaining_agents.
+            workflow_round_seq: list[str] | None = None
 
             if getattr(ctx, "target_agent_override", None):
                 agent_key = entity_resolver.resolve_internal_key(ctx.target_agent_override) or ctx.target_agent_override
@@ -427,6 +494,7 @@ class ValidationStage:
                     fully_authorized: list[str] = []
                     partially_authorized: list[tuple[int, int, int, str]] = []
                     unauthorized_chain: list[str] = []
+                    agent_matched_skills: dict[str, set[str]] = {}
 
                     for idx, ag in enumerate(full_chain):
                         base_skills = list(
@@ -448,6 +516,7 @@ class ValidationStage:
                         )
                         ag_auth_skills = set(filtered if isinstance(filtered, list) else all_candidate_skills)
                         matched_skills = ag_auth_skills & required_agent_skills
+                        agent_matched_skills[ag] = set(matched_skills)
                         if ag_auth_skills >= required_agent_skills:
                             fully_authorized.append(ag)
                         elif matched_skills:
@@ -458,6 +527,31 @@ class ValidationStage:
 
                     partially_authorized.sort(key=lambda item: (item[0], item[1], item[2]))
                     authorized_chain: list[str] = fully_authorized + [item[3] for item in partially_authorized]
+
+                    # Workflow topology snapshot for phase partitioning; end_chain closers are
+                    # anchored at the tail in SANDWICH / SCATTER_GATHER unless they hold an
+                    # otherwise-uncovered required skill.
+                    from config_store.agent_settings import get_arbitrator_agent, get_challenger_agent
+
+                    wf_snap = thread_state_manager.get_workflow_snapshot(ctx.input.channel_id, ctx.input.thread_ts)
+                    mode = wf_snap.get("mode") if wf_snap else settings_manager.get_orchestration_mode()
+                    mode_val = mode.value if isinstance(mode, OrchestrationMode) else str(mode)
+                    sandwich_cfg = (wf_snap.get("sandwich_config") if wf_snap else None) or settings_manager.get_sandwich_config() or {}
+                    fixed_cfg = (wf_snap.get("fixed_config") if wf_snap else None) or settings_manager.get_fixed_config() or {}
+                    anchor_end_chain = (
+                        set(sandwich_cfg.get("end_chain", []) or [])
+                        if mode_val.lower() in (OrchestrationMode.SANDWICH.value, OrchestrationMode.SCATTER_GATHER.value)
+                        else set()
+                    )
+                    standby_set = {k for k in (get_challenger_agent(), get_arbitrator_agent()) if k}
+                    orchestrator = SandwichOrchestrator(
+                        mode=mode,
+                        start_chain=sandwich_cfg.get("start_chain", []) or [],
+                        end_chain=sandwich_cfg.get("end_chain", []) or [],
+                        fixed_chain=fixed_cfg.get("chain", []) or [],
+                        agents_map=agents_map,
+                        standby_agents=standby_set,
+                    )
 
                     filter_on = is_filter_unauthorized_skill_agents_enabled()
                     skills_fmt = ", ".join(f"'{s}'" for s in sorted(required_agent_skills))
@@ -484,6 +578,7 @@ class ValidationStage:
                                 text=notice_msg,
                             )
                             thread_state_manager.clear_remaining_agents(ctx.input.channel_id, ctx.input.thread_ts)
+                            thread_state_manager.clear_skill_priority_tiers(ctx.input.channel_id, ctx.input.thread_ts)
                             return {
                                 "ok": True,
                                 "halted": True,
@@ -503,27 +598,74 @@ class ValidationStage:
                                     thread_ts=ctx.input.thread_ts,
                                     text=notice_msg,
                                 )
-                            ctx.agent_key = authorized_chain[0]
-                            curr_remaining = authorized_chain[1:]
+                            # Preserve workflow order within the authorized-only pool instead of
+                            # flattening authorized_chain; tiers only steer who speaks first.
+                            authorized_set = set(authorized_chain)
+                            filtered_pool = [a for a in full_chain if a in authorized_set]
+                            pure_tiers = _build_skill_priority_tiers(
+                                full_chain=filtered_pool,
+                                agent_matched_skills=agent_matched_skills,
+                                required_agent_skills=required_agent_skills,
+                                file_skill_name=file_skill_name,
+                                anchor_end_chain=anchor_end_chain,
+                            )
+                            partitions_pool = bool(pure_tiers) and (
+                                len(pure_tiers) > 1 or set(pure_tiers[0]) != set(filtered_pool)
+                            )
+                            persisted_pure_tiers = pure_tiers if partitions_pool else []
+                            thread_state_manager.set_skill_priority_tiers(
+                                ctx.input.channel_id, ctx.input.thread_ts, persisted_pure_tiers
+                            )
+                            first_speaker = orchestrator.select_first_speaker(
+                                filtered_pool,
+                                is_open_debate=ctx.is_open_debate,
+                                skill_priority_tiers=persisted_pure_tiers,
+                            )
+                            ctx.agent_key = first_speaker or filtered_pool[0]
+                            curr_remaining = [a for a in filtered_pool if a != ctx.agent_key]
                             thread_state_manager.set_remaining_agents(
                                 ctx.input.channel_id, ctx.input.thread_ts, curr_remaining
                             )
+                            workflow_round_seq = list(filtered_pool)
                     else:
-                        # Toggle is OFF or mixed skill+debate task: prioritize fully/file-authorized agents first
-                        reordered = authorized_chain + unauthorized_chain
-                        if reordered and reordered != full_chain:
-                            logger.info(
-                                f"[ROUTER] Reordering chain to place authorized agents {authorized_chain} before remaining {unauthorized_chain}."
-                            )
-                            ctx.agent_key = reordered[0]
-                            curr_remaining = reordered[1:]
+                        # Toggle is OFF or mixed skill+debate task: skill-authorized agents speak
+                        # first via persisted priority tiers, while remaining_agents keeps the
+                        # pristine workflow order (start_chain -> middle -> end_chain).
+                        priority_tiers = _build_skill_priority_tiers(
+                            full_chain=full_chain,
+                            agent_matched_skills=agent_matched_skills,
+                            required_agent_skills=required_agent_skills,
+                            file_skill_name=file_skill_name,
+                            anchor_end_chain=anchor_end_chain,
+                        )
+                        thread_state_manager.set_skill_priority_tiers(
+                            ctx.input.channel_id, ctx.input.thread_ts, priority_tiers
+                        )
+                        first_speaker = orchestrator.select_first_speaker(
+                            full_chain,
+                            is_open_debate=ctx.is_open_debate,
+                            skill_priority_tiers=priority_tiers,
+                        )
+                        if first_speaker:
+                            ctx.agent_key = first_speaker
+                            curr_remaining = [a for a in full_chain if a != first_speaker]
+                            if first_speaker not in (full_chain[0],):
+                                logger.info(
+                                    f"[ROUTER] Skill priority tiers {priority_tiers} designate {first_speaker} first; "
+                                    f"remaining_agents stays in workflow order {curr_remaining}."
+                                )
                             thread_state_manager.set_remaining_agents(
                                 ctx.input.channel_id, ctx.input.thread_ts, curr_remaining
                             )
+                        workflow_round_seq = list(full_chain)
 
             # Save and maintain round sequence for multi-round debate topologies
             if tagged and not (first_act or open_debate_act):
                 current_seq = [ctx.agent_key] + [a for a in tagged if a != ctx.agent_key]
+            elif workflow_round_seq is not None:
+                # Skill routing captured the pristine workflow order; keep round_sequence
+                # un-mangled so Round 2+ and follow-up prompts restart from start_chain.
+                current_seq = list(workflow_round_seq)
             elif ctx.agent_key:
                 current_seq = [ctx.agent_key] + thread_state_manager.get_remaining_agents(ctx.input.channel_id, ctx.input.thread_ts)
             else:

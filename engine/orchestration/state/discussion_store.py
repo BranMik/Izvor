@@ -31,7 +31,7 @@ class DiscussionStateStore:
                 cursor.execute(
                     "SELECT status, remaining_agents, custom_flow, stop_requested, rounds, round_sequence, initial_prompt, "
                     "active_prompt, is_pure_skill_task, workflow_snapshot, open_debate, consensus_reached, convergence_speakers, "
-                    "created_at, last_activity, last_user_event_ts, initiator_user_id "
+                    "skill_priority_tiers, created_at, last_activity, last_user_event_ts, initiator_user_id "
                     "FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?",
                     (channel_id, thread_ts),
                 )
@@ -55,7 +55,7 @@ class DiscussionStateStore:
                 cursor.execute(
                     "SELECT status, remaining_agents, custom_flow, stop_requested, rounds, round_sequence, "
                     "initial_prompt, active_prompt, is_pure_skill_task, workflow_snapshot, open_debate, "
-                    "consensus_reached, convergence_speakers, created_at, last_user_event_ts, initiator_user_id "
+                    "consensus_reached, convergence_speakers, skill_priority_tiers, created_at, last_user_event_ts, initiator_user_id "
                     "FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?",
                     (channel_id, thread_ts),
                 )
@@ -75,6 +75,7 @@ class DiscussionStateStore:
                     "open_debate": 0,
                     "consensus_reached": 0,
                     "convergence_speakers": "[]",
+                    "skill_priority_tiers": "[]",
                     "created_at": now,
                     "last_user_event_ts": None,
                     "initiator_user_id": None,
@@ -97,6 +98,7 @@ class DiscussionStateStore:
                     or data["open_debate"] == 1
                     or data["consensus_reached"] == 1
                     or data["convergence_speakers"] not in (None, "[]", "")
+                    or data["skill_priority_tiers"] not in (None, "[]", "")
                 )
 
                 if not has_data:
@@ -114,7 +116,7 @@ class DiscussionStateStore:
                                 stop_requested = 0, rounds = 0, round_sequence = '[]',
                                 initial_prompt = NULL, active_prompt = NULL, is_pure_skill_task = 0,
                                 workflow_snapshot = NULL, open_debate = 0, consensus_reached = 0,
-                                convergence_speakers = '[]', last_activity = ?
+                                convergence_speakers = '[]', skill_priority_tiers = '[]', last_activity = ?
                             WHERE channel_id = ? AND thread_ts = ?
                             """,
                             (now, channel_id, thread_ts),
@@ -129,9 +131,9 @@ class DiscussionStateStore:
                             channel_id, thread_ts, status, remaining_agents, custom_flow,
                             stop_requested, rounds, round_sequence, initial_prompt,
                             active_prompt, is_pure_skill_task, workflow_snapshot, open_debate,
-                            consensus_reached, convergence_speakers, created_at, last_activity,
-                            last_user_event_ts, initiator_user_id
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            consensus_reached, convergence_speakers, skill_priority_tiers,
+                            created_at, last_activity, last_user_event_ts, initiator_user_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(channel_id, thread_ts) DO UPDATE SET
                             status = excluded.status,
                             remaining_agents = excluded.remaining_agents,
@@ -146,6 +148,7 @@ class DiscussionStateStore:
                             open_debate = excluded.open_debate,
                             consensus_reached = excluded.consensus_reached,
                             convergence_speakers = excluded.convergence_speakers,
+                            skill_priority_tiers = excluded.skill_priority_tiers,
                             last_activity = excluded.last_activity,
                             last_user_event_ts = excluded.last_user_event_ts,
                             initiator_user_id = excluded.initiator_user_id;
@@ -166,6 +169,7 @@ class DiscussionStateStore:
                             data["open_debate"],
                             data["consensus_reached"],
                             data["convergence_speakers"],
+                            data["skill_priority_tiers"],
                             data["created_at"],
                             now,
                             data.get("last_user_event_ts"),
@@ -619,6 +623,43 @@ class DiscussionStateStore:
     def clear_convergence_speakers(self, channel_id: str, thread_ts: str) -> None:
         """Clears the convergence speaker streak for this thread in memory and SQLite."""
         self._update_fields(channel_id, thread_ts, convergence_speakers="[]")
+
+    def get_skill_priority_tiers(self, channel_id: str, thread_ts: str) -> list[list[str]]:
+        """Returns the persisted skill-authorized priority tiers, keeping only non-empty lists of non-empty strings."""
+        row = self._get_row(channel_id, thread_ts)
+        raw = row.get("skill_priority_tiers") if row else None
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return []
+        if not isinstance(parsed, list):
+            return []
+        tiers: list[list[str]] = []
+        for tier in parsed:
+            if not isinstance(tier, list):
+                continue
+            cleaned = [str(a) for a in tier if a]
+            if cleaned:
+                tiers.append(cleaned)
+        return tiers
+
+    def set_skill_priority_tiers(self, channel_id: str, thread_ts: str, tiers: list[list[str]]) -> None:
+        """Normalizes and persists skill-authorized priority tiers (dedup within tier, drop empty tiers)."""
+        normalized: list[list[str]] = []
+        for tier in tiers or []:
+            cleaned = list(dict.fromkeys(str(a) for a in tier if a))
+            if cleaned:
+                normalized.append(cleaned)
+        self._update_fields(channel_id, thread_ts, skill_priority_tiers=json.dumps(normalized))
+        logger.info(
+            f"[DISCUSSION STORE] Set skill priority tiers for {(channel_id, thread_ts)}: {normalized}"
+        )
+
+    def clear_skill_priority_tiers(self, channel_id: str, thread_ts: str) -> None:
+        """Clears the skill-authorized priority tiers for this thread."""
+        self._update_fields(channel_id, thread_ts, skill_priority_tiers="[]")
 
     def clear_thread(
         self,

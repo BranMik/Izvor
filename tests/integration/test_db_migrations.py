@@ -390,3 +390,111 @@ def test_fresh_baseline_schema_includes_v15_columns(tmp_path: Path):
         chk_cols = {row["name"] for row in conn.execute("PRAGMA table_info(turn_checkpoints)").fetchall()}
     assert {"last_user_event_ts", "initiator_user_id"} <= session_cols
     assert {"initiator_user_id", "intermediate_msg_ts"} <= chk_cols
+
+
+def test_migration_v15_to_v16_adds_skill_priority_tiers_column(tmp_path: Path):
+    """Plan 274: Migration 16 (v15 -> v16) adds skill_priority_tiers TEXT NOT NULL DEFAULT '[]'
+    to thread_sessions; DiscussionStateStore set/get/clear round-trips and tombstones cleanly."""
+    import sqlite3
+    from core.database import db_manager
+    from orchestration.state.discussion_store import DiscussionStateStore
+
+    db_file = tmp_path / "v15_skill_tiers.db"
+    conn = sqlite3.connect(db_file)
+    conn.execute("PRAGMA user_version = 15;")
+    conn.execute(
+        """
+        CREATE TABLE thread_sessions (
+            channel_id TEXT NOT NULL,
+            thread_ts TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('active', 'paused', 'completed')),
+            remaining_agents TEXT DEFAULT NULL,
+            custom_flow INTEGER NOT NULL DEFAULT 0,
+            stop_requested INTEGER NOT NULL DEFAULT 0,
+            rounds INTEGER NOT NULL DEFAULT 0,
+            round_sequence TEXT NOT NULL DEFAULT '[]',
+            initial_prompt TEXT,
+            created_at REAL NOT NULL,
+            last_activity REAL NOT NULL,
+            workflow_snapshot TEXT DEFAULT NULL,
+            open_debate BOOLEAN NOT NULL DEFAULT 0,
+            consensus_reached BOOLEAN NOT NULL DEFAULT 0,
+            convergence_speakers TEXT NOT NULL DEFAULT '[]',
+            active_prompt TEXT DEFAULT NULL,
+            is_pure_skill_task INTEGER NOT NULL DEFAULT 0,
+            last_user_event_ts REAL DEFAULT NULL,
+            initiator_user_id TEXT DEFAULT NULL,
+            PRIMARY KEY (channel_id, thread_ts)
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO thread_sessions (channel_id, thread_ts, status, created_at, last_activity) VALUES ('C_V15', 't.1', 'active', 1.0, 2.0);"
+    )
+    conn.commit()
+    conn.close()
+
+    orig_db_path = db_manager.db_path
+    try:
+        db_manager.configure_paths(db_file)
+        with db_manager.get_connection() as migrated_conn:
+            ver = migrated_conn.execute("PRAGMA user_version;").fetchone()[0]
+            assert ver == MIGRATIONS[-1][0]
+            assert ver >= 16
+            cols = {
+                row["name"]: row
+                for row in migrated_conn.execute("PRAGMA table_info(thread_sessions)").fetchall()
+            }
+            assert "skill_priority_tiers" in cols
+            assert cols["skill_priority_tiers"]["dflt_value"] == "'[]'"
+            # Pre-existing rows survive with the '[]' default
+            row = migrated_conn.execute(
+                "SELECT skill_priority_tiers FROM thread_sessions WHERE channel_id = 'C_V15';"
+            ).fetchone()
+            assert row["skill_priority_tiers"] == "[]"
+
+        store = DiscussionStateStore()
+        assert store.get_skill_priority_tiers("C_V15", "t.1") == []
+        # set normalizes (dedups within tier, drops empty tiers/non-strings) and round-trips
+        store.set_skill_priority_tiers("C_V15", "t.1", [["agent-10009", "agent-10009", ""], [], ["agent-10010"]])
+        assert store.get_skill_priority_tiers("C_V15", "t.1") == [["agent-10009"], ["agent-10010"]]
+        store.clear_skill_priority_tiers("C_V15", "t.1")
+        assert store.get_skill_priority_tiers("C_V15", "t.1") == []
+
+        # Malformed JSON reads back as []
+        with db_manager.get_connection() as c:
+            c.execute(
+                "UPDATE thread_sessions SET skill_priority_tiers = 'not-json' WHERE channel_id = 'C_V15' AND thread_ts = 't.1';"
+            )
+        assert store.get_skill_priority_tiers("C_V15", "t.1") == []
+
+        # Tombstone: a row whose only data is skill_priority_tiers is tombstoned to '[]' on clear
+        store.set_skill_priority_tiers("C_TOMB", "t.2", [["agent-10009"]])
+        assert store.get_skill_priority_tiers("C_TOMB", "t.2") == [["agent-10009"]]
+        store.clear_skill_priority_tiers("C_TOMB", "t.2")
+        assert store.get_skill_priority_tiers("C_TOMB", "t.2") == []
+        with db_manager.get_connection() as c:
+            tomb = c.execute(
+                "SELECT status, skill_priority_tiers FROM thread_sessions WHERE channel_id = 'C_TOMB' AND thread_ts = 't.2';"
+            ).fetchone()
+            assert tomb["status"] == "completed"
+            assert tomb["skill_priority_tiers"] == "[]"
+
+        # Idempotent: a brand-new manager over the same file is a no-op at the current version
+        mgr2 = DatabaseManager(db_path=db_file)
+        mgr2.init_db()
+        with mgr2.get_connection() as again:
+            assert again.execute("PRAGMA user_version;").fetchone()[0] == MIGRATIONS[-1][0]
+    finally:
+        db_manager.configure_paths(orig_db_path)
+
+
+def test_fresh_baseline_schema_includes_skill_priority_tiers(tmp_path: Path):
+    """Fresh DBs (baseline CREATE TABLE) must expose skill_priority_tiers like migrated DBs."""
+    db_file = tmp_path / "fresh_v16.db"
+    mgr = DatabaseManager(db_path=db_file)
+    mgr.init_db()
+    with mgr.get_connection() as conn:
+        cols = {row["name"]: row for row in conn.execute("PRAGMA table_info(thread_sessions)").fetchall()}
+    assert "skill_priority_tiers" in cols
+    assert cols["skill_priority_tiers"]["dflt_value"] == "'[]'"

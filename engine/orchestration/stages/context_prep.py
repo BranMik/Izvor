@@ -247,6 +247,9 @@ class ContextPrepStage:
                 agents_map=settings_manager.agents_config or AGENTS_CONFIG,
                 standby_agents=standby_set,
             )
+            skill_priority_tiers = thread_state_manager.get_skill_priority_tiers(
+                ctx.input.channel_id, ctx.input.thread_ts
+            )
             (
                 ctx.next_designated_agent,
                 ctx.eligible_remaining_agents,
@@ -255,6 +258,7 @@ class ContextPrepStage:
                 is_custom_flow=ctx.is_custom_flow,
                 is_open_debate=ctx.is_open_debate,
                 current_speaker=ctx.agent_key,
+                skill_priority_tiers=skill_priority_tiers,
             )
         elif not ctx.force_termination and not ctx.remaining and active_rounds > 1:
             round_seq = thread_state_manager.get_round_sequence(

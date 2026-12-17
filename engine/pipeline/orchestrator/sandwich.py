@@ -61,16 +61,63 @@ class SandwichOrchestrator:
         # Combine into complete remaining sequence (standby agents enter dynamically via stress-test)
         return start + middle + end
 
+    def _resolve_pool_phase(
+        self,
+        pool: list[str],
+        *,
+        is_custom_flow: bool,
+        is_open_debate: bool,
+        standby_set: set[str],
+    ) -> tuple[str | None, list[str]]:
+        """
+        Explicit set-based phase partitioning of a pool: start_chain -> middle -> end_chain.
+        Replaces the fragile first-middle-index heuristic so workflow topology order is
+        honored regardless of where members sit inside the pool.
+        """
+        if not pool:
+            return None, []
+
+        if is_open_debate:
+            return (pool[0] if len(pool) == 1 else None), list(pool)
+
+        if is_custom_flow or self.mode == OrchestrationMode.FIXED:
+            return pool[0], [pool[0]]
+
+        start_set = set(self.start_chain)
+        end_set = set(self.end_chain)
+
+        # Members are taken in pool order (in pristine workflow pools this matches the
+        # configured chain order, and it never promotes an already-speaking duplicate).
+        # Agents present in BOTH chains resolve to the end partition: their start-chain
+        # copy is popped when the start phase runs, so the surviving copy is the closer.
+        pool_start = [k for k in pool if k in start_set and k not in end_set]
+        if pool_start:
+            return pool_start[0], [pool_start[0]]
+
+        pool_middle = [k for k in pool if k not in start_set and k not in end_set and k not in standby_set]
+        if pool_middle:
+            return (pool_middle[0] if len(pool_middle) == 1 else None), list(pool_middle)
+
+        pool_end = [k for k in pool if k in end_set]
+        if pool_end:
+            return pool_end[0], [pool_end[0]]
+
+        return pool[0], [pool[0]]
+
     def get_phase_info(
         self,
         remaining_pool: list[str],
         is_custom_flow: bool = False,
         is_open_debate: bool = False,
         current_speaker: str | None = None,
+        skill_priority_tiers: list[list[str]] | None = None,
     ) -> tuple[str | None, list[str]]:
         """
         Determines the designated next agent and eligible remaining agents for prompt injection
         and nomination enforcement based on the current topology phase.
+        `skill_priority_tiers` is a read-only per-round priority filter: the first tier that still
+        has members in `remaining_pool` is phase-partitioned first, decoupling skill-authorized
+        prioritization from the workflow queue order held in `remaining_pool`.
         Returns: (designated_next_agent, eligible_remaining_agents)
         """
         if not remaining_pool:
@@ -99,19 +146,18 @@ class SandwichOrchestrator:
         ):
             return remaining_pool[0], [remaining_pool[0]]
 
-        if is_open_debate:
-            designated = remaining_pool[0] if len(remaining_pool) == 1 else None
-            return designated, list(remaining_pool)
-
-        if is_custom_flow or self.mode == OrchestrationMode.FIXED:
-            return remaining_pool[0], [remaining_pool[0]]
-
         start_set = set(self.start_chain)
         end_set = set(self.end_chain)
 
         # 2. When Arbitrator is currently speaking and middle pool specialists remain:
         # Allow nominating any remaining middle-pool specialist (Verdict B) or closing chain (Verdict A)
-        if current_speaker and (current_speaker in standby_set or current_speaker == arbitrator_key):
+        if (
+            current_speaker
+            and not is_open_debate
+            and not is_custom_flow
+            and self.mode != OrchestrationMode.FIXED
+            and (current_speaker in standby_set or current_speaker == arbitrator_key)
+        ):
             remaining_middle = [
                 k for k in remaining_pool if k not in start_set and k not in end_set and k not in standby_set
             ]
@@ -119,21 +165,42 @@ class SandwichOrchestrator:
                 eligible = list(remaining_middle) + (self.end_chain[:1] if self.end_chain else [])
                 return None, eligible
 
-        middle_pool_set = (
-            {k for k in self.agents_map if k not in start_set and k not in end_set and k not in standby_set}
-            if self.agents_map
-            else {k for k in remaining_pool if k not in start_set and k not in end_set and k not in standby_set}
+        # 3. Skill-priority pass: first persisted tier that still has speakers left in the pool wins.
+        for tier in skill_priority_tiers or ():
+            tier_set = set(tier)
+            active_priority = [k for k in remaining_pool if k in tier_set]
+            if active_priority:
+                return self._resolve_pool_phase(
+                    active_priority,
+                    is_custom_flow=is_custom_flow,
+                    is_open_debate=is_open_debate,
+                    standby_set=standby_set,
+                )
+
+        # 4. Normal workflow phase partitioning on the pristine remaining pool.
+        return self._resolve_pool_phase(
+            remaining_pool,
+            is_custom_flow=is_custom_flow,
+            is_open_debate=is_open_debate,
+            standby_set=standby_set,
         )
 
-        remaining_middle = [k for k in remaining_pool if k in middle_pool_set]
-
-        if remaining_middle:
-            first_middle_idx = next(i for i, k in enumerate(remaining_pool) if k in middle_pool_set)
-            if first_middle_idx > 0:
-                return remaining_pool[0], [remaining_pool[0]]
-            else:
-                eligible = list(remaining_middle)
-                designated = remaining_middle[0] if len(remaining_middle) == 1 else None
-                return designated, eligible
-
-        return remaining_pool[0], [remaining_pool[0]]
+    def select_first_speaker(
+        self,
+        full_pool: list[str],
+        *,
+        is_custom_flow: bool = False,
+        is_open_debate: bool = False,
+        skill_priority_tiers: list[list[str]] | None = None,
+    ) -> str | None:
+        """
+        Picks the deterministic first speaker for a fresh turn: the designated agent from
+        get_phase_info, else the first eligible agent, else the first member of full_pool.
+        """
+        designated, eligible = self.get_phase_info(
+            full_pool,
+            is_custom_flow=is_custom_flow,
+            is_open_debate=is_open_debate,
+            skill_priority_tiers=skill_priority_tiers,
+        )
+        return designated or (eligible[0] if eligible else (full_pool[0] if full_pool else None))

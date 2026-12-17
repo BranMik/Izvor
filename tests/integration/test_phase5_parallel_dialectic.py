@@ -726,3 +726,202 @@ async def test_da1_08_case_b_reverse_approval_order_and_case_c_no_end_chain():
             set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False)
         thread_state_manager.cleanup_thread("C_DA108_B", "1700010002.0001")
         thread_state_manager.cleanup_thread("C_DA108_C", "1700010003.0001")
+
+
+def test_scatter_gather_two_wave_skill_priority_execution():
+    """Plan 274: with skill_priority_tiers persisted, SCATTER_GATHER runs one parallel wave per
+    tier (Wave 1) whose evidence lands in accumulated_history before the remaining
+    non-priority scatter agents run in parallel Wave 2; Gather (end_chain) sees everything."""
+    from orchestration.agent_router import orchestrate_discussion
+
+    channel_id = "C_SG_TWOWAVE"
+    thread_ts = "1700020001.0001"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    thread_state_manager.set_initial_prompt(channel_id, thread_ts, "Research the caching layer")
+    thread_state_manager.set_remaining_agents(
+        channel_id, thread_ts, ["agent-10002", "agent-10003", "agent-10004", "agent-10006"]
+    )
+    thread_state_manager.set_skill_priority_tiers(channel_id, thread_ts, [["agent-10002", "agent-10003"]])
+
+    orig_mode = get_orchestration_mode()
+    orig_sandwich = get_sandwich_config()
+
+    try:
+        set_orchestration_mode("scatter_gather", save=False)
+        set_sandwich_config(["agent-10001"], ["agent-10006"])
+
+        calls = []
+
+        async def fake_exec(**kwargs):
+            agent_k = kwargs.get("target_agent_override") or "agent-10001"
+            hist = kwargs.get("in_memory_history", [])
+            calls.append({"agent": agent_k, "hist_len": len(hist)})
+            await asyncio.sleep(0.01)
+            return {
+                "ok": True,
+                "final_text": f"Response from {agent_k}",
+                "username": agent_k,
+                "displayname": agent_k,
+            }
+
+        async def fake_fetch_history(*args, **kwargs):
+            return []
+
+        with (
+            patch("orchestration.agent_router.process_and_respond", fake_exec),
+            patch("orchestration.agent_router.fetch_thread_history", fake_fetch_history),
+        ):
+            res = asyncio.run(
+                orchestrate_discussion(channel_id=channel_id, thread_ts=thread_ts, raw_text="Research the caching layer")
+            )
+
+        assert res is not None
+        wave1 = [c for c in calls if c["agent"] in ("agent-10002", "agent-10003")]
+        wave2 = [c for c in calls if c["agent"] == "agent-10004"]
+        gather = [c for c in calls if c["agent"] == "agent-10006"]
+        # Wave 1 runs concurrently with identical pre-wave snapshots (user prompt + turn 1)
+        assert len(wave1) == 2
+        assert all(c["hist_len"] == 2 for c in wave1)
+        # Wave 2 runs after Wave 1 and sees all Wave 1 responses (2 + 2 = 4)
+        assert len(wave2) == 1
+        assert wave2[0]["hist_len"] == 4
+        # Gather (end_chain) receives everything (4 + 1 wave-2 response = 5)
+        assert len(gather) == 1
+        assert gather[0]["hist_len"] == 5
+        # Waves execute sequentially: wave1 < wave2 < gather
+        order = [c["agent"] for c in calls]
+        assert max(order.index(a) for a in ("agent-10002", "agent-10003")) < order.index("agent-10004")
+        assert order.index("agent-10004") < order.index("agent-10006")
+        # Completion clears the persisted tiers
+        assert thread_state_manager.get_skill_priority_tiers(channel_id, thread_ts) == []
+    finally:
+        set_orchestration_mode(orig_mode, save=False)
+        if orig_sandwich:
+            set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []))
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+def test_scatter_gather_empty_tiers_single_wave_parity():
+    """Plan 274 parity: with empty skill_priority_tiers, all scatter agents run in a single
+    parallel wave with identical snapshots (exact prior behavior)."""
+    from orchestration.agent_router import orchestrate_discussion
+
+    channel_id = "C_SG_PARITY"
+    thread_ts = "1700020002.0001"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    thread_state_manager.set_initial_prompt(channel_id, thread_ts, "Investigate failover")
+    thread_state_manager.set_remaining_agents(
+        channel_id, thread_ts, ["agent-10002", "agent-10003", "agent-10004", "agent-10006"]
+    )
+    assert thread_state_manager.get_skill_priority_tiers(channel_id, thread_ts) == []
+
+    orig_mode = get_orchestration_mode()
+    orig_sandwich = get_sandwich_config()
+
+    try:
+        set_orchestration_mode("scatter_gather", save=False)
+        set_sandwich_config(["agent-10001"], ["agent-10006"])
+
+        calls = []
+
+        async def fake_exec(**kwargs):
+            agent_k = kwargs.get("target_agent_override") or "agent-10001"
+            hist = kwargs.get("in_memory_history", [])
+            calls.append({"agent": agent_k, "hist_len": len(hist)})
+            await asyncio.sleep(0.01)
+            return {"ok": True, "final_text": f"Response from {agent_k}", "username": agent_k, "displayname": agent_k}
+
+        async def fake_fetch_history(*args, **kwargs):
+            return []
+
+        with (
+            patch("orchestration.agent_router.process_and_respond", fake_exec),
+            patch("orchestration.agent_router.fetch_thread_history", fake_fetch_history),
+        ):
+            asyncio.run(
+                orchestrate_discussion(channel_id=channel_id, thread_ts=thread_ts, raw_text="Investigate failover")
+            )
+
+        scatter = [c for c in calls if c["agent"] in ("agent-10002", "agent-10003", "agent-10004")]
+        gather = [c for c in calls if c["agent"] == "agent-10006"]
+        # Single wave: all scatter branches see the identical pre-scatter snapshot
+        assert len(scatter) == 3
+        assert all(c["hist_len"] == 2 for c in scatter)
+        # Gather sees user prompt + turn 1 + 3 scatter responses = 5
+        assert len(gather) == 1
+        assert gather[0]["hist_len"] == 5
+    finally:
+        set_orchestration_mode(orig_mode, save=False)
+        if orig_sandwich:
+            set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []))
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_scatter_gather_wave1_hitl_halt_prunes_only_wave1_branches():
+    """Plan 274: a HITL halt in Wave 1 prunes completed + checkpointed Wave 1 agents while
+    Wave 2 agents and the end_chain stay queued in remaining_agents."""
+    from orchestration.discussion_loop import DiscussionLoop
+    from core.domain import TurnCheckpoint
+
+    ch = "C_SG_W1HITL"
+    ts = "1700020003.0001"
+    orig_mode = get_orchestration_mode()
+    orig_sandwich = get_sandwich_config()
+    thread_state_manager.cleanup_thread(ch, ts)
+
+    async def _noop_sleep(_sec: float) -> None:
+        return None
+
+    try:
+        set_orchestration_mode("scatter_gather", save=False)
+        set_sandwich_config(["agent-10001"], ["agent-10006"], save=False)
+        thread_state_manager.set_remaining_agents(ch, ts, ["agent-10002", "agent-10003", "agent-10006"])
+        thread_state_manager.set_skill_priority_tiers(ch, ts, [["agent-10002"]])
+
+        chk = TurnCheckpoint(
+            checkpoint_id="chk_sg_w1",
+            session_id=f"{ch}:{ts}",
+            channel_id=ch,
+            thread_ts=ts,
+            agent_key="agent-10002",
+            pause_reason="hitl",
+            messages=[{"role": "user", "content": "approve please"}],
+            accumulated_history=[{"role": "user", "content": "topic"}],
+            expires_at=time.time() + 3600.0,
+        )
+        turn_checkpoint_store.save_checkpoint(chk)
+
+        executed: list[str] = []
+
+        async def fake_exec(**kwargs):
+            target = kwargs.get("target_agent_override") or "agent-10001"
+            executed.append(target)
+            if target == "agent-10002":
+                return {
+                    "ok": True,
+                    "agent_key": target,
+                    "waiting_hitl": True,
+                    "halted": True,
+                    "checkpoint_id": "chk_sg_w1",
+                    "final_text": "Wave 1 paused for approval",
+                }
+            return {"ok": True, "agent_key": target, "final_text": f"Done by {target}"}
+
+        loop = DiscussionLoop(turn_executor=fake_exec, sleep_fn=_noop_sleep)
+        with patch("orchestration.discussion_loop.fetch_thread_history", AsyncMock(return_value=[])):
+            res = await loop.run(channel_id=ch, thread_ts=ts, initial_raw_text="Topic")
+
+        assert res.get("waiting_hitl") is True
+        # Wave 1 (agent-10002) halted: pruned; Wave 2 (agent-10003) + end_chain (agent-10006) remain queued
+        assert thread_state_manager.get_remaining_agents(ch, ts) == ["agent-10003", "agent-10006"]
+        assert thread_state_manager.discussion.is_paused(ch, ts) is True
+        # Wave 2 and Gather never executed
+        assert "agent-10003" not in executed
+        assert "agent-10006" not in executed
+        assert set(executed) == {"agent-10001", "agent-10002"}
+    finally:
+        set_orchestration_mode(orig_mode, save=False)
+        if orig_sandwich:
+            set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False)
+        thread_state_manager.cleanup_thread(ch, ts)

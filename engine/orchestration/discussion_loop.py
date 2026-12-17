@@ -228,7 +228,7 @@ class DiscussionLoop:
                             f"[ORCHESTRATOR] Entering Parallel Scatter Phase for {thread_key}: running {scatter_agents} concurrently."
                         )
 
-                        async def _run_scatter_branch(agent_k: str) -> ScatterBranchResult:
+                        async def _run_scatter_branch(agent_k: str, pre_wave_remaining: list[str]) -> ScatterBranchResult:
                             from config_store.app_settings import (
                                 get_circuit_breaker_threshold,
                                 get_daily_budget_usd,
@@ -281,9 +281,9 @@ class DiscussionLoop:
                                 if "isolated_branch" in sig_params or has_var_keyword:
                                     branch_kwargs["isolated_branch"] = True
                                 if "branch_remaining" in sig_params or has_var_keyword:
-                                    # DA-204: branch-local remaining view from the pre-scatter snapshot;
-                                    # only the post-scatter authoritative write mutates the shared row.
-                                    branch_kwargs["branch_remaining"] = list(remaining)
+                                    # DA-204: branch-local remaining view from the pre-wave snapshot;
+                                    # only the post-wave authoritative write mutates the shared row.
+                                    branch_kwargs["branch_remaining"] = list(pre_wave_remaining)
 
                                 res = await self.turn_executor(**branch_kwargs)
                                 return ScatterBranchResult(agent_key=agent_k, response=res, error=None)
@@ -299,96 +299,136 @@ class DiscussionLoop:
                                     reservation_id=reservation_key,
                                 )
 
-                        branch_tasks: list[asyncio.Task[ScatterBranchResult]] = []
-                        async with asyncio.TaskGroup() as tg:
-                            for a in scatter_agents:
-                                branch_tasks.append(tg.create_task(_run_scatter_branch(a)))
+                        async def _run_scatter_wave(
+                            wave_agents: list[str],
+                            pre_wave_remaining: list[str],
+                        ) -> tuple[dict[str, Any] | None, set[str], list[tuple[dict[str, Any], str]]]:
+                            """Runs one parallel scatter wave and reduces completed (non-halted) branches
+                            into accumulated_history BEFORE reporting any halted branch (CB-03).
+                            Returns (halted_response_or_None, completed_agents, halted_branches)."""
+                            nonlocal last_res
+                            wave_tasks: list[asyncio.Task[ScatterBranchResult]] = []
+                            async with asyncio.TaskGroup() as tg:
+                                for a in wave_agents:
+                                    wave_tasks.append(tg.create_task(_run_scatter_branch(a, pre_wave_remaining)))
+                            wave_results: list[ScatterBranchResult] = [t.result() for t in wave_tasks]
 
-                        scatter_results: list[ScatterBranchResult] = [t.result() for t in branch_tasks]
+                            halted_branches: list[tuple[dict[str, Any], str]] = []
+                            completed_wave_agents: set[str] = set()
+                            halted_res: dict[str, Any] | None = None
+                            for s_res in wave_results:
+                                resp = s_res.response
+                                if isinstance(resp, dict) and (
+                                    resp.get("waiting_hitl")
+                                    or resp.get("clarification_question")
+                                    or resp.get("halted")
+                                    or resp.get("circuit_breaker_triggered")
+                                    or resp.get("cancelled")
+                                ):
+                                    halted_branches.append((resp, s_res.agent_key))
+                                    if halted_res is None:
+                                        halted_res = resp
+                                    continue
 
-                        # Reduce completed (non-halted) branches into history BEFORE returning on any halted branch (CB-03)
-                        halted_branches: list[tuple[dict[str, Any], str]] = []
-                        completed_scatter_agents: set[str] = set()
-                        for s_res in scatter_results:
-                            resp = s_res.response
-                            if isinstance(resp, dict) and (
-                                resp.get("waiting_hitl")
-                                or resp.get("clarification_question")
-                                or resp.get("halted")
-                                or resp.get("circuit_breaker_triggered")
-                                or resp.get("cancelled")
-                            ):
-                                halted_branches.append((resp, s_res.agent_key))
-                                continue
-
-                            if (
-                                isinstance(resp, dict)
-                                and resp.get("ok", True) is not False
-                                and "final_text" in resp
-                            ):
-                                s_name = resp.get("displayname", resp.get("username", "Unknown Agent"))
-                                accumulated_history.append(
-                                    {
-                                        "role": "assistant",
-                                        "content": f"[{s_name}]: {resp['final_text']}",
-                                    }
-                                )
-                                spoken_agents.add(s_res.agent_key)
-                                completed_scatter_agents.add(s_res.agent_key)
-                                last_res = resp
-                            elif s_res.error:
-                                logger.warning(
-                                    f"[ORCHESTRATOR] Scatter branch {s_res.agent_key} error noted: {s_res.error}"
-                                )
-
-                        if halted_branches:
-                            if completed_scatter_agents:
-                                try:
-                                    from services.flat_history_recorder import async_record_flat_history
-
-                                    init_p = (
-                                        thread_state_manager.get_initial_prompt(channel_id, thread_ts)
-                                        or initial_raw_text
+                                if (
+                                    isinstance(resp, dict)
+                                    and resp.get("ok", True) is not False
+                                    and "final_text" in resp
+                                ):
+                                    s_name = resp.get("displayname", resp.get("username", "Unknown Agent"))
+                                    accumulated_history.append(
+                                        {
+                                            "role": "assistant",
+                                            "content": f"[{s_name}]: {resp['final_text']}",
+                                        }
                                     )
-                                    await async_record_flat_history(
-                                        channel_id=channel_id,
-                                        thread_ts=thread_ts,
-                                        initial_prompt=init_p,
-                                        messages=accumulated_history,
+                                    spoken_agents.add(s_res.agent_key)
+                                    completed_wave_agents.add(s_res.agent_key)
+                                    last_res = resp
+                                elif s_res.error:
+                                    logger.warning(
+                                        f"[ORCHESTRATOR] Scatter branch {s_res.agent_key} error noted: {s_res.error}"
                                     )
-                                except Exception as e:  # noqa: BLE001
-                                    logger.debug(f"[ORCHESTRATOR] Partial flat history sync exception: {e}")
 
-                            from services.turn_checkpoint_store import turn_checkpoint_store
+                            if halted_branches:
+                                if completed_wave_agents:
+                                    try:
+                                        from services.flat_history_recorder import async_record_flat_history
 
-                            halted_res, halted_agent = halted_branches[0]
-                            for h_resp, _ in halted_branches:
-                                h_chk_id = h_resp.get("checkpoint_id")
-                                if h_chk_id:
-                                    turn_checkpoint_store.update_accumulated_history(h_chk_id, accumulated_history)
+                                        init_p = (
+                                            thread_state_manager.get_initial_prompt(channel_id, thread_ts)
+                                            or initial_raw_text
+                                        )
+                                        await async_record_flat_history(
+                                            channel_id=channel_id,
+                                            thread_ts=thread_ts,
+                                            initial_prompt=init_p,
+                                            messages=accumulated_history,
+                                        )
+                                    except Exception as e:  # noqa: BLE001
+                                        logger.debug(f"[ORCHESTRATOR] Partial flat history sync exception: {e}")
 
-                            # DA1-08 (DEEP-212): prune ALL checkpointed halted branches (not just the
-                            # first) so no paused sibling is left in remaining_agents to be re-run.
-                            pruned_agents = set(completed_scatter_agents)
-                            checkpointed_halted = False
-                            for h_res, h_agent in halted_branches:
-                                if h_res.get("checkpoint_id"):
-                                    pruned_agents.add(h_agent)
-                                    checkpointed_halted = True
-                            remaining_on_pause = [a for a in remaining if a not in pruned_agents]
-                            thread_state_manager.set_remaining_agents(channel_id, thread_ts, remaining_on_pause)
-                            if checkpointed_halted:
-                                thread_state_manager.discussion.set_paused(channel_id, thread_ts, True)
-                            logger.info(
-                                f"[ORCHESTRATOR] Scatter branch {halted_agent} triggered halt/HITL "
-                                f"(pruned completed siblings: {sorted(completed_scatter_agents)}, "
-                                f"checkpointed halted: {sorted(a for h, a in halted_branches if h.get('checkpoint_id'))}). "
-                                f"Halting scatter-gather sequence."
+                                from services.turn_checkpoint_store import turn_checkpoint_store
+
+                                for h_resp, _ in halted_branches:
+                                    h_chk_id = h_resp.get("checkpoint_id")
+                                    if h_chk_id:
+                                        turn_checkpoint_store.update_accumulated_history(h_chk_id, accumulated_history)
+
+                            return halted_res, completed_wave_agents, halted_branches
+
+                        # Partition scatter agents into ordered parallel waves: one wave per persisted
+                        # skill-priority tier that still has members (so their evidence lands in
+                        # accumulated_history and the round evidence store before unauthorized
+                        # specialists run), then one final wave for the remaining non-priority agents.
+                        # With empty tiers this degrades to a single wave — exact parity with the
+                        # previous single-wave scatter behavior.
+                        skill_priority_tiers = thread_state_manager.get_skill_priority_tiers(channel_id, thread_ts)
+                        scatter_waves: list[list[str]] = []
+                        consumed: set[str] = set()
+                        for tier in skill_priority_tiers:
+                            wave = [a for a in scatter_agents if a in set(tier) and a not in consumed]
+                            if wave:
+                                scatter_waves.append(wave)
+                                consumed.update(wave)
+                        rest_wave = [a for a in scatter_agents if a not in consumed]
+                        if rest_wave:
+                            scatter_waves.append(rest_wave)
+                        if not scatter_waves:
+                            scatter_waves = [list(scatter_agents)]
+
+                        for wave in scatter_waves:
+                            wave_halted_res, completed_wave_agents, halted_branches = await _run_scatter_wave(
+                                wave, list(remaining)
                             )
-                            return halted_res
+                            if wave_halted_res is not None:
+                                # DA1-08 (DEEP-212): prune ALL completed + checkpointed halted branches
+                                # of THIS wave so no paused sibling is left in remaining_agents to be
+                                # re-run; subsequent waves and the end_chain stay queued.
+                                pruned_agents = set(completed_wave_agents)
+                                checkpointed_halted = False
+                                for h_res, h_agent in halted_branches:
+                                    if h_res.get("checkpoint_id"):
+                                        pruned_agents.add(h_agent)
+                                        checkpointed_halted = True
+                                remaining_on_pause = [a for a in remaining if a not in pruned_agents]
+                                thread_state_manager.set_remaining_agents(channel_id, thread_ts, remaining_on_pause)
+                                if checkpointed_halted:
+                                    thread_state_manager.discussion.set_paused(channel_id, thread_ts, True)
+                                halted_agent = halted_branches[0][1]
+                                logger.info(
+                                    f"[ORCHESTRATOR] Scatter branch {halted_agent} triggered halt/HITL "
+                                    f"(pruned completed wave siblings: {sorted(completed_wave_agents)}, "
+                                    f"checkpointed halted: {sorted(a for h, a in halted_branches if h.get('checkpoint_id'))}). "
+                                    f"Halting scatter-gather sequence."
+                                )
+                                return wave_halted_res
+                            # Wave finished cleanly: persist the reduced queue so the next wave's
+                            # branches see this wave's responses in accumulated_history + evidence.
+                            remaining = [a for a in remaining if a not in wave]
+                            thread_state_manager.set_remaining_agents(channel_id, thread_ts, remaining)
 
-                        remaining_after = [a for a in remaining if a not in scatter_agents]
-                        thread_state_manager.set_remaining_agents(channel_id, thread_ts, remaining_after)
+                        remaining_after = list(remaining)
 
                         # Gather & Synthesis Phase: execute the complete end_chain
                         exec_sig_gather = inspect.signature(self.turn_executor)
@@ -462,6 +502,9 @@ class DiscussionLoop:
                                 thread_state_manager.set_remaining_agents(channel_id, thread_ts, round_seq)
                                 thread_state_manager.set_consensus_reached(channel_id, thread_ts, False)
                                 thread_state_manager.clear_convergence_speakers(channel_id, thread_ts)
+                                # Round N+1 follows the clean workflow sequence; Round 1
+                                # skill-priority tiers no longer apply once evidence is persisted.
+                                thread_state_manager.clear_skill_priority_tiers(channel_id, thread_ts)
                                 # Verified round evidence is preserved across scatter-gather rounds so
                                 # later rounds and the InternalRevisor retain earlier ground truth.
                                 next_prompt = (

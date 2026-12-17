@@ -115,15 +115,15 @@ def test_sandwich_orchestrator_deterministic_phases(mock_agents_config):
     orchestrator = SandwichOrchestrator(
         mode="sandwich",
         start_chain=["agent-10008", "agent-10005"],
-        end_chain=["agent-10008"],
+        end_chain=["agent-10006"],
         agents_map=mock_agents_config,
     )
 
-    available = ["agent-10008", "agent-10005", "agent-10011", "agent-10001"]
+    available = ["agent-10008", "agent-10005", "agent-10011", "agent-10001", "agent-10006"]
     initial_seq = orchestrator.build_initial_sequence(available)
-    assert initial_seq == ["agent-10008", "agent-10005", "agent-10011", "agent-10001", "agent-10008"]
+    assert initial_seq == ["agent-10008", "agent-10005", "agent-10011", "agent-10001", "agent-10006"]
 
-    # Phase 1: Start Chain turn 1 (SecurityArchitect)
+    # Phase 1: Start Chain turn 1 (SecurityArchitect) — set-based start partition forces it
     desig1, elig1 = orchestrator.get_phase_info(initial_seq)
     assert desig1 == "agent-10008"
     assert elig1 == ["agent-10008"]
@@ -134,23 +134,50 @@ def test_sandwich_orchestrator_deterministic_phases(mock_agents_config):
     assert desig2 == "agent-10005"
     assert elig2 == ["agent-10005"]
 
-    # Phase 2: Middle pool open debate with multiple agents
-    rem_middle = rem_start_2[1:]  # ["agent-10011", "agent-10001", "agent-10008"]
+    # Phase 2: Middle pool open debate with multiple agents (start drained -> free nomination)
+    rem_middle = rem_start_2[1:]  # ["agent-10011", "agent-10001", "agent-10006"]
     desig_mid, elig_mid = orchestrator.get_phase_info(rem_middle)
     assert desig_mid is None
     assert elig_mid == ["agent-10011", "agent-10001"]
 
     # Phase 2: Middle pool with single remaining specialist
-    rem_mid_single = ["agent-10001", "agent-10008"]
+    rem_mid_single = ["agent-10001", "agent-10006"]
     desig_single, elig_single = orchestrator.get_phase_info(rem_mid_single)
     assert desig_single == "agent-10001"
     assert elig_single == ["agent-10001"]
 
-    # Phase 3: End Chain
-    rem_end = ["agent-10008"]
+    # Phase 3: End Chain (end-chain member is forced once start+middle are drained)
+    rem_end = ["agent-10006"]
     desig_end, elig_end = orchestrator.get_phase_info(rem_end)
-    assert desig_end == "agent-10008"
-    assert elig_end == ["agent-10008"]
+    assert desig_end == "agent-10006"
+    assert elig_end == ["agent-10006"]
+
+
+def test_sandwich_orchestrator_set_based_partition_beats_position_heuristic(mock_agents_config):
+    """Explicit start -> middle -> end set partitioning: an end-chain member sitting at the
+    front of a mangled pool must NOT be forced while start/middle members remain."""
+    orchestrator = SandwichOrchestrator(
+        mode="sandwich",
+        start_chain=["agent-10005"],
+        end_chain=["agent-10006"],
+        agents_map=mock_agents_config,
+    )
+    # Mangled pool: end-chain closer at index 0, start member behind it
+    pool = ["agent-10006", "agent-10005", "agent-10011"]
+    desig, elig = orchestrator.get_phase_info(pool)
+    assert desig == "agent-10005"
+    assert elig == ["agent-10005"]
+
+    # Middle pool wins over end chain when start is drained
+    pool2 = ["agent-10006", "agent-10011"]
+    desig2, elig2 = orchestrator.get_phase_info(pool2)
+    assert desig2 == "agent-10011"
+    assert elig2 == ["agent-10011"]
+
+    # Only end chain left -> forced
+    desig3, elig3 = orchestrator.get_phase_info(["agent-10006"])
+    assert desig3 == "agent-10006"
+    assert elig3 == ["agent-10006"]
 
 
 def test_sandwich_orchestrator_fixed_mode(mock_agents_config):

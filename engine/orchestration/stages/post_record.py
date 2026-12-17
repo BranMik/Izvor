@@ -27,6 +27,7 @@ from core.llm_utils import classify_agent_error
 from core.models import OrchestrationMode
 from orchestration.nomination import enforce_valid_nomination, get_initial_agents
 from orchestration.protocols import PipelineDeps, WorkspaceAdapter, create_default_workspace_adapter
+from pipeline.orchestrator import SandwichOrchestrator
 from orchestration.thread_state import thread_state_manager
 from pipeline.entity_resolver import (
     entity_resolver,
@@ -268,6 +269,11 @@ class PostRecordStage:
                         ctx.input.channel_id, ctx.input.thread_ts, False
                     )
                     thread_state_manager.clear_convergence_speakers(
+                        ctx.input.channel_id, ctx.input.thread_ts
+                    )
+                    # Round N+1 follows the clean workflow sequence; Round 1 skill-priority
+                    # tiers no longer apply once its evidence is persisted.
+                    thread_state_manager.clear_skill_priority_tiers(
                         ctx.input.channel_id, ctx.input.thread_ts
                     )
                     # Verified round evidence is intentionally preserved across rounds so
@@ -594,6 +600,37 @@ class PostRecordStage:
         )
         return slack_res
 
+    def _select_error_skip_next_agent(self, ctx: TurnContext, candidates: list[str], mode: Any) -> str | None:
+        """503-skip nomination honoring persisted skill-priority tiers, so a failed skill-authorized
+        agent rotates to another authorized agent instead of jumping to start_chain[0]."""
+        from config_store.agent_settings import get_sandwich_config
+
+        if not candidates:
+            return None
+        wf_snap = thread_state_manager.get_workflow_snapshot(ctx.input.channel_id, ctx.input.thread_ts)
+        sandwich_cfg = (wf_snap.get("sandwich_config") if wf_snap else None) or get_sandwich_config() or {}
+        fixed_cfg = (wf_snap.get("fixed_config") if wf_snap else None) or settings_manager.get_fixed_config() or {}
+        standby_set = {
+            k for k in (settings_manager.get_challenger_agent(), settings_manager.get_arbitrator_agent()) if k
+        }
+        orchestrator = SandwichOrchestrator(
+            mode=mode,
+            start_chain=sandwich_cfg.get("start_chain", []) or [],
+            end_chain=sandwich_cfg.get("end_chain", []) or [],
+            fixed_chain=fixed_cfg.get("chain", []) or [],
+            agents_map=settings_manager.agents_config or AGENTS_CONFIG,
+            standby_agents=standby_set,
+        )
+        skill_priority_tiers = thread_state_manager.get_skill_priority_tiers(
+            ctx.input.channel_id, ctx.input.thread_ts
+        )
+        return orchestrator.select_first_speaker(
+            candidates,
+            is_custom_flow=bool(getattr(ctx, "is_custom_flow", False)),
+            is_open_debate=bool(getattr(ctx, "is_open_debate", False)),
+            skill_priority_tiers=skill_priority_tiers,
+        ) or candidates[0]
+
     async def handle_error(
         self, ctx: TurnContext, e: Exception
     ) -> dict[str, Any]:
@@ -715,13 +752,16 @@ class PostRecordStage:
                 ]
                 if other_candidates:
                     if mode in (OrchestrationMode.FIXED, OrchestrationMode.SANDWICH, OrchestrationMode.SCATTER_GATHER) or ctx.is_custom_flow:
-                        next_agent = other_candidates[0]
+                        next_agent = self._select_error_skip_next_agent(ctx, other_candidates, mode)
                     else:
                         next_agent = random.choice(other_candidates)
                     next_nomination = format_nomination(next_agent)
                 elif [a for a in ctx.remaining if a not in standby_exclusions]:
                     eligible_remaining = [a for a in ctx.remaining if a not in standby_exclusions]
-                    next_agent = eligible_remaining[0]
+                    if mode in (OrchestrationMode.FIXED, OrchestrationMode.SANDWICH, OrchestrationMode.SCATTER_GATHER) or ctx.is_custom_flow:
+                        next_agent = self._select_error_skip_next_agent(ctx, eligible_remaining, mode)
+                    else:
+                        next_agent = eligible_remaining[0]
                     next_nomination = format_nomination(next_agent)
             elif ctx.remaining:
                 next_agent = ctx.remaining[0]

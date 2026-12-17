@@ -270,6 +270,7 @@ class ThreadStateManager:
         self.clear_workflow_snapshot(channel_id, thread_ts)
         self.clear_remaining_agents(channel_id, thread_ts)
         self.clear_round_sequence(channel_id, thread_ts)
+        self.clear_skill_priority_tiers(channel_id, thread_ts)
 
     def is_workflow_override(self, channel_id: str, thread_ts: str) -> bool:
         """Returns True if the thread has an explicit admin-set thread_override workflow snapshot."""
@@ -620,6 +621,7 @@ class ThreadStateManager:
                 is_pure_skill_task=0,
                 consensus_reached=0,
                 convergence_speakers="[]",
+                skill_priority_tiers="[]",
                 **snap_updates,
             )
             self.context._update_fields(
@@ -685,6 +687,7 @@ class ThreadStateManager:
                 is_pure_skill_task=0,
                 consensus_reached=0,
                 convergence_speakers="[]",
+                skill_priority_tiers="[]",
                 **snap_updates,
             )
             self.context._update_fields(
@@ -781,6 +784,7 @@ class ThreadStateManager:
             is_pure_skill_task=0,
             consensus_reached=0,
             convergence_speakers="[]",
+            skill_priority_tiers="[]",
             **snap_updates,
         )
         self.retry.clear_retry_queue(channel_id, thread_ts)
@@ -855,6 +859,16 @@ class ThreadStateManager:
 
     def clear_convergence_speakers(self, channel_id: str, thread_ts: str) -> None:
         self.discussion.clear_convergence_speakers(channel_id, thread_ts)
+
+    def get_skill_priority_tiers(self, channel_id: str, thread_ts: str) -> list[list[str]]:
+        return self.discussion.get_skill_priority_tiers(channel_id, thread_ts)
+
+    def set_skill_priority_tiers(self, channel_id: str, thread_ts: str, tiers: list[list[str]]) -> None:
+        self._touch(channel_id, thread_ts)
+        self.discussion.set_skill_priority_tiers(channel_id, thread_ts, tiers)
+
+    def clear_skill_priority_tiers(self, channel_id: str, thread_ts: str) -> None:
+        self.discussion.clear_skill_priority_tiers(channel_id, thread_ts)
 
     def get_round_evidence(self, channel_id: str, thread_ts: str) -> list[Any]:
         """Returns all shared evidence items recorded for this thread."""

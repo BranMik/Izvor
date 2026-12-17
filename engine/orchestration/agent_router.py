@@ -168,6 +168,7 @@ def _apply_convergence_stress_test_or_fast_forward(
                     new_queue = list(end_chain)
                 thread_state_manager.set_remaining_agents(channel_id, thread_ts, new_queue)
                 thread_state_manager.clear_convergence_speakers(channel_id, thread_ts)
+                thread_state_manager.clear_skill_priority_tiers(channel_id, thread_ts)
                 logger.info(
                     f"[CONVERGENCE_FF] Verdict A reached by {arbitrator_name} ({arbitrator_key}). Fast-forwarding to end chain: {new_queue}"
                 )
@@ -198,6 +199,15 @@ def _apply_convergence_stress_test_or_fast_forward(
     if not is_sandwich and len(remaining) <= 2:
         return remaining, consecutive_convergence_count
 
+    # Skill-priority guard: while persisted skill-priority tiers still have speakers left in the
+    # queue, convergence fast-forward / stress-test injection must not abort the early
+    # skill-gathering pass before the workflow start_chain has run.
+    skill_priority_tiers = thread_state_manager.get_skill_priority_tiers(channel_id, thread_ts)
+    if skill_priority_tiers:
+        tier_agents = {a for tier in skill_priority_tiers for a in tier}
+        if tier_agents & set(remaining):
+            return remaining, 0
+
     # If stress test is disabled, bypass dialectical challenge injection entirely
     if not is_dialectical_stress_test_enabled():
         if consecutive_convergence_count >= threshold:
@@ -206,6 +216,7 @@ def _apply_convergence_stress_test_or_fast_forward(
                 new_queue = list(end_chain)
             thread_state_manager.set_remaining_agents(channel_id, thread_ts, new_queue)
             thread_state_manager.clear_convergence_speakers(channel_id, thread_ts)
+            thread_state_manager.clear_skill_priority_tiers(channel_id, thread_ts)
             logger.info(
                 f"[CONVERGENCE_FF] Consecutive threshold ({threshold}) met (stress testing disabled). Fast-forwarding directly to end chain: {new_queue}"
             )
@@ -250,6 +261,7 @@ def _apply_convergence_stress_test_or_fast_forward(
             new_queue = list(end_chain)
         thread_state_manager.set_remaining_agents(channel_id, thread_ts, new_queue)
         thread_state_manager.clear_convergence_speakers(channel_id, thread_ts)
+        thread_state_manager.clear_skill_priority_tiers(channel_id, thread_ts)
         logger.info(
             f"[CONVERGENCE_FF] Consecutive threshold ({threshold}) met after stress test cycle. Fast-forwarding directly to end chain: {new_queue}"
         )

@@ -35,6 +35,7 @@ BASELINE_SCHEMA_STATEMENTS = [
         last_activity REAL NOT NULL,
         last_user_event_ts REAL DEFAULT NULL,
         initiator_user_id TEXT DEFAULT NULL,
+        skill_priority_tiers TEXT NOT NULL DEFAULT '[]',
         PRIMARY KEY (channel_id, thread_ts)
     );
     """,
@@ -416,6 +417,11 @@ PRINCIPAL_EVENT_TS_AND_INTERMEDIATE_MSG_STATEMENTS = [
     "ALTER TABLE turn_checkpoints ADD COLUMN intermediate_msg_ts TEXT DEFAULT NULL;",
 ]
 
+SESSION_SKILL_PRIORITY_STATEMENTS = [
+    # 17. Skill-authorized priority tiers per round (decouples skill prioritization from workflow queue order)
+    "ALTER TABLE thread_sessions ADD COLUMN skill_priority_tiers TEXT NOT NULL DEFAULT '[]';",
+]
+
 MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (1, "baseline_schema", BASELINE_SCHEMA_STATEMENTS),
     (2, "audit_anchors_and_indices", AUDIT_ANCHORS_STATEMENTS),
@@ -432,6 +438,7 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (13, "event_dedup_thread_scope", EVENT_DEDUP_THREAD_SCOPE_STATEMENTS),
     (14, "test_spend_ledger", TEST_SPEND_LEDGER_STATEMENTS),
     (15, "add_principal_event_ts_and_intermediate_msg_columns", PRINCIPAL_EVENT_TS_AND_INTERMEDIATE_MSG_STATEMENTS),
+    (16, "thread_sessions_skill_priority_tiers", SESSION_SKILL_PRIORITY_STATEMENTS),
 ]
 
 
