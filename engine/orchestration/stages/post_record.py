@@ -742,6 +742,9 @@ class PostRecordStage:
             error_sentence = "Error processing request - check the logs"
 
         next_nomination = None
+        if mode is None:
+            wf_snap = thread_state_manager.get_workflow_snapshot(ctx.input.channel_id, ctx.input.thread_ts)
+            mode = wf_snap.get("mode") if wf_snap else settings_manager.get_orchestration_mode()
         if not stop_requested:
             if is_first_503_skip:
                 standby_exclusions = {
@@ -764,8 +767,14 @@ class PostRecordStage:
                         next_agent = eligible_remaining[0]
                     next_nomination = format_nomination(next_agent)
             elif ctx.remaining:
-                next_agent = ctx.remaining[0]
-                next_nomination = format_nomination(next_agent)
+                standby_exclusions = {
+                    k for k in (settings_manager.get_challenger_agent(), settings_manager.get_arbitrator_agent()) if k
+                }
+                fallback_candidates = [
+                    a for a in ctx.remaining if a != ctx.agent_key and a not in standby_exclusions
+                ] or [a for a in ctx.remaining if a not in standby_exclusions] or list(ctx.remaining)
+                next_agent = self._select_error_skip_next_agent(ctx, fallback_candidates, mode)
+                next_nomination = format_nomination(next_agent) if next_agent else None
             else:
                 next_agent = thread_state_manager.pop_retry_agent(
                     ctx.input.channel_id, ctx.input.thread_ts

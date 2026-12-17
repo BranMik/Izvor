@@ -85,12 +85,18 @@ class SandwichOrchestrator:
 
         start_set = set(self.start_chain)
         end_set = set(self.end_chain)
+        end_counts = {k: self.end_chain.count(k) for k in end_set}
 
-        # Members are taken in pool order (in pristine workflow pools this matches the
-        # configured chain order, and it never promotes an already-speaking duplicate).
-        # Agents present in BOTH chains resolve to the end partition: their start-chain
-        # copy is popped when the start phase runs, so the surviving copy is the closer.
-        pool_start = [k for k in pool if k in start_set and k not in end_set]
+        # An agent appearing in BOTH start_chain and end_chain belongs to pool_start
+        # while pool still holds more copies of it than end_chain expects (i.e. its
+        # opening copy has not yet been popped); once popped, surviving copies belong
+        # strictly to pool_end. Non-overlapping start_chain members have end_counts == 0.
+        # Members are taken in configured self.start_chain order, not pool order, so a
+        # mangled pool still honors the configured chain ordering.
+        pool_start = [
+            k for k in self.start_chain
+            if pool.count(k) > end_counts.get(k, 0)
+        ]
         if pool_start:
             return pool_start[0], [pool_start[0]]
 
@@ -98,7 +104,8 @@ class SandwichOrchestrator:
         if pool_middle:
             return (pool_middle[0] if len(pool_middle) == 1 else None), list(pool_middle)
 
-        pool_end = [k for k in pool if k in end_set]
+        pool_set = set(pool)
+        pool_end = [k for k in self.end_chain if k in pool_set]
         if pool_end:
             return pool_end[0], [pool_end[0]]
 

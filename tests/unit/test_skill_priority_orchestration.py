@@ -251,6 +251,61 @@ def test_standby_handoff_precedence_over_skill_priority_tiers():
     assert eligible == [arbitrator_key]
 
 
+def test_reentrant_start_and_end_chain_opens_and_closes_properly():
+    """An agent in BOTH start_chain and end_chain opens the debate from its start-chain
+    copy; the surviving copy closes it only after start+middle are drained."""
+    orch = SandwichOrchestrator(
+        mode="sandwich",
+        start_chain=["agent-10008", "agent-10005"],
+        end_chain=["agent-10008"],
+    )
+    initial_seq = ["agent-10008", "agent-10005", "agent-10011", "agent-10001", "agent-10008"]
+    assert orch.select_first_speaker(initial_seq) == "agent-10008"
+    assert orch.get_phase_info(initial_seq) == ("agent-10008", ["agent-10008"])
+
+    # Opening agent-10008 popped -> start_chain[1] is forced; the closing 10008 is NOT selected
+    rem = initial_seq[1:]
+    assert orch.get_phase_info(rem) == ("agent-10005", ["agent-10005"])
+
+    # Start drained -> free middle nomination; the closing 10008 is NOT eligible
+    rem = ["agent-10011", "agent-10001", "agent-10008"]
+    assert orch.get_phase_info(rem) == (None, ["agent-10011", "agent-10001"])
+
+    # Only the closing copy remains -> forced as end_chain
+    rem = ["agent-10008"]
+    assert orch.get_phase_info(rem) == ("agent-10008", ["agent-10008"])
+
+    # Single-agent re-entrant chain: opening copy runs before middle, closing copy after
+    orch_single = SandwichOrchestrator(
+        mode="sandwich",
+        start_chain=["agent-10008"],
+        end_chain=["agent-10008"],
+    )
+    remaining = ["agent-10008", "agent-10011", "agent-10008"]
+    order = []
+    while remaining:
+        speaker = orch_single.select_first_speaker(remaining)
+        order.append(speaker)
+        remaining.remove(speaker)
+    assert order == ["agent-10008", "agent-10011", "agent-10008"]
+
+
+def test_mangled_start_and_end_chain_respects_configured_chain_order():
+    """A mangled pool must still walk start_chain -> middle -> end_chain in configured order."""
+    orch = SandwichOrchestrator(
+        mode="sandwich",
+        start_chain=["agent-10005", "agent-10001"],
+        end_chain=["agent-10008", "agent-10015"],
+    )
+    remaining = ["agent-10015", "agent-10001", "agent-10005", "agent-10011", "agent-10008"]
+    order = []
+    while remaining:
+        speaker = orch.select_first_speaker(remaining)
+        order.append(speaker)
+        remaining.remove(speaker)
+    assert order == ["agent-10005", "agent-10001", "agent-10011", "agent-10008", "agent-10015"]
+
+
 # ==============================================================================
 # 3. ValidationStage integration: workflow-preserving remaining_agents + tiers
 # ==============================================================================
@@ -570,7 +625,55 @@ async def test_503_skip_rotates_to_next_skill_authorized_agent():
         assert res["classified_error"] == "service_unavailable"
         # Rotates to the next skill-authorized agent (agent-10010), not start_chain[0] (agent-10005)
         assert "/[SalesAdvisor]" in res["final_text"]
-        assert "agent-10005" not in res["final_text"].split("\n\n")[-1]
+        assert "/[ScopeOptimizer]" not in res["final_text"]
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_rate_limit_429_error_handoff_honors_skill_priority_tiers():
+    """Non-503 errors (429 rate limit) must hand off to the next skill-authorized agent
+    instead of jumping to ctx.remaining[0] (start_chain[0])."""
+    channel_id = "C_429_TIERS"
+    thread_ts = "275000.0101"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    thread_state_manager.set_workflow_snapshot(channel_id, thread_ts, _sandwich_snapshot())
+    thread_state_manager.set_skill_priority_tiers(channel_id, thread_ts, [list(PRIORITY_MIDDLE)])
+    remaining = ["agent-10005", "agent-10010", "agent-10011", "agent-10002", "agent-10015"]
+    thread_state_manager.set_remaining_agents(channel_id, thread_ts, remaining)
+
+    pipeline = TurnPipeline(
+        slack_poster=AsyncMock(return_value={"ok": True, "ts": "275.1"}),
+        sleep_fn=AsyncMock(),
+        post_system_message_fn=AsyncMock(return_value={"ok": True}),
+    )
+    ctx = TurnContext(
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        raw_text="turn",
+        is_bot_trigger=True,
+        agent_key="agent-10009",
+        agent_cfg={"username": "MarketExpert", "displayname": "MarketExpert", "model": "m", "icon_url": None},
+    )
+    ctx.remaining = list(remaining)
+    ctx.force_termination = False
+    ctx.output.final_text = "partial"
+
+    try:
+        with (
+            patch("orchestration.stages.post_record.trigger_thread_notes_update"),
+            patch("orchestration.stages.post_record.trigger_usage_update"),
+            patch("orchestration.stages.post_record.async_record_flat_history", AsyncMock()),
+        ):
+            res = await pipeline.post_record_stage.handle_error(
+                ctx, Exception("Error 429: Rate limit exceeded")
+            )
+        assert res["classified_error"] == "rate_limit"
+        # Rotates to the next skill-authorized agent (agent-10010), not start_chain[0] (agent-10005)
+        assert "/[SalesAdvisor]" in res["final_text"]
+        assert "/[ScopeOptimizer]" not in res["final_text"]
+        # The failed agent was scheduled for a retry at the end of the discussion
+        assert "agent-10009" in thread_state_manager.get_retry_queue(channel_id, thread_ts)
     finally:
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
