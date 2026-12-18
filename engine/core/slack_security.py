@@ -137,6 +137,7 @@ def _get_effective_cidrs(env: Mapping[str, str] | None) -> str:
 
 def _get_effective_ip_header(env: Mapping[str, str] | None) -> str | None:
     """Resolves the forwarded-IP header to inspect. Returns None on invalid config (fail closed)."""
+    raw: str | None
     if env is not None and "TRUSTED_IP_HEADER" in env:
         raw = env["TRUSTED_IP_HEADER"]
     elif _trusted_ip_header_override is not None:
@@ -154,8 +155,12 @@ def _get_effective_ip_header(env: Mapping[str, str] | None) -> str | None:
     return header
 
 
-def _parse_trusted_networks(cidrs_raw: str) -> list[ipaddress._BaseNetwork]:
-    networks: list[ipaddress._BaseNetwork] = []
+_IPAddress = ipaddress.IPv4Address | ipaddress.IPv6Address
+_IPNetwork = ipaddress.IPv4Network | ipaddress.IPv6Network
+
+
+def _parse_trusted_networks(cidrs_raw: str) -> list[_IPNetwork]:
+    networks: list[_IPNetwork] = []
     for entry in cidrs_raw.split(","):
         entry = entry.strip()
         if not entry:
@@ -179,10 +184,10 @@ def _is_trusted_proxy_peer(host: str, cidrs_raw: str) -> bool:
     return False
 
 
-def _extract_rightmost_untrusted_xff(xff: str, trusted_networks: list[ipaddress._BaseNetwork]) -> str | None:
+def _extract_rightmost_untrusted_xff(xff: str, trusted_networks: list[_IPNetwork]) -> str | None:
     """Returns the rightmost untrusted valid IP from an X-Forwarded-For chain, or None."""
     hops = [h.strip() for h in xff.split(",") if h.strip()]
-    valid_hops: list[ipaddress._BaseAddress] = []
+    valid_hops: list[_IPAddress] = []
     for hop in hops:
         try:
             valid_hops.append(ipaddress.ip_address(hop))
@@ -190,9 +195,9 @@ def _extract_rightmost_untrusted_xff(xff: str, trusted_networks: list[ipaddress.
             continue
     if not valid_hops:
         return None
-    for hop in reversed(valid_hops):
-        if not any(hop in net for net in trusted_networks):
-            return str(hop)
+    for parsed_hop in reversed(valid_hops):
+        if not any(parsed_hop in net for net in trusted_networks):
+            return str(parsed_hop)
     return str(valid_hops[0])
 
 
