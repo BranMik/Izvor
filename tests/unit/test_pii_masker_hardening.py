@@ -704,8 +704,16 @@ def test_pii_masker_allows_aurora_postgresql_but_masks_bare_aurora():
     """Plan 272 (Phase 1): 'Aurora PostgreSQL' is allowlisted as an unambiguous DB product,
     while bare 'Aurora' (a real person name / city) stays masked."""
     masker = PIIMasker()
-    sys_spec = Path(__file__).resolve().parents[2] / "agents_resources" / "sys_spec.txt"
-    masked_spec, map_spec = masker.mask(sys_spec.read_text(encoding="utf-8"))
+    sys_spec_text = (
+        "System Architecture Specification\n"
+        "==================================\n"
+        "Target Environment: AWS EKS / Production Cluster\n"
+        "Throughput: 5000 rps\n"
+        "Latency: <50ms p99\n"
+        "High Availability: Multi-AZ active-active\n"
+        "Storage: Aurora PostgreSQL + Redis Enterprise Cluster\n"
+    )
+    masked_spec, map_spec = masker.mask(sys_spec_text)
 
     assert masker._presidio_analyzer is not None
     assert "Aurora PostgreSQL" in masked_spec
