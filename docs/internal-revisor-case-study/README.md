@@ -4,7 +4,7 @@ This folder pairs a 2-page summary of an AI-assisted debugging and architecture 
 
 ## Files
 
-* **[internal_revisor_case_study.pdf](./Case_Study_Human-in-the-Loop_AI_Engineering_on_InternalRevisor)** — Concise 2-page summary with a Prompt Map, architecture changes, and before/after E2E metrics. Start here.
+* **[Case_Study_Human-in-the-Loop_AI_Engineering_on_InternalRevisor.pdf](./Case_Study_Human-in-the-Loop_AI_Engineering_on_InternalRevisor.pdf)** — Concise 2-page summary with a Prompt Map, architecture changes, and before/after E2E metrics. Start here.
 * **[chat_example.md](./chat_example.md)** — Full session transcript backing up the claims and prompt numbers referenced in the PDF *(local `file:///` paths, line-range anchors, and session-log prefixes were stripped before publishing).*
 
 ## Quick Highlights
