@@ -21,7 +21,7 @@ tests/
 │   ├── test_architecture_layers.py            # AST 5-tier DAG & lateral boundary guard (core, config_store, nlp, pipeline, services, orchestration, adapters, api)
 │   ├── test_async_llm_enforcement.py          # Enforces async acompletion/aembedding across runtime
 │   ├── test_audit_logger.py                   # Cryptographic hash chaining, HMAC keyring rotation, SQLite anchors & tail truncation
-│   ├── test_code_hygiene.py                   # Code hygiene, README/docs markdown link verification & brand guards
+│   ├── test_code_hygiene.py                   # Code hygiene, README/docs markdown link verification, version-sync & brand guards
 │   ├── test_directive_slash_parser.py         # Regex directive extraction & slash commands
 │   ├── test_document_parser.py                # PDF, text & markdown parsing (code-fence-aware)
 │   ├── test_intent_extractor.py               # Unified pre-flight NLP directive & language detection

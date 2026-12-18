@@ -3,7 +3,10 @@ import functools
 import re
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
+
+from core.config import get_app_version
 
 
 @functools.lru_cache(maxsize=1)
@@ -695,6 +698,144 @@ def test_no_eager_string_union_annotations_without_future():
         "`from __future__ import annotations` (raises TypeError on Python 3.11-3.13):\n"
         + "\n".join(violations)
     )
+
+
+def _check_version_sync(root_dir: Path) -> list[str]:
+    """
+    Verifies that uv.lock, README.md, docs/getting-started/overview.md, and
+    docs/architecture/Izvor_System_Architecture_Comprehensive.md stay synchronized
+    with the SSOT `[project].version` in pyproject.toml. Fail-closed: any missing
+    file or missing current-version marker is reported as a violation.
+    """
+    violations: list[str] = []
+    expected_version = get_app_version(root_dir / "pyproject.toml")
+
+    lock_path = root_dir / "uv.lock"
+    if not lock_path.is_file():
+        violations.append("uv.lock: lockfile missing — cannot verify izvor package version sync")
+    else:
+        with open(lock_path, "rb") as fh:
+            lock_data = tomllib.load(fh)
+        izvor_pkg = next(
+            (entry for entry in lock_data.get("package", []) if entry.get("name") == "izvor"),
+            None,
+        )
+        if izvor_pkg is None:
+            violations.append("uv.lock: no [[package]] entry named 'izvor' found")
+        elif izvor_pkg.get("version") != expected_version:
+            violations.append(
+                f"uv.lock: izvor package version '{izvor_pkg.get('version')}' does not match "
+                f"pyproject.toml [project].version '{expected_version}'"
+            )
+
+    definition_pattern = re.compile(r"\*\*Izvor\*\*\s*\(`v(\d+\.\d+\.\d+)`")
+    title_pattern = re.compile(r"^# Izvor\b.*\(`v(\d+\.\d+\.\d+)`\)", re.MULTILINE)
+
+    def _check_markers(rel_path: str, checks: list[tuple[re.Pattern[str], str]]) -> None:
+        path = root_dir / rel_path
+        if not path.is_file():
+            violations.append(f"{rel_path}: file missing — cannot verify version marker")
+            return
+        content = path.read_text(encoding="utf-8")
+        for pattern, label in checks:
+            found_versions = pattern.findall(content)
+            if not found_versions:
+                violations.append(
+                    f"{rel_path}: missing {label} — expected current-version marker "
+                    f"'v{expected_version}' (fail-closed)"
+                )
+            for found in found_versions:
+                if found != expected_version:
+                    violations.append(
+                        f"{rel_path}: {label} 'v{found}' does not match pyproject.toml "
+                        f"[project].version 'v{expected_version}'"
+                    )
+
+    _check_markers("README.md", [(definition_pattern, "**Izvor** (`vX.Y.Z`) definition")])
+    _check_markers(
+        "docs/getting-started/overview.md",
+        [(definition_pattern, "**Izvor** (`vX.Y.Z`) definition")],
+    )
+    _check_markers(
+        "docs/architecture/Izvor_System_Architecture_Comprehensive.md",
+        [
+            (title_pattern, "title (# Izvor ... (`vX.Y.Z`))"),
+            (definition_pattern, "**Izvor** (`vX.Y.Z`) definition"),
+        ],
+    )
+
+    return violations
+
+
+def test_version_references_synced_with_pyproject_ssot():
+    """Live repository: uv.lock and canonical doc version markers must match pyproject.toml [project].version."""
+    root_dir = Path(__file__).resolve().parents[2]
+    violations = _check_version_sync(root_dir)
+    assert violations == [], "Version drift detected between pyproject.toml and synced files:\n" + "\n".join(violations)
+
+
+def _write_synthetic_versioned_repo(root: Path, version: str = "0.12.0") -> None:
+    """Builds a minimal synthetic repo with matching version markers across all synced files."""
+    (root / "pyproject.toml").write_text(
+        f'[project]\nname = "izvor"\nversion = "{version}"\n',
+        encoding="utf-8",
+    )
+    (root / "uv.lock").write_text(
+        f'version = 1\n\n[[package]]\nname = "izvor"\nversion = "{version}"\n',
+        encoding="utf-8",
+    )
+    (root / "README.md").write_text(
+        f"**Izvor** (`v{version}`, Python `>=3.11`) is a platform.\n\n"
+        "#### Upgrading from `v0.10.x` to `v0.11.0`\n"
+        "Historical migration notes must never false-positive the current-version check.\n",
+        encoding="utf-8",
+    )
+    overview_dir = root / "docs" / "getting-started"
+    overview_dir.mkdir(parents=True, exist_ok=True)
+    (overview_dir / "overview.md").write_text(
+        f"# Izvor Platform Overview\n\n**Izvor** (`v{version}`, Python `>=3.11`) is a platform.\n",
+        encoding="utf-8",
+    )
+    arch_dir = root / "docs" / "architecture"
+    arch_dir.mkdir(parents=True, exist_ok=True)
+    (arch_dir / "Izvor_System_Architecture_Comprehensive.md").write_text(
+        f"# Izvor — Architecture Reference (`v{version}`)\n\n"
+        f"**Izvor** (`v{version}`, Python `>=3.11`) is a platform.\n",
+        encoding="utf-8",
+    )
+
+
+def test_version_sync_helper_detects_mismatches_and_missing_markers(tmp_path):
+    """Positive, negative (stale lockfile / stale docs), and boundary (missing marker) checks for _check_version_sync."""
+    _write_synthetic_versioned_repo(tmp_path)
+    assert _check_version_sync(tmp_path) == []
+
+    # Negative 1: stale uv.lock izvor package version.
+    (tmp_path / "uv.lock").write_text(
+        'version = 1\n\n[[package]]\nname = "izvor"\nversion = "0.11.0"\n',
+        encoding="utf-8",
+    )
+    violations = _check_version_sync(tmp_path)
+    assert any("uv.lock" in v and "0.11.0" in v and "0.12.0" in v for v in violations), violations
+
+    # Negative 2: stale current-version markers in README.md and the architecture title.
+    _write_synthetic_versioned_repo(tmp_path)
+    readme = tmp_path / "README.md"
+    readme.write_text(readme.read_text(encoding="utf-8").replace("v0.12.0", "v0.11.0"), encoding="utf-8")
+    arch = tmp_path / "docs" / "architecture" / "Izvor_System_Architecture_Comprehensive.md"
+    arch.write_text(arch.read_text(encoding="utf-8").replace("(`v0.12.0`)", "(`v0.11.0`)", 1), encoding="utf-8")
+    violations = _check_version_sync(tmp_path)
+    assert any("README.md" in v and "v0.11.0" in v for v in violations), violations
+    assert any("Izvor_System_Architecture_Comprehensive.md" in v and "v0.11.0" in v for v in violations), violations
+
+    # Boundary: missing version marker in overview.md must fail closed.
+    _write_synthetic_versioned_repo(tmp_path)
+    (tmp_path / "docs" / "getting-started" / "overview.md").write_text(
+        "# Izvor Platform Overview\n\nNo version marker here.\n",
+        encoding="utf-8",
+    )
+    violations = _check_version_sync(tmp_path)
+    assert any("overview.md" in v and "missing" in v and "v0.12.0" in v for v in violations), violations
 
 
 
