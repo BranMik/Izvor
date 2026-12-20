@@ -231,6 +231,69 @@ def test_make_mock_acompletion_routes_every_persona_to_agent_turn_handler() -> N
     assert handler.call_count == len(persona_files)
 
 
+def test_config_singletons_are_isolated_from_canonical_paths() -> None:
+    """Plan 279: under pytest, all three config singletons must run on non-canonical
+    (per-test temp) settings/backup paths — never the tracked repo files."""
+    from config_store.agent_settings import settings_manager
+    from config_store.app_settings import app_settings_manager
+    from config_store.system_settings import system_settings_manager
+    from core.paths import (
+        AGENT_BACKUP_FILE,
+        AGENT_CUSTOM_BACKUP_FILE,
+        AGENT_SETTINGS_CUSTOM_FILE,
+        AGENT_SETTINGS_FILE,
+        AGENT_STATE_BACKUP_FILE,
+        AGENT_STATE_FILE,
+        APP_BACKUP_FILE,
+        APP_SETTINGS_FILE,
+        SYSTEM_AGENT_BACKUP_FILE,
+        SYSTEM_AGENT_SETTINGS_FILE,
+        SYSTEM_BACKUP_FILE,
+        SYSTEM_SETTINGS_FILE,
+    )
+
+    assert app_settings_manager.active_settings_file.resolve() != APP_SETTINGS_FILE.resolve()
+    _app_bak = app_settings_manager.active_backup_file
+    assert _app_bak is not None and _app_bak.resolve() != APP_BACKUP_FILE.resolve()
+
+    assert system_settings_manager.active_settings_file.resolve() != SYSTEM_SETTINGS_FILE.resolve()
+    _sys_bak = system_settings_manager.active_backup_file
+    assert _sys_bak is not None and _sys_bak.resolve() != SYSTEM_BACKUP_FILE.resolve()
+
+    assert settings_manager.active_settings_file.resolve() != AGENT_SETTINGS_FILE.resolve()
+    assert settings_manager.active_backup_file.resolve() != AGENT_BACKUP_FILE.resolve()
+    assert settings_manager.active_custom_settings_file.resolve() != AGENT_SETTINGS_CUSTOM_FILE.resolve()
+    assert settings_manager.active_custom_backup_file.resolve() != AGENT_CUSTOM_BACKUP_FILE.resolve()
+    assert settings_manager.active_agent_state_file.resolve() != AGENT_STATE_FILE.resolve()
+    assert settings_manager.active_agent_state_backup_file.resolve() != AGENT_STATE_BACKUP_FILE.resolve()
+    assert settings_manager.active_system_agent_settings_file.resolve() != SYSTEM_AGENT_SETTINGS_FILE.resolve()
+    assert settings_manager.active_system_agent_backup_file.resolve() != SYSTEM_AGENT_BACKUP_FILE.resolve()
+
+
+def test_system_settings_snapshot_restore_paths_roundtrip(tmp_path) -> None:
+    """Plan 279: SystemSettingsManager.snapshot_paths()/restore_paths() round-trips cleanly,
+    including the backup_file Path -> None -> Path transition."""
+    from config_store.system_settings import system_settings_manager
+
+    snap = system_settings_manager.snapshot_paths()
+
+    system_settings_manager.configure_paths(
+        settings_file=tmp_path / "sys.json",
+        backup_file=tmp_path / "sys_bak.json",
+    )
+    assert system_settings_manager.active_settings_file == tmp_path / "sys.json"
+    assert system_settings_manager.active_backup_file == tmp_path / "sys_bak.json"
+
+    # Omitting backup_file on a settings_file override drops the backup to None.
+    system_settings_manager.configure_paths(settings_file=tmp_path / "sys2.json")
+    assert system_settings_manager.active_backup_file is None
+
+    # Restore the original (conftest-isolated) snapshot: backup_file Path is restored.
+    system_settings_manager.restore_paths(snap)
+    assert system_settings_manager.active_settings_file == snap["settings_file"]
+    assert system_settings_manager.active_backup_file == snap["backup_file"]
+
+
 def test_make_mock_acompletion_extractor_catalog_prompt_returns_valid_schema_and_usage() -> None:
     """DA1-19 (DEEP-408): the runtime extractor catalog prompt must be detected as
     IntentExtractor (valid new-schema JSON) and carry non-zero token usage."""

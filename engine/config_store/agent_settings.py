@@ -139,11 +139,25 @@ class AgentSettingsManager:
     ):
         self.default_settings_file = settings_file or SETTINGS_FILE
         self._custom_settings_file = settings_file is not None
-        self._custom_backup_file = backup_file is not None
-        self.default_backup_file = backup_file or BACKUP_FILE
 
         isolated_base = settings_file is not None or backup_file is not None
-        target_dir = Path(settings_file).parent if settings_file is not None else self.default_settings_file.parent
+        target_dir = (
+            Path(settings_file).parent
+            if settings_file is not None
+            else (Path(backup_file).parent if backup_file is not None else self.default_settings_file.parent)
+        )
+
+        if backup_file is not None:
+            self.default_backup_file = Path(backup_file)
+            self._custom_backup_file = True
+        elif isolated_base:
+            # Isolate the primary backup under the custom target dir so an isolated
+            # instance never reads/writes the canonical data/backups/agent_settings_backup.json.
+            self.default_backup_file = target_dir / "agent_settings_backup.json"
+            self._custom_backup_file = True
+        else:
+            self.default_backup_file = BACKUP_FILE
+            self._custom_backup_file = False
 
         if custom_settings_file is not None:
             self.default_custom_settings_file = Path(custom_settings_file)
@@ -210,9 +224,15 @@ class AgentSettingsManager:
             self._system_agents_config = {}
             self._orchestrator_config = {}
             app_set_file = target_dir / "app_settings.json"
+            app_bak_file = target_dir / "app_settings_backup.json"
             sys_set_file = target_dir / "system_settings.json"
-            self.app_settings = AppSettingsManager(settings_file=app_set_file, auto_load=True)
-            self.system_settings = SystemSettingsManager(settings_file=sys_set_file, auto_load=True)
+            sys_bak_file = target_dir / "system_settings_backup.json"
+            self.app_settings = AppSettingsManager(
+                settings_file=app_set_file, backup_file=app_bak_file, auto_load=True
+            )
+            self.system_settings = SystemSettingsManager(
+                settings_file=sys_set_file, backup_file=sys_bak_file, auto_load=True
+            )
         else:
             self._agents_config = AGENTS_CONFIG
             self._system_agents_config = SYSTEM_AGENTS_CONFIG
@@ -350,12 +370,20 @@ class AgentSettingsManager:
         if settings_file is not None:
             self.default_settings_file = Path(settings_file)
             self._custom_settings_file = True
+            if backup_file is None:
+                self.default_backup_file = Path(settings_file).parent / "agent_settings_backup.json"
+                self._custom_backup_file = True
         if backup_file is not None:
             self.default_backup_file = Path(backup_file)
             self._custom_backup_file = True
         if custom_settings_file is not None:
             self.default_custom_settings_file = Path(custom_settings_file)
             self._custom_custom_settings_file = True
+            if custom_backup_file is None:
+                self.default_custom_backup_file = (
+                    Path(custom_settings_file).parent / "agent_settings_custom_backup.json"
+                )
+                self._custom_custom_backup_file = True
             self._custom_file_existed, self._last_custom_loaded_mtime = self._probe_file_mtime(
                 self.default_custom_settings_file
             )
@@ -365,6 +393,11 @@ class AgentSettingsManager:
         if agent_state_file is not None:
             self.default_agent_state_file = Path(agent_state_file)
             self._custom_agent_state_file = True
+            if agent_state_backup_file is None:
+                self.default_agent_state_backup_file = (
+                    Path(agent_state_file).parent / "agent_state_backup.json"
+                )
+                self._custom_agent_state_backup_file = True
             self._state_file_existed, self._last_state_loaded_mtime = self._probe_file_mtime(
                 self.default_agent_state_file
             )
@@ -374,6 +407,11 @@ class AgentSettingsManager:
         if system_agent_settings_file is not None:
             self.default_system_agent_settings_file = Path(system_agent_settings_file)
             self._custom_system_agent_settings_file = True
+            if system_agent_backup_file is None:
+                self.default_system_agent_backup_file = (
+                    Path(system_agent_settings_file).parent / "system_agent_settings_backup.json"
+                )
+                self._custom_system_agent_backup_file = True
         if system_agent_backup_file is not None:
             self.default_system_agent_backup_file = Path(system_agent_backup_file)
             self._custom_system_agent_backup_file = True
@@ -427,6 +465,74 @@ class AgentSettingsManager:
         self._custom_arbitrator_agent = None
         self._rendered_output_constraints = None
         self.workflow_manager.reset_paths()
+
+    def snapshot_paths(self) -> dict[str, Any]:
+        """Captures every configurable path (settings/backup pairs, optional dirs, workflow dirs)."""
+        wf = getattr(self, "workflow_manager", None)
+        return {
+            "settings_file": self.default_settings_file,
+            "backup_file": self.default_backup_file,
+            "_custom_settings_file": self._custom_settings_file,
+            "_custom_backup_file": self._custom_backup_file,
+            "custom_settings_file": self.default_custom_settings_file,
+            "custom_backup_file": self.default_custom_backup_file,
+            "_custom_custom_settings_file": self._custom_custom_settings_file,
+            "_custom_custom_backup_file": self._custom_custom_backup_file,
+            "agent_state_file": self.default_agent_state_file,
+            "agent_state_backup_file": self.default_agent_state_backup_file,
+            "_custom_agent_state_file": self._custom_agent_state_file,
+            "_custom_agent_state_backup_file": self._custom_agent_state_backup_file,
+            "system_agent_settings_file": self.default_system_agent_settings_file,
+            "system_agent_backup_file": self.default_system_agent_backup_file,
+            "_custom_system_agent_settings_file": self._custom_system_agent_settings_file,
+            "_custom_system_agent_backup_file": self._custom_system_agent_backup_file,
+            "personas_dir": self._personas_dir,
+            "avatars_dir": self._avatars_dir,
+            "engine_avatars_dir": self._engine_avatars_dir,
+            "rag_knowledge_dir": self._rag_knowledge_dir,
+            "system_agents_dir": self._system_agents_dir,
+            "workflows_dir": getattr(wf, "workflows_dir", None),
+            "engine_workflows_dir": getattr(wf, "engine_workflows_dir", None),
+        }
+
+    def restore_paths(self, snapshot: dict[str, Any]) -> None:
+        """Restores a path configuration captured by snapshot_paths() (no reload)."""
+        self._custom_settings_file = bool(snapshot.get("_custom_settings_file", False))
+        self.default_settings_file = Path(snapshot["settings_file"])
+        self._custom_backup_file = bool(snapshot.get("_custom_backup_file", False))
+        backup = snapshot.get("backup_file")
+        self.default_backup_file = Path(backup) if backup is not None else BACKUP_FILE
+
+        self._custom_custom_settings_file = bool(snapshot.get("_custom_custom_settings_file", False))
+        self.default_custom_settings_file = Path(snapshot["custom_settings_file"])
+        self._custom_custom_backup_file = bool(snapshot.get("_custom_custom_backup_file", False))
+        custom_backup = snapshot.get("custom_backup_file")
+        self.default_custom_backup_file = Path(custom_backup) if custom_backup is not None else AGENT_CUSTOM_BACKUP_FILE
+
+        self._custom_agent_state_file = bool(snapshot.get("_custom_agent_state_file", False))
+        self.default_agent_state_file = Path(snapshot["agent_state_file"])
+        self._custom_agent_state_backup_file = bool(snapshot.get("_custom_agent_state_backup_file", False))
+        state_backup = snapshot.get("agent_state_backup_file")
+        self.default_agent_state_backup_file = Path(state_backup) if state_backup is not None else AGENT_STATE_BACKUP_FILE
+
+        self._custom_system_agent_settings_file = bool(snapshot.get("_custom_system_agent_settings_file", False))
+        self.default_system_agent_settings_file = Path(snapshot["system_agent_settings_file"])
+        self._custom_system_agent_backup_file = bool(snapshot.get("_custom_system_agent_backup_file", False))
+        sys_backup = snapshot.get("system_agent_backup_file")
+        self.default_system_agent_backup_file = Path(sys_backup) if sys_backup is not None else SYSTEM_AGENT_BACKUP_FILE
+
+        self._personas_dir = snapshot.get("personas_dir")
+        self._avatars_dir = snapshot.get("avatars_dir")
+        self._engine_avatars_dir = snapshot.get("engine_avatars_dir")
+        self._rag_knowledge_dir = snapshot.get("rag_knowledge_dir")
+        self._system_agents_dir = snapshot.get("system_agents_dir")
+
+        wf = getattr(self, "workflow_manager", None)
+        if wf is not None:
+            wf_dir = snapshot.get("workflows_dir")
+            ewf_dir = snapshot.get("engine_workflows_dir")
+            if wf_dir is not None or ewf_dir is not None:
+                wf.configure_paths(workflows_dir=wf_dir, engine_workflows_dir=ewf_dir)
 
     @property
     def active_personas_dir(self) -> Path:

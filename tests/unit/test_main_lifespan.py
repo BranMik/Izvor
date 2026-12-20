@@ -213,6 +213,7 @@ async def test_lifespan_fails_fast_when_system_settings_missing(tmp_path):
 
     missing_file = tmp_path / "missing_system_settings.json"
     missing_backup = tmp_path / "missing_system_settings_backup.json"
+    prev_paths = system_settings_manager.snapshot_paths()
     system_settings_manager.configure_paths(
         settings_file=missing_file,
         backup_file=missing_backup,
@@ -222,4 +223,4 @@ async def test_lifespan_fails_fast_when_system_settings_missing(tmp_path):
             async with main.lifespan(main.app):
                 pass
     finally:
-        system_settings_manager.reset_paths()
+        system_settings_manager.restore_paths(prev_paths)

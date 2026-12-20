@@ -32,8 +32,16 @@ from core.llm_utils import (
     set_pii_masker_instance,
 )
 from core.paths import (
+    AGENT_CUSTOM_BACKUP_FILE as REAL_AGENT_CUSTOM_BACKUP_FILE,
+    AGENT_SETTINGS_CUSTOM_FILE as REAL_AGENT_SETTINGS_CUSTOM_FILE,
+    AGENT_STATE_BACKUP_FILE as REAL_AGENT_STATE_BACKUP_FILE,
+    AGENT_STATE_FILE as REAL_AGENT_STATE_FILE,
+    APP_BACKUP_FILE as REAL_APP_BACKUP_FILE,
+    APP_SETTINGS_FILE as REAL_APP_SETTINGS_FILE,
     PRESIDIO_SKILL_EXCLUSIONS_FILE as REAL_EXCLUSIONS_FILE,
     PRICING_CACHE_FILE as REAL_PRICING_CACHE_FILE,
+    SYSTEM_BACKUP_FILE as REAL_SYS_BACKUP_FILE,
+    SYSTEM_SETTINGS_FILE as REAL_SYS_SETTINGS_FILE,
     WORKFLOWS_DIR as REAL_WORKFLOWS_DIR,
 )
 from core.registry import (
@@ -111,6 +119,33 @@ def _wire_default_ioc_hooks() -> None:
 
 
 _wire_default_ioc_hooks()
+
+
+# All 12 canonical config/state/backup files tracked in the repo. The per-test canary
+# guard below fails any test that mutates any of these on disk.
+CANONICAL_CONFIG_FILES: tuple[Path, ...] = (
+    REAL_SETTINGS_FILE,
+    REAL_BACKUP_FILE,
+    REAL_AGENT_SETTINGS_CUSTOM_FILE,
+    REAL_AGENT_CUSTOM_BACKUP_FILE,
+    REAL_AGENT_STATE_FILE,
+    REAL_AGENT_STATE_BACKUP_FILE,
+    REAL_SYSTEM_AGENT_SETTINGS_FILE,
+    REAL_SYSTEM_AGENT_BACKUP_FILE,
+    REAL_SYS_SETTINGS_FILE,
+    REAL_SYS_BACKUP_FILE,
+    REAL_APP_SETTINGS_FILE,
+    REAL_APP_BACKUP_FILE,
+)
+
+
+def _stat_sig(path: Path) -> tuple[bool, int | None, int | None]:
+    """Returns (exists, st_mtime_ns, st_size) for path, or (False, None, None) if absent/unreadable."""
+    try:
+        st = path.stat()
+        return (True, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (False, None, None)
 
 
 def _read_optional_template(path: Path) -> tuple[bytes, int, int] | None:
@@ -217,6 +252,26 @@ def _session_config_templates(tmp_path_factory):
 
 
 @pytest.fixture(autouse=True)
+def guard_canonical_config_files_immutable():
+    """
+    Defense-in-depth canary: stats all 12 canonical config/state/backup files before and
+    after each test and fails immediately (naming every changed file) if any code path —
+    even a brand-new local manager instance — mutated a canonical repo file on disk.
+    """
+    before = {p: _stat_sig(p) for p in CANONICAL_CONFIG_FILES}
+    yield
+    changed: list[str] = []
+    for path, sig_before in before.items():
+        sig_after = _stat_sig(path)
+        if sig_after != sig_before:
+            changed.append(f"  {path}\n    before={sig_before}\n    after ={sig_after}")
+    if changed:
+        raise AssertionError(
+            "Test mutated canonical config/state/backup files on disk:\n" + "\n".join(changed)
+        )
+
+
+@pytest.fixture(autouse=True)
 def scope_presidio_ner_for_tests(request):
     """
     Disables heavy spaCy/Presidio NER model loading by default for unit/integration tests,
@@ -311,6 +366,39 @@ def isolate_agent_settings_for_tests(tmp_path, _session_config_templates):
 
     yield
 
+    # Leak guard (checked BEFORE restore_state): a test must never leave the global
+    # settings_manager bound to canonical repo paths — use snapshot_paths()/restore_paths().
+    _leaked: list[str] = []
+    _canonical_pairs = (
+        ("active_settings_file", settings_manager.active_settings_file, REAL_SETTINGS_FILE),
+        ("active_backup_file", settings_manager.active_backup_file, REAL_BACKUP_FILE),
+        ("active_custom_settings_file", settings_manager.active_custom_settings_file, REAL_AGENT_SETTINGS_CUSTOM_FILE),
+        ("active_custom_backup_file", settings_manager.active_custom_backup_file, REAL_AGENT_CUSTOM_BACKUP_FILE),
+        ("active_agent_state_file", settings_manager.active_agent_state_file, REAL_AGENT_STATE_FILE),
+        ("active_agent_state_backup_file", settings_manager.active_agent_state_backup_file, REAL_AGENT_STATE_BACKUP_FILE),
+        ("active_system_agent_settings_file", settings_manager.active_system_agent_settings_file, REAL_SYSTEM_AGENT_SETTINGS_FILE),
+        ("active_system_agent_backup_file", settings_manager.active_system_agent_backup_file, REAL_SYSTEM_AGENT_BACKUP_FILE),
+    )
+    for _label, _active, _canon in _canonical_pairs:
+        if _active is not None and _active.resolve() == _canon.resolve():
+            _leaked.append(_label)
+    if _leaked:
+        settings_manager.configure_paths(
+            settings_file=temp_settings,
+            backup_file=temp_backup,
+            custom_settings_file=temp_custom_settings,
+            custom_backup_file=temp_custom_backup,
+            agent_state_file=temp_state,
+            agent_state_backup_file=temp_state_backup,
+            system_agent_settings_file=temp_sys_settings,
+            system_agent_backup_file=temp_sys_backup,
+            workflows_dir=temp_workflows_dir,
+        )
+        raise AssertionError(
+            f"Test left settings_manager on canonical repo paths ({', '.join(_leaked)}); "
+            "restore the isolated paths via snapshot_paths()/restore_paths() instead of reset_paths()."
+        )
+
     settings_manager.restore_state(orig_state)
 
 
@@ -360,6 +448,23 @@ def isolate_app_settings_for_tests(tmp_path, _session_config_templates):
     )
 
     yield
+
+    # Leak guard: a test must never leave the global app_settings_manager on canonical paths.
+    _leaked_app: list[str] = []
+    if app_settings_manager.active_settings_file.resolve() == REAL_APP_SETTINGS_FILE.resolve():
+        _leaked_app.append("active_settings_file")
+    _app_bak = app_settings_manager.active_backup_file
+    if _app_bak is not None and _app_bak.resolve() == REAL_APP_BACKUP_FILE.resolve():
+        _leaked_app.append("active_backup_file")
+    if _leaked_app:
+        app_settings_manager.configure_paths(
+            settings_file=temp_app_settings,
+            backup_file=temp_app_backup,
+        )
+        raise AssertionError(
+            f"Test left app_settings_manager on canonical repo paths ({', '.join(_leaked_app)}); "
+            "restore the isolated paths via snapshot_paths()/restore_paths() instead of reset_paths()."
+        )
 
     app_settings_manager.thread_skill_expiration_time = orig_expiration
     app_settings_manager.circuit_breaker_enabled = orig_cb_enabled
@@ -533,6 +638,23 @@ def isolate_system_settings_for_tests(tmp_path, _session_config_templates):
     configure_llm_settings_file(temp_sys_settings)
 
     yield
+
+    # Leak guard: a test must never leave the global system_settings_manager on canonical paths.
+    _leaked_sys: list[str] = []
+    if system_settings_manager.active_settings_file.resolve() == REAL_SYS_SETTINGS_FILE.resolve():
+        _leaked_sys.append("active_settings_file")
+    _sys_bak = system_settings_manager.active_backup_file
+    if _sys_bak is not None and _sys_bak.resolve() == REAL_SYS_BACKUP_FILE.resolve():
+        _leaked_sys.append("active_backup_file")
+    if _leaked_sys:
+        system_settings_manager.configure_paths(
+            settings_file=temp_sys_settings,
+            backup_file=temp_sys_backup,
+        )
+        raise AssertionError(
+            f"Test left system_settings_manager on canonical repo paths ({', '.join(_leaked_sys)}); "
+            "restore the isolated paths via snapshot_paths()/restore_paths() instead of reset_paths()."
+        )
 
     configure_security_settings_file(None)
 

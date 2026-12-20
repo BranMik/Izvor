@@ -715,3 +715,121 @@ def test_system_agent_settings_prefers_primary_and_fails_over_to_backup_without_
     assert backup_sys.read_text(encoding="utf-8") == backup_before
 
 
+def _fs_sig(p: Path) -> tuple[bool, int | None, int | None]:
+    try:
+        st = p.stat()
+        return (True, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (False, None, None)
+
+
+def test_agent_settings_isolates_all_backup_paths_when_only_settings_file_given(tmp_path):
+    """Plan 279: AgentSettingsManager(settings_file=...) without backup_file must isolate its own
+    backup AND its child app/system settings backups under the target dir, never canonical."""
+    from core.paths import (
+        AGENT_SETTINGS_FILE,
+        APP_BACKUP_FILE,
+        SYSTEM_BACKUP_FILE,
+    )
+    from config_store.agent_settings import BACKUP_FILE, AgentSettingsManager
+
+    settings_file = tmp_path / "agent_settings.json"
+    settings_file.write_text(AGENT_SETTINGS_FILE.read_text(encoding="utf-8"), encoding="utf-8")
+
+    mgr = AgentSettingsManager(settings_file=settings_file, auto_load=True)
+
+    assert mgr.active_backup_file == tmp_path / "agent_settings_backup.json"
+    assert mgr.active_backup_file != BACKUP_FILE
+    assert mgr.app_settings.active_backup_file == tmp_path / "app_settings_backup.json"
+    assert mgr.app_settings.active_backup_file != APP_BACKUP_FILE
+    assert mgr.system_settings.active_backup_file == tmp_path / "system_settings_backup.json"
+    assert mgr.system_settings.active_backup_file != SYSTEM_BACKUP_FILE
+
+    # Writing via the child app settings lands in tmp_path, never the canonical APP_BACKUP_FILE.
+    app_backup_before = _fs_sig(APP_BACKUP_FILE)
+    mgr.app_settings.set_circuit_breaker_enabled(False)
+    assert (tmp_path / "app_settings_backup.json").exists()
+    assert _fs_sig(APP_BACKUP_FILE) == app_backup_before
+
+
+def test_agent_settings_backup_only_isolates_under_backup_parent_dir(tmp_path):
+    """Plan 279 (backup-only edge case): AgentSettingsManager(backup_file=...) with no settings_file
+    must derive target_dir from the backup path (not config/settings/) and isolate everything there."""
+    from core.paths import BACKUPS_DIR, SETTINGS_DIR
+    from config_store.agent_settings import AgentSettingsManager
+
+    mgr = AgentSettingsManager(backup_file=tmp_path / "bak.json", auto_load=False)
+
+    assert mgr.active_backup_file == tmp_path / "bak.json"
+    assert mgr.default_custom_backup_file == tmp_path / "agent_settings_custom_backup.json"
+    assert mgr.default_agent_state_backup_file == tmp_path / "agent_state_backup.json"
+    assert mgr.app_settings.active_backup_file == tmp_path / "app_settings_backup.json"
+    for p in (
+        mgr.active_backup_file,
+        mgr.default_custom_backup_file,
+        mgr.default_agent_state_backup_file,
+        mgr.app_settings.active_backup_file,
+    ):
+        assert p.parent == tmp_path
+        assert SETTINGS_DIR not in p.parents
+        assert BACKUPS_DIR not in p.parents
+
+
+def test_agent_settings_configure_paths_auto_isolates_paired_backup(tmp_path):
+    """Plan 279: overriding a primary file without its paired backup auto-isolates the backup
+    next to the new primary instead of leaking the canonical backup."""
+    from config_store.agent_settings import AgentSettingsManager
+
+    mgr = AgentSettingsManager(settings_file=tmp_path / "agent_settings.json", auto_load=False)
+    sub = tmp_path / "sub"
+    mgr.configure_paths(agent_state_file=sub / "agent_state.json")
+    assert mgr.active_agent_state_file == sub / "agent_state.json"
+    assert mgr.active_agent_state_backup_file == sub / "agent_state_backup.json"
+
+    mgr.configure_paths(settings_file=sub / "agent_settings.json")
+    assert mgr.active_backup_file == sub / "agent_settings_backup.json"
+
+    mgr.configure_paths(custom_settings_file=sub / "agent_settings_custom.json")
+    assert mgr.active_custom_backup_file == sub / "agent_settings_custom_backup.json"
+
+    mgr.configure_paths(system_agent_settings_file=sub / "system_agent_settings.json")
+    assert mgr.active_system_agent_backup_file == sub / "system_agent_settings_backup.json"
+
+
+def test_agent_settings_snapshot_restore_paths_roundtrip(tmp_path):
+    """Plan 279: snapshot_paths()/restore_paths() round-trips all settings/backup paths, optional
+    dirs, and the workflow_manager dirs without calling reset_paths()."""
+    from config_store.agent_settings import AgentSettingsManager
+
+    wf_dir = tmp_path / "wf"
+    mgr = AgentSettingsManager(
+        settings_file=tmp_path / "agent_settings.json",
+        workflows_dir=wf_dir,
+        auto_load=False,
+    )
+    mgr.configure_paths(personas_dir=tmp_path / "personas", avatars_dir=tmp_path / "avatars")
+    snap = mgr.snapshot_paths()
+
+    other = tmp_path / "other"
+    mgr.configure_paths(
+        settings_file=other / "agent_settings.json",
+        backup_file=other / "agent_settings_backup.json",
+        agent_state_file=other / "agent_state.json",
+        personas_dir=other / "personas",
+        workflows_dir=other / "workflows",
+        engine_workflows_dir=other / "engine_workflows",
+    )
+    assert mgr.active_settings_file == other / "agent_settings.json"
+    assert mgr.active_personas_dir == other / "personas"
+    assert mgr.workflow_manager.workflows_dir == other / "workflows"
+
+    mgr.restore_paths(snap)
+    assert mgr.active_settings_file == tmp_path / "agent_settings.json"
+    assert mgr.active_backup_file == tmp_path / "agent_settings_backup.json"
+    assert mgr.active_agent_state_file == tmp_path / "agent_state.json"
+    assert mgr.active_personas_dir == tmp_path / "personas"
+    assert mgr.active_avatars_dir == tmp_path / "avatars"
+    assert mgr.workflow_manager.workflows_dir == snap["workflows_dir"]
+    assert mgr.workflow_manager.engine_workflows_dir == snap["engine_workflows_dir"]
+
+

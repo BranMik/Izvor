@@ -18,9 +18,13 @@ from services.slack_home import (
 def clean_workspace_context(tmp_path):
     test_settings_file = tmp_path / "app_settings.json"
     test_settings_file.write_text(json.dumps({"workspace_context": ""}), encoding="utf-8")
-    app_settings_manager.configure_paths(settings_file=test_settings_file)
+    prev_paths = app_settings_manager.snapshot_paths()
+    app_settings_manager.configure_paths(
+        settings_file=test_settings_file,
+        backup_file=tmp_path / "app_settings_backup.json",
+    )
     yield
-    app_settings_manager.reset_paths()
+    app_settings_manager.restore_paths(prev_paths)
 
 
 def test_get_and_set_workspace_context(tmp_path):

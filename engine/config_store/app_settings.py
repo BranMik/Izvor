@@ -48,8 +48,15 @@ class AppSettingsManager:
         auto_load: bool = True,
     ):
         self._custom_settings_file: bool = settings_file is not None
-        self.default_settings_file = settings_file or APP_SETTINGS_FILE
-        self.default_backup_file = backup_file or APP_BACKUP_FILE
+        self.default_settings_file: Path = Path(settings_file) if settings_file is not None else APP_SETTINGS_FILE
+        if backup_file is not None:
+            self.default_backup_file: Path | None = Path(backup_file)
+        elif settings_file is not None:
+            # Self-isolation contract: a custom primary path never leaves its paired
+            # backup pointing at the canonical repo backup file.
+            self.default_backup_file = None
+        else:
+            self.default_backup_file = APP_BACKUP_FILE
 
         self._store = JsonSettingsStore[AppSettingsModel](
             settings_file=self.default_settings_file,
@@ -76,6 +83,10 @@ class AppSettingsManager:
     @property
     def active_settings_file(self) -> Path:
         return self.default_settings_file
+
+    @property
+    def active_backup_file(self) -> Path | None:
+        return self.default_backup_file
 
     def _to_model(self) -> AppSettingsModel:
         return AppSettingsModel(
@@ -104,6 +115,10 @@ class AppSettingsManager:
         if settings_file is not None:
             self.default_settings_file = Path(settings_file)
             self._custom_settings_file = True
+            if backup_file is None:
+                # Auto-isolate: overriding the primary without a backup must not leak
+                # to the canonical APP_BACKUP_FILE or a stale prior backup path.
+                self.default_backup_file = None
         if backup_file is not None:
             self.default_backup_file = Path(backup_file)
         self._store = JsonSettingsStore[AppSettingsModel](
@@ -156,6 +171,33 @@ class AppSettingsManager:
         else:
             self._apply_model_to_fields(AppSettingsModel())
 
+    def snapshot_paths(self) -> dict[str, Any]:
+        """Captures the active path configuration for later restoration."""
+        return {
+            "settings_file": self.default_settings_file,
+            "backup_file": self.default_backup_file,
+            "_custom_settings_file": self._custom_settings_file,
+        }
+
+    def restore_paths(self, snapshot: dict[str, Any]) -> None:
+        """Restores a path configuration captured by snapshot_paths() and reloads."""
+        self._custom_settings_file = bool(snapshot.get("_custom_settings_file", False))
+        self.default_settings_file = Path(snapshot["settings_file"])
+        backup = snapshot.get("backup_file")
+        self.default_backup_file = Path(backup) if backup is not None else None
+        self._store = JsonSettingsStore[AppSettingsModel](
+            settings_file=self.default_settings_file,
+            model_cls=AppSettingsModel,
+            backup_file=self.default_backup_file,
+            default_data=AppSettingsModel().model_dump(),
+        )
+        self._last_loaded_mtime = 0.0
+        self._store.invalidate_cache()
+        if self.default_settings_file.exists():
+            self.load(force=True)
+        else:
+            self._apply_model_to_fields(AppSettingsModel())
+
     def load(self, force: bool = False) -> None:
         target_file = self.active_settings_file
         if not target_file.exists():
@@ -203,6 +245,9 @@ class AppSettingsManager:
         try:
             now = time.time()
             backup = self.default_backup_file
+            if not backup:
+                # backup_file=None cleanly disables emergency backup writes.
+                return
             if not backup.exists() or (now - backup.stat().st_mtime > BACKUP_INTERVAL_SECONDS):
                 backup.parent.mkdir(parents=True, exist_ok=True)
                 tmp_b_name = f"{backup.name}.tmp_{os.getpid()}_{int(time.time() * 1000)}"

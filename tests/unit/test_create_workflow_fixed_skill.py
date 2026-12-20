@@ -307,6 +307,7 @@ async def test_end_to_end_creation_and_activation(tmp_path):
     from orchestration.thread_state import thread_state_manager
     from pipeline.entity_resolver import entity_resolver
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -386,7 +387,7 @@ async def test_end_to_end_creation_and_activation(tmp_path):
         )
         thread_state_manager.cleanup_thread(ch, ts)
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 @pytest.mark.anyio
@@ -395,6 +396,7 @@ async def test_thread_isolation_other_thread_untouched(tmp_path):
     from config_store.agent_settings import settings_manager
     from orchestration.thread_state import thread_state_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -439,7 +441,7 @@ async def test_thread_isolation_other_thread_untouched(tmp_path):
         thread_state_manager.cleanup_thread(ch_a, ts_a)
         thread_state_manager.cleanup_thread(ch_b, ts_b)
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 # ---------------------------------------------------------------------------
@@ -453,6 +455,7 @@ async def test_disabled_agent_warning(tmp_path):
     from orchestration.thread_state import thread_state_manager
     from pipeline.entity_resolver import entity_resolver
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -492,7 +495,7 @@ async def test_disabled_agent_warning(tmp_path):
         )
         thread_state_manager.cleanup_thread(ch, ts)
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 # ---------------------------------------------------------------------------
@@ -506,6 +509,7 @@ async def test_audit_logging_emits_workflow_preset_mutation(tmp_path):
     from orchestration.thread_state import thread_state_manager
     from services.audit_logger import audit_logger
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -551,7 +555,7 @@ async def test_audit_logging_emits_workflow_preset_mutation(tmp_path):
         assert found, "expected WORKFLOW_PRESET_MUTATION audit record"
         thread_state_manager.cleanup_thread(ch, ts)
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
         audit_logger.configure_paths(audit_dir=None)
 
 
@@ -565,6 +569,7 @@ async def test_command_only_rejects_trailing_prompt(tmp_path):
     from config_store.agent_settings import settings_manager
     from orchestration.thread_state import thread_state_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -599,7 +604,7 @@ async def test_command_only_rejects_trailing_prompt(tmp_path):
         assert settings_manager.get_active_workflow_id() == before_wid
         thread_state_manager.cleanup_thread(ch, ts)
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 @pytest.mark.anyio
@@ -616,6 +621,7 @@ async def test_command_only_rejects_combined_directive(tmp_path, raw_input, seed
     from services.audit_logger import audit_logger
     from services.thread_skills_store import thread_skills_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -677,13 +683,14 @@ async def test_command_only_rejects_combined_directive(tmp_path, raw_input, seed
         set_admin_slack_user_ids_override(None)
         reset_post_system_message()
         audit_logger.configure_paths(audit_dir=None)
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 @pytest.mark.anyio
 async def test_syntax_error_unterminated_quote(tmp_path):
     from config_store.agent_settings import settings_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -703,7 +710,7 @@ async def test_syntax_error_unterminated_quote(tmp_path):
         assert result["ok"] is False
         assert result["reason"] == "syntax_error"
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 @pytest.mark.anyio
@@ -733,6 +740,7 @@ async def test_syntax_error_unterminated_quote(tmp_path):
 async def test_name_validation_failures(tmp_path, bad_name, expected_reason):
     from config_store.agent_settings import settings_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -762,7 +770,7 @@ async def test_name_validation_failures(tmp_path, bad_name, expected_reason):
             assert "[" not in p and "]" not in p, f"bracket leak in posted message: {p}"
         assert list((tmp_path / "workflows").glob("*.json")) == []
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 @pytest.mark.anyio
@@ -770,6 +778,7 @@ async def test_name_validation_failures(tmp_path, bad_name, expected_reason):
 async def test_existing_custom_workflow_collision(tmp_path, colliding_name):
     from config_store.agent_settings import settings_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -809,7 +818,7 @@ async def test_existing_custom_workflow_collision(tmp_path, colliding_name):
         data = _json.loads((tmp_path / "workflows" / "existing_flow.json").read_text(encoding="utf-8"))
         assert data["name"] == "Existing Flow"
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 @pytest.mark.anyio
@@ -822,6 +831,7 @@ async def test_existing_custom_workflow_collision(tmp_path, colliding_name):
 async def test_agent_validation_failures(tmp_path, agent_raw, expected_bucket):
     from config_store.agent_settings import settings_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -856,13 +866,14 @@ async def test_agent_validation_failures(tmp_path, agent_raw, expected_bucket):
             assert "Unrecognized" not in body
         assert list((tmp_path / "workflows").glob("*.json")) == []
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 @pytest.mark.anyio
 async def test_duplicate_agent_rejected(tmp_path):
     from config_store.agent_settings import settings_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -892,13 +903,14 @@ async def test_duplicate_agent_rejected(tmp_path):
         assert any("Duplicate" in p for p in posted)
         assert list((tmp_path / "workflows").glob("*.json")) == []
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 @pytest.mark.anyio
 async def test_missing_agents(tmp_path):
     from config_store.agent_settings import settings_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -918,7 +930,7 @@ async def test_missing_agents(tmp_path):
         assert result["ok"] is False
         assert result["reason"] == "missing_agents"
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 # ---------------------------------------------------------------------------
@@ -930,6 +942,7 @@ async def test_missing_agents(tmp_path):
 async def test_rollback_on_apply_failure(tmp_path):
     from config_store.agent_settings import settings_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -959,7 +972,7 @@ async def test_rollback_on_apply_failure(tmp_path):
         # Preset file should be rolled back (deleted)
         assert not (tmp_path / "workflows" / "rollback_flow.json").exists()
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 # ---------------------------------------------------------------------------
@@ -975,6 +988,7 @@ async def test_non_admin_blocked(tmp_path):
     from config_store.agent_settings import settings_manager
     from services.audit_logger import audit_logger
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -1029,7 +1043,7 @@ async def test_non_admin_blocked(tmp_path):
         set_admin_slack_user_ids_override(None)
         reset_post_system_message()
         audit_logger.configure_paths(audit_dir=None)
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 @pytest.mark.anyio
@@ -1039,6 +1053,7 @@ async def test_inferred_origin_blocked_even_for_admin(tmp_path):
     from orchestration.thread_state import thread_state_manager
     from config_store.agent_settings import settings_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -1075,7 +1090,7 @@ async def test_inferred_origin_blocked_even_for_admin(tmp_path):
     finally:
         set_admin_slack_user_ids_override(None)
         reset_post_system_message()
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 # ---------------------------------------------------------------------------
@@ -1153,6 +1168,7 @@ def test_parse_unclosed_slash_bracket_in_agent_list():
 async def test_action_unclosed_bracket_in_agent_list_no_hang(tmp_path, raw_cmd):
     from config_store.agent_settings import settings_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -1176,7 +1192,7 @@ async def test_action_unclosed_bracket_in_agent_list_no_hang(tmp_path, raw_cmd):
         assert posted
         assert list((tmp_path / "workflows").glob("*.json")) == []
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 # ---------------------------------------------------------------------------
@@ -1199,6 +1215,7 @@ def test_parse_empty_name_delimiters(name_input):
 async def test_action_empty_name_returns_missing_name(tmp_path, name_input):
     from config_store.agent_settings import settings_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -1226,7 +1243,7 @@ async def test_action_empty_name_returns_missing_name(tmp_path, name_input):
         assert posted
         assert list((tmp_path / "workflows").glob("*.json")) == []
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 # ---------------------------------------------------------------------------
@@ -1248,6 +1265,7 @@ def test_parse_atomic_slack_link_token_with_spaces():
 async def test_action_atomic_slack_token_rejected_and_sanitized(tmp_path):
     from config_store.agent_settings import settings_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -1277,7 +1295,7 @@ async def test_action_atomic_slack_token_rejected_and_sanitized(tmp_path):
         assert "click here" in "\n".join(posted)
         assert list((tmp_path / "workflows").glob("*.json")) == []
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 # ---------------------------------------------------------------------------
@@ -1289,6 +1307,7 @@ async def test_action_atomic_slack_token_rejected_and_sanitized(tmp_path):
 async def test_ambiguous_agent_token_rejected(tmp_path):
     from config_store.agent_settings import settings_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -1319,7 +1338,7 @@ async def test_ambiguous_agent_token_rejected(tmp_path):
         assert "`LegalAdvisor`" in warning_text
         assert list((tmp_path / "workflows").glob("*.json")) == []
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 # ---------------------------------------------------------------------------
@@ -1334,6 +1353,7 @@ async def test_immediate_visibility_in_list_and_select_workflows(tmp_path):
     from skills.builtin.list_workflows.action import format_list_workflows_messages
     from skills.builtin.select_workflow.action import resolve_workflow_preset
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -1379,7 +1399,7 @@ async def test_immediate_visibility_in_list_and_select_workflows(tmp_path):
 
         thread_state_manager.cleanup_thread(ch, ts)
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 # ---------------------------------------------------------------------------
@@ -1395,6 +1415,7 @@ async def test_full_admin_audit_trail_via_handle_slash_directives(tmp_path):
     from config_store.agent_settings import settings_manager
     from services.audit_logger import audit_logger
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -1460,7 +1481,7 @@ async def test_full_admin_audit_trail_via_handle_slash_directives(tmp_path):
         set_admin_slack_user_ids_override(None)
         reset_post_system_message()
         audit_logger.configure_paths(audit_dir=None)
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 # ---------------------------------------------------------------------------
@@ -1472,6 +1493,7 @@ async def test_full_admin_audit_trail_via_handle_slash_directives(tmp_path):
 async def test_command_only_rejects_text_before_command(tmp_path):
     from config_store.agent_settings import settings_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -1498,13 +1520,14 @@ async def test_command_only_rejects_text_before_command(tmp_path):
         assert posted
         assert list((tmp_path / "workflows").glob("*.json")) == []
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 @pytest.mark.anyio
 async def test_command_only_rejects_trailing_prompt_on_line2(tmp_path):
     from config_store.agent_settings import settings_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -1531,7 +1554,7 @@ async def test_command_only_rejects_trailing_prompt_on_line2(tmp_path):
         assert posted
         assert list((tmp_path / "workflows").glob("*.json")) == []
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 @pytest.mark.anyio
@@ -1541,6 +1564,7 @@ async def test_command_only_rejects_non_empty_modifiers(tmp_path):
     from orchestration.thread_state import thread_state_manager
     from config_store.agent_settings import settings_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -1580,7 +1604,7 @@ async def test_command_only_rejects_non_empty_modifiers(tmp_path):
     finally:
         set_admin_slack_user_ids_override(None)
         reset_post_system_message()
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 # ---------------------------------------------------------------------------
@@ -1593,6 +1617,7 @@ async def test_rendered_confirmation_has_no_brackets_or_internal_ids(tmp_path):
     from config_store.agent_settings import settings_manager
     from orchestration.thread_state import thread_state_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -1627,7 +1652,7 @@ async def test_rendered_confirmation_has_no_brackets_or_internal_ids(tmp_path):
             assert "agent-100" not in p, f"internal agent ID leak in message: {p}"
         thread_state_manager.cleanup_thread(ch, ts)
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 @pytest.mark.anyio
@@ -1635,6 +1660,7 @@ async def test_disabled_agent_warning_has_no_brackets_or_internal_ids(tmp_path):
     from config_store.agent_settings import settings_manager
     from orchestration.thread_state import thread_state_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -1677,7 +1703,7 @@ async def test_disabled_agent_warning_has_no_brackets_or_internal_ids(tmp_path):
             assert "agent-100" not in p, f"internal agent ID leak in message: {p}"
         thread_state_manager.cleanup_thread(ch, ts)
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 # ---------------------------------------------------------------------------
@@ -1689,6 +1715,7 @@ async def test_disabled_agent_warning_has_no_brackets_or_internal_ids(tmp_path):
 async def test_same_line_trailing_prompt_aborts_end_to_end(tmp_path):
     from config_store.agent_settings import settings_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -1716,7 +1743,7 @@ async def test_same_line_trailing_prompt_aborts_end_to_end(tmp_path):
         assert list((tmp_path / "workflows").glob("*.json")) == []
         assert settings_manager.get_active_workflow_id() == before_wid
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 # ---------------------------------------------------------------------------
@@ -1748,6 +1775,7 @@ async def test_directive_parser_hyphen_alias_create_workflow_fixed():
 async def test_empty_bracket_agent_token_renders_empty_placeholder(tmp_path, raw_cmd):
     from config_store.agent_settings import settings_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -1775,7 +1803,7 @@ async def test_empty_bracket_agent_token_renders_empty_placeholder(tmp_path, raw
             assert "[" not in p and "]" not in p, f"bracket leak: {p}"
         assert list((tmp_path / "workflows").glob("*.json")) == []
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 
 
 # ---------------------------------------------------------------------------
@@ -1787,6 +1815,7 @@ async def test_empty_bracket_agent_token_renders_empty_placeholder(tmp_path, raw
 async def test_existing_custom_workflow_display_name_collision_distinct_id(tmp_path):
     from config_store.agent_settings import settings_manager
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(
         workflows_dir=tmp_path / "workflows",
         engine_workflows_dir=tmp_path / "engine_workflows",
@@ -1829,4 +1858,4 @@ async def test_existing_custom_workflow_display_name_collision_distinct_id(tmp_p
         # No new file created
         assert not (tmp_path / "workflows" / "existing_flow.json").exists()
     finally:
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)

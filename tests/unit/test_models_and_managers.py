@@ -90,6 +90,14 @@ def test_models_serialization():
 def test_agent_settings_manager():
     with tempfile.TemporaryDirectory() as tmp_dir:
         settings_file = Path(tmp_dir) / "test_settings.json"
+        # Plan 279: a custom settings_file without backup_file now isolates its emergency
+        # backup under the target dir, so seed an isolated copy of the canonical catalog
+        # backup instead of failing over to data/backups/agent_settings_backup.json.
+        from core.paths import AGENT_BACKUP_FILE
+
+        (Path(tmp_dir) / "agent_settings_backup.json").write_text(
+            AGENT_BACKUP_FILE.read_text(encoding="utf-8"), encoding="utf-8"
+        )
         mgr = AgentSettingsManager(settings_file=settings_file)
 
         # Defaults

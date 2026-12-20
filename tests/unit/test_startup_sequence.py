@@ -118,6 +118,7 @@ async def test_lifespan_flushes_startup_warnings_once_per_boot(tmp_path):
         (iso_personas / f"{aid}.md").write_text(f"# {aid}", encoding="utf-8")
     (iso_personas / "stray_persona.md").write_text("# Stray", encoding="utf-8")
 
+    prev_paths = settings_manager.snapshot_paths()
     settings_manager.configure_paths(personas_dir=iso_personas)
     set_admin_credentials_override("admin", "test-pass")
     try:
@@ -131,5 +132,5 @@ async def test_lifespan_flushes_startup_warnings_once_per_boot(tmp_path):
             assert "stray_persona.md" in text
     finally:
         set_admin_credentials_override(None, None)
-        settings_manager.reset_paths()
+        settings_manager.restore_paths(prev_paths)
 

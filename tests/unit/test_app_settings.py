@@ -142,3 +142,92 @@ def test_app_settings_snapshot_returns_deep_copy(tmp_path):
     assert get_app_settings_snapshot().workspace_context == original_ctx
 
 
+def _fs_sig(p: Path) -> tuple[bool, int | None, int | None]:
+    try:
+        st = p.stat()
+        return (True, st.st_mtime_ns, st.st_size)
+    except OSError:
+        return (False, None, None)
+
+
+def test_app_settings_custom_settings_file_isolates_backup(tmp_path):
+    """Plan 279: a custom settings_file without backup_file must NOT bind the canonical backup."""
+    from core.paths import APP_BACKUP_FILE
+
+    mgr = AppSettingsManager(settings_file=tmp_path / "app.json", auto_load=True)
+    assert mgr.active_backup_file is None
+
+    app_backup_before = _fs_sig(APP_BACKUP_FILE)
+    mgr.set_circuit_breaker_enabled(False)
+
+    # Persisted to the custom primary, no backup file created in tmp_path ...
+    assert (tmp_path / "app.json").exists()
+    saved = json.loads((tmp_path / "app.json").read_text(encoding="utf-8"))
+    assert saved["circuit_breaker_enabled"] is False
+    assert not (tmp_path / "app_settings_backup.json").exists()
+    assert list(tmp_path.glob("*backup*")) == []
+    # ... and the canonical repo backup was not touched.
+    assert _fs_sig(APP_BACKUP_FILE) == app_backup_before
+
+
+def test_app_settings_configure_paths_does_not_leak_stale_or_canonical_backup(tmp_path):
+    """Plan 279: re-pointing settings_file without backup_file drops the backup (None), never
+    leaking the previous backup path or the canonical APP_BACKUP_FILE."""
+    from core.paths import APP_BACKUP_FILE
+
+    mgr = AppSettingsManager(settings_file=tmp_path / "a.json", backup_file=tmp_path / "a_bak.json", auto_load=False)
+    assert mgr.active_backup_file == tmp_path / "a_bak.json"
+
+    mgr.configure_paths(settings_file=tmp_path / "b.json")  # backup_file omitted
+    assert mgr.active_backup_file is None
+    assert mgr.active_backup_file != APP_BACKUP_FILE
+    assert mgr.active_backup_file != tmp_path / "a_bak.json"
+
+
+def test_app_settings_snapshot_restore_paths_roundtrip(tmp_path):
+    """Plan 279: snapshot_paths()/restore_paths() restore settings_file and backup_file,
+    including None -> Path and Path -> None transitions."""
+    mgr = AppSettingsManager(settings_file=tmp_path / "a.json", backup_file=tmp_path / "a_bak.json", auto_load=False)
+    snap_path = mgr.snapshot_paths()
+    assert snap_path["settings_file"] == tmp_path / "a.json"
+    assert snap_path["backup_file"] == tmp_path / "a_bak.json"
+
+    mgr.configure_paths(settings_file=tmp_path / "b.json")  # backup -> None
+    assert mgr.active_backup_file is None
+    snap_none = mgr.snapshot_paths()
+    assert snap_none["backup_file"] is None
+    assert snap_none["settings_file"] == tmp_path / "b.json"
+
+    # None -> Path
+    mgr.restore_paths(snap_path)
+    assert mgr.active_settings_file == tmp_path / "a.json"
+    assert mgr.active_backup_file == tmp_path / "a_bak.json"
+
+    # Path -> None
+    mgr.restore_paths(snap_none)
+    assert mgr.active_settings_file == tmp_path / "b.json"
+    assert mgr.active_backup_file is None
+
+
+def test_app_settings_corrupted_primary_with_no_backup_ignores_canonical_backup(tmp_path):
+    """Plan 279 (negative): a corrupted primary with backup_file=None falls back to
+    AppSettingsModel() defaults and must NOT load the canonical data/backups/app_settings_backup.json."""
+    from core.paths import APP_BACKUP_FILE
+
+    bad = tmp_path / "app.json"
+    bad.write_text("{ not valid json", encoding="utf-8")
+    mgr = AppSettingsManager(settings_file=bad, auto_load=True)  # backup_file omitted -> None
+    assert mgr.active_backup_file is None
+    # Defaults, not the canonical backup's custom values.
+    assert mgr.workspace_context == ""
+    assert mgr.circuit_breaker_enabled is True
+    assert mgr.filter_unauthorized_skill_agents_enabled is True
+
+    # Prove the canonical backup actually carries a different workspace_context, so the
+    # default fallback above is meaningful (i.e. the canonical backup was NOT loaded).
+    canon = json.loads(APP_BACKUP_FILE.read_text(encoding="utf-8"))
+    canon_ws = canon.get("workspace_context", "")
+    if canon_ws:
+        assert mgr.workspace_context != canon_ws
+
+

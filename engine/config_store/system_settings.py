@@ -344,6 +344,10 @@ class SystemSettingsManager:
     def active_settings_file(self) -> Path:
         return self.default_settings_file
 
+    @property
+    def active_backup_file(self) -> Path | None:
+        return self.default_backup_file
+
     def configure_paths(
         self,
         settings_file: Path | str | None = None,
@@ -400,6 +404,38 @@ class SystemSettingsManager:
                     self.default_settings_file,
                     err,
                 )
+        else:
+            self._apply_model_to_fields(SystemSettingsModel())
+        if self._owns_core_providers:
+            self._register_core_providers()
+
+    def snapshot_paths(self) -> dict[str, Any]:
+        """Captures the active path configuration for later restoration."""
+        return {
+            "settings_file": self.default_settings_file,
+            "backup_file": self.default_backup_file,
+            "_custom_settings_file": self._custom_settings_file,
+        }
+
+    def restore_paths(self, snapshot: dict[str, Any]) -> None:
+        """Restores a path configuration captured by snapshot_paths() and reloads."""
+        self._custom_settings_file = bool(snapshot.get("_custom_settings_file", False))
+        self.default_settings_file = Path(snapshot["settings_file"])
+        backup = snapshot.get("backup_file")
+        self.default_backup_file = Path(backup) if backup is not None else None
+        self._store = JsonSettingsStore(
+            self.default_settings_file,
+            SystemSettingsModel,
+            backup_file=self.default_backup_file,
+        )
+        self._last_loaded_mtime = 0.0
+        self._loaded_from_disk = False
+        self._last_load_error = None
+        self._has_integrity_issues = False
+        self._store.invalidate_cache()
+        has_backup = bool(self.default_backup_file and self.default_backup_file.exists())
+        if self.default_settings_file.exists() or has_backup:
+            self.load(force=True)
         else:
             self._apply_model_to_fields(SystemSettingsModel())
         if self._owns_core_providers:
