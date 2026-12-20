@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -101,23 +102,40 @@ def _extract_panel_messages(
     ]
 
 
+def _extract_skills_used_footer(text: str) -> str:
+    """Extracts the joined `Skills used: ...` footer line(s) from a message text."""
+    return "\n".join(re.findall(r"^Skills used:\s*(.+)$", text, flags=re.MULTILINE))
+
+
 def _assert_max_words_compliance(
     msgs: list[dict[str, Any]], limit: int
 ) -> tuple[bool, list[int]]:
-    """Verifies every panel message body (metadata footer stripped) is within `limit` words.
+    """Verifies every panel message body (metadata footers and nomination tags stripped) is within `limit` words.
 
-    Strips the trailing metadata footer (`"\\n\\n{"` token card plus any `Skills used:` /
-    `_Using source ...` footer lines appended after the body). Zero grace buffer applies
-    when max_words < 20, so the check is strictly <= limit.
+    Strips the trailing token card (`"\\n\\n{"`), any trailing metadata paragraphs
+    (`Skills used:`, `_Using source ...`, `⚠️ _Fallback model used: ...`), and any
+    trailing nomination tag (`/[Agent]` / `/[Agent] next`) before counting prose words.
+    Zero grace buffer applies when max_words < 20, so the check is strictly <= limit.
     """
+    if not msgs:
+        return False, []
     counts: list[int] = []
     for m in msgs:
         text = m.get("text", "")
         substantive = text.split("\n\n{")[0] if "\n\n{" in text else text
         parts = substantive.split("\n\n")
-        while parts and parts[-1].startswith(("Skills used:", "_Using source")):
+        while parts and parts[-1].strip().startswith(
+            ("Skills used:", "_Using source", "⚠️ _Fallback model used:")
+        ):
             parts.pop()
-        counts.append(len("\n\n".join(parts).split()))
+        body = "\n\n".join(parts)
+        body = re.sub(
+            r"(?:^|\n+|\s+)/\[\s*[^\]\r\n]+?\s*\](?:\s+next)?\s*[.!?]?\s*$",
+            "",
+            body,
+            flags=re.IGNORECASE | re.UNICODE,
+        ).strip()
+        counts.append(len(body.split()))
     return all(c <= limit for c in counts), counts
 
 
@@ -153,10 +171,20 @@ def _panel_footer_checks(
     authorized: set[str],
     unauthorized: set[str],
 ) -> tuple[bool, bool]:
-    """Returns (authorized footers contain document_reader, unauthorized footers do not)."""
+    """Returns (authorized Skills-used footers contain document_reader, unauthorized footers do not).
+
+    Only the `Skills used:` footer line is inspected — a prose mention of `document_reader`
+    does not count as skill use. An authorized speaker missing from the panel fails the check.
+    """
     texts = {m.get("username"): m.get("text", "") for m in panel_msgs}
-    auth_ok = all("document_reader" in texts.get(u, "") for u in authorized if u in texts)
-    unauth_ok = all("document_reader" not in texts.get(u, "") for u in unauthorized)
+    auth_ok = bool(authorized) and all(
+        u in texts and "[document_reader]" in _extract_skills_used_footer(texts[u])
+        for u in authorized
+    )
+    unauth_ok = all(
+        "[document_reader]" not in _extract_skills_used_footer(texts.get(u, ""))
+        for u in unauthorized
+    )
     return auth_ok, unauth_ok
 
 
@@ -2125,7 +2153,9 @@ async def tc_43_pure_skill_filter_sandwich_sequence(client: SlackProtocolClient)
         expected = ["Innovator", "ROIStrategist", "SecurityArchitect"]
         max_words = thread_state_manager.get_max_words(channel, actual_thread)
         words_ok, word_counts = _assert_max_words_compliance(panel_msgs, 10)
-        all_footer_ok = all("document_reader" in texts.get(u, "") for u in expected)
+        all_footer_ok, unauth_footer_ok = _panel_footer_checks(
+            panel_msgs, set(expected), {"ScopeOptimizer", "Visionary", "Sceptic"}
+        )
         grounded = any("orion" in texts.get(u, "").lower() or "42" in texts.get(u, "") for u in expected)
         sys_msgs = [
             s.get("text", "") for s in client.bus.system_messages if s.get("channel_id") == channel
@@ -2141,6 +2171,7 @@ async def tc_43_pure_skill_filter_sandwich_sequence(client: SlackProtocolClient)
             and max_words == 10
             and words_ok
             and all_footer_ok
+            and unauth_footer_ok
             and grounded
             and unauthorized_absent
         )
@@ -2149,7 +2180,7 @@ async def tc_43_pure_skill_filter_sandwich_sequence(client: SlackProtocolClient)
             "Pure-Skill Routing Filter Preserving Authorized Sandwich Order",
             passed,
             f"speakers={panel_speakers}, filter_notice={has_filter_notice}, max_words={max_words}, "
-            f"words={word_counts}, footers={all_footer_ok}, grounded={grounded}",
+            f"words={word_counts}, auth_footer={all_footer_ok}, unauth_footer={unauth_footer_ok}, grounded={grounded}",
         )
 
 
@@ -2179,7 +2210,6 @@ async def tc_44_sandwich_end_chain_skill_fallback(client: SlackProtocolClient) -
         actual_thread = _resolve_thread_ts(client, thread_ts)
         panel_msgs = _extract_panel_messages(client, channel, actual_thread)
         panel_speakers = [m.get("username") for m in panel_msgs]
-        texts = {m.get("username"): m.get("text", "") for m in panel_msgs}
 
         max_words = thread_state_manager.get_max_words(channel, actual_thread)
         words_ok, word_counts = _assert_max_words_compliance(panel_msgs, 10)
@@ -2191,9 +2221,10 @@ async def tc_44_sandwich_end_chain_skill_fallback(client: SlackProtocolClient) -
             and set(panel_speakers[3:6]) == {"Sceptic", "UserAdvocate", "ProductStrategist"}
             and panel_speakers.count("SecurityArchitect") == 1
         )
-        auth_footer_ok = "document_reader" in texts.get("SecurityArchitect", "")
         unauthorized = {"ScopeOptimizer", "Visionary", "Sceptic", "UserAdvocate", "ProductStrategist"}
-        unauth_footer_ok = all("document_reader" not in texts.get(u, "") for u in unauthorized)
+        auth_footer_ok, unauth_footer_ok = _panel_footer_checks(
+            panel_msgs, {"SecurityArchitect"}, unauthorized
+        )
 
         passed = (
             sequence_ok and max_words == 10 and words_ok and auth_footer_ok and unauth_footer_ok

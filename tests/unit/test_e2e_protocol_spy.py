@@ -5,6 +5,7 @@ from unittest.mock import AsyncMock
 import pytest
 
 from tests.e2e.protocol_client import MockSlackResponse, SlackProtocolClient
+from tests.e2e.scenarios import _assert_max_words_compliance, _panel_footer_checks
 
 
 @pytest.mark.anyio
@@ -543,3 +544,89 @@ async def test_synthetic_dm_channel_ids_do_not_forward_to_live_slack():
         _sc.reset_post_system_message()
         _sc.reset_slack_async_client()
         await client.aclose()
+
+
+def test_assert_max_words_compliance_strips_footers_and_nominations():
+    """Plan 278: footers (Skills used / _Using source / fallback / token card) and trailing
+    nomination tags must be stripped before counting prose words; empty msgs -> (False, [])."""
+    ten_words = "one two three four five six seven eight nine ten"
+
+    # Positive: full footer stack after a 10-word body + trailing nomination tag
+    full_footer = (
+        f"{ten_words}\n\n/[ROIStrategist]\n\nSkills used: [document_reader]"
+        "\n\n_Using source extracted by Innovator._"
+        "\n\n⚠️ _Fallback model used: `m2` (missing API key for `m1`)_"
+        "\n\n{m2 : 100/20}"
+    )
+    ok, counts = _assert_max_words_compliance([{"text": full_footer}], 10)
+    assert ok is True
+    assert counts == [10]
+
+    # Positive: trailing nomination tag with "next"
+    ok, counts = _assert_max_words_compliance(
+        [{"text": f"{ten_words}\n\n/[ROIStrategist] next"}], 10
+    )
+    assert ok is True
+    assert counts == [10]
+
+    # Negative: 11 prose words exceeds limit 10 even with a nomination tag
+    eleven_words = "one two three four five six seven eight nine ten eleven"
+    ok, counts = _assert_max_words_compliance(
+        [{"text": f"{eleven_words}\n\n/[ROIStrategist]"}], 10
+    )
+    assert ok is False
+    assert counts == [11]
+
+    # Negative: empty message list
+    ok, counts = _assert_max_words_compliance([], 10)
+    assert ok is False
+    assert counts == []
+
+
+def test_panel_footer_checks_strict_skills_used_footer():
+    """Plan 278: only the `Skills used:` footer line counts as skill use; a prose mention
+    does not; a missing authorized speaker fails; unauthorized leak fails."""
+    # Positive: authorized has Skills used footer, unauthorized mentions skill only in prose
+    ok_auth, ok_unauth = _panel_footer_checks(
+        [
+            {"username": "Innovator", "text": "Body.\n\nSkills used: [document_reader]\n\n{m : 1/1}"},
+            {"username": "Visionary", "text": "I lack document_reader so I cannot read files."},
+        ],
+        authorized={"Innovator"},
+        unauthorized={"Visionary"},
+    )
+    assert ok_auth is True
+    assert ok_unauth is True
+
+    # Negative: authorized speaker missing from panel_msgs entirely
+    ok_auth, ok_unauth = _panel_footer_checks(
+        [{"username": "Visionary", "text": "no footer"}],
+        authorized={"Innovator"},
+        unauthorized={"Visionary"},
+    )
+    assert ok_auth is False
+    assert ok_unauth is True
+
+    # Negative: authorized mentions document_reader only in prose, no Skills used line
+    ok_auth, ok_unauth = _panel_footer_checks(
+        [
+            {"username": "Innovator", "text": "I used document_reader to read the file."},
+            {"username": "Visionary", "text": "no footer"},
+        ],
+        authorized={"Innovator"},
+        unauthorized={"Visionary"},
+    )
+    assert ok_auth is False
+    assert ok_unauth is True
+
+    # Negative: unauthorized speaker leaked the skill into their Skills used footer
+    ok_auth, ok_unauth = _panel_footer_checks(
+        [
+            {"username": "Innovator", "text": "Body.\n\nSkills used: [document_reader]"},
+            {"username": "Visionary", "text": "Body.\n\nSkills used: [document_reader]"},
+        ],
+        authorized={"Innovator"},
+        unauthorized={"Visionary"},
+    )
+    assert ok_auth is True
+    assert ok_unauth is False
