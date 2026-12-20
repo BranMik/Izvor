@@ -433,7 +433,7 @@ class HybridInterceptor:
             )
             wants_doc_read = any(
                 k in u_lower
-                for k in ("read ", "sys_spec.txt", "compliance_guidelines.txt", "summarize the")
+                for k in ("read ", "sys_spec.txt", "compliance_guidelines.txt", "seq_brief.txt", "summarize the")
             )
             wants_doc_write = any(
                 k in u_lower
@@ -515,6 +515,17 @@ class HybridInterceptor:
             str(m.get("content", "")) for m in messages if m.get("role") == "user"
         ).lower()
 
+        # Catalog gate: only agents whose system prompt lists `document_reader` under
+        # '### AVAILABLE SKILLS (ON DEMAND VIA `load_skill`)' may load/dispatch it, mirroring
+        # live runtime where an agent holding only an unrelated skill never sees the entry.
+        avail_skills_match = re.search(
+            r"### AVAILABLE SKILLS \(ON DEMAND VIA `load_skill`\)(.*?)(?=\n### |\nSKILL INFERENCE RULE:|\Z)",
+            sys_text_all,
+            re.IGNORECASE | re.DOTALL,
+        )
+        avail_skills_section = avail_skills_match.group(1) if avail_skills_match else ""
+        has_doc_reader_in_catalog = "`document_reader`" in avail_skills_section
+
         # Check HITL pause notice from ExecutionStage
         if "tool execution paused:" in joined_tool_results.lower():
             return MockModelResponse(
@@ -553,6 +564,7 @@ class HybridInterceptor:
                 "read_file",
                 "sys_spec.txt",
                 "compliance_guidelines.txt",
+                "seq_brief.txt",
                 "read document",
                 "throughput",
                 "retention obligations",
@@ -708,8 +720,8 @@ class HybridInterceptor:
                     model=model,
                 )
 
-            # File read (Step A -> Step B)
-            if needs_file_read:
+            # File read (Step A -> Step B) — gated on the agent's on-demand skills catalog
+            if needs_file_read and has_doc_reader_in_catalog:
                 if "load_skill" in tool_names and "document_reader" not in loaded_skills:
                     return MockModelResponse(
                         content=None,
@@ -719,10 +731,15 @@ class HybridInterceptor:
                         model=model,
                     )
                 if "read_document" in tool_names and "read_document" not in executed_tools:
+                    file_m = re.search(r"([A-Za-z0-9_.-]+\.(?:txt|md))", all_user_lower)
                     target_doc = (
-                        "compliance_guidelines.txt"
-                        if "compliance_guidelines" in prompt_lower
-                        else "sys_spec.txt"
+                        file_m.group(1)
+                        if file_m
+                        else (
+                            "compliance_guidelines.txt"
+                            if "compliance_guidelines" in prompt_lower
+                            else "sys_spec.txt"
+                        )
                     )
                     return MockModelResponse(
                         content=None,
@@ -812,13 +829,13 @@ class HybridInterceptor:
 
         if not min_limit:
             u_min = re.search(
-                r"/(?:scribe_)?min_words\s+(\d+)", user_prompt_str, re.IGNORECASE
+                r"/(?:scribe_)?min[_-]?words\s+(\d+)", user_prompt_str, re.IGNORECASE
             )
             if u_min:
                 min_limit = int(u_min.group(1))
         if not max_limit:
             u_max = re.search(
-                r"/(?:scribe_)?max_words\s+(\d+)", user_prompt_str, re.IGNORECASE
+                r"/(?:scribe_)?max[_-]?words\s+(\d+)", user_prompt_str, re.IGNORECASE
             )
             if u_max:
                 max_limit = int(u_max.group(1))
@@ -879,6 +896,10 @@ class HybridInterceptor:
                 base_text = (
                     f"According to 'agents_resources/compliance_guidelines.txt', retention obligations require 7 years "
                     f"for audit logs and encrypted archival storage. Details: {joined_tool_results[:180]}{nomination_tag}"
+                )
+            elif "seq_brief" in all_user_lower:
+                base_text = (
+                    f"Codename Orion targets 42ms latency budget for production.{nomination_tag}"
                 )
             else:
                 base_text = (

@@ -1,6 +1,6 @@
 # Izvor Slack Hub — End-to-End Behavioural Test Suite
 
-A comprehensive testing guide with **39 behavioural test scenarios** (`TC-01`–`TC-39`) validating agent personas, skills, directives, RBAC governance, InternalRevisor verification, Challenger/Arbitrator convergence, MCP tool integration, HITL checkpoints, and interactive Slack workflows.
+A comprehensive testing guide with **44 behavioural test scenarios** (`TC-01`–`TC-44`) validating agent personas, skills, directives, RBAC governance, InternalRevisor verification, Challenger/Arbitrator convergence, MCP tool integration, HITL checkpoints, and interactive Slack workflows.
 **This entire test matrix runs automatically via `tests/e2e/`.**
 
 ---
@@ -67,6 +67,11 @@ cmd /c .venv\Scripts\python.exe -u -m tests.e2e.runner --live-slack --channel C0
 | **TC-37** | Directives & Privacy | Tight Word Limits, `output_constraints` & PII `ORG` | `max_words < 20` zero grace, configurable limits, `ORG` preserved |
 | **TC-38** | Scribe & Interactivity | Scribe SSOT Empty Guard & DM Failure Feedback | Blank output guard + DM open failure ephemeral error |
 | **TC-39** | Verification | `InternalRevisor` Open-Ended Precision & Peer Misattribution | No false positives on open-ended domain analysis + catch peer misattribution |
+| **TC-40** | Topology & Skills | Fixed Workflow (>5 Agents) Mixed Skill + Debate Priority Sequence | 7-agent `fixed` chain: `document_reader` holders first, then unauthorized remainder in chain order (`/max-words 10`, `seq_brief.txt`) |
+| **TC-41** | Topology & Skills | Sandwich Workflow (>5 Agents) Skill Priority + Start/Middle/End Topology | 8-agent `sandwich`: priority tier -> pristine `start_chain` -> unauthorized middle -> anchored `end_chain` |
+| **TC-42** | Topology & Skills | Scatter-Gather (>5 Agents) Two-Wave Parallel Skill Priority + Gather | 7-agent `scatter_gather`: authorized Wave 1 parallel, unauthorized Wave 2 parallel, anchored Gather closer |
+| **TC-43** | Topology & Skills | Pure-Skill Routing Filter Preserving Authorized Sandwich Order | 6-agent `sandwich` pure-skill task: `Skill Routing Filter` notice + authorized-only start -> middle -> end order |
+| **TC-44** | Topology & Skills | Sandwich (>5 Agents) Unique End-Chain Skill Fallback | 6-agent `sandwich` with sole `document_reader` in `end_chain`: closer promoted to Turn 1, never repeated |
 
 ---
 

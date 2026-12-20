@@ -1,7 +1,7 @@
 """
 E2E Behavioural Test Scenarios.
 
-Defines 39 comprehensive test scenarios (`TC-01`..`TC-39`) matching
+Defines 44 comprehensive test scenarios (`TC-01`..`TC-44`) matching
 `tests/e2e/SLACK_BEHAVIOURAL_TEST_CASES.md`, supporting both live-LLM execution
 (default) and offline deterministic simulation (`--mock`).
 """
@@ -13,6 +13,7 @@ import json
 from collections.abc import Callable, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
@@ -78,6 +79,85 @@ def _resolve_thread_ts(client: SlackProtocolClient, thread_ts: str | None) -> st
     if client.bus.system_messages:
         return str(client.bus.system_messages[-1].get("thread_ts", ""))
     return ""
+
+
+def _ensure_seq_brief_fixture() -> Path:
+    """Writes the ultra-short 2-line seq_brief.txt fixture into the isolated agents_resources dir."""
+    resources_dir = get_agents_resources_dir()
+    resources_dir.mkdir(parents=True, exist_ok=True)
+    seq_file = resources_dir / "seq_brief.txt"
+    seq_file.write_text("Codename: Orion\nLatency Budget: 42ms\n", encoding="utf-8")
+    return seq_file
+
+
+def _extract_panel_messages(
+    client: SlackProtocolClient, channel: str, thread_ts: str
+) -> list[dict[str, Any]]:
+    """Thread messages excluding InternalRevisor posts (matches TC-36 panel extraction)."""
+    return [
+        m
+        for m in client.bus.get_messages_for_thread(channel, thread_ts)
+        if m.get("username") not in ("Internal Revisor", "InternalRevisor")
+    ]
+
+
+def _assert_max_words_compliance(
+    msgs: list[dict[str, Any]], limit: int
+) -> tuple[bool, list[int]]:
+    """Verifies every panel message body (metadata footer stripped) is within `limit` words.
+
+    Strips the trailing metadata footer (`"\\n\\n{"` token card plus any `Skills used:` /
+    `_Using source ...` footer lines appended after the body). Zero grace buffer applies
+    when max_words < 20, so the check is strictly <= limit.
+    """
+    counts: list[int] = []
+    for m in msgs:
+        text = m.get("text", "")
+        substantive = text.split("\n\n{")[0] if "\n\n{" in text else text
+        parts = substantive.split("\n\n")
+        while parts and parts[-1].startswith(("Skills used:", "_Using source")):
+            parts.pop()
+        counts.append(len("\n\n".join(parts).split()))
+    return all(c <= limit for c in counts), counts
+
+
+@asynccontextmanager
+async def _panel_workflow_guard():
+    """Snapshots workflow topology + routing toggles and restores them after a panel scenario.
+
+    Also disables convergence fast-forward so live LLMs cannot short-circuit a multi-agent
+    sequence via consensus convergence.
+    """
+    orig_mode = settings_manager.get_orchestration_mode()
+    orig_fixed = list(settings_manager.fixed_chain)
+    orig_start = list(settings_manager.sandwich_start_chain)
+    orig_end = list(settings_manager.sandwich_end_chain)
+    orig_enabled = set(settings_manager.enabled_agents)
+    orig_filter = is_filter_unauthorized_skill_agents_enabled()
+    orig_ff = is_convergence_fast_forward_enabled()
+    try:
+        set_convergence_fast_forward_enabled(False, save=False)
+        yield
+    finally:
+        settings_manager.enabled_agents.clear()
+        settings_manager.enabled_agents.update(orig_enabled)
+        settings_manager.set_orchestration_mode(orig_mode, save=False)
+        settings_manager.set_fixed_config(orig_fixed, save=False)
+        settings_manager.set_sandwich_config(orig_start, orig_end, save=False)
+        set_filter_unauthorized_skill_agents_enabled(orig_filter, save=False)
+        set_convergence_fast_forward_enabled(orig_ff, save=False)
+
+
+def _panel_footer_checks(
+    panel_msgs: list[dict[str, Any]],
+    authorized: set[str],
+    unauthorized: set[str],
+) -> tuple[bool, bool]:
+    """Returns (authorized footers contain document_reader, unauthorized footers do not)."""
+    texts = {m.get("username"): m.get("text", "") for m in panel_msgs}
+    auth_ok = all("document_reader" in texts.get(u, "") for u in authorized if u in texts)
+    unauth_ok = all("document_reader" not in texts.get(u, "") for u in unauthorized)
+    return auth_ok, unauth_ok
 
 
 # --- Scenario Implementation Functions ---
@@ -1842,6 +1922,291 @@ async def tc_39_internal_revisor_open_ended_and_peer_misattribution(
         system_settings_manager.set_system_agent_inference_timeout_seconds(orig_sys_timeout, save=False)
 
 
+async def tc_40_fixed_workflow_skill_sequence(client: SlackProtocolClient) -> ScenarioResult:
+    _ensure_seq_brief_fixture()
+    channel = client.get_channel("C_TEST_40")
+    thread_ts = client.get_thread_ts()
+
+    chain = [
+        "agent-10001", "agent-10003", "agent-10002", "agent-10009",
+        "agent-10006", "agent-10005", "agent-10008",
+    ]
+    async with _panel_workflow_guard():
+        set_filter_unauthorized_skill_agents_enabled(True, save=False)
+        settings_manager.enabled_agents.clear()
+        settings_manager.enabled_agents.update(set(chain))
+        settings_manager.set_orchestration_mode("fixed", save=False)
+        settings_manager.set_fixed_config(chain, save=False)
+
+        await client.send_mention(
+            "/max-words 10 Read agents_resources/seq_brief.txt and critically debate whether its latency target is realistic.",
+            channel_id=channel,
+            thread_ts=thread_ts,
+        )
+        actual_thread = _resolve_thread_ts(client, thread_ts)
+        panel_msgs = _extract_panel_messages(client, channel, actual_thread)
+        panel_speakers = [m.get("username") for m in panel_msgs]
+        texts = {m.get("username"): m.get("text", "") for m in panel_msgs}
+
+        expected = [
+            "Innovator", "ROIStrategist", "SecurityArchitect",
+            "Visionary", "Sceptic", "MarketAndCompetitionResearchExpert", "ScopeOptimizer",
+        ]
+        authorized = {"Innovator", "ROIStrategist", "SecurityArchitect"}
+        unauthorized = {"Visionary", "Sceptic", "MarketAndCompetitionResearchExpert", "ScopeOptimizer"}
+
+        max_words = thread_state_manager.get_max_words(channel, actual_thread)
+        words_ok, word_counts = _assert_max_words_compliance(panel_msgs, 10)
+        auth_footer_ok, unauth_footer_ok = _panel_footer_checks(panel_msgs, authorized, unauthorized)
+        grounded = any(
+            "orion" in texts.get(u, "").lower() or "42" in texts.get(u, "") for u in authorized
+        )
+        sys_msgs = [
+            s.get("text", "") for s in client.bus.system_messages if s.get("channel_id") == channel
+        ]
+        no_filter_notice = not any("Skill Routing Filter" in t for t in sys_msgs)
+
+        passed = (
+            panel_speakers == expected
+            and max_words == 10
+            and words_ok
+            and auth_footer_ok
+            and unauth_footer_ok
+            and grounded
+            and no_filter_notice
+        )
+        return ScenarioResult(
+            "TC-40",
+            "Fixed Workflow (>5 Agents) Mixed Skill + Debate Priority Sequence",
+            passed,
+            f"speakers={panel_speakers}, max_words={max_words}, words={word_counts}, "
+            f"auth_footer={auth_footer_ok}, unauth_footer={unauth_footer_ok}, grounded={grounded}, "
+            f"filter_notice={not no_filter_notice}",
+        )
+
+
+async def tc_41_sandwich_workflow_skill_sequence(client: SlackProtocolClient) -> ScenarioResult:
+    _ensure_seq_brief_fixture()
+    channel = client.get_channel("C_TEST_41")
+    thread_ts = client.get_thread_ts()
+
+    start_chain = ["agent-10005", "agent-10001"]
+    end_chain = ["agent-10008", "agent-10013"]
+    enabled = {
+        "agent-10005", "agent-10001", "agent-10002", "agent-10003",
+        "agent-10006", "agent-10007", "agent-10008", "agent-10013",
+    }
+    async with _panel_workflow_guard():
+        set_filter_unauthorized_skill_agents_enabled(True, save=False)
+        settings_manager.enabled_agents.clear()
+        settings_manager.enabled_agents.update(enabled)
+        settings_manager.set_orchestration_mode("sandwich", save=False)
+        settings_manager.set_sandwich_config(start_chain, end_chain, save=False)
+
+        await client.send_mention(
+            "/max-words 10 Read agents_resources/seq_brief.txt and critically evaluate the trade-offs of its latency target.",
+            channel_id=channel,
+            thread_ts=thread_ts,
+        )
+        actual_thread = _resolve_thread_ts(client, thread_ts)
+        panel_msgs = _extract_panel_messages(client, channel, actual_thread)
+        panel_speakers = [m.get("username") for m in panel_msgs]
+
+        authorized = {"Innovator", "ROIStrategist", "SecurityArchitect"}
+        unauthorized = {"ScopeOptimizer", "Visionary", "Sceptic", "UserAdvocate", "RiskAuditor"}
+
+        max_words = thread_state_manager.get_max_words(channel, actual_thread)
+        words_ok, word_counts = _assert_max_words_compliance(panel_msgs, 10)
+        auth_footer_ok, unauth_footer_ok = _panel_footer_checks(panel_msgs, authorized, unauthorized)
+        sequence_ok = (
+            len(panel_speakers) == 8
+            and len(set(panel_speakers)) == 8
+            and panel_speakers[0:2] == ["Innovator", "ROIStrategist"]
+            and panel_speakers[2:4] == ["ScopeOptimizer", "Visionary"]
+            and set(panel_speakers[4:6]) == {"Sceptic", "UserAdvocate"}
+            and panel_speakers[6:8] == ["SecurityArchitect", "RiskAuditor"]
+            and "SecurityArchitect" not in panel_speakers[:6]
+        )
+
+        passed = (
+            sequence_ok and max_words == 10 and words_ok and auth_footer_ok and unauth_footer_ok
+        )
+        return ScenarioResult(
+            "TC-41",
+            "Sandwich Workflow (>5 Agents) Skill Priority + Start/Middle/End Topology",
+            passed,
+            f"speakers={panel_speakers}, max_words={max_words}, words={word_counts}, "
+            f"auth_footer={auth_footer_ok}, unauth_footer={unauth_footer_ok}",
+        )
+
+
+async def tc_42_scatter_gather_two_wave_skill_sequence(client: SlackProtocolClient) -> ScenarioResult:
+    _ensure_seq_brief_fixture()
+    channel = client.get_channel("C_TEST_42")
+    thread_ts = client.get_thread_ts()
+
+    start_chain = ["agent-10001"]
+    end_chain = ["agent-10008"]
+    enabled = {
+        "agent-10001", "agent-10002", "agent-10003", "agent-10006",
+        "agent-10007", "agent-10016", "agent-10008",
+    }
+    async with _panel_workflow_guard():
+        set_filter_unauthorized_skill_agents_enabled(True, save=False)
+        settings_manager.enabled_agents.clear()
+        settings_manager.enabled_agents.update(enabled)
+        settings_manager.set_orchestration_mode("scatter_gather", save=False)
+        settings_manager.set_sandwich_config(start_chain, end_chain, save=False)
+
+        await client.send_mention(
+            "/max-words 10 Read agents_resources/seq_brief.txt and critique the architectural risks of its latency target.",
+            channel_id=channel,
+            thread_ts=thread_ts,
+        )
+        actual_thread = _resolve_thread_ts(client, thread_ts)
+        panel_msgs = _extract_panel_messages(client, channel, actual_thread)
+        panel_speakers = [m.get("username") for m in panel_msgs]
+
+        authorized = {"Innovator", "ROIStrategist", "CreativeAdvisor", "SecurityArchitect"}
+        unauthorized = {"Visionary", "Sceptic", "UserAdvocate"}
+
+        max_words = thread_state_manager.get_max_words(channel, actual_thread)
+        words_ok, word_counts = _assert_max_words_compliance(panel_msgs, 10)
+        auth_footer_ok, unauth_footer_ok = _panel_footer_checks(panel_msgs, authorized, unauthorized)
+        wave_ok = (
+            len(panel_speakers) == 7
+            and len(set(panel_speakers)) == 7
+            and panel_speakers[0] == "Innovator"
+            and set(panel_speakers[1:3]) == {"ROIStrategist", "CreativeAdvisor"}
+            and set(panel_speakers[3:6]) == {"Visionary", "Sceptic", "UserAdvocate"}
+            and panel_speakers[6] == "SecurityArchitect"
+            and not ({"Visionary", "Sceptic", "UserAdvocate"} & set(panel_speakers[:3]))
+            and "SecurityArchitect" not in panel_speakers[:6]
+        )
+
+        passed = wave_ok and max_words == 10 and words_ok and auth_footer_ok and unauth_footer_ok
+        return ScenarioResult(
+            "TC-42",
+            "Scatter-Gather (>5 Agents) Two-Wave Parallel Skill Priority + Gather",
+            passed,
+            f"speakers={panel_speakers}, max_words={max_words}, words={word_counts}, "
+            f"auth_footer={auth_footer_ok}, unauth_footer={unauth_footer_ok}",
+        )
+
+
+async def tc_43_pure_skill_filter_sandwich_sequence(client: SlackProtocolClient) -> ScenarioResult:
+    _ensure_seq_brief_fixture()
+    channel = client.get_channel("C_TEST_43")
+    thread_ts = client.get_thread_ts()
+
+    start_chain = ["agent-10005", "agent-10002"]
+    end_chain = ["agent-10008"]
+    enabled = {
+        "agent-10005", "agent-10002", "agent-10001",
+        "agent-10006", "agent-10003", "agent-10008",
+    }
+    async with _panel_workflow_guard():
+        set_filter_unauthorized_skill_agents_enabled(True, save=False)
+        settings_manager.enabled_agents.clear()
+        settings_manager.enabled_agents.update(enabled)
+        settings_manager.set_orchestration_mode("sandwich", save=False)
+        settings_manager.set_sandwich_config(start_chain, end_chain, save=False)
+
+        await client.send_mention(
+            "/max-words 10 Read agents_resources/seq_brief.txt and report the exact codename and latency budget.",
+            channel_id=channel,
+            thread_ts=thread_ts,
+        )
+        actual_thread = _resolve_thread_ts(client, thread_ts)
+        panel_msgs = _extract_panel_messages(client, channel, actual_thread)
+        panel_speakers = [m.get("username") for m in panel_msgs]
+        texts = {m.get("username"): m.get("text", "") for m in panel_msgs}
+
+        expected = ["Innovator", "ROIStrategist", "SecurityArchitect"]
+        max_words = thread_state_manager.get_max_words(channel, actual_thread)
+        words_ok, word_counts = _assert_max_words_compliance(panel_msgs, 10)
+        all_footer_ok = all("document_reader" in texts.get(u, "") for u in expected)
+        grounded = any("orion" in texts.get(u, "").lower() or "42" in texts.get(u, "") for u in expected)
+        sys_msgs = [
+            s.get("text", "") for s in client.bus.system_messages if s.get("channel_id") == channel
+        ]
+        has_filter_notice = any("Skill Routing Filter" in t for t in sys_msgs)
+        unauthorized_absent = not any(
+            u in panel_speakers for u in ("ScopeOptimizer", "Visionary", "Sceptic")
+        )
+
+        passed = (
+            panel_speakers == expected
+            and has_filter_notice
+            and max_words == 10
+            and words_ok
+            and all_footer_ok
+            and grounded
+            and unauthorized_absent
+        )
+        return ScenarioResult(
+            "TC-43",
+            "Pure-Skill Routing Filter Preserving Authorized Sandwich Order",
+            passed,
+            f"speakers={panel_speakers}, filter_notice={has_filter_notice}, max_words={max_words}, "
+            f"words={word_counts}, footers={all_footer_ok}, grounded={grounded}",
+        )
+
+
+async def tc_44_sandwich_end_chain_skill_fallback(client: SlackProtocolClient) -> ScenarioResult:
+    _ensure_seq_brief_fixture()
+    channel = client.get_channel("C_TEST_44")
+    thread_ts = client.get_thread_ts()
+
+    start_chain = ["agent-10005", "agent-10001"]
+    end_chain = ["agent-10008"]
+    enabled = {
+        "agent-10005", "agent-10001", "agent-10003",
+        "agent-10007", "agent-10012", "agent-10008",
+    }
+    async with _panel_workflow_guard():
+        set_filter_unauthorized_skill_agents_enabled(True, save=False)
+        settings_manager.enabled_agents.clear()
+        settings_manager.enabled_agents.update(enabled)
+        settings_manager.set_orchestration_mode("sandwich", save=False)
+        settings_manager.set_sandwich_config(start_chain, end_chain, save=False)
+
+        await client.send_mention(
+            "/max-words 10 Read agents_resources/seq_brief.txt and debate whether its latency budget is achievable.",
+            channel_id=channel,
+            thread_ts=thread_ts,
+        )
+        actual_thread = _resolve_thread_ts(client, thread_ts)
+        panel_msgs = _extract_panel_messages(client, channel, actual_thread)
+        panel_speakers = [m.get("username") for m in panel_msgs]
+        texts = {m.get("username"): m.get("text", "") for m in panel_msgs}
+
+        max_words = thread_state_manager.get_max_words(channel, actual_thread)
+        words_ok, word_counts = _assert_max_words_compliance(panel_msgs, 10)
+        sequence_ok = (
+            len(panel_speakers) == 6
+            and len(set(panel_speakers)) == 6
+            and panel_speakers[0] == "SecurityArchitect"
+            and panel_speakers[1:3] == ["ScopeOptimizer", "Visionary"]
+            and set(panel_speakers[3:6]) == {"Sceptic", "UserAdvocate", "ProductStrategist"}
+            and panel_speakers.count("SecurityArchitect") == 1
+        )
+        auth_footer_ok = "document_reader" in texts.get("SecurityArchitect", "")
+        unauthorized = {"ScopeOptimizer", "Visionary", "Sceptic", "UserAdvocate", "ProductStrategist"}
+        unauth_footer_ok = all("document_reader" not in texts.get(u, "") for u in unauthorized)
+
+        passed = (
+            sequence_ok and max_words == 10 and words_ok and auth_footer_ok and unauth_footer_ok
+        )
+        return ScenarioResult(
+            "TC-44",
+            "Sandwich (>5 Agents) Unique End-Chain Skill Fallback Without Closer Duplication",
+            passed,
+            f"speakers={panel_speakers}, max_words={max_words}, words={word_counts}, "
+            f"auth_footer={auth_footer_ok}, unauth_footer={unauth_footer_ok}",
+        )
+
+
 ALL_SCENARIOS: list[Scenario] = [
     Scenario(
         "TC-01",
@@ -2115,5 +2480,40 @@ ALL_SCENARIOS: list[Scenario] = [
         "Verification",
         tc_39_internal_revisor_open_ended_and_peer_misattribution,
         capability="Open-ended no-evidence precision (no false positives on domain analysis) and citation-gated cross-agent misattribution detection",
+    ),
+    Scenario(
+        "TC-40",
+        "Fixed Workflow (>5 Agents) Mixed Skill + Debate Priority Sequence",
+        "Topology & Skills",
+        tc_40_fixed_workflow_skill_sequence,
+        capability="Fixed workflow (>5 agents) mixed skill+debate priority ordering preserving chain order across authorized and unauthorized tiers",
+    ),
+    Scenario(
+        "TC-41",
+        "Sandwich Workflow (>5 Agents) Skill Priority + Start/Middle/End Topology",
+        "Topology & Skills",
+        tc_41_sandwich_workflow_skill_sequence,
+        capability="Sandwich workflow (>5 agents) skill-priority tiering before start_chain while anchoring skill-holding end_chain closers",
+    ),
+    Scenario(
+        "TC-42",
+        "Scatter-Gather (>5 Agents) Two-Wave Parallel Skill Priority + Gather",
+        "Topology & Skills",
+        tc_42_scatter_gather_two_wave_skill_sequence,
+        capability="Scatter-Gather workflow (>5 agents) two-wave parallel scatter (authorized Wave 1 before unauthorized Wave 2) with anchored Gather synthesis",
+    ),
+    Scenario(
+        "TC-43",
+        "Pure-Skill Routing Filter Preserving Authorized Sandwich Order",
+        "Topology & Skills",
+        tc_43_pure_skill_filter_sandwich_sequence,
+        capability="Pure-skill task in >5-agent Sandwich workflow filtering unauthorized agents while preserving start -> middle -> end order across authorized agents",
+    ),
+    Scenario(
+        "TC-44",
+        "Sandwich (>5 Agents) Unique End-Chain Skill Fallback Without Closer Duplication",
+        "Topology & Skills",
+        tc_44_sandwich_end_chain_skill_fallback,
+        capability="Sandwich workflow (>5 agents) promoting sole skill-holding end_chain closer to Turn 1, resuming start -> middle order, and never repeating the closer",
     ),
 ]
