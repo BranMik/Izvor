@@ -15,10 +15,18 @@ def test_da1_21_standalone_cli_isolation_live_mode_uses_real_embeddings_and_stop
     off-loop writer before restoring the db_manager path."""
     from core.database import db_manager
     from core.paths import DB_PATH
+    from config_store.agent_settings import settings_manager
+    from config_store.app_settings import app_settings_manager
+    from config_store.system_settings import system_settings_manager
     from services.rag.embeddings import EmbeddingService
     from tests.e2e.runner import _standalone_cli_isolation
 
     prev_env = os.environ.pop("PYTEST_CURRENT_TEST", None)
+    # Snapshot the settings-manager paths: _standalone_cli_isolation() calls reset_paths()
+    # on all three when PYTEST_CURRENT_TEST is popped, so restore them in finally.
+    prev_agent_paths = settings_manager.snapshot_paths()
+    prev_app_paths = app_settings_manager.snapshot_paths()
+    prev_sys_paths = system_settings_manager.snapshot_paths()
     try:
         # Live mode (mock=False): deterministic embeddings override must NOT be installed.
         with _standalone_cli_isolation(mock=False):
@@ -37,6 +45,10 @@ def test_da1_21_standalone_cli_isolation_live_mode_uses_real_embeddings_and_stop
         EmbeddingService.reset_embeddings_fn()
         # Restore the conftest-isolated per-test DB so the leak guard stays green.
         db_manager.configure_paths(db_path=isolate_database_for_tests)
+        # Restore the settings-manager paths reset by _standalone_cli_isolation().
+        settings_manager.restore_paths(prev_agent_paths)
+        app_settings_manager.restore_paths(prev_app_paths)
+        system_settings_manager.restore_paths(prev_sys_paths)
 
 
 def test_da1_21_eval_isolation_never_syncs_spend_into_canonical_db_under_pytest(tmp_path) -> None:

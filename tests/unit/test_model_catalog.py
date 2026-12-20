@@ -3,12 +3,14 @@ Unit tests for core.model_catalog and Slack App Home model selection dropdown.
 """
 
 import json
+import shutil
 from unittest.mock import AsyncMock, patch
 
 import pytest
 from fastapi.testclient import TestClient
 
 from core.config import AGENTS_CONFIG
+from core.paths import AGENT_BACKUP_FILE
 from core.model_catalog import (
     get_active_providers,
     get_available_models,
@@ -111,6 +113,9 @@ def test_get_available_models_no_keys_placeholder():
 def test_agent_settings_set_agent_model(tmp_path):
     """Verify set_agent_model updates memory and persists to active JSON."""
     test_settings_file = tmp_path / "test_settings.json"
+    # Plan 280: seed the isolated emergency backup under tmp_path so a custom
+    # settings_file without one never fails over to canonical data/backups/.
+    shutil.copy2(AGENT_BACKUP_FILE, tmp_path / "agent_settings_backup.json")
     mgr = AgentSettingsManager(settings_file=test_settings_file)
 
     # Invalid agent key returns False

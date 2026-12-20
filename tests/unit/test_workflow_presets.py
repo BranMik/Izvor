@@ -1,4 +1,5 @@
 import json
+import shutil
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
@@ -8,6 +9,7 @@ from fastapi.testclient import TestClient
 from core.models import OrchestrationMode, WorkflowPreset
 from main import app
 from config_store.agent_settings import (
+    SETTINGS_FILE,
     AgentSettingsManager,
     apply_workflow,
     get_active_workflow_id,
@@ -611,12 +613,18 @@ def test_agent_settings_save_rolls_back_raw_data_on_write_error(tmp_path: Path):
 
 def _da1_14_manager(tmp_path: Path) -> AgentSettingsManager:
     wf_dir = tmp_path / "workflows"
+    # Plan 280: seed the temp settings file so load()/sync_if_modified() read strictly
+    # from the isolated tmp dir instead of failing over to canonical data/backups/.
+    shutil.copy2(SETTINGS_FILE, tmp_path / "agent_settings.json")
     mgr = AgentSettingsManager(
         settings_file=tmp_path / "agent_settings.json",
         agent_state_file=tmp_path / "agent_state.json",
         auto_load=False,
         workflows_dir=wf_dir,
     )
+    # Load the seeded base file so _last_loaded_mtime tracks the isolated copy and
+    # sync_if_modified() does not mistake the seed for an external modification.
+    mgr.load()
     mgr.save()
     return mgr
 
