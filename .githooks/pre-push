@@ -1,6 +1,8 @@
 #!/bin/sh
 # Tracked pre-push hook: runs the full CI suite (scripts/ci_checks.py --stage all)
 # inside a hermetic, clean Linux checkout of every pushed commit.
+# Direct pushes to refs/heads/main are rejected fail-fast below, before any
+# WSL2/Linux CI dispatch.
 #
 #   Windows (MINGW*/MSYS*/CYGWIN*): pipes `git archive --format=tar` of each pushed
 #     oid into WSL2 (`wsl.exe -d "${IZVOR_WSL_DISTRO:-Ubuntu}"`) and fails closed if
@@ -87,6 +89,12 @@ if [ ! -t 0 ]; then
     has_non_delete=0
     while read -r local_ref local_oid remote_ref remote_oid || [ -n "${local_ref:-}" ]; do
         [ -n "${local_ref:-}" ] || continue
+        if [ "${remote_ref:-}" = "refs/heads/main" ]; then
+            echo "[pre-push] ERROR: Direct pushes to 'main' (refs/heads/main) are blocked." >&2
+            echo "[pre-push] Push to 'dev' (git push origin dev) and merge via Pull Request instead." >&2
+            echo "[pre-push] (Emergency bypass: git push --no-verify)" >&2
+            exit 1
+        fi
         has_refs=1
         if [ "${local_oid:-}" != "$ZERO40" ] && [ "${local_oid:-}" != "$ZERO64" ]; then
             has_non_delete=1

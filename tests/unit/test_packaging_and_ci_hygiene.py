@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import importlib.util
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -60,6 +62,30 @@ def test_github_actions_ci_workflow_is_valid_and_complete() -> None:
     assert "pip-audit" not in raw_text
     assert "pytest -n auto --dist loadscope" not in raw_text
 
+    # CI triggers are scoped to the long-lived dev -> main workflow. PyYAML (YAML 1.1)
+    # parses the bare `on:` key as boolean True, so look it up under either key.
+    triggers = data.get("on") if "on" in data else data.get(True)
+    assert isinstance(triggers, dict), "CI workflow must define 'on' triggers."
+    push_branches = triggers["push"]["branches"]
+    pr_branches = triggers["pull_request"]["branches"]
+    assert push_branches == ["main", "dev"], (
+        f"push triggers must be scoped to ['main', 'dev'], got {push_branches!r}."
+    )
+    assert pr_branches == ["main"], (
+        f"pull_request triggers must target ['main'] only, got {pr_branches!r}."
+    )
+    assert "**" not in push_branches, "push triggers must not use the '**' wildcard."
+    assert "**" not in pr_branches, "pull_request triggers must not use the '**' wildcard."
+
+    # Concurrency cancels superseded non-main runs but never main runs.
+    concurrency = data.get("concurrency")
+    assert isinstance(concurrency, dict), "CI workflow must define a concurrency group."
+    assert "github.workflow" in concurrency["group"]
+    assert "github.event.pull_request.number || github.ref" in concurrency["group"]
+    assert "github.ref != 'refs/heads/main'" in str(concurrency["cancel-in-progress"]), (
+        "cancel-in-progress must never cancel main runs."
+    )
+
 
 def test_shared_ci_runner_and_prepush_hook_parity() -> None:
     """scripts/ci_checks.py defines every CI gate once; .githooks/pre-push must invoke the same runner."""
@@ -109,6 +135,12 @@ def test_shared_ci_runner_and_prepush_hook_parity() -> None:
     assert "-- bash -c" not in hook_text, (
         ".githooks/pre-push must never use '-- bash -c' (the shell-mangling WSL invocation)."
     )
+    assert "refs/heads/main" in hook_text, (
+        ".githooks/pre-push must contain the fail-fast refs/heads/main guard."
+    )
+    assert hook_text.index("refs/heads/main") < hook_text.index("git archive --format=tar"), (
+        ".githooks/pre-push must reject refs/heads/main before any CI dispatch (git archive)."
+    )
 
 
 def test_ci_runner_memory_aware_pytest_worker_sizing(tmp_path) -> None:
@@ -149,4 +181,93 @@ def test_ci_runner_memory_aware_pytest_worker_sizing(tmp_path) -> None:
     default_steps = ci_checks.build_stage_steps(python_executable="PY", uv_executable=None)
     default_argv = default_steps["test"][0].argv
     assert "auto" in default_argv, f"default worker sizing must stay 'auto': {default_argv}"
+
+
+def test_precommit_hook_blocks_main_and_allows_dev_and_detached(tmp_path) -> None:
+    """Static + behavioral checks: .githooks/pre-commit blocks commits on main only."""
+    hook_path = PROJECT_ROOT / ".githooks" / "pre-commit"
+    assert hook_path.exists(), ".githooks/pre-commit is missing."
+    raw_hook = hook_path.read_bytes()
+    assert b"\r\n" not in raw_hook, ".githooks/pre-commit must have LF-only line endings (no CRLF)."
+    hook_text = raw_hook.decode("utf-8")
+    assert hook_text.startswith("#!/bin/sh"), "pre-commit must start with a '#!/bin/sh' shebang."
+    assert "symbolic-ref" in hook_text, "pre-commit must resolve the current branch via symbolic-ref."
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def git(*args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ["git", *args], cwd=repo, capture_output=True, text=True, check=False
+        )
+
+    assert git("init", "-q", "-b", "main", ".").returncode == 0
+    assert git("config", "user.email", "test@example.com").returncode == 0
+    assert git("config", "user.name", "Test").returncode == 0
+    assert git("config", "commit.gpgsign", "false").returncode == 0
+    assert git("config", "core.hooksPath", (PROJECT_ROOT / ".githooks").as_posix()).returncode == 0
+
+    tracked = repo / "file.txt"
+    tracked.write_text("a\n", encoding="utf-8")
+    assert git("add", "file.txt").returncode == 0
+    blocked = git("commit", "-m", "on main")
+    assert blocked.returncode != 0, "commit on 'main' must be blocked by the pre-commit hook."
+    assert "Direct commits on 'main' are blocked" in blocked.stderr
+
+    assert git("switch", "-c", "dev").returncode == 0
+    tracked.write_text("b\n", encoding="utf-8")
+    assert git("add", "file.txt").returncode == 0
+    allowed = git("commit", "-m", "on dev")
+    assert allowed.returncode == 0, f"commit on 'dev' must be allowed: {allowed.stderr}"
+
+    assert git("checkout", "--detach", "HEAD").returncode == 0
+    tracked.write_text("c\n", encoding="utf-8")
+    assert git("add", "file.txt").returncode == 0
+    detached = git("commit", "-m", "detached")
+    assert detached.returncode == 0, f"commit on detached HEAD must be allowed: {detached.stderr}"
+
+
+def test_prepush_hook_failfast_blocks_main_before_ci(tmp_path) -> None:
+    """Piped stdin lines prove the refs/heads/main guard fires before any CI dispatch."""
+    hook_path = PROJECT_ROOT / ".githooks" / "pre-push"
+    assert hook_path.exists(), ".githooks/pre-push is missing."
+
+    sh_path = shutil.which("sh")
+    if sh_path is None:
+        git_path = shutil.which("git")
+        assert git_path is not None, "cannot resolve a shell: neither sh nor git is on PATH."
+        sh_path = str(Path(git_path).parents[1] / "bin" / "sh.exe")
+
+    zero40 = "0" * 40
+    oid = "1" * 40
+
+    def run_hook(line: str) -> subprocess.CompletedProcess[bytes]:
+        # Bytes on stdin: git feeds the hook LF-terminated lines, and text mode on
+        # Windows would translate them to CRLF.
+        return subprocess.run(
+            [sh_path, str(hook_path)],
+            input=line.encode("utf-8"),
+            capture_output=True,
+            cwd=tmp_path,
+            check=False,
+        )
+
+    pushed_main = run_hook(f"refs/heads/main {oid} refs/heads/main {oid}\n")
+    assert pushed_main.returncode != 0, "direct push of main must be rejected."
+    assert "Direct pushes to 'main'" in pushed_main.stderr.decode("utf-8", errors="replace")
+    assert b"Verifying pushed commit" not in pushed_main.stdout, (
+        "fail-fast guard must fire before any 'Verifying pushed commit' CI dispatch."
+    )
+
+    dev_to_main = run_hook(f"refs/heads/dev {oid} refs/heads/main {oid}\n")
+    assert dev_to_main.returncode != 0, "dev:main push must be rejected."
+    assert "Direct pushes to 'main'" in dev_to_main.stderr.decode("utf-8", errors="replace")
+
+    delete_main = run_hook(f"(delete) {zero40} refs/heads/main {oid}\n")
+    assert delete_main.returncode != 0, "remote main deletion must be rejected."
+    assert "Direct pushes to 'main'" in delete_main.stderr.decode("utf-8", errors="replace")
+
+    delete_other = run_hook(f"(delete) {zero40} refs/heads/feat/temp {oid}\n")
+    assert delete_other.returncode == 0, f"non-main deletion must pass the guard: {delete_other.stderr!r}"
+    assert "skipping local CI checks" in delete_other.stdout.decode("utf-8", errors="replace")
 

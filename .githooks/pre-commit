@@ -1,0 +1,16 @@
+#!/bin/sh
+# Tracked pre-commit hook: blocks direct local commits on `main` so all
+# changes flow through `dev` (or feature branches) and Pull Requests.
+#
+# Activate locally:   git config --local core.hooksPath .githooks
+# Bypass once:        git commit --no-verify
+
+set -eu
+
+branch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+if [ "$branch" = "main" ]; then
+    echo "[pre-commit] ERROR: Direct commits on 'main' are blocked." >&2
+    echo "[pre-commit] Switch to 'dev' (git switch dev) and commit there instead." >&2
+    echo "[pre-commit] (Emergency bypass: git commit --no-verify)" >&2
+    exit 1
+fi

@@ -87,7 +87,7 @@ cmd /c .venv\Scripts\python.exe -u -m pytest
 ```
 
 ### 1.1 Static Linting, Type Checking, Lockfile & Vulnerability Audit (CI Gates)
-GitHub Actions CI ([`.github/workflows/ci.yml`](file:///.github/workflows/ci.yml)) runs the full quality gate suite on every push and pull request. Every gate is defined exactly once in the canonical runner [`scripts/ci_checks.py`](file:///scripts/ci_checks.py), which each CI job delegates to — run the same stages locally with:
+GitHub Actions CI ([`.github/workflows/ci.yml`](file:///.github/workflows/ci.yml)) runs the full quality gate suite on pushes to `main` and `dev` and on pull requests targeting `main`. Every gate is defined exactly once in the canonical runner [`scripts/ci_checks.py`](file:///scripts/ci_checks.py), which each CI job delegates to — run the same stages locally with:
 
 ```bash
 # All stages (lint + audit + test) in one go — exactly what CI jobs and the pre-push hook run
@@ -108,7 +108,7 @@ cmd /c .venv\Scripts\python.exe -m pip_audit
 cmd /c uv lock --check
 ```
 
-The same stages also run locally on every `git push` via the tracked clean-Linux pre-push hook [`.githooks/pre-push`](file:///.githooks/pre-push) (activate once per clone with `git config --local core.hooksPath .githooks`). The hook verifies each pushed commit with `scripts/ci_checks.py --stage all` inside a clean Linux checkout of that commit — on Windows via WSL2 Ubuntu (`wsl.exe -d "${IZVOR_WSL_DISTRO:-Ubuntu}"`), on native Linux/macOS directly — matching the `ubuntu-latest` environment of `.github/workflows/ci.yml` exactly, free of git-ignored state files, `.env`, and uncommitted edits. Bypass once with `git push --no-verify`; skip the dependency audit with `SKIP_PIP_AUDIT=1 git push`.
+The same stages also run locally on every `git push` via the tracked clean-Linux pre-push hook [`.githooks/pre-push`](file:///.githooks/pre-push), which rejects direct pushes to `refs/heads/main` fail-fast before any CI runs (activate once per clone with `git config --local core.hooksPath .githooks`). Direct local commits on `main` are blocked by the tracked [`.githooks/pre-commit`](file:///.githooks/pre-commit) hook (bypass once with `git commit --no-verify`). The hook verifies each pushed commit with `scripts/ci_checks.py --stage all` inside a clean Linux checkout of that commit — on Windows via WSL2 Ubuntu (`wsl.exe -d "${IZVOR_WSL_DISTRO:-Ubuntu}"`), on native Linux/macOS directly — matching the `ubuntu-latest` environment of `.github/workflows/ci.yml` exactly, free of git-ignored state files, `.env`, and uncommitted edits. Bypass once with `git push --no-verify`; skip the dependency audit with `SKIP_PIP_AUDIT=1 git push`.
 
 ### 2. Running E2E Behavioral Simulation Suite
 The behavioral harness can be executed deliberately via pytest or the standalone runner:
