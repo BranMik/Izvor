@@ -79,8 +79,27 @@ To implement a new skill:
 ## 🎨 Code Style & Quality
 
 - Python 3.11+ syntax with explicit type hints (`typing` / built-in generics) configured in [`pyproject.toml`](file:///pyproject.toml) and [`uv.lock`](file:///uv.lock) (`uv sync --frozen --group dev`).
-- Enforce all quality gates run by GitHub Actions CI ([`.github/workflows/ci.yml`](file:///.github/workflows/ci.yml)) before finalizing changes:
+- Enforce all quality gates before finalizing changes via the canonical CI runner [`scripts/ci_checks.py`](file:///scripts/ci_checks.py) — the single source of truth that GitHub Actions CI ([`.github/workflows/ci.yml`](file:///.github/workflows/ci.yml)) and the local pre-push hook both delegate to, so they can never drift apart:
+  ```bash
+  cmd /c .venv\Scripts\python.exe scripts/ci_checks.py --stage all
+  ```
+  which runs the individual gates:
   - `cmd /c .venv\Scripts\python.exe -m ruff check .` (also enforced automatically in [`test_code_hygiene.py`](file:///tests/unit/test_code_hygiene.py))
   - `cmd /c .venv\Scripts\python.exe -m mypy engine/core engine/orchestration/protocols.py` (strict typing on Tier 1 core & protocols)
   - `cmd /c .venv\Scripts\python.exe -m pip_audit` and `cmd /c uv lock --check`
   - `cmd /c .venv\Scripts\python.exe -u -m pytest -n auto --dist loadscope` (adhering to fail-closed LLM/Slack test guards and `@pytest.mark.presidio` scoping for real spaCy/Presidio NER tests)
+
+---
+
+## 🪝 Clean-Linux Pre-Push Hook (Local CI Parity)
+
+The tracked hook [`.githooks/pre-push`](file:///.githooks/pre-push) runs the exact same stages (`scripts/ci_checks.py --stage all`) on every pushed commit inside a hermetic **clean Linux checkout** of that commit (`git archive --format=tar` piped into a fresh `/tmp/izvor-prepush-XXXXXX` work dir): on Windows it goes through WSL2 (`wsl.exe -d "${IZVOR_WSL_DISTRO:-Ubuntu}"`, failing closed if WSL2/Ubuntu is missing — it never falls back to the dirty Windows working tree), and on native Linux/macOS it runs directly. This matches the `ubuntu-latest` environment of [`.github/workflows/ci.yml`](file:///.github/workflows/ci.yml) exactly: 100% of tracked files in the pushed commit, 0% git-ignored state files, `.env`, or uncommitted edits.
+
+Activate the hook once per clone:
+
+```bash
+git config --local core.hooksPath .githooks
+```
+
+- Bypass once: `git push --no-verify`
+- Skip the dependency audit: `SKIP_PIP_AUDIT=1 git push`
