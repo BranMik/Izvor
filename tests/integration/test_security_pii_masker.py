@@ -518,3 +518,113 @@ async def test_turn_pipeline_and_tool_loop_with_real_presidio_ner():
         global_skill_registry.remove_skill_definition_for_tests("presidio_pipe_skill")
         system_settings_manager.set_strict_privacy_mode_enabled(orig_strict, save=False)
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.presidio
+@pytest.mark.anyio
+async def test_execute_llm_with_retry_cross_whitespace_backpatch_and_revisor_token_alignment():
+    """Plan 282 (Phase B): across 3 sequential strict-privacy LLM calls, \\r\\n/\\t-wrapped PII
+    (John\\r\\n\\tMorrison, Los\\r\\n\\tAngeles, +1\\r\\n555\\r\\n\\t234\\t5678, john.morrison@corp.org)
+    and later normal-spaced references collapse to the SAME canonical tokens (<PERSON_0>,
+    <LOCATION_0>, <PHONE_0>), the earlier cached backticked message is back-patched to
+    <PERSON_0>, zero plaintext PII reaches the LLM, directives/Slack mentions/ORG survive,
+    and a token-referencing LLM reply unmasks to clean human-readable values."""
+    import json
+
+    sent_payloads: list[list[dict]] = []
+    call_count = {"n": 0}
+
+    async def mock_litellm(**call_kwargs):
+        call_count["n"] += 1
+        sent_payloads.append(json.loads(json.dumps(call_kwargs.get("messages", []))))
+        resp = MagicMock()
+        choice = MagicMock()
+        if call_count["n"] < 3:
+            choice.message.content = "Acknowledged."
+        else:
+            choice.message.content = "Final: <PERSON_0> from <LOCATION_0> at <PHONE_0>."
+        choice.message.tool_calls = None
+        resp.choices = [choice]
+        return resp
+
+    set_privacy_mode_provider(lambda: True)
+    try:
+        turn_mapping: dict[str, str] = {}
+        turn_cache: dict[str, tuple[str, dict[str, str]]] = {}
+        msg1 = {"role": "user", "content": "<@U123456> /[Visionary] Max 5 words re `John Morrison`.\n\nSecond paragraph here."}
+        msg2 = {
+            "role": "tool",
+            "content": "Evidence:\tJohn\r\n\tMorrison\r\nCity:\tLos\r\n\tAngeles\r\nPhone:\t+1\r\n555\r\n\t234\t5678\r\nMail:\tjohn.morrison@corp.org",
+        }
+        msg3 = {"role": "user", "content": "Recap for John Morrison of Los Angeles, phone +1-555-234-5678. Max budget stays for The AI First Company."}
+
+        thread_key = ("C282", "T282")
+        await execute_llm_with_retry(
+            func=mock_litellm,
+            kwargs={"messages": [msg1]},
+            agent_key="test_agent",
+            thread_key=thread_key,
+            turn_token_mapping=turn_mapping,
+            masked_text_cache=turn_cache,
+        )
+        await execute_llm_with_retry(
+            func=mock_litellm,
+            kwargs={"messages": [msg1, msg2]},
+            agent_key="test_agent",
+            thread_key=thread_key,
+            turn_token_mapping=turn_mapping,
+            masked_text_cache=turn_cache,
+        )
+        res3 = await execute_llm_with_retry(
+            func=mock_litellm,
+            kwargs={"messages": [msg1, msg2, msg3]},
+            agent_key="test_agent",
+            thread_key=thread_key,
+            turn_token_mapping=turn_mapping,
+            masked_text_cache=turn_cache,
+        )
+
+        assert res3 is not None
+        assert len(sent_payloads) == 3
+        all_payload_text = json.dumps(sent_payloads)
+
+        # Positive: zero plaintext PII in ANY outbound LLM payload. ("234" is checked after
+        # removing the intentionally preserved <@U123456> mention, whose digits contain "234".)
+        payload_without_mention = all_payload_text.replace("<@U123456>", "")
+        for term in ("John", "Morrison", "Los", "Angeles", "john.morrison@corp.org", "555", "5678"):
+            assert term not in all_payload_text
+        assert "234" not in payload_without_mention
+
+        # Positive: canonical cross-whitespace/cross-format alignment with zero token splits.
+        assert turn_mapping.get("<PERSON_0>") == "John Morrison"
+        assert turn_mapping.get("<LOCATION_0>") == "Los Angeles"
+        assert turn_mapping.get("<PHONE_0>") == "+1-555-234-5678"
+        assert turn_mapping.get("<EMAIL_0>") == "john.morrison@corp.org"
+        for split_token in ("<PERSON_1>", "<LOCATION_1>", "<PHONE_1>"):
+            assert split_token not in turn_mapping
+            assert split_token not in all_payload_text
+
+        # Positive: the earlier cached message (cache hit in calls 2 and 3) carries the exact
+        # same <PERSON_0> token as the wrapped evidence and the normal-spaced recap.
+        assert "`<PERSON_0>`" in sent_payloads[0][0]["content"]
+        for payload in sent_payloads[1:]:
+            cached_first = payload[0]["content"]
+            assert "<PERSON_0>" in cached_first
+            assert "John" not in cached_first
+        final_payload = sent_payloads[2]
+        assert "<PERSON_0>" in final_payload[1]["content"]
+        assert "<PERSON_0>" in final_payload[2]["content"]
+        assert "<LOCATION_0>" in final_payload[1]["content"]
+        assert "<LOCATION_0>" in final_payload[2]["content"]
+        assert "<PHONE_0>" in final_payload[1]["content"]
+        assert "<PHONE_0>" in final_payload[2]["content"]
+        assert "<EMAIL_0>" in final_payload[1]["content"]
+
+        # Positive: an LLM reply referencing the tokens unmasks to clean human-readable values.
+        assert res3.choices[0].message.content == "Final: John Morrison from Los Angeles at +1-555-234-5678."
+
+        # Negative: Slack mention, agent tag, word-count directives, and the ORG stay unmasked.
+        for preserved in ("<@U123456>", "/[Visionary]", "Max 5 words", "Max budget", "The AI First Company"):
+            assert preserved in all_payload_text
+    finally:
+        set_privacy_mode_provider(None)

@@ -821,3 +821,149 @@ def test_outbound_mcp_sanitize_mask_disabled_and_empty_passthrough():
 
     assert sanitize_outbound_mcp_arguments({}, mask_enabled=True) == {}
     assert sanitize_outbound_mcp_arguments({}, mask_enabled=False) == {}
+
+
+@pytest.mark.presidio
+def test_pii_masker_crlf_tab_structured_profile_wrap_and_allowlist():
+    """Plan 282 (Phase B): CRLF/tab-wrapped structured profile fields mask PERSON/LOCATION/EMAIL
+    whole, while field labels and the allowlisted 'Aurora\\tPostgreSQL' product stay unmasked,
+    with an exact unmask() round-trip."""
+    masker = PIIMasker()
+    text = (
+        "From:\tSarah\r\n\tConnor\r\n"
+        "To:\tKyle\tReese\r\n"
+        "Location:\tSan\r\n\tFrancisco\r\n"
+        "Email:\tsarah.connor@acme.io\r\n"
+        "Stack:\tAurora\tPostgreSQL on Slack"
+    )
+    masked, mapping = masker.mask(text)
+    assert masker._presidio_analyzer is not None
+
+    # Positive: every wrapped entity is masked and the mapping round-trips bit-for-bit.
+    for term in ("Sarah", "Connor", "Kyle", "Reese", "San", "Francisco", "sarah.connor@acme.io"):
+        assert term not in masked
+    assert "<PERSON_" in masked
+    assert "<LOCATION_" in masked
+    assert "<EMAIL_" in masked
+    assert masker.unmask(masked, mapping) == text
+
+    # Negative: structural labels and the allowlisted product term stay unmasked and unmapped.
+    for label in ("From:", "To:", "Location:", "Email:", "Stack:", "Aurora\tPostgreSQL", "Slack"):
+        assert label in masked
+        assert all(label not in value for value in mapping.values())
+
+
+@pytest.mark.presidio
+def test_pii_masker_mixed_lf_cr_crlf_tab_prose_split_entities():
+    """Plan 282 (Phase B): entities split across mixed \\r\\n / \\r / \\n / \\t boundaries are masked
+    whole, while 2-letter acronyms (HR, JD) and prose words survive, with an exact unmask() round-trip."""
+    masker = PIIMasker()
+    text = "Alice\r\nSmith\tand\tBob\rJones\nin\tNew\r\nYork reviewed\tHR\tand\tJD metrics for\tDr.\tElena\r\nVance."
+    masked, mapping = masker.mask(text)
+    assert masker._presidio_analyzer is not None
+
+    # Positive: all wrapped/split entities are masked and round-trip exactly.
+    for term in ("Alice", "Smith", "Bob", "Jones", "New", "York", "Elena", "Vance"):
+        assert term not in masked
+    assert "<PERSON_" in masked
+    assert "<LOCATION_" in masked
+    assert masker.unmask(masked, mapping) == text
+
+    # Negative: 2-letter acronyms and prose words are preserved and never mapped.
+    for term in ("HR", "JD", "reviewed", "metrics"):
+        assert term in masked
+        assert all(term not in value for value in mapping.values())
+
+
+def test_pii_masker_crlf_tab_financial_telecom_and_secrets_roundtrip():
+    """Plan 282 (Phase B): card/Amex/phone/SSN regexes match across single \\r\\n/\\r/\\n/\\t wraps,
+    secrets keep exact key-value whitespace (no stray space after \\r\\n), bare commit SHAs and
+    blank-line-separated digit groups stay unmasked, and unmask() round-trips exactly."""
+    masker = PIIMasker(enable_ner=False)
+    text = (
+        "Card:\t4532\r\n1234\r\n\t5678\t9012\r\n"
+        "Amex:\t3782\r\n822463\r\n10005\r\n"
+        "Phone:\t+1\r\n555\r\n\t234\t5678\r\n"
+        "SSN:\t123-\r\n45-\t6789\r\n"
+        "IP:\t192.168.10.42\r\n"
+        "password:\r\nSuperSecretPass99\r\n"
+        "api_key=\n\tprod_key_alpha_9988\r\n"
+        "commit:\ta1b2c3d4e5f60718293a4b5c6d7e8f90"
+    )
+    masked, mapping = masker.mask(text)
+
+    # Positive: every financial/telecom/secret value is masked with its token family.
+    for prefix in ("<CREDIT_CARD_", "<PHONE_", "<SSN_", "<IP_ADDRESS_", "<REDACTED_SECRET_"):
+        assert prefix in masked
+    for fragment in (
+        "4532\r\n1234\r\n\t5678\t9012",
+        "3782\r\n822463\r\n10005",
+        "+1\r\n555\r\n\t234\t5678",
+        "123-\r\n45-\t6789",
+        "192.168.10.42",
+        "SuperSecretPass99",
+        "prod_key_alpha_9988",
+    ):
+        assert fragment not in masked
+    # Exact key-value whitespace: no stray space is inserted after \r\n / \n\t before the token.
+    assert "password:\r\n<REDACTED_SECRET_" in masked
+    assert "api_key=\n\t<REDACTED_SECRET_" in masked
+    assert masker.unmask(masked, mapping) == text
+
+    # Negative: the bare 32-hex commit SHA is preserved, never turned into a TOKEN_HASH.
+    commit_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+    assert f"commit:\t{commit_sha}" in masked
+    assert all(commit_sha not in value for value in mapping.values())
+
+    # Negative: blank-line-separated digit groups never false-positive as a credit card.
+    masked_digits, map_digits = masker.mask("1234\n\n5678\n\n9012\n\n3456")
+    assert masked_digits == "1234\n\n5678\n\n9012\n\n3456"
+    assert map_digits == {}
+
+
+@pytest.mark.presidio
+def test_pii_masker_cross_whitespace_markdown_consistency_and_forged_placeholder():
+    """Plan 282 (Phase B): every occurrence of a name — tab-joined, CRLF-wrapped, backticked,
+    starred, or bulleted — collapses to ONE canonical token (the forged literal <PERSON_0>
+    pre-reserves index 0), markdown delimiters survive, and unmask() restores the clean
+    single-spaced name."""
+    masker = PIIMasker()
+    text = (
+        "Owner:\tElena\tVance\r\n"
+        "Notes:\tVerify `Elena Vance`, `Elena\r\nVance`, and *Elena Vance* approval.\r\n"
+        "Approvers:\r\n- Elena Vance\r\n- Marcus Chen\r\n"
+        "Ref:\t<PERSON_0> id=elena_vance_id"
+    )
+    masked, mapping = masker.mask(text)
+    assert masker._presidio_analyzer is not None
+
+    elena_token = next(k for k, v in mapping.items() if v == "Elena Vance")
+    marcus_token = next(k for k, v in mapping.items() if v == "Marcus Chen")
+    assert elena_token.startswith("<PERSON_")
+    assert marcus_token.startswith("<PERSON_")
+    assert elena_token != marcus_token
+
+    # Positive: all occurrences collapse to the single canonical token (no duplicate split).
+    assert masked.count(elena_token) == text.count("Elena")
+    assert masked.count(marcus_token) == 1
+    for term in ("Elena", "Vance", "Marcus", "Chen"):
+        assert term not in masked
+    # Markdown delimiters and the bullet are preserved around the shared tokens.
+    assert f"`{elena_token}`" in masked
+    assert f"*{elena_token}*" in masked
+    assert f"\r\n- {elena_token}" in masked
+    assert f"\r\n- {marcus_token}" in masked
+
+    # unmask() restores the clean single-spaced name for every occurrence.
+    unmasked = masker.unmask(masked, mapping)
+    assert unmasked.count("Elena Vance") == text.count("Elena")
+    assert "Marcus Chen" in unmasked
+
+    # Negative: the forged literal <PERSON_0> stays verbatim and is never a mapping key.
+    assert "<PERSON_0>" in masked
+    assert "<PERSON_0>" not in mapping
+    assert elena_token != "<PERSON_0>"
+    assert marcus_token != "<PERSON_0>"
+    for label in ("Owner:", "Notes:", "Approvers:", "elena_vance_id"):
+        assert label in masked
+        assert all(label not in value for value in mapping.values())
