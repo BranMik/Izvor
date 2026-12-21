@@ -94,31 +94,38 @@ _SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
     ),
 ]
 
+# Single-wrap whitespace separator: horizontal whitespace, or ONE \n / \r / \r\n wrap
+# with optional surrounding spaces/tabs. Never crosses blank paragraph breaks (\n\n /
+# \r\n\r\n) because it matches at most a single line break, leaving a second break to
+# block the following token.
+_WS_SEP: str = r"(?:[ \t]*(?:\r\n|\r|\n)[ \t]*|[ \t]+)"
+
 _PII_PATTERNS: list[tuple[re.Pattern, str]] = [
     # Email addresses
     (
         re.compile(r"\b[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+\b"),
         "<EMAIL>",
     ),
-    # US Social Security Numbers
+    # US Social Security Numbers (hyphen-wrapped, optionally across a single whitespace wrap)
     (
-        re.compile(r"\b\d{3}-\d{2}-\d{4}\b"),
+        re.compile(rf"\b\d{{3}}-(?:{_WS_SEP})?\d{{2}}-(?:{_WS_SEP})?\d{{4}}\b"),
         "<SSN>",
     ),
-    # American Express (15 digits: 4-6-5)
+    # American Express (15 digits: 4-6-5, optionally hyphen- or whitespace-wrapped)
     (
-        re.compile(r"\b3[47]\d{2}[-\s]?\d{6}[-\s]?\d{5}\b"),
+        re.compile(rf"\b3[47]\d{{2}}(?:-|{_WS_SEP})?\d{{6}}(?:-|{_WS_SEP})?\d{{5}}\b"),
         "<CREDIT_CARD>",
     ),
-    # Credit Card Numbers (16 digits, optionally spaced or hyphenated)
+    # Credit Card Numbers (16 digits, optionally hyphen- or whitespace-wrapped)
     (
-        re.compile(r"\b(?:\d{4}[-\s]?){3}\d{4}\b"),
+        re.compile(rf"\b(?:\d{{4}}(?:-|{_WS_SEP})?){{3}}\d{{4}}\b"),
         "<CREDIT_CARD>",
     ),
     # Phone numbers with strict word/symbol leading boundaries to avoid Slack timestamps & numeric IDs
     (
         re.compile(
-            r"(?:(?<!\w)\+\d{1,3}[-.\s](?:\(\d{3}\)[-.\s]?|\b\d{3}[-.\s])|\(\d{3}\)[-.\s]?|\b\d{3}[-.\s])\d{3}[-.\s]?\d{4}\b"
+            rf"(?:(?<!\w)\+\d{{1,3}}(?:[-.]|{_WS_SEP})(?:\(\d{{3}}\)(?:[-.]|{_WS_SEP})?|\b\d{{3}}(?:[-.]|{_WS_SEP}))"
+            rf"|\(\d{{3}}\)(?:[-.]|{_WS_SEP})?|\b\d{{3}}(?:[-.]|{_WS_SEP}))\d{{3}}(?:[-.]|{_WS_SEP})?\d{{4}}\b"
         ),
         "<PHONE>",
     ),
@@ -218,12 +225,139 @@ _STATIC_GLOBAL_ALLOWLIST_LOWER: frozenset[str] = frozenset({
 })
 
 # Characters trimmed inward from PERSON/LOCATION span edges so markdown delimiters
-# and punctuation stay intact and duplicate occurrences deduplicate to one token.
-_SPAN_EDGE_TRIM_CHARS: str = " \t\n\r`'\".,;:!?()[]{}<>/*_"
+# (including markdown list dashes) and punctuation stay intact and duplicate occurrences
+# deduplicate to one token. Internal hyphens (e.g. Mary-Jane) are unaffected.
+_SPAN_EDGE_TRIM_CHARS: str = " \t\n\r`'\".,;:!?()[]{}<>/*_-"
 
 # Token prefixes whose raw values must never be consistency-remasked onto bare
 # occurrences (e.g. bare Git commit SHAs or generic words after password:/token:).
 _CONTEXTUAL_SECRET_TOKEN_PREFIXES: tuple[str, ...] = ("<REDACTED_SECRET_", "<TOKEN_HASH_")
+
+# Matches any run of whitespace (horizontal + line breaks) for the NER shadow view.
+_WS_RUN_RE = re.compile(r"[ \t\r\n]+")
+# Matches a single line break of any flavor (CRLF, CR, LF).
+_LINE_BREAK_RE = re.compile(r"\r\n|\r|\n")
+# Matches a structural line start: a markdown bullet/heading/ordered-list marker, or a
+# short field label ending in ':' or '=' (e.g. "Notes:", "api_key=").
+_STRUCTURAL_LINE_START_RE = re.compile(r"^(?:(?:[-*•>+]|#+\s|\d+[.)]\s)|[A-Za-z][A-Za-z0-9 _/-]{0,30}[ \t]*[:=])")
+
+
+def _build_ner_shadow(text: str) -> tuple[str, list[tuple[int, int]]]:
+    """
+    Builds a structural-boundary-preserving "shadow" view of `text` for NER analysis.
+
+    Returns (shadow_text, shadow_map) where shadow_map[i] = (orig_start, orig_end) maps
+    shadow char i back to the original-text slice it came from. Horizontal whitespace and
+    soft single line wraps collapse to a single space so wrapped entities
+    (Alice\\r\\nSmith, Contact\\tElena\\tVance) are recognized as one entity; structural
+    line breaks (field labels, bullets) keep a newline so label bleed is still detectable;
+    blank paragraph breaks (>=2 line breaks) emit "\\n\\n" so NER never spans across them.
+    """
+    shadow_parts: list[str] = []
+    shadow_map: list[tuple[int, int]] = []
+    i = 0
+    n = len(text)
+    while i < n:
+        m = _WS_RUN_RE.match(text, i)
+        if m:
+            s, e = m.start(), m.end()
+            lb_count = len(_LINE_BREAK_RE.findall(text[s:e]))
+            if lb_count >= 2:
+                shadow_parts.append("\n\n")
+                shadow_map.append((s, e))
+                shadow_map.append((s, e))
+            elif lb_count == 1:
+                if _STRUCTURAL_LINE_START_RE.match(text[e:]) or (s > 0 and text[s - 1] in (":", "=", ";")):
+                    shadow_parts.append("\n")
+                else:
+                    shadow_parts.append(" ")
+                shadow_map.append((s, e))
+            else:
+                shadow_parts.append(" ")
+                shadow_map.append((s, e))
+            i = e
+        else:
+            shadow_parts.append(text[i])
+            shadow_map.append((i, i + 1))
+            i += 1
+    return "".join(shadow_parts), shadow_map
+
+
+def _trim_structured_label_lines(text: str, start: int, end: int) -> tuple[int, int]:
+    """
+    Trims PERSON/LOCATION spans that bled into adjacent structured label/bullet lines.
+
+    Drops trailing line slices that are themselves a structural label or are followed in
+    the original text by `[ \t]*[:=]` (blocks 'Elena Vance\\nNotes:' and 'Elena Vance\\r\\n-'
+    bleed), and drops leading line slices ending with ':' or '=' (blocks 'Notes:\\nElena Vance').
+    Genuine soft-wrapped entities (Alice\\r\\nSmith, San\\r\\n\\tFrancisco) are preserved intact.
+    """
+    slices = [(m.start() + start, m.end() + start) for m in re.finditer(r"[^\r\n]+", text[start:end])]
+    if not slices:
+        return start, end
+    while len(slices) > 1:
+        s, e = slices[-1]
+        if _STRUCTURAL_LINE_START_RE.match(text[s:e]) or re.match(r"[ \t]*[:=]", text[e:]):
+            slices.pop()
+        else:
+            break
+    while len(slices) > 1:
+        s, e = slices[0]
+        if text[s:e].rstrip().endswith((":", "=")):
+            slices.pop(0)
+        else:
+            break
+    if not slices:
+        return start, end
+    return slices[0][0], slices[-1][1]
+
+
+def _canonical_dedup_key(entity_type: str, value: str) -> str:
+    """
+    Canonical cross-whitespace / cross-format dedup key for an entity value.
+
+    PERSON/LOCATION collapse on whitespace so 'Sarah\\r\\n\\tConnor' and 'Sarah Connor'
+    share one token; PHONE/CREDIT_CARD/SSN collapse on digits so '+1\\r\\n555\\r\\n\\t234\\t5678'
+    and '+1-555-234-5678' share one token; all other entity types use the exact value.
+    """
+    et = (entity_type or "").upper()
+    if et in ("PERSON", "LOCATION"):
+        return re.sub(r"\s+", " ", value.strip())
+    if et in ("PHONE", "PHONE_NUMBER", "CREDIT_CARD", "SSN", "US_SSN"):
+        return re.sub(r"\D+", "", value)
+    return value
+
+
+def _has_control_ws(value: str) -> bool:
+    """True if the value contains a line-break or tab control whitespace character."""
+    return any(c in value for c in "\n\r\t")
+
+
+def _lookup_or_create_token(
+    base: str,
+    entity_type: str,
+    value: str,
+    token_mapping: dict[str, str],
+    counts: dict[str, int],
+) -> str:
+    """
+    Returns the existing token whose canonical key matches `value`, or creates a new
+    `<base_idx>` token. When a cleaner (control-char-free) duplicate arrives for a token
+    whose stored value contains \\n/\\r/\\t, the stored value upgrades to the clean value so
+    unmask() emits human-readable text while every occurrence still maps to one token.
+    """
+    canon = _canonical_dedup_key(entity_type, value)
+    prefix = f"<{base}_"
+    for t, v in token_mapping.items():
+        if t.startswith(prefix) and isinstance(v, str) and _canonical_dedup_key(entity_type, v) == canon:
+            if not _has_control_ws(value) and _has_control_ws(v):
+                token_mapping[t] = value
+            return t
+    idx = counts.get(base, 0)
+    counts[base] = idx + 1
+    token = f"<{base}_{idx}>"
+    token_mapping[token] = value
+    return token
 
 
 @dataclass(frozen=True)
@@ -822,28 +956,14 @@ class PIIMasker:
 
                 if base_token in (r"\1\2 <REDACTED_SECRET>", r"\1\2 <TOKEN_HASH>") and len(match.groups()) == 3:
                     g1, g2, secret_val = match.group(1), match.group(2), match.group(3)
-                    prefix = f"{g1}{g2}" if g2.endswith((" ", "\t", '"', "'")) else f"{g1}{g2} "
+                    prefix = f"{g1}{g2}" if g2.endswith((" ", "\t", "\n", "\r", '"', "'")) else f"{g1}{g2} "
                     token_name = "TOKEN_HASH" if "TOKEN_HASH" in base_token else "REDACTED_SECRET"
 
-                    for t, v in token_mapping.items():
-                        if v == secret_val and t.startswith(f"<{token_name}_"):
-                            return prefix + t
+                    token = _lookup_or_create_token(token_name, token_name, secret_val, token_mapping, counts)
+                    return prefix + token
 
-                    idx = counts.get(token_name, 0)
-                    counts[token_name] = idx + 1
-                    token_key = f"<{token_name}_{idx}>"
-                    token_mapping[token_key] = secret_val
-                    return prefix + token_key
-
-                # Deduplicate exact matches
-                for t, v in token_mapping.items():
-                    if v == original and t.startswith(f"<{base_token_bare}_"):
-                        return t
-
-                idx = counts.get(base_token_bare, 0)
-                counts[base_token_bare] = idx + 1
-                token = f"<{base_token_bare}_{idx}>"
-                token_mapping[token] = original
+                # Deduplicate by canonical cross-whitespace / cross-format key
+                token = _lookup_or_create_token(base_token_bare, base_token_bare, original, token_mapping, counts)
                 return token
 
             return replacer
@@ -862,10 +982,14 @@ class PIIMasker:
         if self._ner_enabled and self._presidio_analyzer:
             try:
                 supported_langs = getattr(self, "_supported_languages", None) or ["en"]
-                results: list[tuple[str, Any]] = []
+                # Analyze a structural-boundary-preserving shadow view so soft-wrapped and
+                # tab-joined entities (Alice\r\nSmith, Contact\tElena\tVance) are recognized
+                # as one entity, then map spans back to exact original offsets.
+                shadow_text, shadow_map = _build_ner_shadow(masked_text)
+                results: list[tuple[str, int, int, str, float]] = []
                 for lang in supported_langs:
                     for res in self._presidio_analyzer.analyze(
-                        text=masked_text,
+                        text=shadow_text,
                         entities=[
                             "PERSON",
                             "LOCATION",
@@ -878,7 +1002,11 @@ class PIIMasker:
                         ],
                         language=lang,
                     ):
-                        results.append((lang, res))
+                        if not (0 <= res.start < res.end <= len(shadow_map)):
+                            continue
+                        orig_start = shadow_map[res.start][0]
+                        orig_end = shadow_map[res.end - 1][1]
+                        results.append((lang, orig_start, orig_end, res.entity_type, res.score))
                 if results:
                     # Pre-compute protected spans to avoid false positives or re-slicing
                     protected_intervals: list[tuple[int, int]] = []
@@ -891,8 +1019,10 @@ class PIIMasker:
                         start, end = span.start, span.end
 
                         # Inward delimiter trimming for named entities: keep markdown
-                        # delimiters intact and give duplicate occurrences exact inner offsets
+                        # delimiters intact and give duplicate occurrences exact inner offsets.
+                        # First drop structured label/bullet lines that bled into the span.
                         if span.entity_type in ("PERSON", "LOCATION"):
+                            start, end = _trim_structured_label_lines(masked_text, start, end)
                             while start < end and masked_text[start] in _SPAN_EDGE_TRIM_CHARS:
                                 start += 1
                             while end > start and masked_text[end - 1] in _SPAN_EDGE_TRIM_CHARS:
@@ -921,8 +1051,9 @@ class PIIMasker:
                             if "_" in original_str or re.search(r"[a-z0-9]-[a-z0-9]", original_str, re.IGNORECASE):
                                 continue
 
-                            # 3. Check against static and dynamic allowlists
-                            clean_norm = original_str.lower().strip(_SPAN_EDGE_TRIM_CHARS)
+                            # 3. Check against static and dynamic allowlists (whitespace-normalized
+                            #    so Aurora\tPostgreSQL / Aurora\r\nPostgreSQL match "aurora postgresql")
+                            clean_norm = re.sub(r"\s+", " ", original_str.strip(_SPAN_EDGE_TRIM_CHARS)).lower()
                             if clean_norm in self._global_allowlist:
                                 continue
                             if clean_norm in self._sentence_start_allowlist and _is_at_sentence_or_clause_start(masked_text, start):
@@ -933,14 +1064,7 @@ class PIIMasker:
                     def custom_anonymize(span: _EntitySpan) -> str:
                         entity_type = span.entity_type
                         original_str = masked_text[span.start : span.end]
-                        for t, v in token_mapping.items():
-                            if v == original_str and t.startswith(f"<{entity_type}_"):
-                                return t
-                        idx = counts.get(entity_type, 0)
-                        counts[entity_type] = idx + 1
-                        token = f"<{entity_type}_{idx}>"
-                        token_mapping[token] = original_str
-                        return token
+                        return _lookup_or_create_token(entity_type, entity_type, original_str, token_mapping, counts)
 
                     # Deduplicate overlapping spans (keep longest/earliest)
                     sorted_spans = sorted(filtered_spans, key=lambda x: (x.start, -(x.end - x.start)))
@@ -967,36 +1091,58 @@ class PIIMasker:
 
         return masked_text, token_mapping
 
-    def _normalize_presidio_spans(self, results: list[tuple[str, Any]], text: str) -> list[_EntitySpan]:
+    def _normalize_presidio_spans(
+        self, results: list[tuple[str, int, int, str, float]], text: str
+    ) -> list[_EntitySpan]:
         """
-        Normalizes raw Presidio results into _EntitySpan entries. PERSON/LOCATION spans that
-        cross newline boundaries (NER bleeding a line-ending name into the next line's label)
-        are re-analyzed line by line so each single-line sub-span gets exact offsets.
+        Normalizes raw Presidio results (already mapped back to original-text offsets as
+        (lang, start, end, entity_type, score) tuples) into _EntitySpan entries.
+
+        PERSON/LOCATION spans that cross a line break (\r\n / \n / bare \r) are only split
+        line-by-line when a structural boundary or field label sits inside the span (NER
+        bleeding a line-ending name into the next line's label); genuine soft-wrapped
+        entities (Alice\r\nSmith, New\r\nYork, San\r\n\tFrancisco) are preserved intact.
         """
         spans: list[_EntitySpan] = []
         line_cache: dict[tuple[str, int, int, str], list[Any]] = {}
 
-        # Full line bounds (excluding the newline chars) across the whole text
-        line_bounds: list[tuple[int, int]] = []
-        line_start = 0
-        for i, ch in enumerate(text):
-            if ch == "\n":
-                line_bounds.append((line_start, i))
-                line_start = i + 1
-        line_bounds.append((line_start, len(text)))
+        # Line bounds (excluding the line-break chars) across the whole text; handles
+        # \r\n, \n, and bare \r uniformly.
+        line_bounds: list[tuple[int, int]] = [(m.start(), m.end()) for m in re.finditer(r"[^\r\n]+", text)]
 
-        for lang, res in results:
-            raw_span = text[res.start : res.end]
-            if res.entity_type in ("PERSON", "LOCATION") and ("\n" in raw_span or "\r" in raw_span):
+        for lang, start, end, entity_type, score in results:
+            raw_span = text[start:end]
+            if entity_type in ("PERSON", "LOCATION") and ("\n" in raw_span or "\r" in raw_span):
+                # Only split when a structural boundary / field label sits INSIDE the span
+                # (clip each overlapping line to the span so a label merely preceding the
+                # span start, e.g. 'From:\tSarah', does not force a split).
+                has_structural = False
                 for ls, le in line_bounds:
-                    if ls >= res.end or le <= res.start:
+                    if ls >= end or le <= start:
                         continue
-                    cache_key = (lang, ls, le, res.entity_type)
+                    line = text[max(ls, start) : min(le, end)]
+                    if _STRUCTURAL_LINE_START_RE.match(line) or re.match(r"[ \t]*[:=]", line) or line.rstrip().endswith((":", "=")):
+                        has_structural = True
+                        break
+                if not has_structural:
+                    for m in _LINE_BREAK_RE.finditer(raw_span):
+                        abs_pos = start + m.start()
+                        if abs_pos > 0 and text[abs_pos - 1] in (":", "=", ";"):
+                            has_structural = True
+                            break
+                if not has_structural:
+                    # Genuine soft-wrapped entity: preserve intact
+                    spans.append(_EntitySpan(start, end, entity_type, score))
+                    continue
+                for ls, le in line_bounds:
+                    if ls >= end or le <= start:
+                        continue
+                    cache_key = (lang, ls, le, entity_type)
                     if cache_key not in line_cache:
                         line_cache[cache_key] = list(
                             self._presidio_analyzer.analyze(
-                                text=text[ls:le],
-                                entities=[res.entity_type],
+                                text=text[ls:le].replace("\t", " "),
+                                entities=[entity_type],
                                 language=lang,
                             )
                         )
@@ -1005,18 +1151,21 @@ class PIIMasker:
                         sub_text = text[sub_start:sub_end]
                         if "\n" in sub_text or "\r" in sub_text:
                             continue
-                        spans.append(_EntitySpan(sub_start, sub_end, res.entity_type, sub.score))
+                        spans.append(_EntitySpan(sub_start, sub_end, entity_type, sub.score))
             else:
-                spans.append(_EntitySpan(res.start, res.end, res.entity_type, res.score))
+                spans.append(_EntitySpan(start, end, entity_type, score))
         return spans
 
     def remask_with_mapping(self, text: str, token_mapping: dict[str, str]) -> str:
         """
         Deterministic single-pass consistency remasking: replaces every remaining plaintext
         occurrence of an already-mapped entity with its existing token, without re-running NER.
-        Contextual secret tokens (<REDACTED_SECRET_*>, <TOKEN_HASH_*>) are excluded so bare
-        Git commit SHAs and generic words after password:/token: are never over-redacted.
-        Protected spans and sentence-start directive keywords are preserved.
+        Multi-line mapped entities (John\r\n\tMorrison, Elena\tVance) participate so cross-message
+        back-patching works; multi-word entities also match whitespace-flexibly (parts joined
+        with _WS_SEP) so `Elena Vance` / `Elena\r\nVance` / `John Morrison` collapse to the same
+        canonical token. Contextual secret tokens (<REDACTED_SECRET_*>, <TOKEN_HASH_*>) are
+        excluded so bare Git commit SHAs and generic words after password:/token: are never
+        over-redacted. Protected spans and sentence-start directive keywords are preserved.
         """
         if not text or not token_mapping:
             return text
@@ -1027,7 +1176,7 @@ class PIIMasker:
                 continue
             if not isinstance(raw_str, str):
                 continue
-            if len(raw_str) <= 1 or "\n" in raw_str or "\r" in raw_str:
+            if len(raw_str) <= 1:
                 continue
             if raw_str not in raw_to_token:
                 raw_to_token[raw_str] = token
@@ -1036,13 +1185,26 @@ class PIIMasker:
 
         alternatives = sorted(raw_to_token.keys(), key=len, reverse=True)
         parts: list[str] = []
-        for raw in alternatives:
-            esc = re.escape(raw)
+        group_tokens: list[str] = []
+
+        def _boundaries(raw: str, pat: str) -> str:
             if raw[0].isalnum() or raw[0] == "_":
-                esc = r"(?<!\w)" + esc
+                pat = r"(?<!\w)" + pat
             if raw[-1].isalnum() or raw[-1] == "_":
-                esc = esc + r"(?!\w)"
-            parts.append(esc)
+                pat = pat + r"(?!\w)"
+            return pat
+
+        # Exact literal strings first (longest-first)
+        for raw in alternatives:
+            parts.append("(" + _boundaries(raw, re.escape(raw)) + ")")
+            group_tokens.append(raw_to_token[raw])
+        # Whitespace-flexible alternatives for multi-word non-contextual entities
+        for raw in alternatives:
+            words = re.split(r"\s+", raw.strip())
+            if len(words) >= 2:
+                alt = _WS_SEP.join(re.escape(w) for w in words)
+                parts.append("(" + _boundaries(raw, alt) + ")")
+                group_tokens.append(raw_to_token[raw])
         pattern = re.compile("|".join(parts))
 
         protected_intervals: list[tuple[int, int]] = []
@@ -1054,10 +1216,10 @@ class PIIMasker:
             s, e = m.start(), m.end()
             if any(s < p_end and e > p_start for p_start, p_end in protected_intervals):
                 return m.group(0)
-            clean_norm = m.group(0).lower().strip(_SPAN_EDGE_TRIM_CHARS)
+            clean_norm = re.sub(r"\s+", " ", m.group(0).strip(_SPAN_EDGE_TRIM_CHARS)).lower()
             if clean_norm in self._sentence_start_allowlist and _is_at_sentence_or_clause_start(text, s):
                 return m.group(0)
-            return raw_to_token[m.group(0)]
+            return group_tokens[m.lastindex - 1]
 
         return pattern.sub(_sub, text)
 
