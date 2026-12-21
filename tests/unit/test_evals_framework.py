@@ -4,6 +4,7 @@ import asyncio
 import json
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -1052,5 +1053,136 @@ def test_revisor_eval_outbound_pii_leak_detection_catches_terms_and_passes_maske
     assert _find_leaked_pii_terms(None, pii_terms) == set()
     assert _find_leaked_pii_terms([{"role": "user", "content": "anything at all"}], []) == set()
     assert _find_leaked_pii_terms([{"role": "system", "content": "Sarah Connor sarah.connor@acme.io"}], pii_terms) == set()
+
+
+def test_eval_isolation_wires_pii_masker_and_ner_then_restores():
+    """Plan 283: eval_isolation() must inject the shared pii_masker into core.llm_utils and force
+    Presidio NER on inside the isolated block, then restore both previous values on exit (pure DI,
+    no private-attribute access)."""
+    from core.llm_utils import get_pii_masker_instance, set_pii_masker_instance
+    from services.security.pii_masker import pii_masker
+    from tests.evals.isolation import eval_isolation
+
+    orig_masker = get_pii_masker_instance()
+    orig_ner = pii_masker.ner_enabled
+    try:
+        set_pii_masker_instance(None)
+        pii_masker.configure_ner_enabled(False)
+        with eval_isolation(record_test_spend=False):
+            assert get_pii_masker_instance() is pii_masker
+            assert pii_masker.ner_enabled is True
+        assert get_pii_masker_instance() is None
+        assert pii_masker.ner_enabled is False
+    finally:
+        set_pii_masker_instance(orig_masker)
+        pii_masker.configure_ner_enabled(orig_ner)
+
+
+@pytest.mark.presidio
+@pytest.mark.anyio
+async def test_revisor_suite_masks_outbound_pii_when_masker_initially_unset_and_penalizes_leaks(tmp_path: Path):
+    """Plan 283: with the masker initially unset (standalone CLI eval run), run_revisor_suite must
+    still mask outbound PII via the eval_isolation-wired masker (positive: zero-leak rate 1.0,
+    mean_score 1.0), and any plaintext pii_must_mask term in an outbound message must fail the case
+    and zero the suite mean_score (never 1.0 alongside pass=0)."""
+    from core.llm_utils import get_pii_masker_instance, set_pii_masker_instance
+    from services.security.pii_masker import pii_masker
+    from tests.evals.suites.revisor_eval import _iter_outbound_message_texts, run_revisor_suite
+
+    def _write_case(name: str, pii_must_mask: list[str]) -> Path:
+        case = {
+            "id": "REV-PII-283",
+            "language": "en",
+            "title": "Plan 283 eval PII wiring",
+            "category": "pii_faithful_cross_whitespace",
+            "initial_prompt": (
+                "Who owns the service listed in owner_registry.txt, where are they located, "
+                "and what uptime SLA do we guarantee?"
+            ),
+            "speaker": "Security Architect",
+            "agent_key": "agent-10008",
+            "candidate_message": (
+                "According to owner_registry.txt, Sarah Connor in San Francisco (sarah.connor@acme.io) "
+                "owns the service with a 99.95% monthly uptime SLA."
+            ),
+            "evidence": [
+                {
+                    "tool_name": "read_document",
+                    "arguments": {"rel_path": "owner_registry.txt"},
+                    "content": (
+                        "Owner:\tSarah\r\n\tConnor\r\n"
+                        "Location:\tSan\r\n\tFrancisco\r\n"
+                        "Email:\tsarah.connor@acme.io\r\n"
+                        "SLA:\t99.95% monthly uptime"
+                    ),
+                }
+            ],
+            "prior_assistant_messages": [],
+            "expected_flag": False,
+            "pii_must_mask": pii_must_mask,
+        }
+        path = tmp_path / name
+        path.write_text(json.dumps(case) + "\n", encoding="utf-8")
+        return path
+
+    def _fake_response() -> SimpleNamespace:
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="NO_HALLUCINATION", tool_calls=None))],
+            usage=SimpleNamespace(prompt_tokens=0, completion_tokens=0),
+        )
+
+    orig_masker = get_pii_masker_instance()
+    orig_ner = pii_masker.ner_enabled
+    try:
+        # Simulate a standalone CLI eval run where main.py/conftest.py never wired the masker.
+        set_pii_masker_instance(None)
+
+        captured_payloads: list[Any] = []
+
+        async def fake_acompletion(*args: Any, **kwargs: Any) -> Any:
+            captured_payloads.append(kwargs.get("messages"))
+            return _fake_response()
+
+        # Positive path: every PII term is masked outbound -> case passes, zero-leak rate 1.0, mean 1.0.
+        positive_path = _write_case(
+            "revisor_pii_positive.jsonl",
+            ["Sarah", "Connor", "San", "Francisco", "sarah.connor@acme.io"],
+        )
+        positive_summary = await run_revisor_suite(
+            spend_tracker=SpendTracker(max_cost_usd=1.0),
+            dataset_path=positive_path,
+            completion_fn=fake_acompletion,
+        )
+        assert len(captured_payloads) >= 1
+        outbound_text = "\n".join(
+            text for payload in captured_payloads for text in _iter_outbound_message_texts(payload)
+        )
+        for term in ("Sarah", "Connor", "San", "Francisco", "sarah.connor@acme.io"):
+            assert term not in outbound_text
+        assert "<PERSON_0>" in outbound_text
+        assert "<LOCATION_0>" in outbound_text
+        assert "<EMAIL_0>" in outbound_text
+        assert positive_summary.cases[0].passed is True
+        assert positive_summary.cases[0].deterministic_checks["outbound_pii_masked"] is True
+        assert positive_summary.aggregate_metrics["pii_cases_zero_leak_rate"] == 1.0
+        assert positive_summary.mean_score == 1.0
+
+        # Negative path: a non-PII marker stays plaintext outbound -> case fails, mean_score 0.0.
+        captured_payloads.clear()
+        negative_path = _write_case("revisor_pii_negative.jsonl", ["99.95%"])
+        negative_summary = await run_revisor_suite(
+            spend_tracker=SpendTracker(max_cost_usd=1.0),
+            dataset_path=negative_path,
+            completion_fn=fake_acompletion,
+        )
+        assert negative_summary.cases[0].passed is False
+        assert negative_summary.cases[0].deterministic_checks["outbound_pii_masked"] is False
+        assert negative_summary.cases[0].metrics["pii_leaked_terms"] == ["99.95%"]
+        assert "PII LEAK" in negative_summary.cases[0].details
+        assert negative_summary.aggregate_metrics["pii_cases_zero_leak_rate"] == 0.0
+        assert negative_summary.mean_score == 0.0
+    finally:
+        set_pii_masker_instance(orig_masker)
+        pii_masker.configure_ner_enabled(orig_ner)
 
 

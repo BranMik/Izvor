@@ -187,6 +187,11 @@ def set_pii_masker_instance(masker: Any) -> None:
     _pii_masker_instance = masker
 
 
+def get_pii_masker_instance() -> Any:
+    """Returns the currently injected PII masker (or None) so evals/tests can snapshot/restore via DI."""
+    return _pii_masker_instance
+
+
 def _has_status_code(error_str: str, *codes: int) -> bool:
     """Checks for HTTP status code tokens using word boundaries to avoid substring matches on IDs."""
     pattern = r"\b(?:" + "|".join(str(code) for code in codes) + r")\b"

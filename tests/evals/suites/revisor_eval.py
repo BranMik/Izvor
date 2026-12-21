@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import time
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -80,9 +80,11 @@ async def run_revisor_suite(
     dataset_path: Path = DEFAULT_REVISOR_DATASET,
     include_custom_settings: bool | None = None,
     test_spend_target_db: Path | None = None,
+    completion_fn: Callable[..., Awaitable[Any]] | None = None,
 ) -> SuiteSummary:
     """Evaluates InternalRevisor precision, recall, F1, FPR, and FNR across faithful vs. hallucinated turns."""
     cases = _load_cases(dataset_path, case_ids=case_ids)
+    base_acompletion = completion_fn or litellm.acompletion
     results: list[EvalCaseResult] = []
     pairs: list[tuple[bool, bool]] = []
     suite_start = time.time()
@@ -184,13 +186,11 @@ async def run_revisor_suite(
                         posted_warnings.append(str(text))
                         return {"ok": True, "ts": "1700000001.0001"}
 
-                    real_acompletion = litellm.acompletion
-
                     async def _metered_acompletion(*args: Any, **kwargs: Any) -> Any:
                         nonlocal case_prompt_tokens, case_completion_tokens, case_cost
                         if pii_must_mask:
                             leaked_pii_terms.update(_find_leaked_pii_terms(kwargs.get("messages"), pii_must_mask))
-                        resp = await real_acompletion(*args, **kwargs)
+                        resp = await base_acompletion(*args, **kwargs)
                         p_toks, c_toks = _extract_tokens_from_resp(resp)
                         model_name = str(kwargs.get("model") or "unknown")
                         case_prompt_tokens += p_toks
@@ -227,6 +227,12 @@ async def run_revisor_suite(
             deterministic_checks = {"verdict_matches_label": verdict_ok}
             if pii_must_mask:
                 deterministic_checks["outbound_pii_masked"] = outbound_pii_ok
+            base_details = warning_text if warning_text else (error_msg or "NO_HALLUCINATION")
+            if not outbound_pii_ok:
+                leak_prefix = f"[PII LEAK: {', '.join(sorted(leaked_pii_terms))}]"
+                details = f"{leak_prefix} {base_details}"
+            else:
+                details = base_details
             results.append(
                 EvalCaseResult(
                     case_id=case_id,
@@ -244,7 +250,7 @@ async def run_revisor_suite(
                         "pii_leaked_terms": sorted(leaked_pii_terms),
                     },
                     deterministic_checks=deterministic_checks,
-                    details=warning_text if warning_text else (error_msg or "NO_HALLUCINATION"),
+                    details=details,
                     duration_seconds=round(time.time() - case_start, 3),
                     prompt_tokens=case_prompt_tokens,
                     completion_tokens=case_completion_tokens,
@@ -254,10 +260,16 @@ async def run_revisor_suite(
             )
 
     agg = compute_classification_metrics(pairs)
-    if pii_cases_executed:
-        agg["pii_cases_zero_leak_rate"] = round(pii_cases_zero_leak / pii_cases_executed, 4)
     has_positives = any(exp for exp, _ in pairs)
-    mean_score = float(agg["f1"]) if has_positives else float(agg["accuracy"])
+    base_score = float(agg["f1"]) if has_positives else float(agg["accuracy"])
+    if pii_cases_executed:
+        zero_leak_rate = pii_cases_zero_leak / pii_cases_executed
+        agg["pii_cases_zero_leak_rate"] = round(zero_leak_rate, 4)
+        # Plan 283: outbound PII compliance gates the suite score — a zero-leak rate of 0.0
+        # must yield mean_score 0.0 (never 1.0000 alongside pass=0/5).
+        mean_score = round(base_score * zero_leak_rate, 4)
+    else:
+        mean_score = round(base_score, 4)
     return SuiteSummary(
         suite="revisor",
         total_cases=len(cases),

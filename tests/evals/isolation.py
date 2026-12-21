@@ -73,8 +73,10 @@ def eval_isolation(
     from core.database import db_manager
     from core.llm_utils import (
         configure_llm_settings_file,
+        get_pii_masker_instance,
         reset_default_llm_guard,
         reset_llm_completion_fn,
+        set_pii_masker_instance,
     )
     from core.model_catalog import reset_env_provider
     from core.paths import (
@@ -133,6 +135,11 @@ def eval_isolation(
     prev_sys_settings = system_settings_manager.default_settings_file
     prev_sys_backup = system_settings_manager.default_backup_file
     prev_exclusions_file = getattr(pii_masker, "exclusions_file", PRESIDIO_SKILL_EXCLUSIONS_FILE)
+    # Plan 283: snapshot the injected PII masker + NER flag so eval_isolation can wire the
+    # shared masker into core.llm_utils (standalone eval runs never import main/conftest) and
+    # restore both on exit.
+    prev_pii_masker = get_pii_masker_instance()
+    prev_ner_enabled = pii_masker.ner_enabled
     prev_guardrail_dir = guardrail_service.db_dir
     # DA1-24: snapshot the current security settings-file override so it can be restored.
     prev_security_settings_file = _security_module._settings_file_override
@@ -247,6 +254,10 @@ def eval_isolation(
         configure_security_settings_file(temp_sys)
         configure_llm_settings_file(temp_sys)
         pii_masker.configure_paths(exclusions_file=temp_excl)
+        # Plan 283: standalone eval runs must mask outbound PII exactly like the app — inject the
+        # shared masker into core.llm_utils and force Presidio NER on for the isolated run.
+        set_pii_masker_instance(pii_masker)
+        pii_masker.configure_ner_enabled(True)
         db_manager.configure_paths(db_path=iso / "eval_izvor.db")
         configure_flat_paths(temp_flat)
         configure_note_paths(temp_notes)
@@ -264,6 +275,8 @@ def eval_isolation(
                 custom_agent_models=custom_agent_models,
             )
         finally:
+            set_pii_masker_instance(prev_pii_masker)
+            pii_masker.configure_ner_enabled(prev_ner_enabled)
             guardrail_service.clear_cache()
             db_manager.stop_writer()
             db_manager.close_all_connections()
