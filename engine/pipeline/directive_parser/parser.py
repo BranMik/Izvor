@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from core.models import INT_MODIFIER_BOUNDS, ActionDirective, ExtractedIntent, MediaAttachment, coerce_int_modifier
+from core.slash_boundary import SLASH_CMD_LEFT_BOUNDARY, slash_cmd_start
 
 from .slash_parser import (
     has_substantive_prompt,
@@ -18,6 +19,7 @@ from .slash_parser import (
     parse_token,
     parse_token_list,
     parse_workflow_target,
+    remove_command_span,
 )
 
 _STANDALONE_EXCLUSIVE_ACTIONS = frozenset({
@@ -448,7 +450,7 @@ class DirectiveParser:
                 else:
                     # Fallback generic token parser
                     pattern = re.compile(
-                        rf"(?:^|\s){re.escape(slash_cmd)}(?=[\s:=]|$)(?:\s*[:=]?\s*([^\s/]+))?",
+                        rf"{SLASH_CMD_LEFT_BOUNDARY}{re.escape(slash_cmd)}(?=[\s:=]|$)(?:\s*[:=]?\s*([^\s/]+))?",
                         re.IGNORECASE,
                     )
                     match = pattern.search(text_cleaned)
@@ -464,12 +466,7 @@ class DirectiveParser:
                                     params={p_name: arg_val} if arg_val else {},
                                 )
                             )
-                        text_cleaned = re.sub(
-                            rf"(?:^|\s){re.escape(slash_cmd)}(?=[\s:=]|$)(?:\s*[:=]?\s*[^\s/]+)?",
-                            " ",
-                            text_cleaned,
-                            flags=re.IGNORECASE,
-                        ).strip()
+                        text_cleaned = remove_command_span(text_cleaned, slash_cmd_start(match), match.end())
 
             # If no slash command matched file_target, check if available_files filename mentioned in prompt
             if not is_file_req and available_files:

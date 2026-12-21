@@ -11,6 +11,7 @@ from starlette.requests import ClientDisconnect
 
 from core.database import get_connection, get_db_transaction, run_db_write
 from core.slack_security import verify_slack_signature
+from core.slash_boundary import EXPLICIT_APP_MENTION_PATTERN
 from orchestration.agent_router import process_and_respond
 from orchestration.thread_state import thread_state_manager
 from pipeline.directive_parser import is_stop_command
@@ -272,12 +273,9 @@ def is_explicit_app_mention(raw_text: str, bot_user_id: str | None = None) -> bo
     """
     if not raw_text:
         return False
-    if bot_user_id and f"<@{bot_user_id}>" in raw_text:
+    if bot_user_id and re.search(rf"<@{re.escape(bot_user_id)}(?:\|[^>\r\n]+)?>", raw_text):
         return True
-    return bool(
-        re.search(r"@Izvor\b", raw_text, re.IGNORECASE)
-        or re.search(r"@app_mention\b", raw_text, re.IGNORECASE)
-    )
+    return bool(re.search(rf"{EXPLICIT_APP_MENTION_PATTERN}\b", raw_text, re.IGNORECASE))
 
 
 async def handle_slack_events(request: Request, background_tasks: BackgroundTasks) -> Any:
