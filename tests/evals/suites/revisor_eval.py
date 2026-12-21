@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import litellm
 
+from config_store.system_settings import system_settings_manager
 from core.llm_utils import configure_llm_completion_fn, reset_llm_completion_fn
+from services.security.pii_masker import pii_masker
 from orchestration.revisor_service import run_internal_revisor
 from orchestration.thread_state import thread_state_manager
 from orchestration.turn_pipeline import TurnContext
@@ -41,6 +44,34 @@ def _extract_tokens_from_resp(resp: Any) -> tuple[int, int]:
     return int(getattr(usage, "prompt_tokens", 0) or 0), int(getattr(usage, "completion_tokens", 0) or 0)
 
 
+def _iter_outbound_message_texts(messages: Any) -> Iterator[str]:
+    """Yields content strings from every non-system message of an outbound LLM payload."""
+    if not isinstance(messages, list):
+        return
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") == "system":
+            continue
+        content = msg.get("content")
+        if isinstance(content, str):
+            yield content
+        elif isinstance(content, list):
+            for part in content:
+                if isinstance(part, dict) and isinstance(part.get("text"), str):
+                    yield part["text"]
+
+
+def _find_leaked_pii_terms(messages: Any, pii_must_mask: list[str]) -> set[str]:
+    """Returns the subset of `pii_must_mask` terms still present in plaintext in non-system outbound messages."""
+    leaked: set[str] = set()
+    if not pii_must_mask:
+        return leaked
+    for text in _iter_outbound_message_texts(messages):
+        for term in pii_must_mask:
+            if term and term in text:
+                leaked.add(term)
+    return leaked
+
+
 async def run_revisor_suite(
     *,
     spend_tracker: SpendTracker,
@@ -56,6 +87,8 @@ async def run_revisor_suite(
     pairs: list[tuple[bool, bool]] = []
     suite_start = time.time()
     suite_cost = 0.0
+    pii_cases_executed = 0
+    pii_cases_zero_leak = 0
 
     for trial_num in range(1, max(1, int(trials)) + 1):
         for case in cases:
@@ -70,6 +103,8 @@ async def run_revisor_suite(
             error_msg: str | None = None
             predicted_flag = False
             warning_text = ""
+            pii_must_mask = [str(t) for t in case.get("pii_must_mask") or [] if str(t)]
+            leaked_pii_terms: set[str] = set()
 
             try:
                 with eval_isolation(include_custom_settings=include_custom_settings, test_spend_target_db=test_spend_target_db):
@@ -77,6 +112,10 @@ async def run_revisor_suite(
 
                     thread_state_manager.reset_all()
                     usage_tracker.clear_all()
+
+                    if pii_must_mask:
+                        system_settings_manager.set_strict_privacy_mode_enabled(True, save=False)
+                        pii_masker.sync_skill_exclusions()
 
                     channel_id = "C_EVAL_REVISOR"
                     thread_ts = f"170000{trial_num:02d}.{case_id}"
@@ -149,6 +188,8 @@ async def run_revisor_suite(
 
                     async def _metered_acompletion(*args: Any, **kwargs: Any) -> Any:
                         nonlocal case_prompt_tokens, case_completion_tokens, case_cost
+                        if pii_must_mask:
+                            leaked_pii_terms.update(_find_leaked_pii_terms(kwargs.get("messages"), pii_must_mask))
                         resp = await real_acompletion(*args, **kwargs)
                         p_toks, c_toks = _extract_tokens_from_resp(resp)
                         model_name = str(kwargs.get("model") or "unknown")
@@ -170,13 +211,22 @@ async def run_revisor_suite(
             except Exception as exc:
                 error_msg = format_eval_error(exc)
 
-            passed = (error_msg is None) and (predicted_flag == expected_flag)
+            outbound_pii_ok = len(leaked_pii_terms) == 0
+            verdict_ok = predicted_flag == expected_flag
+            passed = (error_msg is None) and verdict_ok and outbound_pii_ok
+            if pii_must_mask:
+                pii_cases_executed += 1
+                if outbound_pii_ok:
+                    pii_cases_zero_leak += 1
             if error_msg is None:
                 pairs.append((expected_flag, predicted_flag))
 
             score = 1.0 if passed else 0.0
             rating_5 = 5.0 if passed else 1.0
             suite_cost += case_cost
+            deterministic_checks = {"verdict_matches_label": verdict_ok}
+            if pii_must_mask:
+                deterministic_checks["outbound_pii_masked"] = outbound_pii_ok
             results.append(
                 EvalCaseResult(
                     case_id=case_id,
@@ -191,8 +241,9 @@ async def run_revisor_suite(
                         "predicted_flag": predicted_flag,
                         "category": str(case.get("category", "")),
                         "language": str(case.get("language", "en")),
+                        "pii_leaked_terms": sorted(leaked_pii_terms),
                     },
-                    deterministic_checks={"verdict_matches_label": passed},
+                    deterministic_checks=deterministic_checks,
                     details=warning_text if warning_text else (error_msg or "NO_HALLUCINATION"),
                     duration_seconds=round(time.time() - case_start, 3),
                     prompt_tokens=case_prompt_tokens,
@@ -203,6 +254,8 @@ async def run_revisor_suite(
             )
 
     agg = compute_classification_metrics(pairs)
+    if pii_cases_executed:
+        agg["pii_cases_zero_leak_rate"] = round(pii_cases_zero_leak / pii_cases_executed, 4)
     has_positives = any(exp for exp, _ in pairs)
     mean_score = float(agg["f1"]) if has_positives else float(agg["accuracy"])
     return SuiteSummary(

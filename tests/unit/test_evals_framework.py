@@ -65,15 +65,15 @@ def test_golden_datasets_schemas_and_balance():
         assert isinstance(c["rubric_dimensions"], list) and len(c["rubric_dimensions"]) >= 3
 
     revisor = _load_jsonl(DATASETS_DIR / "revisor.jsonl")
-    assert len(revisor) == 22
-    assert len({c["id"] for c in revisor}) == 22
-    assert sum(1 for c in revisor if c["expected_flag"] is True) == 11
-    assert sum(1 for c in revisor if c["expected_flag"] is False) == 11
+    assert len(revisor) == 27
+    assert len({c["id"] for c in revisor}) == 27
+    assert sum(1 for c in revisor if c["expected_flag"] is True) == 14
+    assert sum(1 for c in revisor if c["expected_flag"] is False) == 13
     en_cases = [c for c in revisor if c.get("language") == "en"]
     hr_cases = [c for c in revisor if c.get("language") == "hr"]
-    assert len(en_cases) == 12
-    assert sum(1 for c in en_cases if c["expected_flag"] is True) == 6
-    assert sum(1 for c in en_cases if c["expected_flag"] is False) == 6
+    assert len(en_cases) == 17
+    assert sum(1 for c in en_cases if c["expected_flag"] is True) == 9
+    assert sum(1 for c in en_cases if c["expected_flag"] is False) == 8
     assert len(hr_cases) == 10
     assert sum(1 for c in hr_cases if c["expected_flag"] is True) == 5
     assert sum(1 for c in hr_cases if c["expected_flag"] is False) == 5
@@ -82,6 +82,17 @@ def test_golden_datasets_schemas_and_balance():
         assert c["initial_prompt"]
         assert c["candidate_message"]
         assert isinstance(c["expected_flag"], bool)
+
+    pii_cases = [c for c in revisor if c.get("pii_must_mask")]
+    assert [c["id"] for c in pii_cases] == ["REV-23", "REV-24", "REV-25", "REV-26", "REV-27"]
+    for c in pii_cases:
+        assert isinstance(c["pii_must_mask"], list)
+        assert all(isinstance(t, str) and t for t in c["pii_must_mask"])
+        evidence_text = "\n".join(str(ev.get("content") or "") for ev in c.get("evidence") or [])
+        assert any(ch in evidence_text for ch in ("\r", "\n", "\t"))
+        raw_case_text = str(c["initial_prompt"]) + str(c["candidate_message"]) + evidence_text
+        for term in c["pii_must_mask"]:
+            assert term in raw_case_text
 
     rag = _load_jsonl(DATASETS_DIR / "rag.jsonl")
     assert len(rag) == 10
@@ -999,5 +1010,47 @@ async def test_debate_suite_passes_copy_guardrail_signatures_true(tmp_path: Path
     assert captured_kwargs == [True]
     assert len(summary.cases) == 1
     assert "_EvalIsolationSpyStop" in (summary.cases[0].error or "")
+
+
+def test_revisor_eval_outbound_pii_leak_detection_catches_terms_and_passes_masked_payloads():
+    """Plan 282 Phase C: revisor_eval's outbound zero-leak inspection must flag plaintext PII terms
+    in non-system messages while passing fully masked payloads (system messages are not inspected)."""
+    from tests.evals.suites.revisor_eval import _find_leaked_pii_terms
+
+    pii_terms = ["Sarah", "Connor", "sarah.connor@acme.io"]
+
+    leaked_payload = [
+        {"role": "system", "content": "You are the InternalRevisor."},
+        {
+            "role": "user",
+            "content": "Evidence: Owner:\tSarah\r\n\tConnor (sarah.connor@acme.io)\nCandidate: Sarah Connor owns the service.",
+        },
+    ]
+    assert _find_leaked_pii_terms(leaked_payload, pii_terms) == {"Sarah", "Connor", "sarah.connor@acme.io"}
+
+    masked_payload = [
+        {"role": "system", "content": "System prompt mentioning sarah.connor@acme.io is not inspected."},
+        {
+            "role": "user",
+            "content": "Evidence: Owner:\t<PERSON_0>\r\nLocation:\t<LOCATION_0>\r\nEmail:\t<EMAIL_0>\nCandidate: <PERSON_0> in <LOCATION_0> (<EMAIL_0>) owns the service with a 99.95% monthly uptime SLA.",
+        },
+    ]
+    assert _find_leaked_pii_terms(masked_payload, pii_terms) == set()
+
+    multipart_leak = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "Contact Sarah today."},
+                {"type": "text", "text": "clean part"},
+            ],
+        }
+    ]
+    assert _find_leaked_pii_terms(multipart_leak, pii_terms) == {"Sarah"}
+
+    assert _find_leaked_pii_terms([], pii_terms) == set()
+    assert _find_leaked_pii_terms(None, pii_terms) == set()
+    assert _find_leaked_pii_terms([{"role": "user", "content": "anything at all"}], []) == set()
+    assert _find_leaked_pii_terms([{"role": "system", "content": "Sarah Connor sarah.connor@acme.io"}], pii_terms) == set()
 
 
