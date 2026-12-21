@@ -358,3 +358,21 @@ def test_make_mock_acompletion_system_agents_have_exact_markers_and_nonzero_usag
         assert scribe.usage.prompt_tokens == 60 and scribe.usage.completion_tokens == 20
 
     asyncio.run(_run())
+
+
+def test_pii_masker_exclusions_isolated_and_synced_from_oob_skills() -> None:
+    """Plan 285: under pytest the singleton pii_masker must run on a per-test isolated
+    exclusions file seeded from the deterministically synthesized OOB skill baseline —
+    never the canonical git-ignored data/state/presidio_skill_exclusions.json (absent on
+    clean CI checkouts)."""
+    from core.paths import PRESIDIO_SKILL_EXCLUSIONS_FILE
+    from services.security.pii_masker import pii_masker
+
+    assert pii_masker.active_exclusions_file.resolve() != PRESIDIO_SKILL_EXCLUSIONS_FILE.resolve()
+    assert pii_masker.active_exclusions_file.exists()
+    # Positive: OOB auto-detect skill keywords are present in the sentence-start allowlist.
+    assert "max" in pii_masker._sentence_start_allowlist
+    assert "exclude" in pii_masker._sentence_start_allowlist
+    # Negative: non-auto-detect skill stems must never leak into the allowlist.
+    assert "grant" not in pii_masker._sentence_start_allowlist
+    assert "rounds" not in pii_masker._sentence_start_allowlist

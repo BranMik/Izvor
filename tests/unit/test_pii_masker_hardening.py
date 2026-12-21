@@ -253,50 +253,55 @@ def test_static_sentence_start_allowlist_contains_zero_skill_keywords():
 
 
 @pytest.mark.presidio
-def test_sentence_start_boundary_filtering():
+def test_sentence_start_boundary_filtering(tmp_path):
     """
     Verifies that capitalized single-word auto-detected skill keywords are skipped by Presidio
     at sentence or clause boundaries, but properly masked as PERSON mid-sentence.
     Also verifies that non-auto-detect words like 'Grant' are NOT exempted and are masked as PERSON.
     """
     masker = PIIMasker()
-    masker.sync_skill_exclusions()
+    # Plan 285: sync into a tmp_path exclusions file — never the canonical repo state file.
+    masker.configure_paths(exclusions_file=tmp_path / "presidio_skill_exclusions.json")
+    try:
+        masker.sync_skill_exclusions()
 
-    # 1. At start of prompt -> Max (auto-detect directive keyword) is not masked
-    text_start = "Max 5 words for summary"
-    masked_start, map_start = masker.mask(text_start)
-    assert "Max" in masked_start
-    assert "<PERSON_" not in masked_start
+        # 1. At start of prompt -> Max (auto-detect directive keyword) is not masked
+        text_start = "Max 5 words for summary"
+        masked_start, map_start = masker.mask(text_start)
+        assert "Max" in masked_start
+        assert "<PERSON_" not in masked_start
 
-    # 2. After leading Slack mention & agent tag -> Max is not masked
-    text_mention = "<@U123456> /[Visionary] Max 5 words"
-    masked_mention, _ = masker.mask(text_mention)
-    assert "Max" in masked_mention
-    assert "<PERSON_" not in masked_mention
+        # 2. After leading Slack mention & agent tag -> Max is not masked
+        text_mention = "<@U123456> /[Visionary] Max 5 words"
+        masked_mention, _ = masker.mask(text_mention)
+        assert "Max" in masked_mention
+        assert "<PERSON_" not in masked_mention
 
-    # 3. After sentence boundary (period / exclamation) -> Exclude (auto-detect keyword) is not masked
-    text_clause = "Analysis complete. Exclude [agent-10001] immediately!"
-    masked_clause, _ = masker.mask(text_clause)
-    assert "Exclude" in masked_clause
+        # 3. After sentence boundary (period / exclamation) -> Exclude (auto-detect keyword) is not masked
+        text_clause = "Analysis complete. Exclude [agent-10001] immediately!"
+        masked_clause, _ = masker.mask(text_clause)
+        assert "Exclude" in masked_clause
 
-    # 4. Sentence starting with a person name MUST be masked (not exempted at sentence start)
-    assert masker._presidio_analyzer is not None
-    text_person = "John Morrison submitted the budget report yesterday."
-    masked_person, map_person = masker.mask(text_person)
-    assert "John Morrison" not in masked_person
-    assert "<PERSON_0>" in masked_person
-    assert map_person["<PERSON_0>"] == "John Morrison"
+        # 4. Sentence starting with a person name MUST be masked (not exempted at sentence start)
+        assert masker._presidio_analyzer is not None
+        text_person = "John Morrison submitted the budget report yesterday."
+        masked_person, map_person = masker.mask(text_person)
+        assert "John Morrison" not in masked_person
+        assert "<PERSON_0>" in masked_person
+        assert map_person["<PERSON_0>"] == "John Morrison"
 
-    # 5. Mid-sentence -> Grant and Max as person names ARE masked
-    assert masker._presidio_analyzer is not None
-    text_mid = "Please ask Grant and Max about the budget in New York."
-    masked_mid, map_mid = masker.mask(text_mid)
-    assert "Grant" not in masked_mid
-    assert "Max" not in masked_mid
-    assert "New York" not in masked_mid
-    assert any("Grant" in v for v in map_mid.values())
-    assert any("Max" in v for v in map_mid.values())
-    assert any("New York" in v for v in map_mid.values())
+        # 5. Mid-sentence -> Grant and Max as person names ARE masked
+        assert masker._presidio_analyzer is not None
+        text_mid = "Please ask Grant and Max about the budget in New York."
+        masked_mid, map_mid = masker.mask(text_mid)
+        assert "Grant" not in masked_mid
+        assert "Max" not in masked_mid
+        assert "New York" not in masked_mid
+        assert any("Grant" in v for v in map_mid.values())
+        assert any("Max" in v for v in map_mid.values())
+        assert any("New York" in v for v in map_mid.values())
+    finally:
+        masker.reset_paths()
 
 
 @pytest.mark.presidio
@@ -669,34 +674,39 @@ def test_pii_masker_trims_markdown_delimiters_and_remasks_backtick_duplicates():
 
 
 @pytest.mark.presidio
-def test_pii_masker_remask_excludes_contextual_secrets_and_preserves_sentence_start_keywords():
+def test_pii_masker_remask_excludes_contextual_secrets_and_preserves_sentence_start_keywords(tmp_path):
     """Plan 272 (Phase 1): remask_with_mapping never remasks <REDACTED_SECRET_*>/<TOKEN_HASH_*>
     values onto bare occurrences, and preserves sentence-start directive keywords."""
     masker = PIIMasker()
-    masker.sync_skill_exclusions()
-    assert "max" in masker._sentence_start_allowlist
+    # Plan 285: sync into a tmp_path exclusions file — never the canonical repo state file.
+    masker.configure_paths(exclusions_file=tmp_path / "presidio_skill_exclusions.json")
+    try:
+        masker.sync_skill_exclusions()
+        assert "max" in masker._sentence_start_allowlist
 
-    bare_commit = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
-    mapping = {
-        "<TOKEN_HASH_0>": bare_commit,
-        "<REDACTED_SECRET_0>": "supersecret",
-        "<PERSON_0>": "Max",
-    }
-    text = (
-        f"commit {bare_commit} and password: supersecret. "
-        "Max summary: please ask Max about the budget."
-    )
-    remasked = masker.remask_with_mapping(text, mapping)
+        bare_commit = "a1b2c3d4e5f60718293a4b5c6d7e8f90"
+        mapping = {
+            "<TOKEN_HASH_0>": bare_commit,
+            "<REDACTED_SECRET_0>": "supersecret",
+            "<PERSON_0>": "Max",
+        }
+        text = (
+            f"commit {bare_commit} and password: supersecret. "
+            "Max summary: please ask Max about the budget."
+        )
+        remasked = masker.remask_with_mapping(text, mapping)
 
-    # Negative: contextual secret tokens are excluded from remasking
-    assert bare_commit in remasked
-    assert "password: supersecret" in remasked
-    assert "<TOKEN_HASH_0>" not in remasked
-    assert "<REDACTED_SECRET_0>" not in remasked
+        # Negative: contextual secret tokens are excluded from remasking
+        assert bare_commit in remasked
+        assert "password: supersecret" in remasked
+        assert "<TOKEN_HASH_0>" not in remasked
+        assert "<REDACTED_SECRET_0>" not in remasked
 
-    # Negative: sentence-start 'Max' preserved, mid-sentence 'Max' remasked
-    assert "Max summary:" in remasked
-    assert "please ask <PERSON_0> about the budget." in remasked
+        # Negative: sentence-start 'Max' preserved, mid-sentence 'Max' remasked
+        assert "Max summary:" in remasked
+        assert "please ask <PERSON_0> about the budget." in remasked
+    finally:
+        masker.reset_paths()
 
 
 @pytest.mark.presidio

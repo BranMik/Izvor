@@ -38,7 +38,6 @@ from core.paths import (
     AGENT_STATE_FILE as REAL_AGENT_STATE_FILE,
     APP_BACKUP_FILE as REAL_APP_BACKUP_FILE,
     APP_SETTINGS_FILE as REAL_APP_SETTINGS_FILE,
-    PRESIDIO_SKILL_EXCLUSIONS_FILE as REAL_EXCLUSIONS_FILE,
     PRICING_CACHE_FILE as REAL_PRICING_CACHE_FILE,
     SYSTEM_BACKUP_FILE as REAL_SYS_BACKUP_FILE,
     SYSTEM_SETTINGS_FILE as REAL_SYS_SETTINGS_FILE,
@@ -205,7 +204,6 @@ def _session_config_templates(tmp_path_factory):
         "app_backup": _read_optional_template(REAL_APP_BACKUP_FILE),
         "system_settings": _read_optional_template(REAL_SYS_SETTINGS_FILE),
         "system_backup": _read_optional_template(REAL_SYS_BACKUP_FILE),
-        "exclusions": _read_optional_template(REAL_EXCLUSIONS_FILE),
     }
 
     # Ensure tests always start from the clean tracked OOB catalog regardless of local custom/state files on disk.
@@ -233,6 +231,17 @@ def _session_config_templates(tmp_path_factory):
     )
     settings_manager.load()
     startup_diagnostics.begin_startup_session()
+
+    # Plan 285: synthesize a deterministic OOB skill-exclusions baseline from the loaded
+    # skill registry. Never read the git-ignored data/state/presidio_skill_exclusions.json:
+    # it is absent on clean CI checkouts and may carry local dirty overrides on dev machines.
+    from services.security.pii_masker import PIIMasker
+
+    baseline_exclusions = baseline_dir / "presidio_skill_exclusions.json"
+    baseline_masker = PIIMasker(enable_ner=False)
+    baseline_masker.configure_paths(exclusions_file=baseline_exclusions)
+    baseline_masker.sync_skill_exclusions(force=True)
+    templates["exclusions"] = _read_optional_template(baseline_exclusions)
 
     yield templates
 
@@ -686,7 +695,9 @@ def assert_llm_settings_reads_stay_isolated():
 def isolate_pii_masker_exclusions_for_tests(tmp_path, _session_config_templates):
     """
     Prevents tests from modifying or overwriting production data/state/presidio_skill_exclusions.json.
-    Each test gets an isolated copy in tmp_path / "_conftest_iso".
+    Each test gets an isolated copy in tmp_path / "_conftest_iso" of the deterministically
+    synthesized OOB skill-exclusions baseline (see _session_config_templates), so results
+    are identical on clean CI checkouts and local dev machines.
     """
     iso_dir = tmp_path / "_conftest_iso"
     iso_dir.mkdir(parents=True, exist_ok=True)

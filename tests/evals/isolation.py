@@ -108,6 +108,7 @@ def eval_isolation(
         configure_paths as configure_note_paths,
         reset_paths as reset_note_paths,
     )
+    from skills.registry import skill_registry
 
     reset_default_llm_guard()
     reset_llm_completion_fn()
@@ -134,7 +135,7 @@ def eval_isolation(
     prev_app_backup = app_settings_manager.default_backup_file
     prev_sys_settings = system_settings_manager.default_settings_file
     prev_sys_backup = system_settings_manager.default_backup_file
-    prev_exclusions_file = getattr(pii_masker, "exclusions_file", PRESIDIO_SKILL_EXCLUSIONS_FILE)
+    prev_exclusions_file = pii_masker.active_exclusions_file
     # Plan 283: snapshot the injected PII masker + NER flag so eval_isolation can wire the
     # shared masker into core.llm_utils (standalone eval runs never import main/conftest) and
     # restore both on exit.
@@ -254,6 +255,11 @@ def eval_isolation(
         configure_security_settings_file(temp_sys)
         configure_llm_settings_file(temp_sys)
         pii_masker.configure_paths(exclusions_file=temp_excl)
+        # Plan 285: on a clean checkout the canonical exclusions file is absent — synthesize
+        # the OOB skill-exclusions baseline into the isolated temp file before use.
+        skill_registry.ensure_loaded()
+        if not temp_excl.exists():
+            pii_masker.sync_skill_exclusions()
         # Plan 283: standalone eval runs must mask outbound PII exactly like the app — inject the
         # shared masker into core.llm_utils and force Presidio NER on for the isolated run.
         set_pii_masker_instance(pii_masker)

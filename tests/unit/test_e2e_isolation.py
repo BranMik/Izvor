@@ -70,3 +70,28 @@ def test_da1_21_eval_isolation_never_syncs_spend_into_canonical_db_under_pytest(
             pass
         spy2.assert_called_once()
         assert spy2.call_args.kwargs.get("target_db_path") == target
+
+
+def test_eval_isolation_restores_active_exclusions_file_and_syncs_when_missing() -> None:
+    """Plan 285: eval_isolation must point pii_masker at the eval temp dir, synthesize the OOB
+    skill-exclusions baseline there when the canonical file is absent (clean CI checkout), and
+    on exit restore the exact prior active_exclusions_file — still isolated from the canonical
+    repo file under pytest."""
+    from core.paths import PRESIDIO_SKILL_EXCLUSIONS_FILE
+    from services.security.pii_masker import pii_masker
+    from tests.evals.isolation import eval_isolation
+
+    prev = pii_masker.active_exclusions_file
+    # Under pytest the conftest autouse fixture already isolated the masker off the canonical file.
+    assert prev.resolve() != PRESIDIO_SKILL_EXCLUSIONS_FILE.resolve()
+
+    with eval_isolation(record_test_spend=False) as iso:
+        active = pii_masker.active_exclusions_file
+        assert active == iso.root / "presidio_skill_exclusions.json"
+        assert active.resolve() != prev.resolve()
+        # Synthesized OOB baseline exists and feeds the sentence-start allowlist.
+        assert active.exists()
+        assert "max" in pii_masker._sentence_start_allowlist
+
+    assert pii_masker.active_exclusions_file == prev
+    assert pii_masker.active_exclusions_file.resolve() != PRESIDIO_SKILL_EXCLUSIONS_FILE.resolve()

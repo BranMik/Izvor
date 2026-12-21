@@ -224,6 +224,7 @@ def _standalone_cli_isolation(mock: bool = False) -> Iterator[None]:
         configure_paths as configure_note_paths,
         reset_paths as reset_note_paths,
     )
+    from skills.registry import skill_registry
 
     with tempfile.TemporaryDirectory(prefix="izvor_e2e_cli_", ignore_cleanup_errors=True) as tmp_str:
         iso = Path(tmp_str)
@@ -303,6 +304,11 @@ def _standalone_cli_isolation(mock: bool = False) -> Iterator[None]:
         configure_security_settings_file(temp_sys)
         configure_llm_settings_file(temp_sys)
         pii_masker.configure_paths(exclusions_file=temp_excl)
+        # Plan 285: on a clean checkout the canonical exclusions file is absent — synthesize
+        # the OOB skill-exclusions baseline into the isolated temp file before use.
+        skill_registry.ensure_loaded()
+        if not temp_excl.exists():
+            pii_masker.sync_skill_exclusions()
         db_manager.configure_paths(db_path=iso / "e2e_cli_izvor.db")
         configure_flat_paths(temp_flat)
         configure_note_paths(temp_notes)
