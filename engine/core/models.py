@@ -46,6 +46,7 @@ class FileContext:
     size: int = 0
     truncated: bool = False
     authorized_agents: set[str] | None = None
+    rel_path: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -54,6 +55,7 @@ class FileContext:
             "size": self.size,
             "truncated": self.truncated,
             "authorized_agents": sorted(self.authorized_agents) if self.authorized_agents is not None else None,
+            "rel_path": self.rel_path,
         }
 
     @classmethod
@@ -66,6 +68,7 @@ class FileContext:
             size=data.get("size", 0),
             truncated=data.get("truncated", False),
             authorized_agents=auth_set,
+            rel_path=data.get("rel_path"),
         )
 
 

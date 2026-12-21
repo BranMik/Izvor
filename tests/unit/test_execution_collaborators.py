@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -313,4 +314,78 @@ async def test_turn_finalizer_logs_exception_type_and_sets_fallback_on_force_syn
         )
     assert "RuntimeError: provider 502" in caplog.text
     assert "unable to complete tool synthesis" in ctx_err.output.final_text.lower()
+
+
+def test_control_plane_handler_rejects_convergence_when_fast_forward_disabled():
+    """F-3: apply_tool_effect rejects signal_consensus_convergence when the workspace toggle
+    is off, mutating neither ctx.control nor thread consensus state."""
+    from config_store.app_settings import set_convergence_fast_forward_enabled
+    from orchestration.thread_state import thread_state_manager
+
+    set_convergence_fast_forward_enabled(False, save=False)
+    try:
+        ctx = TurnContext(channel_id="C_FF", thread_ts="300.1", raw_text="Discuss")
+        ctx.agent_key = "agent-10001"
+        handler = ControlPlaneHandler(PipelineDeps())
+
+        res = handler.apply_tool_effect(
+            fn_name="signal_consensus_convergence",
+            fn_args={"summary_of_agreement": "agreed"},
+            ctx=ctx,
+        )
+        parsed = json.loads(res)
+        assert parsed["isError"] is True
+        assert parsed["status"] == "rejected"
+        assert "disabled" in parsed["error"]
+        assert ctx.control.consensus_signaled is False
+        assert ctx.control.consensus_summary is None
+        assert thread_state_manager.is_consensus_reached("C_FF", "300.1") is False
+    finally:
+        set_convergence_fast_forward_enabled(True, save=False)
+
+
+def test_control_plane_handler_allows_convergence_when_fast_forward_enabled():
+    """F-3 positive: with the toggle on, convergence still mutates control + thread state."""
+    from config_store.app_settings import set_convergence_fast_forward_enabled
+    from orchestration.thread_state import thread_state_manager
+
+    set_convergence_fast_forward_enabled(True, save=False)
+    try:
+        ctx = TurnContext(channel_id="C_FF", thread_ts="300.2", raw_text="Discuss")
+        ctx.agent_key = "agent-10001"
+        handler = ControlPlaneHandler(PipelineDeps())
+
+        res = handler.apply_tool_effect(
+            fn_name="signal_consensus_convergence",
+            fn_args={"summary_of_agreement": "all agreed"},
+            ctx=ctx,
+        )
+        assert res is None
+        assert ctx.control.consensus_signaled is True
+        assert ctx.control.consensus_summary == "all agreed"
+        assert thread_state_manager.is_consensus_reached("C_FF", "300.2") is True
+    finally:
+        set_convergence_fast_forward_enabled(True, save=False)
+
+
+def test_handle_signal_consensus_convergence_direct_invocation_rejected_when_disabled():
+    """F-3: direct handler invocation (bypassing schema filter) is also rejected when disabled."""
+    from config_store.app_settings import set_convergence_fast_forward_enabled
+    from skills.builtin.control_plane.tools import handle_signal_consensus_convergence
+
+    set_convergence_fast_forward_enabled(False, save=False)
+    try:
+        res = handle_signal_consensus_convergence({"summary_of_agreement": "agreed"})
+        parsed = json.loads(res)
+        assert parsed["isError"] is True
+        assert parsed["status"] == "rejected"
+        assert "disabled" in parsed["error"]
+    finally:
+        set_convergence_fast_forward_enabled(True, save=False)
+
+    # Enabled: direct invocation signals consensus as before
+    res_ok = handle_signal_consensus_convergence({"summary_of_agreement": "agreed", "dissenting_points": "none"})
+    parsed_ok = json.loads(res_ok)
+    assert parsed_ok["status"] == "consensus_signaled"
+    assert parsed_ok["summary_of_agreement"] == "agreed"
 

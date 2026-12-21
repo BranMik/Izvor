@@ -96,6 +96,10 @@ The real client IP used for `AUTH_FAILURE` audit attribution and per-IP burst bu
 ### 1. HTTP Basic Auth on `/api/*`
 Administrative REST endpoints (`/api/*`) in [`engine/api/router.py`](file:///engine/api/router.py) and [`engine/api/dependencies.py`](file:///engine/api/dependencies.py) require HTTP Basic Authentication validated via `secrets.compare_digest`. If `ADMIN_PASSWORD` is unset, all `/api/*` requests fail closed with HTTP 500/401.
 
+Mutating `/api/*` routes (`POST`/`PUT`/`PATCH`/`DELETE`) additionally pass through the router-level `verify_admin_request_origin` dependency, a proxy-aware CSRF/origin check. It validates `Sec-Fetch-Site` (only `same-origin`/`none` allowed), `Origin` (rejecting `Origin: null` and requiring the origin host to match the request's expected hosts), and falls back to `Referer` when `Origin` is absent. Expected hosts come from the `Host` header plus `X-Forwarded-Host` only when the TCP peer is a trusted proxy (`TRUST_PROXY_HEADERS=true` and peer inside `TRUSTED_PROXY_CIDRS`); untrusted peers get no forwarded-host trust (fail closed). Rejections emit a structured `ADMIN_CSRF_BLOCKED` audit event (severity `CRITICAL`, status `BLOCKED`) and return HTTP 403. Requests carrying none of these browser headers (curl, CI, automation) pass through to Basic Auth unchanged.
+
+When `ENVIRONMENT=production` (aliases `IZVOR_ENV`/`APP_ENV`), the OpenAPI/Swagger routes `/docs`, `/redoc`, and `/openapi.json` additionally require Admin Basic Auth via `verify_docs_auth_in_production`, and startup fails fast if `AUDIT_HMAC_SECRET` (or `AUDIT_HMAC_KEYS_JSON`) is missing.
+
 ### 2. Whole-Payload `ActionSpec` Interactivity Gate
 In [`adapters/slack/interactivity.py`](file:///engine/adapters/slack/interactivity.py), every Slack interactive `action_id` and modal `callback_id` is registered in `ACTION_REGISTRY` with an `ActionSpec(handler, admin_required=True)`. The dispatcher pre-authorizes **all** actions in an incoming payload before executing any handler, preventing partial execution of mixed payloads.
 

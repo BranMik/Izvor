@@ -54,13 +54,21 @@ def test_models_serialization():
         size=14,
         truncated=False,
         authorized_agents={"agent-10001"},
+        rel_path="sub/app.py",
     )
     d = fc.to_dict()
     assert d["file_name"] == "app.py"
     assert d["authorized_agents"] == ["agent-10001"]
+    assert d["rel_path"] == "sub/app.py"
     fc_restored = FileContext.from_dict(d)
     assert fc_restored.file_name == "app.py"
     assert fc_restored.authorized_agents == {"agent-10001"}
+    assert fc_restored.rel_path == "sub/app.py"
+
+    # Legacy dicts without rel_path still deserialize with rel_path=None
+    fc_legacy = FileContext.from_dict({"file_name": "old.txt", "content": "x"})
+    assert fc_legacy.rel_path is None
+    assert fc_legacy.to_dict()["rel_path"] is None
 
     # 2. ExtractedIntent
     ei = ExtractedIntent(

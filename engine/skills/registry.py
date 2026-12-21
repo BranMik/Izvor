@@ -961,6 +961,7 @@ class SkillRegistry:
         ttl_hours: float | None = None,
         agent_name: Any = "",
         token_mapping: dict[str, str] | None = None,
+        authorized_agents: set[str] | list[str] | None = None,
     ) -> str:
         """Asynchronously dispatches tool execution with fail-closed authorization."""
         self.ensure_loaded()
@@ -1018,6 +1019,7 @@ class SkillRegistry:
             arguments,
             agent_name=agent_name,
             authorized_skills=list(effective_authorized_skills),
+            authorized_agents=authorized_agents,
         )
 
 

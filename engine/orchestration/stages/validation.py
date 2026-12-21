@@ -729,9 +729,10 @@ class ValidationStage:
                         from core.domain import SYSTEM_PRINCIPAL
                         from services.local_tools import read_document
 
+                        resource_rel_path = chosen_file.get("rel_path", chosen_file.get("name", ""))
                         doc_res_json = await asyncio.to_thread(
                             read_document,
-                            chosen_file.get("rel_path", chosen_file.get("name", "")),
+                            resource_rel_path,
                             principal=SYSTEM_PRINCIPAL,
                         )
                         try:
@@ -746,6 +747,7 @@ class ValidationStage:
                                 "content": doc_data.get("content", ""),
                                 "size": chosen_file.get("size", 0),
                                 "truncated": False,
+                                "rel_path": resource_rel_path,
                             }
                         else:
                             dl_res = {
@@ -753,6 +755,7 @@ class ValidationStage:
                                 "file_name": chosen_file.get("name"),
                                 "size": chosen_file.get("size", 0),
                                 "error": doc_data.get("error"),
+                                "rel_path": resource_rel_path,
                             }
                     else:
                         logger.info(
@@ -772,6 +775,7 @@ class ValidationStage:
                                 "truncated": dl_res.get("truncated", False),
                                 "authorized_agents": authorized_agents,
                                 "required_skill": required_skill,
+                                "rel_path": dl_res.get("rel_path"),
                             },
                         )
                     else:
@@ -785,6 +789,7 @@ class ValidationStage:
                                 "truncated": False,
                                 "authorized_agents": authorized_agents,
                                 "required_skill": required_skill,
+                                "rel_path": dl_res.get("rel_path"),
                             },
                         )
                 else:
@@ -814,6 +819,7 @@ class ValidationStage:
                                 "truncated": False,
                                 "authorized_agents": authorized_agents,
                                 "required_skill": required_skill,
+                                "rel_path": None,
                             },
                         )
             else:

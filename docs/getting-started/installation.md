@@ -111,6 +111,7 @@ Refer to [`core/config.py`](file:///engine/core/config.py) and [`core/paths.py`]
 | `AUDIT_HMAC_SECRET` | **Yes** (in Prod unless keyring set) | `""` | Single secret key (`>= 32` chars) for signing non-repudiable HMAC-chained audit logs (fail-fast required when `ENVIRONMENT=production` unless `AUDIT_HMAC_KEYS_JSON` is provided). |
 | `AUDIT_HMAC_KEYS_JSON` | Optional | `""` | JSON keyring mapping `{key_id: secret}` for zero-downtime HMAC key rotation across historical audit files. |
 | `AUDIT_HMAC_ACTIVE_KEY_ID` | Optional | `""` | Active key identifier in `AUDIT_HMAC_KEYS_JSON` used for newly written audit records (falls back to `SystemSettings.audit_hmac_key_id`). |
+| `ENVIRONMENT` | No | `development` | Runtime environment (aliases: `IZVOR_ENV`, `APP_ENV`). When `production`, `/docs`, `/redoc`, and `/openapi.json` require Admin Basic Auth and startup fails fast if `AUDIT_HMAC_SECRET`/`AUDIT_HMAC_KEYS_JSON` is missing. |
 | `PORT` | No | `8000` | HTTP port on which FastAPI listens. |
 | `BASE_AVATAR_URL` | Recommended | `https://izvor.local/` | Public HTTPS URL of this deployment so Slack servers can fetch custom persona avatars at `/avatars/*`. |
 | `TOOLS_WORKSPACE_DIR` | No | `.` | Workspace root directory (`IZVOR_WORKSPACE_DIR` also supported); agent document tools remain sandboxed to `agents_resources/`. |

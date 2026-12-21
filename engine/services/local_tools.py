@@ -137,6 +137,35 @@ def _resolve_resource_path(rel_path: str) -> Path:
     return target
 
 
+def is_same_resource_document(requested_rel_path: str, file_context: dict[str, Any] | None) -> bool:
+    """
+    Returns True when the requested read_document rel_path resolves to the same agents_resources
+    file recorded in the thread's file_context. Used to decide whether a per-file ACL
+    (authorized_agents) applies to a read_document call. Fails closed (False) on any
+    unresolvable path so read_document emits its standard validation/traversal rejection.
+    """
+    if not isinstance(file_context, dict) or not requested_rel_path:
+        return False
+    try:
+        req_target = _resolve_resource_path(requested_rel_path)
+    except (ValueError, PermissionError, OSError):
+        return False
+
+    ctx_rel = file_context.get("rel_path")
+    if isinstance(ctx_rel, str) and ctx_rel.strip():
+        try:
+            ctx_target = _resolve_resource_path(ctx_rel)
+        except (ValueError, PermissionError, OSError):
+            return False
+        return os.path.normcase(str(req_target)) == os.path.normcase(str(ctx_target))
+
+    # Legacy/partial file_context with only file_name: compare bare basenames.
+    ctx_name = file_context.get("file_name")
+    if isinstance(ctx_name, str) and ctx_name.strip():
+        return os.path.normcase(req_target.name) == os.path.normcase(Path(str(ctx_name)).name)
+    return False
+
+
 def list_documents(
     rel_path: str = ".",
     principal: ToolPrincipal | str | None = None,
@@ -619,12 +648,15 @@ async def execute_local_tool(
     arguments: dict[str, Any] | None = None,
     agent_name: ToolPrincipal | str | None = None,
     authorized_skills: list[str] | set[str] | str | None = None,
+    authorized_agents: set[str] | list[str] | None = None,
 ) -> str:
     """
     Executes a requested native local tool via dispatcher dictionary and returns the JSON string result.
     Enforces principal tool authorization unconditionally (defense-in-depth).
+    authorized_agents carries an optional per-file document ACL forwarded to ACL-aware tools.
     """
     raw_args = arguments or {}
+    normalized_authorized_agents = set(authorized_agents) if authorized_agents is not None else None
     args_hash = hashlib.sha256(json.dumps(raw_args, sort_keys=True, default=str).encode("utf-8")).hexdigest()
     actor_id = agent_name.id if hasattr(agent_name, "id") else str(agent_name or "unknown")
     actor_kind = getattr(agent_name, "kind", "agent")
@@ -669,6 +701,10 @@ async def execute_local_tool(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             ):
                 kwargs["authorized_skills"] = authorized_skills
+            if "authorized_agents" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                kwargs["authorized_agents"] = normalized_authorized_agents
 
             if inspect.iscoroutinefunction(handler):
                 result_str = await handler(raw_args, **kwargs)

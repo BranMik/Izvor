@@ -117,6 +117,7 @@ class RoundEvidenceStore:
         result: str,
         agent_key: str,
         round_index: int = 0,
+        scope_key: str | None = None,
     ) -> EvidenceItem | None:
         if not self.is_cacheable_tool(tool_name):
             return None
@@ -135,7 +136,10 @@ class RoundEvidenceStore:
                 else (json.loads(arguments) if isinstance(arguments, str) and arguments.startswith("{") else {"raw": arguments})
             )
             args_hash = self._compute_args_hash(arguments)
-            scope_key = agent_key if tool_name in AGENT_SCOPED_CACHEABLE_TOOLS else "*"
+            effective_scope = scope_key if scope_key is not None else (
+                agent_key if tool_name in AGENT_SCOPED_CACHEABLE_TOOLS else "*"
+            )
+            scope_key = effective_scope
 
             item = EvidenceItem(
                 channel_id=channel_id,
@@ -198,6 +202,21 @@ class RoundEvidenceStore:
                 return val
         return None
 
+    @staticmethod
+    def _normalize_evidence_file_ref(raw: str) -> str:
+        """
+        Normalizes a file reference for exclusion matching: trims, converts backslashes to
+        forward slashes, strips a leading 'agents_resources/' prefix (case-insensitive),
+        collapses leading './', and lowercases — so 'agents_resources/secret.txt',
+        'sub/secret.txt', and 'SECRET.TXT' style variants compare consistently.
+        """
+        normalized = str(raw or "").strip().replace("\\", "/")
+        if normalized.lower().startswith("agents_resources/"):
+            normalized = normalized[len("agents_resources/") :]
+        while normalized.startswith("./"):
+            normalized = normalized[2:]
+        return normalized.lower()
+
     def get_shared_evidence_items(
         self,
         channel_id: str,
@@ -209,12 +228,21 @@ class RoundEvidenceStore:
         items = self.get_round_evidence(channel_id, thread_ts)
         shared_items = [x for x in items if x.scope_key == "*"]
         if exclude_file_names:
-            excluded_lower = {f.strip().lower() for f in exclude_file_names if f and str(f).strip()}
-            shared_items = [
-                x
-                for x in shared_items
-                if (self._item_file_name(x) or "").strip().lower() not in excluded_lower
-            ]
+            excluded = {self._normalize_evidence_file_ref(f) for f in exclude_file_names if f and str(f).strip()}
+            excluded = {e for e in excluded if e}
+
+            def _is_excluded(item: EvidenceItem) -> bool:
+                item_ref = self._normalize_evidence_file_ref(self._item_file_name(item) or "")
+                if not item_ref:
+                    return False
+                if item_ref in excluded:
+                    return True
+                # Bare-filename exclusion entries also match on basename so that
+                # excluding 'secret.txt' catches 'agents_resources/sub/secret.txt'.
+                item_base = item_ref.rsplit("/", 1)[-1]
+                return any("/" not in e and e == item_base for e in excluded)
+
+            shared_items = [x for x in shared_items if not _is_excluded(x)]
         return shared_items
 
     def find_matching_evidence_agents(

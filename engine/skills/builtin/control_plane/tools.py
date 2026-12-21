@@ -204,6 +204,14 @@ def handle_request_user_clarification(args: dict[str, Any], **kwargs: Any) -> st
 
 
 def handle_signal_consensus_convergence(args: dict[str, Any], **kwargs: Any) -> str:
+    from config_store.app_settings import is_convergence_fast_forward_enabled
+
+    if not is_convergence_fast_forward_enabled():
+        return json.dumps({
+            "isError": True,
+            "status": "rejected",
+            "error": "Consensus convergence fast-forward is disabled by workspace settings.",
+        })
     summary = str(args.get("summary_of_agreement", "")).strip()
     dissent = str(args.get("dissenting_points", "")).strip()
     if not summary:
