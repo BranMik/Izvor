@@ -137,7 +137,7 @@ When skills are registered or parsed from [`engine/skills/builtin/`](file:///eng
 2. **Sentence-Start Keywords (`sentence_start_keywords`)**: Up to 5 lowercase tokens per skill (length $\ge 3$) extracted from bare slash command stems (e.g., `["max", "words"]` from `/max_words`), explicit `triggers.keywords`, and key terms from descriptions or extraction rules, filtered against stopwords and global allowlists.
 
 #### B. Observable State Storage (`presidio_skill_exclusions.json`)
-- **Canonical Path**: Excluded terms are persisted to [`data/state/presidio_skill_exclusions.json`](file:///data/state/presidio_skill_exclusions.json), resolved canonically via `PRESIDIO_SKILL_EXCLUSIONS_FILE` in [`core/paths.py`](file:///engine/core/paths.py).
+- **Canonical Path**: Excluded terms are persisted to `data/state/presidio_skill_exclusions.json`, resolved canonically via `PRESIDIO_SKILL_EXCLUSIONS_FILE` in [`core/paths.py`](file:///engine/core/paths.py).
 - **Single Source of Truth**: `presidio_skill_exclusions.json` is the sole authority for skill keywords; `_STATIC_SENTENCE_START_ALLOWLIST_LOWER` contains only generic syntax tokens (`off`, `all`, `require`, `operations`).
 - **Environment Override**: The storage path can be redirected using the `IZVOR_PRESIDIO_SKILL_EXCLUSIONS_FILE` environment variable.
 - **Write-Protection**: Added to `DEFAULT_PROTECTED_WRITE_PATHS` in [`config_store/system_settings.py`](file:///engine/config_store/system_settings.py) to prevent unauthorized writes from tool agents.

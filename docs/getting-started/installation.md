@@ -153,7 +153,7 @@ The `engine/` directory contains the core Python runtime (**155 modules** across
 ### 3. Runtime & Slack UI State (`data/`) — *Managed Automatically at Runtime*
 The `data/` directory stores live databases, caches, audit logs, and Slack UI state:
 - **Slack App Home State ([`data/state/app_settings.json`](file:///data/state/app_settings.json))**: Stores runtime toggles (circuit breaker thresholds, daily USD budget, Scribe toggle, convergence fast-forward, workspace baseline context). **Modify these via the Slack App Home UI rather than editing the JSON file directly.**
-- **Presidio Skill Exclusions ([`data/state/presidio_skill_exclusions.json`](file:///data/state/presidio_skill_exclusions.json))**: Automatically synchronized keyword allowlists for registered skills so Presidio NER never masks valid skill or tool identifiers.
+- **Presidio Skill Exclusions (`data/state/presidio_skill_exclusions.json`)**: Automatically synchronized keyword allowlists for registered skills so Presidio NER never masks valid skill or tool identifiers.
 - **SQLite State Engine (`data/izvor.db`)**, **Audit Logs (`data/audit/`)**, **LanceDB Indices (`data/.rag_cache/lancedb/`)**, **Pricing Cache (`data/pricing/`)**, **Backups (`data/backups/`)**, **Startup Warnings (`data/startup_warnings.md`)**, **Archived Invalid Settings (`data/invalid_settings/`)**, **Scribe Thread Notes (`data/thread_notes/`)**, **Thread Downloads (`data/downloads/`)**, and **Transcripts (`data/flat-histories/`)**.
 
 ---
