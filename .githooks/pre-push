@@ -5,7 +5,9 @@
 #   Windows (MINGW*/MSYS*/CYGWIN*): pipes `git archive --format=tar` of each pushed
 #     oid into WSL2 (`wsl.exe -d "${IZVOR_WSL_DISTRO:-Ubuntu}"`) and fails closed if
 #     wsl.exe or the distro is missing -- it never falls back to the dirty Windows
-#     working tree.
+#     working tree. The multiline runner is transported base64-encoded and executed
+#     via raw `wsl.exe --exec /bin/bash -c` so WSL's default shell layer never
+#     re-parses it.
 #   Native Linux/WSL/macOS: pipes `git archive --format=tar` directly into bash.
 #
 # Inside the Linux side the tar stream is extracted to a fresh
@@ -24,9 +26,12 @@ set -eu
 ZERO40="0000000000000000000000000000000000000000"
 ZERO64="0000000000000000000000000000000000000000000000000000000000000000"
 
-# Hermetic Linux runner, executed as: bash -c "$RUNNER" pre-push <oid> <skip_audit>
-# with the `git archive --format=tar` stream on stdin. The quoted heredoc keeps
-# the body literal at definition time; bash only expands it when running it.
+# Hermetic Linux runner, with the `git archive --format=tar` stream on stdin.
+# Native Linux/macOS: bash -c "$RUNNER" pre-push <oid> <skip_audit>.
+# Windows: base64-encoded into $RUNNER_B64 and eval'd inside
+# `wsl.exe --exec /bin/bash -c` (raw exec) so the multiline body is never
+# re-parsed by WSL's default shell layer. The quoted heredoc keeps the body
+# literal at definition time; bash only expands it when running it.
 RUNNER="$(cat <<'RUNNER_EOF'
 set -euo pipefail
 OID="${1:?pre-push runner: missing commit oid argument}"
@@ -43,6 +48,11 @@ LOCK_FILE="$HOME/.cache/izvor-prepush-venv.lock"
 exec 9>"$LOCK_FILE"
 flock -x 9
 SCRUB_PATH="$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+if ! PATH="$SCRUB_PATH" command -v uv >/dev/null 2>&1; then
+    echo "[pre-push] ($OID) ERROR: uv not found on scrubbed PATH '$SCRUB_PATH'." >&2
+    echo "[pre-push] Install uv first: https://docs.astral.sh/uv/ then retry the push." >&2
+    exit 1
+fi
 echo "[pre-push] ($OID) uv sync --frozen --group dev -> $VENV_DIR"
 env -i \
     PATH="$SCRUB_PATH" \
@@ -114,7 +124,7 @@ if [ "$IS_WINDOWS" -eq 1 ]; then
         exit 1
     fi
     WSL_DISTRO="${IZVOR_WSL_DISTRO:-Ubuntu}"
-    if ! wsl.exe -d "$WSL_DISTRO" -- true >/dev/null 2>&1; then
+    if ! wsl.exe -d "$WSL_DISTRO" --exec /bin/true >/dev/null 2>&1; then
         echo "[pre-push] ERROR: WSL2 distro '$WSL_DISTRO' is not installed/available." >&2
         echo "[pre-push] Install it with: wsl --install -d $WSL_DISTRO" >&2
         echo "[pre-push] (or point IZVOR_WSL_DISTRO at an installed distro). To bypass once: git push --no-verify" >&2
@@ -122,12 +132,17 @@ if [ "$IS_WINDOWS" -eq 1 ]; then
     fi
 fi
 
+# Single-line base64 transport for the multiline runner: on Windows, wsl.exe's
+# default shell layer must never see (and re-parse) $RUNNER; the Linux side
+# decodes and evals it instead.
+RUNNER_B64="$(printf '%s\n' "$RUNNER" | base64 | tr -d '\r\n')"
+
 echo "[pre-push] Verifying pushed commit(s) in clean Linux checkout(s)..."
 echo "[pre-push] (bypass once: git push --no-verify | skip audit: SKIP_PIP_AUDIT=1)"
 for oid in $oids; do
     if [ "$IS_WINDOWS" -eq 1 ]; then
         echo "[pre-push] $oid -> WSL2 distro '$WSL_DISTRO'"
-        git archive --format=tar "$oid" | wsl.exe -d "$WSL_DISTRO" -- bash -c "$RUNNER" pre-push "$oid" "${SKIP_PIP_AUDIT:-0}"
+        git archive --format=tar "$oid" | wsl.exe -d "$WSL_DISTRO" --exec /bin/bash -c 's="$(printf %s "$1" | base64 -d)"; shift; eval "$s"' pre-push "$RUNNER_B64" "$oid" "${SKIP_PIP_AUDIT:-0}"
     else
         echo "[pre-push] $oid -> native $(uname -s)"
         git archive --format=tar "$oid" | bash -c "$RUNNER" pre-push "$oid" "${SKIP_PIP_AUDIT:-0}"

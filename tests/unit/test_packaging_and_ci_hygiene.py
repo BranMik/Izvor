@@ -98,4 +98,15 @@ def test_shared_ci_runner_and_prepush_hook_parity() -> None:
     assert "git archive --format=tar" in hook_text, "pre-push hook must export commit snapshots via git archive."
     assert "env -i" in hook_text, "pre-push hook must scrub the inherited environment with env -i."
     assert "uv sync --frozen --group dev" in hook_text, "pre-push hook must run 'uv sync --frozen --group dev'."
+    assert "--exec /bin/bash" in hook_text, (
+        ".githooks/pre-push must invoke WSL2 via raw exec '--exec /bin/bash' "
+        "(never '-- bash -c \"$RUNNER\"', which WSL's default shell layer re-parses and mangles)."
+    )
+    assert "base64" in hook_text, (
+        ".githooks/pre-push must transport the multiline runner base64-encoded "
+        "so wsl.exe never re-parses it."
+    )
+    assert "-- bash -c" not in hook_text, (
+        ".githooks/pre-push must never use '-- bash -c' (the shell-mangling WSL invocation)."
+    )
 
