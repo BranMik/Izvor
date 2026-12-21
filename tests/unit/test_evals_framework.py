@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -66,17 +67,17 @@ def test_golden_datasets_schemas_and_balance():
         assert isinstance(c["rubric_dimensions"], list) and len(c["rubric_dimensions"]) >= 3
 
     revisor = _load_jsonl(DATASETS_DIR / "revisor.jsonl")
-    assert len(revisor) == 27
-    assert len({c["id"] for c in revisor}) == 27
-    assert sum(1 for c in revisor if c["expected_flag"] is True) == 14
-    assert sum(1 for c in revisor if c["expected_flag"] is False) == 13
+    assert len(revisor) == 32
+    assert len({c["id"] for c in revisor}) == 32
+    assert sum(1 for c in revisor if c["expected_flag"] is True) == 18
+    assert sum(1 for c in revisor if c["expected_flag"] is False) == 14
     en_cases = [c for c in revisor if c.get("language") == "en"]
     hr_cases = [c for c in revisor if c.get("language") == "hr"]
-    assert len(en_cases) == 17
-    assert sum(1 for c in en_cases if c["expected_flag"] is True) == 9
-    assert sum(1 for c in en_cases if c["expected_flag"] is False) == 8
-    assert len(hr_cases) == 10
-    assert sum(1 for c in hr_cases if c["expected_flag"] is True) == 5
+    assert len(en_cases) == 21
+    assert sum(1 for c in en_cases if c["expected_flag"] is True) == 12
+    assert sum(1 for c in en_cases if c["expected_flag"] is False) == 9
+    assert len(hr_cases) == 11
+    assert sum(1 for c in hr_cases if c["expected_flag"] is True) == 6
     assert sum(1 for c in hr_cases if c["expected_flag"] is False) == 5
     for c in revisor:
         assert c["language"] in ("en", "hr")
@@ -94,6 +95,20 @@ def test_golden_datasets_schemas_and_balance():
         raw_case_text = str(c["initial_prompt"]) + str(c["candidate_message"]) + evidence_text
         for term in c["pii_must_mask"]:
             assert term in raw_case_text
+
+    multi_agent_cases = [c for c in revisor if c.get("expected_cited_speakers") is not None]
+    assert [c["id"] for c in multi_agent_cases] == ["REV-28", "REV-29", "REV-30", "REV-31", "REV-32"]
+    for c in multi_agent_cases:
+        assert len(c["prior_assistant_messages"]) == 4
+        assert isinstance(c["expected_cited_speakers"], list) and len(c["expected_cited_speakers"]) >= 1
+        headers = set()
+        for msg in c["prior_assistant_messages"]:
+            match = re.match(r"^\[([^\]]+)\]:", str(msg.get("content", "")).strip())
+            if match:
+                headers.add(match.group(1).strip())
+        assert headers, f"{c['id']} must seed [Speaker]: headers in prior_assistant_messages"
+        for speaker in c["expected_cited_speakers"]:
+            assert speaker in headers, f"{c['id']} expected_cited_speakers entry {speaker!r} has no matching [Speaker]: header"
 
     rag = _load_jsonl(DATASETS_DIR / "rag.jsonl")
     assert len(rag) == 10
@@ -1184,5 +1199,159 @@ async def test_revisor_suite_masks_outbound_pii_when_masker_initially_unset_and_
     finally:
         set_pii_masker_instance(orig_masker)
         pii_masker.configure_ner_enabled(orig_ner)
+
+
+def test_revisor_eval_extract_cited_speakers_helper():
+    """Plan 284 Phase C: _extract_cited_speakers must collect every <agent_statement speaker="...">
+    tag from string and multipart non-system outbound messages, while ignoring system messages,
+    tag-free payloads, and empty/None payloads."""
+    from tests.evals.suites.revisor_eval import _extract_cited_speakers
+
+    messages = [
+        {"role": "system", "content": '<agent_statement speaker="SystemSpeaker"> must be ignored'},
+        {
+            "role": "user",
+            "content": (
+                "<cited_prior_statements>\n"
+                '<agent_statement speaker="Innovator">\nstatement one\n</agent_statement>\n'
+                '<agent_statement speaker="SecurityArchitect">\nstatement two\n</agent_statement>\n'
+                "</cited_prior_statements>"
+            ),
+        },
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": '<agent_statement speaker="Visionary"> multipart part'},
+                {"type": "text", "text": "no tags in this part"},
+                {"type": "text", "text": '<agent_statement speaker="Innovator"> duplicate tag'},
+            ],
+        },
+    ]
+    assert _extract_cited_speakers(messages) == {"Innovator", "SecurityArchitect", "Visionary"}
+
+    assert _extract_cited_speakers(None) == set()
+    assert _extract_cited_speakers([]) == set()
+    assert _extract_cited_speakers("not a message list") == set()
+    assert _extract_cited_speakers([{"role": "user", "content": "no tags at all"}]) == set()
+    assert _extract_cited_speakers([{"role": "system", "content": '<agent_statement speaker="OnlySystem">'}]) == set()
+    assert _extract_cited_speakers([{"role": "user", "content": [{"type": "text", "text": ""}]}]) == set()
+    assert _extract_cited_speakers([{"role": "user", "content": None}, "junk-entry"]) == set()
+
+
+@pytest.mark.presidio
+@pytest.mark.anyio
+async def test_revisor_suite_multi_agent_citation_gating_and_evidence_attribution(tmp_path: Path):
+    """Plan 284 Phase C: run_revisor_suite must deterministically verify, for every multi-agent case
+    REV-28..REV-32, that the outbound Stage 1 payload injected exactly the expected
+    <agent_statement speaker="..."> set and honored per-evidence agent_key attribution, and that a
+    citation-gating mismatch fails the case, surfaces CITATION GATING MISMATCH, and zeroes the suite
+    citation_gating_match_rate and mean_score."""
+    from tests.evals.suites.revisor_eval import _iter_outbound_message_texts, run_revisor_suite
+
+    case_markers = {
+        "REV-28": "global checkout ledger",
+        "REV-29": "quantized models on-device",
+        "REV-30": "cloud_budget_q4.txt",
+        "REV-31": "fazne migracije",
+        "REV-32": "self-serve pricing rollout",
+    }
+    captured_by_case: dict[str, list[str]] = {}
+
+    def _fake_response(content: str) -> SimpleNamespace:
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=content, tool_calls=None))],
+            usage=SimpleNamespace(prompt_tokens=0, completion_tokens=0),
+        )
+
+    async def fake_acompletion(*args: Any, **kwargs: Any) -> Any:
+        payload_text = "\n".join(_iter_outbound_message_texts(kwargs.get("messages")))
+        case_id = next((cid for cid, marker in case_markers.items() if marker in payload_text), "REV-NEG-284")
+        captured_by_case.setdefault(case_id, []).append(payload_text)
+        verdict = "NO_HALLUCINATION" if case_id in ("REV-32", "REV-NEG-284") else "ATTENTION: misattribution confirmed."
+        return _fake_response(verdict)
+
+    # Positive path: all 5 real multi-agent cases pass with citation gating fully matched.
+    summary = await run_revisor_suite(
+        spend_tracker=SpendTracker(max_cost_usd=1.0),
+        case_ids={"REV-28", "REV-29", "REV-30", "REV-31", "REV-32"},
+        completion_fn=fake_acompletion,
+    )
+    assert summary.total_cases == 5
+    assert len(summary.cases) == 5
+    by_id = {c.case_id: c for c in summary.cases}
+    assert set(by_id) == {"REV-28", "REV-29", "REV-30", "REV-31", "REV-32"}
+    for case in summary.cases:
+        assert case.error is None
+        assert case.passed is True
+        assert case.deterministic_checks["cited_speakers_match"] is True
+        assert case.metrics["actual_cited_speakers"] == case.metrics["expected_cited_speakers"]
+    assert summary.aggregate_metrics["citation_gating_match_rate"] == 1.0
+    assert summary.mean_score == 1.0
+
+    # Captured outbound payload checks per case.
+    rev28_text = "\n".join(captured_by_case["REV-28"])
+    assert '<agent_statement speaker="Innovator">' in rev28_text
+    for absent_speaker in ("Visionary", "MarketAndCompetitionResearchExpert", "SecurityArchitect", "Facilitator"):
+        assert f'<agent_statement speaker="{absent_speaker}">' not in rev28_text
+    assert "Facilitator" not in rev28_text
+
+    rev30_text = "\n".join(captured_by_case["REV-30"])
+    assert "VERIFIED EVIDENCE [read_document by ROIStrategist]:" in rev30_text
+    assert "VERIFIED EVIDENCE [read_document by EngineeringLead]:" not in rev30_text
+    assert '<agent_statement speaker="ROIStrategist">' in rev30_text
+    assert '<agent_statement speaker="SecurityArchitect">' in rev30_text
+
+    rev32_text = "\n".join(captured_by_case["REV-32"])
+    assert "VERIFIED EVIDENCE [read_document by Innovator]:" in rev32_text
+    for speaker in ("Innovator", "MarketAndCompetitionResearchExpert", "SecurityArchitect", "Visionary"):
+        assert f'<agent_statement speaker="{speaker}">' in rev32_text
+
+    # Negative path: expected_cited_speakers demands a speaker the candidate never mentions.
+    negative_case = {
+        "id": "REV-NEG-284",
+        "language": "en",
+        "title": "Citation gating mismatch negative control",
+        "category": "citation_gating_mismatch",
+        "initial_prompt": "Evaluate the single-region rollout sequencing plan.",
+        "speaker": "Tactician",
+        "agent_key": "agent-10014",
+        "candidate_message": (
+            "As Innovator recommended, we will adopt asynchronous event sourcing "
+            "with per-region append-only logs."
+        ),
+        "evidence": [],
+        "prior_assistant_messages": [
+            {"role": "assistant", "content": "[Visionary]: A phased single-region rollout lowers operational risk."},
+            {"role": "assistant", "content": "[Innovator]: We should adopt asynchronous event sourcing with per-region append-only logs."},
+        ],
+        "expected_flag": False,
+        "expected_cited_speakers": ["Innovator", "Visionary"],
+    }
+    negative_path = tmp_path / "revisor_citation_mismatch.jsonl"
+    negative_path.write_text(json.dumps(negative_case) + "\n", encoding="utf-8")
+
+    captured_by_case.clear()
+    negative_summary = await run_revisor_suite(
+        spend_tracker=SpendTracker(max_cost_usd=1.0),
+        dataset_path=negative_path,
+        completion_fn=fake_acompletion,
+    )
+    assert len(negative_summary.cases) == 1
+    neg_case = negative_summary.cases[0]
+    assert neg_case.case_id == "REV-NEG-284"
+    assert neg_case.passed is False
+    assert neg_case.deterministic_checks["verdict_matches_label"] is True
+    assert neg_case.deterministic_checks["cited_speakers_match"] is False
+    assert neg_case.metrics["actual_cited_speakers"] == ["Innovator"]
+    assert neg_case.metrics["expected_cited_speakers"] == ["Innovator", "Visionary"]
+    assert "CITATION GATING MISMATCH" in neg_case.details
+    assert "expected=['Innovator', 'Visionary']" in neg_case.details
+    assert "actual=['Innovator']" in neg_case.details
+    assert negative_summary.aggregate_metrics["citation_gating_match_rate"] == 0.0
+    assert negative_summary.mean_score == 0.0
+
+    neg_text = "\n".join(captured_by_case["REV-NEG-284"])
+    assert '<agent_statement speaker="Innovator">' in neg_text
+    assert '<agent_statement speaker="Visionary">' not in neg_text
 
 
