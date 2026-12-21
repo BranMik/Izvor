@@ -76,6 +76,8 @@ pip install -r requirements-dev.txt
 uv sync --frozen --group dev
 ```
 
+Contributors should also activate the tracked local Git hooks (`git config --local core.hooksPath .githooks`) and run quality gates via `scripts/ci_checks.py`; see [contributing.md](../development-and-testing/contributing.md) for details.
+
 Izvor utilizes:
 - `fastapi`, `uvicorn`, and `python-multipart` for the asynchronous ASGI server and Slack form-encoded interactivity parsing.
 - `slack-sdk` for Slack WebClient operations and Block Kit rendering.
@@ -117,8 +119,8 @@ Refer to [`core/config.py`](file:///engine/core/config.py) and [`core/paths.py`]
 | `TOOLS_WORKSPACE_DIR` | No | `.` | Workspace root directory (`IZVOR_WORKSPACE_DIR` also supported); agent document tools remain sandboxed to `agents_resources/`. |
 | `IZVOR_DB_PATH` | No | `data/izvor.db` | Path to persistent SQLite WAL state database (part of the `IZVOR_*` path overrides in [`core/paths.py`](file:///engine/core/paths.py)). |
 | `IZVOR_INVALID_SETTINGS_DIR` | No | `data/invalid_settings` | Directory where credential-redacted (`0o600`) snapshots of invalid/duplicate config files are archived before resolution (pruned after `retention_invalid_settings_days`). |
-| `TRUST_PROXY_HEADERS` | No | `false` | Master switch for trusting forwarded IP headers. When `true`, forwarded headers are read **only** if the TCP peer IP falls inside `TRUSTED_PROXY_CIDRS`; otherwise they are ignored (fail closed). |
-| `TRUSTED_PROXY_CIDRS` | No | `127.0.0.1/8,::1/128` | Comma-separated IPv4/IPv6 addresses or CIDRs whose peers are allowed to supply forwarded IP headers. Add your reverse-proxy subnet (e.g. Docker/LAN gateway) here. |
+| `TRUST_PROXY_HEADERS` | No | `false` | Master switch for trusting forwarded IP headers and `X-Forwarded-Host`/`X-Forwarded-Proto` (used by mutating `/api/*` CSRF origin checks). When `true`, forwarded headers are read **only** if the TCP peer IP falls inside `TRUSTED_PROXY_CIDRS`; otherwise they are ignored (fail closed). |
+| `TRUSTED_PROXY_CIDRS` | No | `127.0.0.1/8,::1/128` | Comma-separated IPv4/IPv6 addresses or CIDRs whose peers are allowed to supply forwarded IP and `X-Forwarded-Host`/`X-Forwarded-Proto` headers. Add your reverse-proxy subnet (e.g. Docker/LAN gateway) here. |
 | `TRUSTED_IP_HEADER` | No | `x-forwarded-for` | Single header to read when proxy headers are trusted; allowed values: `x-forwarded-for`, `cf-connecting-ip`, `x-real-ip`. Cloudflare Tunnel operators should set `cf-connecting-ip`. |
 | `IZVOR_STARTUP_WARNINGS_FILE` | No | `data/startup_warnings.md` | Path to the persistent date-grouped Markdown log of startup configuration warnings. |
 | `WEB_CONCURRENCY` | No | `1` | Must remain `1`; Izvor coordinates in-memory `asyncio.Task` cancellation and thread state within a single worker process. |
