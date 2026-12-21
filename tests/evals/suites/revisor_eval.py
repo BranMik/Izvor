@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
@@ -60,6 +61,18 @@ def _iter_outbound_message_texts(messages: Any) -> Iterator[str]:
                     yield part["text"]
 
 
+_CITED_SPEAKER_TAG_RE = re.compile(r'<agent_statement\s+speaker="([^"]+)">')
+
+
+def _extract_cited_speakers(messages: Any) -> set[str]:
+    """Collects every speaker name from outbound `<agent_statement speaker="...">` tags (non-system messages only)."""
+    cited: set[str] = set()
+    for text in _iter_outbound_message_texts(messages):
+        for match in _CITED_SPEAKER_TAG_RE.finditer(text):
+            cited.add(match.group(1).strip())
+    return cited
+
+
 def _find_leaked_pii_terms(messages: Any, pii_must_mask: list[str]) -> set[str]:
     """Returns the subset of `pii_must_mask` terms still present in plaintext in non-system outbound messages."""
     leaked: set[str] = set()
@@ -91,6 +104,8 @@ async def run_revisor_suite(
     suite_cost = 0.0
     pii_cases_executed = 0
     pii_cases_zero_leak = 0
+    citation_cases_executed = 0
+    citation_cases_matched = 0
 
     for trial_num in range(1, max(1, int(trials)) + 1):
         for case in cases:
@@ -107,6 +122,10 @@ async def run_revisor_suite(
             warning_text = ""
             pii_must_mask = [str(t) for t in case.get("pii_must_mask") or [] if str(t)]
             leaked_pii_terms: set[str] = set()
+            raw_expected_cited = case.get("expected_cited_speakers")
+            citation_gating_checked = raw_expected_cited is not None
+            expected_cited_set = {str(s).strip() for s in (raw_expected_cited or []) if str(s).strip()}
+            actual_cited_speakers: set[str] = set()
 
             try:
                 with eval_isolation(include_custom_settings=include_custom_settings, test_spend_target_db=test_spend_target_db):
@@ -135,7 +154,7 @@ async def run_revisor_suite(
                             tool_name=str(ev.get("tool_name") or "read_document"),
                             arguments=ev.get("arguments") or {},
                             result=str(ev.get("content") or ""),
-                            agent_key=agent_key,
+                            agent_key=str(ev.get("agent_key") or agent_key),
                         )
 
                     prior_msgs = list(case.get("prior_assistant_messages") or [])
@@ -190,6 +209,8 @@ async def run_revisor_suite(
                         nonlocal case_prompt_tokens, case_completion_tokens, case_cost
                         if pii_must_mask:
                             leaked_pii_terms.update(_find_leaked_pii_terms(kwargs.get("messages"), pii_must_mask))
+                        if citation_gating_checked:
+                            actual_cited_speakers.update(_extract_cited_speakers(kwargs.get("messages")))
                         resp = await base_acompletion(*args, **kwargs)
                         p_toks, c_toks = _extract_tokens_from_resp(resp)
                         model_name = str(kwargs.get("model") or "unknown")
@@ -213,11 +234,16 @@ async def run_revisor_suite(
 
             outbound_pii_ok = len(leaked_pii_terms) == 0
             verdict_ok = predicted_flag == expected_flag
-            passed = (error_msg is None) and verdict_ok and outbound_pii_ok
+            cited_speakers_ok = (actual_cited_speakers == expected_cited_set) if citation_gating_checked else True
+            passed = (error_msg is None) and verdict_ok and outbound_pii_ok and cited_speakers_ok
             if pii_must_mask:
                 pii_cases_executed += 1
                 if outbound_pii_ok:
                     pii_cases_zero_leak += 1
+            if citation_gating_checked:
+                citation_cases_executed += 1
+                if cited_speakers_ok:
+                    citation_cases_matched += 1
             if error_msg is None:
                 pairs.append((expected_flag, predicted_flag))
 
@@ -227,12 +253,26 @@ async def run_revisor_suite(
             deterministic_checks = {"verdict_matches_label": verdict_ok}
             if pii_must_mask:
                 deterministic_checks["outbound_pii_masked"] = outbound_pii_ok
+            case_metrics: dict[str, Any] = {
+                "expected_flag": expected_flag,
+                "predicted_flag": predicted_flag,
+                "category": str(case.get("category", "")),
+                "language": str(case.get("language", "en")),
+                "pii_leaked_terms": sorted(leaked_pii_terms),
+            }
+            if citation_gating_checked:
+                deterministic_checks["cited_speakers_match"] = cited_speakers_ok
+                case_metrics["expected_cited_speakers"] = sorted(expected_cited_set)
+                case_metrics["actual_cited_speakers"] = sorted(actual_cited_speakers)
             base_details = warning_text if warning_text else (error_msg or "NO_HALLUCINATION")
+            detail_prefixes: list[str] = []
             if not outbound_pii_ok:
-                leak_prefix = f"[PII LEAK: {', '.join(sorted(leaked_pii_terms))}]"
-                details = f"{leak_prefix} {base_details}"
-            else:
-                details = base_details
+                detail_prefixes.append(f"[PII LEAK: {', '.join(sorted(leaked_pii_terms))}]")
+            if citation_gating_checked and not cited_speakers_ok:
+                detail_prefixes.append(
+                    f"[CITATION GATING MISMATCH: expected={sorted(expected_cited_set)}, actual={sorted(actual_cited_speakers)}]"
+                )
+            details = f"{' '.join(detail_prefixes)} {base_details}" if detail_prefixes else base_details
             results.append(
                 EvalCaseResult(
                     case_id=case_id,
@@ -242,13 +282,7 @@ async def run_revisor_suite(
                     score=score,
                     rating_5=rating_5,
                     passed=passed,
-                    metrics={
-                        "expected_flag": expected_flag,
-                        "predicted_flag": predicted_flag,
-                        "category": str(case.get("category", "")),
-                        "language": str(case.get("language", "en")),
-                        "pii_leaked_terms": sorted(leaked_pii_terms),
-                    },
+                    metrics=case_metrics,
                     deterministic_checks=deterministic_checks,
                     details=details,
                     duration_seconds=round(time.time() - case_start, 3),
@@ -270,6 +304,12 @@ async def run_revisor_suite(
         mean_score = round(base_score * zero_leak_rate, 4)
     else:
         mean_score = round(base_score, 4)
+    if citation_cases_executed:
+        citation_match_rate = citation_cases_matched / citation_cases_executed
+        agg["citation_gating_match_rate"] = round(citation_match_rate, 4)
+        # Plan 284: citation gating multiplicatively gates the suite score — a citation-gating
+        # failure must never yield mean_score == 1.0 alongside failing cases.
+        mean_score = round(mean_score * citation_match_rate, 4)
     return SuiteSummary(
         suite="revisor",
         total_cases=len(cases),
