@@ -7,7 +7,7 @@ where = ["engine"]
 
 [project]
 name = "izvor"
-version = "0.12.3"
+version = "0.12.4"
 description = "Multi-agent dialectical discussion orchestration service"
 license = "BUSL-1.1"
 requires-python = ">=3.11"

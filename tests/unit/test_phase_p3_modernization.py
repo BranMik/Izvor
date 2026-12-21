@@ -22,6 +22,17 @@ def test_app_mention_regex_routing():
     assert is_explicit_app_mention("Unrelated text") is False
 
 
+def test_explicit_app_mention_bot_id_label_and_slash_adjacent_forms():
+    """Plan 291: bot_user_id mention forms (plain and |label) and slash-adjacent text mentions
+    must be recognized, while email-like userinfo prefixes must be rejected."""
+    from adapters.slack.events import is_explicit_app_mention
+
+    assert is_explicit_app_mention("<@U12345>/stop", bot_user_id="U12345") is True
+    assert is_explicit_app_mention("<@U12345|izvor>/stop", bot_user_id="U12345") is True
+    assert is_explicit_app_mention("@Izvor/stop") is True
+    assert is_explicit_app_mention("user@Izvor.com") is False
+
+
 def test_prompt_builder_dynamic_ssot():
     """Verify is_short_output_agent and is_system_agent query AgentSettingsManager dynamically."""
     orig_agents = dict(settings_manager.agents_config)

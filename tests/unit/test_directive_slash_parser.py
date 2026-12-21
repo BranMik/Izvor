@@ -2,10 +2,19 @@ import pytest
 
 from pipeline.directive_parser import DirectiveParser, is_stop_command
 from pipeline.directive_parser.slash_parser import (
+    has_substantive_prompt,
     parse_agent_list,
+    parse_bare_flag,
+    parse_create_workflow_fixed,
     parse_file_target,
+    parse_grant_skill,
     parse_int_or_off,
+    parse_list,
+    parse_single_agent_directive,
     parse_token,
+    parse_token_list,
+    parse_workflow_target,
+    strip_all_slash_commands,
 )
 from pipeline.entity_resolver import entity_resolver
 
@@ -280,8 +289,6 @@ async def test_directive_parser_file_and_revoke():
 
 
 def test_strip_all_slash_commands():
-    from pipeline.directive_parser.slash_parser import strip_all_slash_commands
-
     raw = "[LegalAdvisor] /history 3 /max_words 50 /exclude [Innovator] What should we refactor?"
     cleaned = strip_all_slash_commands(raw)
     assert "/history" not in cleaned
@@ -312,8 +319,6 @@ async def test_directive_numeric_clamps():
 def test_slash_command_preserves_prompt_indentation():
     """Verifies that removing slash commands preserves code block indentation and line breaks."""
     raw = "/rounds 3\ndef process_data(items):\n    result = []\n    for item in items:\n        result.append(item * 2)\n    return result"
-    from pipeline.directive_parser.slash_parser import parse_int_or_off
-
     matched, val, cleaned = parse_int_or_off("/rounds", raw, min_val=1, max_val=5)
     assert matched is True
     assert val == 3
@@ -582,6 +587,251 @@ async def test_plan249_directive_parser_preserves_llm_inferred_include_exclude()
         assert "agent-10001" in res.included_agents
         # Canonical internal keys produced by LLM/NLP intent_extractor are preserved via resolve_internal_key
         assert "agent-10002" in res.included_agents
+    finally:
+        reset_intent_extractor()
+
+
+# ==============================================================================
+# 8. Plan 291 Regression Tests — slash commands directly after Slack mentions
+# ==============================================================================
+
+BOT_MENTION = "<@U0BR4EH6XMY>"
+
+
+def test_plan291_stop_command_mention_adjacent_positive_cases():
+    """Exact incident reproduction: `<@U0BR4EH6XMY>/stop` (no space) must be a stop command."""
+    assert is_stop_command("<@U0BR4EH6XMY>/stop") is True
+    assert is_stop_command("<@U0BR4EH6XMY> /stop") is True
+    assert is_stop_command("<@U0BR4EH6XMY>/stop!") is True
+    assert is_stop_command("<@U0BR4EH6XMY>/STOP please") is True
+    assert is_stop_command("<@U0BR4EH6XMY|izvor>/stop") is True
+    assert is_stop_command("<@U_BOT>/stop") is True
+    assert is_stop_command("@Izvor/stop") is True
+    assert is_stop_command("@app_mention/stop") is True
+    assert is_stop_command("Hey <@U0BR4EH6XMY>/stop now") is True
+
+
+def test_plan291_stop_command_false_positive_boundary_negatives():
+    """URLs, auto-linked URLs, XML/HTML tags, emails, and longer identifiers must NOT match /stop."""
+    assert is_stop_command("https://example.com/stop") is False
+    assert is_stop_command("<https://example.com/stop>") is False
+    assert is_stop_command("<https://example.com>/stop") is False
+    assert is_stop_command("<div>/stop") is False
+    assert is_stop_command("foo/bar/stop") is False
+    assert is_stop_command("a>b/stop") is False
+    assert is_stop_command("user@Izvor/stop") is False
+    assert is_stop_command("<@U0BR4EH6XMY>/stopped") is False
+    assert is_stop_command("<@U0BR4EH6XMY>/stop_now") is False
+    assert is_stop_command("<@U0BR4EH6XMY> stop") is False
+
+
+def test_plan291_parse_bare_flag_mention_adjacent():
+    matched, cleaned = parse_bare_flag("/agents", "<@U0BR4EH6XMY>/agents")
+    assert matched is True
+    assert cleaned == BOT_MENTION
+    assert has_substantive_prompt(cleaned) is False
+
+
+def test_plan291_parse_int_or_off_mention_adjacent():
+    # Mention-adjacent command with int arg; a mention inside the prompt is preserved
+    matched, val, cleaned = parse_int_or_off("/max_words", "<@U0BR4EH6XMY>/max_words 5 Discuss with <@U_ALICE>")
+    assert matched is True
+    assert val == 5
+    assert cleaned == "<@U0BR4EH6XMY> Discuss with <@U_ALICE>"
+
+    # Bare fallback: command without argument
+    matched, val, cleaned = parse_int_or_off("/rounds", "<@U0BR4EH6XMY>/rounds")
+    assert matched is True
+    assert val is None
+    assert cleaned == BOT_MENTION
+
+    # Negative: URL-wrapped command must not match
+    matched, val, cleaned = parse_int_or_off("/max_words", "<https://x.com>/max_words 5")
+    assert matched is False
+    assert val is None
+    assert cleaned == "<https://x.com>/max_words 5"
+
+
+def test_plan291_parse_agent_list_mention_adjacent():
+    matched, agents, is_off, cleaned = parse_agent_list(
+        "/exclude", "<@U0BR4EH6XMY>/exclude Visionary Sceptic Plan"
+    )
+    assert matched is True
+    assert agents == ["agent-10001", "agent-10003"]
+    assert is_off is False
+    assert cleaned == "<@U0BR4EH6XMY> Plan"
+
+    matched, agents, is_off, cleaned = parse_agent_list("/exclude", "<@U0BR4EH6XMY>/exclude off")
+    assert matched is True
+    assert agents == []
+    assert is_off is True
+    assert cleaned == BOT_MENTION
+
+
+def test_plan291_parse_file_target_mention_adjacent():
+    matched, target, cleaned = parse_file_target("/file", "<@U0BR4EH6XMY>/file: schema.sql Check")
+    assert matched is True
+    assert target == "schema.sql"
+    assert cleaned == "<@U0BR4EH6XMY> Check"
+
+    # Negative: /files must not match /file (identifier boundary)
+    matched, target, cleaned = parse_file_target("/file", "<@U0BR4EH6XMY>/files check")
+    assert matched is False
+    assert target is None
+    assert cleaned == "<@U0BR4EH6XMY>/files check"
+
+
+def test_plan291_parse_token_mention_adjacent():
+    matched, target, cleaned = parse_token("/revoke", "<@U0BR4EH6XMY>/revoke max_words Continue")
+    assert matched is True
+    assert target == "max_words"
+    assert cleaned == "<@U0BR4EH6XMY> Continue"
+
+    # Negative: /revoked must not match /revoke
+    matched, target, cleaned = parse_token("/revoke", "<@U0BR4EH6XMY>/revoked access")
+    assert matched is False
+    assert target is None
+    assert cleaned == "<@U0BR4EH6XMY>/revoked access"
+
+
+def test_plan291_parse_single_agent_directive_mention_adjacent():
+    matched, agent, is_resolved, cleaned = parse_single_agent_directive(
+        "/first", "<@U0BR4EH6XMY>/first Visionary Go"
+    )
+    assert matched is True
+    assert agent == "agent-10001"
+    assert is_resolved is True
+    assert cleaned == "<@U0BR4EH6XMY> Go"
+
+
+def test_plan291_parse_grant_skill_mention_adjacent():
+    matched, skill, agents, cleaned = parse_grant_skill(
+        "/grant_skill", "<@U0BR4EH6XMY>/grant_skill web_research Visionary"
+    )
+    assert matched is True
+    assert skill == "web_research"
+    assert agents == ["Visionary"]
+    assert cleaned == BOT_MENTION
+
+
+def test_plan291_parse_list_mention_adjacent():
+    matched, items, cleaned = parse_list(
+        "/grant_for_all", "<@U0BR4EH6XMY>/grant_for_all web_research", known_items={"web_research"}
+    )
+    assert matched is True
+    assert items == ["web_research"]
+    assert cleaned == BOT_MENTION
+
+    # @Izvor text-mention boundary also works and leaves no substantive prompt
+    matched, items, cleaned = parse_list(
+        "/grant_for_all", "@Izvor/grant_for_all web_research", known_items={"web_research"}
+    )
+    assert matched is True
+    assert items == ["web_research"]
+    assert cleaned == "@Izvor"
+    assert has_substantive_prompt(cleaned) is False
+
+
+def test_plan291_parse_token_list_mention_adjacent():
+    matched, tokens, cleaned = parse_token_list(
+        "/usage", "<@U0BR4EH6XMY>/usage week detailed", allowed_tokens={"week", "detailed"}
+    )
+    assert matched is True
+    assert tokens == ["week", "detailed"]
+    assert cleaned == BOT_MENTION
+
+
+def test_plan291_parse_workflow_target_mention_adjacent():
+    matched, target, cleaned = parse_workflow_target(
+        "/select_workflow", "<@U0BR4EH6XMY>/select_workflow default_review_flow"
+    )
+    assert matched is True
+    assert target == "default_review_flow"
+    assert cleaned == BOT_MENTION
+
+
+def test_plan291_parse_create_workflow_fixed_mention_adjacent():
+    matched, definition, cleaned = parse_create_workflow_fixed(
+        "/create_workflow_fixed",
+        "<@U0BR4EH6XMY>/create_workflow_fixed my_flow Visionary Sceptic\nReview API",
+    )
+    assert matched is True
+    assert definition is not None
+    assert definition["name"] == "my_flow"
+    assert [a["clean"] for a in definition["raw_agents"]] == ["Visionary", "Sceptic"]
+    assert definition["parse_error"] is None
+    assert cleaned == "<@U0BR4EH6XMY>\nReview API"
+
+
+def test_plan291_strip_all_slash_commands_mention_adjacent():
+    raw = "<@U0BR4EH6XMY>/max_words 5 /exclude [Innovator] Discuss"
+    cleaned = strip_all_slash_commands(raw)
+    assert cleaned == "<@U0BR4EH6XMY> Discuss"
+    assert "/max_words" not in cleaned
+    assert "/exclude" not in cleaned
+    assert BOT_MENTION in cleaned
+    assert "Discuss" in cleaned
+
+
+@pytest.mark.anyio
+async def test_plan291_parse_stop_directly_after_mention_skips_intent_extractor():
+    """End-to-end: `<@U0BR4EH6XMY>/stop` yields is_stop and never invokes IntentExtractor."""
+    from core.models import ExtractedIntent
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+
+    calls = []
+
+    def fake_extractor(text, **kwargs):
+        calls.append(text)
+        return ExtractedIntent()
+
+    configure_intent_extractor(fake_extractor)
+    try:
+        parser = DirectiveParser()
+        res = await parser.parse("<@U0BR4EH6XMY>/stop")
+        assert res.is_stop is True
+        assert any(a.name == "stop_discussion" for a in res.actions)
+        assert calls == []
+    finally:
+        reset_intent_extractor()
+
+
+@pytest.mark.anyio
+async def test_plan291_parse_mention_adjacent_modifiers_preserve_prompt():
+    """End-to-end: mention-adjacent /max_words + /rounds parse while the prompt survives intact."""
+    from conftest import noop_intent_extractor
+    from nlp.intent_extractor import configure_intent_extractor
+
+    configure_intent_extractor(noop_intent_extractor)
+    parser = DirectiveParser()
+    res = await parser.parse("<@U0BR4EH6XMY>/max_words 5 /rounds 2 Discuss AI")
+    assert res.max_words == 5
+    rounds_action = next(a for a in res.actions if a.name == "rounds")
+    assert rounds_action.params["rounds"] == 2
+    assert res.cleaned_prompt == "<@U0BR4EH6XMY> Discuss AI"
+    assert "Discuss AI" in res.cleaned_prompt
+
+
+@pytest.mark.anyio
+async def test_plan291_standalone_admin_after_text_mention_skips_intent_extractor():
+    """End-to-end: standalone `@Izvor/grant-for-all ...` is an admin action and skips IntentExtractor."""
+    from core.models import ExtractedIntent
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+
+    calls = []
+
+    def fake_extractor(text, **kwargs):
+        calls.append(text)
+        return ExtractedIntent()
+
+    configure_intent_extractor(fake_extractor)
+    try:
+        parser = DirectiveParser()
+        res = await parser.parse("@Izvor/grant-for-all document_reader")
+        assert any(a.name == "grant_skill_for_all" for a in res.actions)
+        assert res.cleaned_prompt == "@Izvor"
+        assert has_substantive_prompt(res.cleaned_prompt) is False
+        assert calls == []
     finally:
         reset_intent_extractor()
 
