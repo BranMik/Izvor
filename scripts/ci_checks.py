@@ -34,12 +34,54 @@ class CheckStep:
     optional_skip_env: str | None = None
 
 
-def build_stage_steps(python_executable: str, uv_executable: str | None) -> dict[str, tuple[CheckStep, ...]]:
+def _read_linux_mem_total_kb(meminfo_path: Path = Path("/proc/meminfo")) -> int | None:
+    """Return the Linux `MemTotal` value in kB, or None when unavailable/unparseable."""
+    try:
+        lines = meminfo_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        if line.startswith("MemTotal:"):
+            fields = line.split()
+            if len(fields) >= 2:
+                try:
+                    return int(fields[1])
+                except ValueError:
+                    return None
+            return None
+    return None
+
+
+def resolve_pytest_workers(explicit_workers: str | None = None, mem_total_kb: int | None = None) -> str:
+    """Pick a safe `-n` value for pytest-xdist based on memory pressure.
+
+    An explicit override (CLI flag or IZVOR_PYTEST_WORKERS) always wins.
+    Otherwise the Linux MemTotal drives sizing so memory-constrained hosts
+    (e.g. a 3.7 GiB WSL2 VM) do not spawn 8 xdist workers that load spaCy /
+    Presidio / LanceDB / pyarrow simultaneously and trip the OOM killer.
+    """
+    if explicit_workers is not None and explicit_workers.strip():
+        return explicit_workers.strip()
+    if mem_total_kb is None:
+        return "auto"
+    if mem_total_kb < 6 * 1024 * 1024:
+        return "2"
+    if mem_total_kb < 10 * 1024 * 1024:
+        return "4"
+    return "auto"
+
+
+def build_stage_steps(
+    python_executable: str,
+    uv_executable: str | None,
+    pytest_workers: str = "auto",
+) -> dict[str, tuple[CheckStep, ...]]:
     """Build the canonical step list per stage.
 
     `python_executable` is the interpreter used for in-venv tools (ruff, mypy,
     pip_audit, pytest); `uv_executable` (or "uv" from PATH when None) is used
-    for the lockfile consistency check.
+    for the lockfile consistency check. `pytest_workers` is the `-n` value
+    passed to pytest-xdist (see `resolve_pytest_workers`).
     """
     uv = uv_executable or "uv"
     return {
@@ -61,7 +103,7 @@ def build_stage_steps(python_executable: str, uv_executable: str | None) -> dict
         "test": (
             CheckStep(
                 name="pytest",
-                argv=(python_executable, "-u", "-m", "pytest", "-n", "auto", "--dist", "loadscope"),
+                argv=(python_executable, "-u", "-m", "pytest", "-n", pytest_workers, "--dist", "loadscope"),
             ),
         ),
     }
@@ -113,10 +155,26 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Skip the optional dependency audit step (same as SKIP_PIP_AUDIT=1).",
     )
+    parser.add_argument(
+        "--pytest-workers",
+        default=None,
+        help=(
+            "Explicit pytest-xdist worker count for '-n' (also via IZVOR_PYTEST_WORKERS). "
+            "When unset, sizing is memory-aware via /proc/meminfo (see resolve_pytest_workers)."
+        ),
+    )
     args = parser.parse_args(argv)
 
     stages = STAGE_ORDER if args.stage == "all" else (args.stage,)
-    steps_by_stage = build_stage_steps(python_executable=sys.executable, uv_executable=shutil.which("uv"))
+    workers = resolve_pytest_workers(
+        explicit_workers=args.pytest_workers or os.environ.get("IZVOR_PYTEST_WORKERS"),
+        mem_total_kb=_read_linux_mem_total_kb(),
+    )
+    steps_by_stage = build_stage_steps(
+        python_executable=sys.executable,
+        uv_executable=shutil.which("uv"),
+        pytest_workers=workers,
+    )
 
     for stage in stages:
         print(f"[ci-checks] === stage '{stage}' ===", flush=True)

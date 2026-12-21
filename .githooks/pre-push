@@ -20,6 +20,7 @@
 # Activate locally:   git config --local core.hooksPath .githooks
 # Bypass once:        git push --no-verify
 # Skip pip audit:     SKIP_PIP_AUDIT=1 git push
+# Override workers:   IZVOR_PYTEST_WORKERS=4 git push (default: memory-aware sizing)
 
 set -eu
 
@@ -27,7 +28,7 @@ ZERO40="0000000000000000000000000000000000000000"
 ZERO64="0000000000000000000000000000000000000000000000000000000000000000"
 
 # Hermetic Linux runner, with the `git archive --format=tar` stream on stdin.
-# Native Linux/macOS: bash -c "$RUNNER" pre-push <oid> <skip_audit>.
+# Native Linux/macOS: bash -c "$RUNNER" pre-push <oid> <skip_audit> <pytest_workers>.
 # Windows: base64-encoded into $RUNNER_B64 and eval'd inside
 # `wsl.exe --exec /bin/bash -c` (raw exec) so the multiline body is never
 # re-parsed by WSL's default shell layer. The quoted heredoc keeps the body
@@ -36,6 +37,7 @@ RUNNER="$(cat <<'RUNNER_EOF'
 set -euo pipefail
 OID="${1:?pre-push runner: missing commit oid argument}"
 SKIP_AUDIT="${2:-0}"
+PYTEST_WORKERS="${3:-}"
 WORK_DIR="$(mktemp -d /tmp/izvor-prepush-XXXXXX)"
 trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
 tar -xf - -C "$WORK_DIR"
@@ -72,6 +74,7 @@ env -i \
     LC_ALL=C.UTF-8 \
     UV_PROJECT_ENVIRONMENT="$VENV_DIR" \
     SKIP_PIP_AUDIT="$SKIP_AUDIT" \
+    IZVOR_PYTEST_WORKERS="$PYTEST_WORKERS" \
     uv run --no-sync python scripts/ci_checks.py --stage all
 echo "[pre-push] ($OID) all CI checks passed in clean Linux checkout."
 RUNNER_EOF
@@ -142,10 +145,10 @@ echo "[pre-push] (bypass once: git push --no-verify | skip audit: SKIP_PIP_AUDIT
 for oid in $oids; do
     if [ "$IS_WINDOWS" -eq 1 ]; then
         echo "[pre-push] $oid -> WSL2 distro '$WSL_DISTRO'"
-        git archive --format=tar "$oid" | wsl.exe -d "$WSL_DISTRO" --exec /bin/bash -c 's="$(printf %s "$1" | base64 -d)"; shift; eval "$s"' pre-push "$RUNNER_B64" "$oid" "${SKIP_PIP_AUDIT:-0}"
+        git archive --format=tar "$oid" | wsl.exe -d "$WSL_DISTRO" --exec /bin/bash -c 's="$(printf %s "$1" | base64 -d)"; shift; eval "$s"' pre-push "$RUNNER_B64" "$oid" "${SKIP_PIP_AUDIT:-0}" "${IZVOR_PYTEST_WORKERS:-}"
     else
         echo "[pre-push] $oid -> native $(uname -s)"
-        git archive --format=tar "$oid" | bash -c "$RUNNER" pre-push "$oid" "${SKIP_PIP_AUDIT:-0}"
+        git archive --format=tar "$oid" | bash -c "$RUNNER" pre-push "$oid" "${SKIP_PIP_AUDIT:-0}" "${IZVOR_PYTEST_WORKERS:-}"
     fi
 done
 

@@ -110,3 +110,43 @@ def test_shared_ci_runner_and_prepush_hook_parity() -> None:
         ".githooks/pre-push must never use '-- bash -c' (the shell-mangling WSL invocation)."
     )
 
+
+def test_ci_runner_memory_aware_pytest_worker_sizing(tmp_path) -> None:
+    """resolve_pytest_workers sizes pytest-xdist by memory; explicit overrides win (pure DI, no monkeypatch)."""
+    runner_path = PROJECT_ROOT / "scripts" / "ci_checks.py"
+    assert runner_path.exists(), "scripts/ci_checks.py is missing."
+    spec = importlib.util.spec_from_file_location("ci_checks_workers", runner_path)
+    assert spec is not None and spec.loader is not None, "cannot load scripts/ci_checks.py as a module."
+    ci_checks = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = ci_checks
+    spec.loader.exec_module(ci_checks)
+
+    resolve = ci_checks.resolve_pytest_workers
+    assert resolve(None, 3_917_444) == "2", "3.7 GiB WSL2 VM must cap xdist at 2 workers."
+    assert resolve(None, 8 * 1024 * 1024) == "4", "8 GiB host must cap xdist at 4 workers."
+    assert resolve(None, 16 * 1024 * 1024) == "auto", "16 GiB CI runner must keep '-n auto'."
+    assert resolve(None, None) == "auto", "no /proc/meminfo (non-Linux) must fall back to 'auto'."
+    assert resolve("3", 3_917_444) == "3", "explicit worker override must win over memory sizing."
+    assert resolve("  5  ", None) == "5", "explicit override must be stripped and win even without meminfo."
+    assert resolve("", 3_917_444) == "2", "empty override must fall through to memory-aware sizing."
+    assert resolve(None, 6 * 1024 * 1024) == "4", "6 GiB boundary belongs to the 4-worker tier."
+    assert resolve(None, 10 * 1024 * 1024) == "auto", "10 GiB boundary belongs to the auto tier."
+
+    read_mem = ci_checks._read_linux_mem_total_kb
+    fake_meminfo = tmp_path / "meminfo"
+    fake_meminfo.write_text("MemTotal:        3917444 kB\nMemFree:          123456 kB\n", encoding="utf-8")
+    assert read_mem(fake_meminfo) == 3_917_444, "MemTotal line must parse to its kB value."
+    assert read_mem(tmp_path / "missing") is None, "missing meminfo file must yield None."
+    bad_meminfo = tmp_path / "bad-meminfo"
+    bad_meminfo.write_text("MemTotal: not-a-number kB\n", encoding="utf-8")
+    assert read_mem(bad_meminfo) is None, "unparseable MemTotal must yield None."
+
+    steps = ci_checks.build_stage_steps(python_executable="PY", uv_executable=None, pytest_workers="2")
+    test_argv = steps["test"][0].argv
+    assert "-n" in test_argv and "2" in test_argv, f"test stage must pass '-n 2': {test_argv}"
+    assert "--dist" in test_argv and "loadscope" in test_argv, f"test stage must keep loadscope: {test_argv}"
+
+    default_steps = ci_checks.build_stage_steps(python_executable="PY", uv_executable=None)
+    default_argv = default_steps["test"][0].argv
+    assert "auto" in default_argv, f"default worker sizing must stay 'auto': {default_argv}"
+
