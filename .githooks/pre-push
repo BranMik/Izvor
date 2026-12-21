@@ -1,0 +1,137 @@
+#!/bin/sh
+# Tracked pre-push hook: runs the full CI suite (scripts/ci_checks.py --stage all)
+# inside a hermetic, clean Linux checkout of every pushed commit.
+#
+#   Windows (MINGW*/MSYS*/CYGWIN*): pipes `git archive --format=tar` of each pushed
+#     oid into WSL2 (`wsl.exe -d "${IZVOR_WSL_DISTRO:-Ubuntu}"`) and fails closed if
+#     wsl.exe or the distro is missing -- it never falls back to the dirty Windows
+#     working tree.
+#   Native Linux/WSL/macOS: pipes `git archive --format=tar` directly into bash.
+#
+# Inside the Linux side the tar stream is extracted to a fresh
+# /tmp/izvor-prepush-XXXXXX work dir (trap-cleaned), a minimal git index is
+# initialized (git init -q && git add -f -A), an exclusive flock serializes
+# concurrent pushes against the cached Linux venv $HOME/.cache/izvor-prepush-venv,
+# and a scrubbed environment (env -i) runs `uv sync --frozen --group dev` plus
+# `uv run --no-sync python scripts/ci_checks.py --stage all`.
+#
+# Activate locally:   git config --local core.hooksPath .githooks
+# Bypass once:        git push --no-verify
+# Skip pip audit:     SKIP_PIP_AUDIT=1 git push
+
+set -eu
+
+ZERO40="0000000000000000000000000000000000000000"
+ZERO64="0000000000000000000000000000000000000000000000000000000000000000"
+
+# Hermetic Linux runner, executed as: bash -c "$RUNNER" pre-push <oid> <skip_audit>
+# with the `git archive --format=tar` stream on stdin. The quoted heredoc keeps
+# the body literal at definition time; bash only expands it when running it.
+RUNNER="$(cat <<'RUNNER_EOF'
+set -euo pipefail
+OID="${1:?pre-push runner: missing commit oid argument}"
+SKIP_AUDIT="${2:-0}"
+WORK_DIR="$(mktemp -d /tmp/izvor-prepush-XXXXXX)"
+trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
+tar -xf - -C "$WORK_DIR"
+cd "$WORK_DIR"
+git init -q
+git add -f -A
+mkdir -p "$HOME/.cache"
+VENV_DIR="$HOME/.cache/izvor-prepush-venv"
+LOCK_FILE="$HOME/.cache/izvor-prepush-venv.lock"
+exec 9>"$LOCK_FILE"
+flock -x 9
+SCRUB_PATH="$HOME/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+echo "[pre-push] ($OID) uv sync --frozen --group dev -> $VENV_DIR"
+env -i \
+    PATH="$SCRUB_PATH" \
+    HOME="$HOME" \
+    USER="${USER:-$(id -un)}" \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    UV_PROJECT_ENVIRONMENT="$VENV_DIR" \
+    SKIP_PIP_AUDIT="$SKIP_AUDIT" \
+    uv sync --frozen --group dev
+echo "[pre-push] ($OID) scripts/ci_checks.py --stage all"
+env -i \
+    PATH="$SCRUB_PATH" \
+    HOME="$HOME" \
+    USER="${USER:-$(id -un)}" \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    UV_PROJECT_ENVIRONMENT="$VENV_DIR" \
+    SKIP_PIP_AUDIT="$SKIP_AUDIT" \
+    uv run --no-sync python scripts/ci_checks.py --stage all
+echo "[pre-push] ($OID) all CI checks passed in clean Linux checkout."
+RUNNER_EOF
+)"
+
+# --- Collect the commits to verify (dedup non-zero local oids) ---------------
+oids=" "
+if [ ! -t 0 ]; then
+    has_refs=0
+    has_non_delete=0
+    while read -r local_ref local_oid remote_ref remote_oid || [ -n "${local_ref:-}" ]; do
+        [ -n "${local_ref:-}" ] || continue
+        has_refs=1
+        if [ "${local_oid:-}" != "$ZERO40" ] && [ "${local_oid:-}" != "$ZERO64" ]; then
+            has_non_delete=1
+            case "$oids" in
+                *" $local_oid "*) ;; # already queued
+                *) oids="$oids$local_oid " ;;
+            esac
+        fi
+    done
+    if [ "$has_refs" -eq 1 ] && [ "$has_non_delete" -eq 0 ]; then
+        echo "[pre-push] Remote branch/tag deletion only — skipping local CI checks."
+        exit 0
+    fi
+fi
+# Interactive (TTY) invocation or empty stdin: verify HEAD.
+if [ "$oids" = " " ]; then
+    oids=" $(git rev-parse HEAD) "
+fi
+
+cd "$(git rev-parse --show-toplevel)"
+
+# --- Platform dispatch ---------------------------------------------------------
+case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;;
+    *) IS_WINDOWS=0 ;;
+esac
+
+if [ "$IS_WINDOWS" -eq 1 ]; then
+    # Keep MSYS/Git-Bash from mangling POSIX-looking arguments passed to wsl.exe.
+    MSYS_NO_PATHCONV=1
+    export MSYS_NO_PATHCONV
+    if ! command -v wsl.exe >/dev/null 2>&1; then
+        echo "[pre-push] ERROR: wsl.exe not found on PATH." >&2
+        echo "[pre-push] This hook runs CI in a clean WSL2 Linux checkout and never falls" >&2
+        echo "[pre-push] back to the dirty Windows working tree. Install WSL2 + Ubuntu first:" >&2
+        echo "[pre-push]   wsl --install -d Ubuntu" >&2
+        echo "[pre-push] then retry the push. To bypass once: git push --no-verify" >&2
+        exit 1
+    fi
+    WSL_DISTRO="${IZVOR_WSL_DISTRO:-Ubuntu}"
+    if ! wsl.exe -d "$WSL_DISTRO" -- true >/dev/null 2>&1; then
+        echo "[pre-push] ERROR: WSL2 distro '$WSL_DISTRO' is not installed/available." >&2
+        echo "[pre-push] Install it with: wsl --install -d $WSL_DISTRO" >&2
+        echo "[pre-push] (or point IZVOR_WSL_DISTRO at an installed distro). To bypass once: git push --no-verify" >&2
+        exit 1
+    fi
+fi
+
+echo "[pre-push] Verifying pushed commit(s) in clean Linux checkout(s)..."
+echo "[pre-push] (bypass once: git push --no-verify | skip audit: SKIP_PIP_AUDIT=1)"
+for oid in $oids; do
+    if [ "$IS_WINDOWS" -eq 1 ]; then
+        echo "[pre-push] $oid -> WSL2 distro '$WSL_DISTRO'"
+        git archive --format=tar "$oid" | wsl.exe -d "$WSL_DISTRO" -- bash -c "$RUNNER" pre-push "$oid" "${SKIP_PIP_AUDIT:-0}"
+    else
+        echo "[pre-push] $oid -> native $(uname -s)"
+        git archive --format=tar "$oid" | bash -c "$RUNNER" pre-push "$oid" "${SKIP_PIP_AUDIT:-0}"
+    fi
+done
+
+echo "[pre-push] All pushed commits passed CI in clean Linux checkouts."
