@@ -33,6 +33,7 @@ def test_python_ast_compilation_and_hygiene():
     targets = [
         "engine",
         "tests",
+        "scripts",
         "config/skills",
         "main.py",
     ]
@@ -84,11 +85,102 @@ def test_python_ast_compilation_and_hygiene():
         pass
 
 
+_DOC_LINK_PATTERN = re.compile(
+    r"\[.*?\]\((file:///[^#\s\)]+|[^:\s\)]+\.(?:md|py|json|sql|txt|sh|csv|yaml|yml|png|jpg|jpeg|svg))(?:#[^)]*)?\)"
+)
+_ABSOLUTE_DRIVE_URI_PATTERN = re.compile(r"^file:///[a-zA-Z]:")
+
+
+def _get_git_tracked_paths(root_dir: Path) -> tuple[frozenset[str], frozenset[str]] | None:
+    """
+    Returns `(tracked_files, tracked_dirs)` from `git ls-files -z` run in `root_dir`, where
+    `tracked_files` holds POSIX repo-relative file paths and `tracked_dirs` holds every ancestor
+    directory POSIX path of those files plus `"."`. Returns None when git is unavailable or fails.
+    """
+    try:
+        result = subprocess.run(
+            ["git", "ls-files", "-z"],
+            cwd=root_dir,
+            capture_output=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return None
+    if result.returncode != 0:
+        return None
+
+    tracked_files: set[str] = set()
+    tracked_dirs: set[str] = {"."}
+    for entry in result.stdout.decode("utf-8", errors="surrogateescape").split("\0"):
+        if not entry:
+            continue
+        posix_path = entry.replace("\\", "/")
+        tracked_files.add(posix_path)
+        parts = posix_path.split("/")
+        for i in range(1, len(parts)):
+            tracked_dirs.add("/".join(parts[:i]))
+    return frozenset(tracked_files), frozenset(tracked_dirs)
+
+
+def _find_doc_markdown_link_issues(
+    root_dir: Path,
+    md_files: list[Path],
+    tracked_paths: tuple[frozenset[str], frozenset[str]] | None,
+) -> tuple[list[str], list[str], list[str], int]:
+    """
+    Scans markdown files for local file links (file:///... and relative references) and classifies
+    every target. Returns `(broken_links, untracked_links, absolute_uri_links, links_checked)`:
+
+    - machine-specific absolute URIs (`file:///C:/...`) -> `absolute_uri_links`;
+    - targets escaping `root_dir` or not existing on disk -> `broken_links`;
+    - when `tracked_paths` is given, directory targets missing from `tracked_dirs` and file
+      targets missing from `tracked_files` -> `untracked_links` (mirrors a clean CI checkout).
+    """
+    root_resolved = root_dir.resolve()
+    broken_links: list[str] = []
+    untracked_links: list[str] = []
+    absolute_uri_links: list[str] = []
+    links_checked = 0
+
+    for doc_file in md_files:
+        content = doc_file.read_text(encoding="utf-8")
+        for match in _DOC_LINK_PATTERN.finditer(content):
+            target = match.group(1).strip()
+            if target.startswith(("http://", "https://", "mailto:")):
+                continue
+            links_checked += 1
+            entry = f"{doc_file.relative_to(root_dir).as_posix()} -> {target}"
+
+            if _ABSOLUTE_DRIVE_URI_PATTERN.match(target):
+                absolute_uri_links.append(entry)
+                continue
+
+            if target.startswith("file:///"):
+                target_path = (root_dir / target[len("file:///") :].lstrip("/")).resolve()
+            else:
+                target_path = (doc_file.parent / target).resolve()
+
+            if not target_path.is_relative_to(root_resolved) or not target_path.exists():
+                broken_links.append(entry)
+                continue
+
+            if tracked_paths is not None:
+                tracked_files, tracked_dirs = tracked_paths
+                rel_posix = target_path.relative_to(root_resolved).as_posix()
+                if target_path.is_dir():
+                    if rel_posix not in tracked_dirs:
+                        untracked_links.append(entry)
+                elif rel_posix not in tracked_files:
+                    untracked_links.append(entry)
+
+    return broken_links, untracked_links, absolute_uri_links, links_checked
+
+
 def test_all_docs_markdown_file_links_exist_on_disk():
     """
     Scans all Markdown documentation files under docs/ and root README.md and verifies that every
-    local file link (file:///... and relative file references) resolves
-    to an existing file on disk.
+    local file link (file:///... and relative file references) resolves to an existing, git-tracked
+    file or directory inside the repository — mirroring what a clean CI checkout contains.
     """
     root_dir = Path(__file__).resolve().parents[2]
     docs_dir = root_dir / "docs"
@@ -100,45 +192,82 @@ def test_all_docs_markdown_file_links_exist_on_disk():
         md_files.append(readme_file)
     assert len(md_files) > 0, "No markdown files found under docs/!"
 
-    link_pattern = re.compile(
-        r"\[.*?\]\((file:///[^#\s\)]+|[^:\s\)]+\.(?:md|py|json|sql|txt|sh|csv|yaml|yml|png|jpg|jpeg|svg))(?:#[^)]*)?\)"
+    tracked_paths = _get_git_tracked_paths(root_dir)
+    broken_links, untracked_links, absolute_uri_links, links_checked = _find_doc_markdown_link_issues(
+        root_dir, md_files, tracked_paths
     )
-
-    broken_links = []
-    absolute_uri_links = []
-    links_checked = 0
-
-    for doc_file in md_files:
-        content = doc_file.read_text(encoding="utf-8")
-        for match in link_pattern.finditer(content):
-            target = match.group(1).strip()
-            if target.startswith(("http://", "https://", "mailto:")):
-                continue
-
-            if re.match(r"^file:///[a-zA-Z]:", target):
-                absolute_uri_links.append(f"{doc_file.relative_to(root_dir)} -> {target}")
-
-            links_checked += 1
-            if target.startswith("file:///"):
-                raw_path = target[8:]
-                if re.match(r"^[a-zA-Z]:/", raw_path):
-                    target_path = Path(raw_path)
-                else:
-                    target_path = root_dir / raw_path.lstrip("/")
-            else:
-                target_path = (doc_file.parent / target).resolve()
-
-            if not target_path.exists():
-                broken_links.append(f"{doc_file.relative_to(root_dir)} -> {target}")
 
     assert not broken_links, f"Found {len(broken_links)} broken file link(s) in documentation:\n" + "\n".join(
         broken_links
+    )
+    assert not untracked_links, (
+        f"Found {len(untracked_links)} file link(s) in documentation pointing at git-untracked targets "
+        "(they would be missing on a clean CI checkout):\n" + "\n".join(untracked_links)
     )
     assert not absolute_uri_links, (
         f"Found {len(absolute_uri_links)} absolute machine-specific file:/// URI(s) in documentation "
         "(use repo-relative links like file:///path instead):\n" + "\n".join(absolute_uri_links)
     )
     assert links_checked > 0, "No markdown file links were checked!"
+
+
+def test_doc_markdown_link_validator_flags_untracked_and_broken_links(tmp_path):
+    """
+    Pure dependency-injection checks for _find_doc_markdown_link_issues (zero monkeypatch):
+    positive (tracked file + tracked directory links), negative (untracked-but-existing file,
+    missing file, machine-specific absolute URI, root-escaping relative path), and the
+    tracked_paths=None boundary (no untracked flagging without git data).
+    """
+    docs_dir = tmp_path / "docs"
+    docs_dir.mkdir(parents=True)
+    (docs_dir / "guide.md").write_text("# Guide\n", encoding="utf-8")
+    state_dir = tmp_path / "data" / "state"
+    state_dir.mkdir(parents=True)
+    (state_dir / "runtime.json").write_text("{}\n", encoding="utf-8")
+
+    doc = docs_dir / "index.md"
+    doc.write_text(
+        "\n".join(
+            [
+                "[guide](file:///docs/guide.md)",
+                "[docs dir](file:///docs)",
+                "[runtime](file:///data/state/runtime.json)",
+                "[missing](file:///docs/missing.md)",
+                "[windows](file:///C:/secret.md)",
+                "[escape](../../outside.md)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    tracked_paths = (
+        frozenset({"docs/guide.md", "docs/index.md"}),
+        frozenset({".", "docs", "data", "data/state"}),
+    )
+    broken, untracked, absolute, checked = _find_doc_markdown_link_issues(tmp_path, [doc], tracked_paths)
+
+    assert checked == 6, f"expected 6 links checked, got {checked}: {checked}"
+    assert absolute == ["docs/index.md -> file:///C:/secret.md"], absolute
+    assert sorted(broken) == sorted(
+        [
+            "docs/index.md -> file:///docs/missing.md",
+            "docs/index.md -> ../../outside.md",
+        ]
+    ), broken
+    assert untracked == ["docs/index.md -> file:///data/state/runtime.json"], untracked
+
+    # Positive: tracked file link and tracked directory link produce zero issues.
+    flagged_targets = {entry.split(" -> ", 1)[1] for entry in broken + untracked + absolute}
+    assert "file:///docs/guide.md" not in flagged_targets
+    assert "file:///docs" not in flagged_targets
+
+    # Boundary: without git data (tracked_paths=None) nothing is flagged as untracked.
+    broken_ng, untracked_ng, absolute_ng, checked_ng = _find_doc_markdown_link_issues(tmp_path, [doc], None)
+    assert checked_ng == 6
+    assert untracked_ng == []
+    assert sorted(broken_ng) == sorted(broken)
+    assert absolute_ng == absolute
 
 
 def test_no_unittest_mock_introspection_in_production_code():

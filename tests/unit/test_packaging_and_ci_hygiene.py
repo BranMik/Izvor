@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 from pathlib import Path
 
 import yaml
@@ -57,4 +59,43 @@ def test_github_actions_ci_workflow_is_valid_and_complete() -> None:
     assert "mypy engine/core" not in raw_text
     assert "pip-audit" not in raw_text
     assert "pytest -n auto --dist loadscope" not in raw_text
+
+
+def test_shared_ci_runner_and_prepush_hook_parity() -> None:
+    """scripts/ci_checks.py defines every CI gate once; .githooks/pre-push must invoke the same runner."""
+    runner_path = PROJECT_ROOT / "scripts" / "ci_checks.py"
+    assert runner_path.exists(), "scripts/ci_checks.py is missing."
+    spec = importlib.util.spec_from_file_location("ci_checks", runner_path)
+    assert spec is not None and spec.loader is not None, "cannot load scripts/ci_checks.py as a module."
+    ci_checks = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = ci_checks
+    spec.loader.exec_module(ci_checks)
+
+    stages = ci_checks.build_stage_steps(python_executable="PY", uv_executable=None)
+    assert set(stages) == {"lint", "audit", "test"}, f"unexpected stages: {sorted(stages)}"
+
+    lint_cmds = [" ".join(step.argv) for step in stages["lint"]]
+    assert "uv lock --check" in lint_cmds, f"lint stage missing 'uv lock --check': {lint_cmds}"
+    assert "PY -m ruff check ." in lint_cmds, f"lint stage missing 'ruff check .': {lint_cmds}"
+    assert "PY -m mypy engine/core engine/orchestration/protocols.py" in lint_cmds, (
+        f"lint stage missing mypy gate: {lint_cmds}"
+    )
+
+    audit_cmds = [" ".join(step.argv) for step in stages["audit"]]
+    assert any("pip_audit" in cmd for cmd in audit_cmds), f"audit stage missing pip_audit: {audit_cmds}"
+
+    test_cmds = [" ".join(step.argv) for step in stages["test"]]
+    assert "PY -u -m pytest -n auto --dist loadscope" in test_cmds, (
+        f"test stage missing 'pytest -n auto --dist loadscope': {test_cmds}"
+    )
+
+    hook_path = PROJECT_ROOT / ".githooks" / "pre-push"
+    assert hook_path.exists(), ".githooks/pre-push is missing."
+    raw_hook = hook_path.read_bytes()
+    assert b"\r\n" not in raw_hook, ".githooks/pre-push must have LF-only line endings (no CRLF)."
+    hook_text = raw_hook.decode("utf-8")
+    assert "scripts/ci_checks.py --stage all" in hook_text, "pre-push hook must run the shared runner (--stage all)."
+    assert "git archive --format=tar" in hook_text, "pre-push hook must export commit snapshots via git archive."
+    assert "env -i" in hook_text, "pre-push hook must scrub the inherited environment with env -i."
+    assert "uv sync --frozen --group dev" in hook_text, "pre-push hook must run 'uv sync --frozen --group dev'."
 
