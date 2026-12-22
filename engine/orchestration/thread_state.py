@@ -1,4 +1,5 @@
 import asyncio
+import json
 import logging
 import os
 import threading
@@ -13,9 +14,20 @@ from orchestration.state import (
     ThreadContextStore,
     TurnRetryStateStore,
 )
+from orchestration.state.context_store import _safe_json
 from orchestration.state.discussion_store import is_workflow_override
 
 logger = logging.getLogger(__name__)
+
+
+def _loads_json(raw: Any) -> Any:
+    """Best-effort json.loads for TEXT columns; returns None on missing/invalid JSON."""
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
 
 
 class ThreadStateManager:
@@ -271,6 +283,8 @@ class ThreadStateManager:
         self.clear_remaining_agents(channel_id, thread_ts)
         self.clear_round_sequence(channel_id, thread_ts)
         self.clear_skill_priority_tiers(channel_id, thread_ts)
+        # Plan 293 invariant 4: revoke_all must never leave a resumable stop_snapshot behind.
+        self.clear_stop_snapshot(channel_id, thread_ts)
 
     def is_workflow_override(self, channel_id: str, thread_ts: str) -> bool:
         """Returns True if the thread has an explicit admin-set thread_override workflow snapshot."""
@@ -622,6 +636,8 @@ class ThreadStateManager:
                 consensus_reached=0,
                 convergence_speakers="[]",
                 skill_priority_tiers="[]",
+                # Plan 293 invariant 4: interrupts (new prompt / forget) never leave resumable state.
+                stop_snapshot=None,
                 **snap_updates,
             )
             self.context._update_fields(
@@ -665,11 +681,96 @@ class ThreadStateManager:
         # DA1-13 (DEEP-221): schedule orphaned HITL message updates on THIS event loop.
         self._schedule_orphan_cancel(channel_id, thread_ts, orphaned or [])
 
-    def _request_stop_db(self, channel_id: str, thread_ts: str) -> list[tuple[str, str]]:
+    def _build_stop_snapshot(
+        self,
+        channel_id: str,
+        thread_ts: str,
+        interrupted_agents: list[str] | None,
+        completed_scatter: set[str] | None,
+    ) -> dict[str, Any] | None:
+        """Plan 293: captures the resumable stop_snapshot from live thread state.
+
+        Must be called BEFORE _invalidate_thread_pauses() (which abandons checkpoints) and
+        before any field resets. Returns None when there is nothing worth resuming (no
+        in-flight/checkpoint/remaining agents and at most one round), so repeated /stop calls
+        preserve any previously stored snapshot instead of overwriting it with an empty one.
+        """
+        from services.turn_checkpoint_store import turn_checkpoint_store
+
+        checkpoint_agents = turn_checkpoint_store.list_active_checkpoint_agents(channel_id, thread_ts)
+        session_row = self.discussion._get_row(channel_id, thread_ts) or {}
+        context_row = self.context._get_row(channel_id, thread_ts) or {}
+
+        existing_remaining: list[str] = []
+        raw_remaining = session_row.get("remaining_agents")
+        if raw_remaining:
+            parsed = _loads_json(raw_remaining)
+            if isinstance(parsed, list):
+                existing_remaining = [str(a) for a in parsed if a]
+        completed = set(completed_scatter or [])
+        resume_remaining = list(
+            dict.fromkeys(
+                a
+                for a in (list(interrupted_agents or []) + list(checkpoint_agents) + existing_remaining)
+                if a and a not in completed
+            )
+        )
+        existing_rounds = int(session_row.get("rounds") or 0)
+        if not resume_remaining and existing_rounds <= 1:
+            return None
+
+        raw_sequence = _loads_json(session_row.get("round_sequence"))
+        raw_speakers = _loads_json(session_row.get("convergence_speakers"))
+        raw_tiers = _loads_json(session_row.get("skill_priority_tiers"))
+        return {
+            "version": 1,
+            "stopped_at": time.time(),
+            # Interrupted in-flight speaker(s) first, then paused checkpoint agents, then
+            # the remaining queue — deduplicated and ordered, completed scatter agents dropped.
+            "remaining_agents": resume_remaining,
+            "active_prompt": session_row.get("active_prompt") or session_row.get("initial_prompt"),
+            "is_pure_skill_task": bool(session_row.get("is_pure_skill_task")),
+            "rounds": existing_rounds,
+            "round_sequence": [str(a) for a in raw_sequence] if isinstance(raw_sequence, list) else [],
+            "custom_flow": bool(session_row.get("custom_flow")),
+            "open_debate": bool(session_row.get("open_debate")),
+            "consensus_reached": bool(session_row.get("consensus_reached")),
+            "convergence_speakers": [str(a) for a in raw_speakers] if isinstance(raw_speakers, list) else [],
+            "skill_priority_tiers": (
+                [[str(a) for a in tier if a] for tier in raw_tiers if isinstance(tier, list) and any(tier)]
+                if isinstance(raw_tiers, list)
+                else []
+            ),
+            "workflow_snapshot": _loads_json(session_row.get("workflow_snapshot")),
+            "file_context": _loads_json(context_row.get("file_context")),
+            "history_limit_config": _loads_json(context_row.get("history_limit_config")),
+        }
+
+    def _request_stop_db(
+        self,
+        channel_id: str,
+        thread_ts: str,
+        *,
+        preserve_resumable_state: bool = True,
+        interrupted_agents: list[str] | None = None,
+        completed_scatter: set[str] | None = None,
+    ) -> list[tuple[str, str]]:
         from core.database import get_db_transaction
 
         with get_db_transaction(immediate=True) as conn:
             new_gen = self.retry.increment_generation(channel_id, thread_ts)
+            # Plan 293: capture the resumable snapshot BEFORE _invalidate_thread_pauses()
+            # abandons checkpoints and before the field resets below wipe live state.
+            stop_snapshot_updates: dict[str, Any] = {}
+            if preserve_resumable_state:
+                snapshot = self._build_stop_snapshot(channel_id, thread_ts, interrupted_agents, completed_scatter)
+                if snapshot is not None:
+                    stop_snapshot_updates["stop_snapshot"] = _safe_json(snapshot)
+                # When snapshot is None (nothing resumable), omit stop_snapshot from the
+                # updates so a repeated /stop preserves any previously stored snapshot.
+            else:
+                # Guardrail/interrupt isolation: blocked prompts never leave resumable state.
+                stop_snapshot_updates["stop_snapshot"] = None
             orphaned_msgs = self._invalidate_thread_pauses(channel_id, thread_ts)
             snap_updates: dict[str, Any] = {}
             existing_snap = self.discussion.get_workflow_snapshot(channel_id, thread_ts)
@@ -689,6 +790,7 @@ class ThreadStateManager:
                 convergence_speakers="[]",
                 skill_priority_tiers="[]",
                 **snap_updates,
+                **stop_snapshot_updates,
             )
             self.context._update_fields(
                 channel_id,
@@ -719,28 +821,128 @@ class ThreadStateManager:
         except Exception as e:  # noqa: BLE001 - Error boundary ensures notification errors do not abort stop request
             logger.debug(f"[THREAD STATE] Could not finalize thread note or usage on stop: {e}")
 
-    def request_stop(self, channel_id: str, thread_ts: str) -> None:
+    def request_stop(self, channel_id: str, thread_ts: str, *, preserve_resumable_state: bool = True) -> None:
         self._touch(channel_id, thread_ts, sync_db=False)
+        # Plan 293: capture the interrupted in-flight speaker(s) and completed scatter agents
+        # BEFORE cancel_active_task(), so they land first in the resumable stop_snapshot.
+        interrupted_agents = self.discussion.pop_in_flight_agents(channel_id, thread_ts)
+        completed_scatter = self.discussion.pop_completed_scatter_agents(channel_id, thread_ts)
         self.discussion.cancel_active_task(channel_id, thread_ts)
-        orphaned = self._request_stop_db(channel_id, thread_ts)
-        # DA1-06 (DEEP-211): clear evidence outside the SQLite transaction.
-        self.evidence.clear_thread_evidence(channel_id, thread_ts)
+        orphaned = self._request_stop_db(
+            channel_id,
+            thread_ts,
+            preserve_resumable_state=preserve_resumable_state,
+            interrupted_agents=interrupted_agents,
+            completed_scatter=completed_scatter,
+        )
+        # DA1-06 (DEEP-211): clear evidence outside the SQLite transaction — but only for
+        # non-resumable stops (guardrail blocks). A user /stop preserves RoundEvidenceStore.
+        if not preserve_resumable_state:
+            self.evidence.clear_thread_evidence(channel_id, thread_ts)
         # DA1-13: best-effort orphan-message cancel on the event loop (if one is running here).
         self._schedule_orphan_cancel(channel_id, thread_ts, orphaned)
         self._trigger_stop_notifications(channel_id, thread_ts)
 
-    async def request_stop_async(self, channel_id: str, thread_ts: str) -> None:
+    async def request_stop_async(self, channel_id: str, thread_ts: str, *, preserve_resumable_state: bool = True) -> None:
         """DAR-12: cancels asyncio task on the event loop, runs DB stop off-loop, then notifies."""
         from core.database import run_db_write
 
         self._touch(channel_id, thread_ts, sync_db=False)
+        # Plan 293: pop in-flight/scatter state before cancelling the live task.
+        interrupted_agents = self.discussion.pop_in_flight_agents(channel_id, thread_ts)
+        completed_scatter = self.discussion.pop_completed_scatter_agents(channel_id, thread_ts)
         self.discussion.cancel_active_task(channel_id, thread_ts)
-        orphaned = await run_db_write(lambda _conn: self._request_stop_db(channel_id, thread_ts))
-        # DA1-06 (DEEP-211): clear evidence outside the SQLite transaction.
-        self.evidence.clear_thread_evidence(channel_id, thread_ts)
+        orphaned = await run_db_write(
+            lambda _conn: self._request_stop_db(
+                channel_id,
+                thread_ts,
+                preserve_resumable_state=preserve_resumable_state,
+                interrupted_agents=interrupted_agents,
+                completed_scatter=completed_scatter,
+            )
+        )
+        # DA1-06 (DEEP-211): clear evidence outside the SQLite transaction — user /stop
+        # (preserve_resumable_state=True) keeps shared round evidence for /continue.
+        if not preserve_resumable_state:
+            self.evidence.clear_thread_evidence(channel_id, thread_ts)
         # DA1-13 (DEEP-221): schedule orphaned HITL message updates on THIS event loop.
         self._schedule_orphan_cancel(channel_id, thread_ts, orphaned or [])
         self._trigger_stop_notifications(channel_id, thread_ts)
+
+    def restore_stop_snapshot(
+        self,
+        channel_id: str,
+        thread_ts: str,
+        *,
+        snapshot: dict[str, Any],
+        resume_remaining: list[str],
+        restored_prompt: str,
+        restored_rounds: int,
+    ) -> tuple[str, list[str]]:
+        """Plan 293: atomically restores a persisted stop_snapshot into live thread state.
+
+        Pops the interrupted speaker (``resume_remaining[0]``) as the next agent, prunes
+        skill_priority_tiers to agents still queued, keeps a newer thread_override workflow
+        snapshot when one exists, clears stop_snapshot, and restores file_context /
+        history_limit_config into thread_context. Returns (first_agent, remaining_after).
+        """
+        if not resume_remaining:
+            raise ValueError("restore_stop_snapshot requires a non-empty resume_remaining queue")
+        from core.database import get_db_transaction
+
+        with get_db_transaction(immediate=True) as conn:
+            first_agent = str(resume_remaining[0])
+            remaining_after = [str(a) for a in resume_remaining[1:]]
+
+            tiers_raw = snapshot.get("skill_priority_tiers") or []
+            pruned_tiers = [
+                [str(a) for a in tier if a in remaining_after]
+                for tier in tiers_raw
+                if isinstance(tier, list)
+            ]
+            pruned_tiers = [tier for tier in pruned_tiers if tier]
+
+            existing_snap = self.discussion.get_workflow_snapshot(channel_id, thread_ts)
+            workflow_snapshot = (
+                existing_snap if is_workflow_override(existing_snap) else snapshot.get("workflow_snapshot")
+            )
+
+            self.discussion._update_fields(
+                channel_id,
+                thread_ts,
+                status="active",
+                stop_requested=0,
+                stop_snapshot=None,
+                remaining_agents=json.dumps(remaining_after) if remaining_after else None,
+                rounds=max(0, int(restored_rounds)),
+                round_sequence=json.dumps(snapshot.get("round_sequence") or []),
+                custom_flow=1 if snapshot.get("custom_flow") else 0,
+                open_debate=1 if snapshot.get("open_debate") else 0,
+                is_pure_skill_task=1 if snapshot.get("is_pure_skill_task") else 0,
+                consensus_reached=1 if snapshot.get("consensus_reached") else 0,
+                convergence_speakers=json.dumps(snapshot.get("convergence_speakers") or []),
+                skill_priority_tiers=json.dumps(pruned_tiers),
+                active_prompt=restored_prompt if restored_prompt else None,
+                workflow_snapshot=_safe_json(workflow_snapshot) if isinstance(workflow_snapshot, dict) else None,
+            )
+            context_updates: dict[str, Any] = {}
+            file_context = snapshot.get("file_context")
+            if file_context is not None:
+                context_updates["file_context"] = _safe_json(file_context)
+            history_limit_config = snapshot.get("history_limit_config")
+            if history_limit_config is not None:
+                context_updates["history_limit_config"] = json.dumps(history_limit_config)
+            if context_updates:
+                self.context._update_fields(channel_id, thread_ts, **context_updates)
+            conn.execute(
+                "UPDATE thread_sessions SET last_activity = ? WHERE channel_id = ? AND thread_ts = ?",
+                (time.time(), channel_id, thread_ts),
+            )
+            logger.info(
+                f"[THREAD STATE] Restored stop_snapshot for thread {(channel_id, thread_ts)}: "
+                f"first_agent={first_agent}, remaining={remaining_after}, rounds={restored_rounds}"
+            )
+            return first_agent, remaining_after
 
     def register_cleanup_hook(self, hook: Any) -> None:
         """Registers a callback (channel_id: str, thread_ts: str) -> None for satellite state cleanup."""
@@ -765,6 +967,10 @@ class ThreadStateManager:
         DA1-09 (DEEP-213): with ``preserve_stop=True`` the ``stop_requested`` flag survives the
         cleanup (used on loop-stop exit) while ``thread_generations``, ``thread_context``, and
         ``source="thread_override"`` workflow snapshots remain intact.
+
+        Plan 293 invariant 3: with ``preserve_stop=True`` the resumable ``stop_snapshot`` also
+        survives (loop exited after detecting /stop); a normal round completion
+        (``preserve_stop=False``) clears it.
         """
         self._touch(channel_id, thread_ts)
         self._invalidate_thread_pauses(channel_id, thread_ts)
@@ -772,6 +978,8 @@ class ThreadStateManager:
         existing_snap = self.discussion.get_workflow_snapshot(channel_id, thread_ts)
         if not is_workflow_override(existing_snap):
             snap_updates["workflow_snapshot"] = None
+        if not preserve_stop:
+            snap_updates["stop_snapshot"] = None
         self.discussion._update_fields(
             channel_id,
             thread_ts,
@@ -869,6 +1077,35 @@ class ThreadStateManager:
 
     def clear_skill_priority_tiers(self, channel_id: str, thread_ts: str) -> None:
         self.discussion.clear_skill_priority_tiers(channel_id, thread_ts)
+
+    # --- Plan 293: in-flight tracking & resumable stop_snapshot delegation ---
+    def mark_agent_in_flight(self, channel_id: str, thread_ts: str, agent_key: str) -> None:
+        self.discussion.mark_agent_in_flight(channel_id, thread_ts, agent_key)
+
+    def clear_agent_in_flight(self, channel_id: str, thread_ts: str, agent_key: str) -> None:
+        self.discussion.clear_agent_in_flight(channel_id, thread_ts, agent_key)
+
+    def pop_in_flight_agents(self, channel_id: str, thread_ts: str) -> list[str]:
+        return self.discussion.pop_in_flight_agents(channel_id, thread_ts)
+
+    def mark_scatter_agent_completed(self, channel_id: str, thread_ts: str, agent_key: str) -> None:
+        self.discussion.mark_scatter_agent_completed(channel_id, thread_ts, agent_key)
+
+    def pop_completed_scatter_agents(self, channel_id: str, thread_ts: str) -> set[str]:
+        return self.discussion.pop_completed_scatter_agents(channel_id, thread_ts)
+
+    def clear_completed_scatter_agents(self, channel_id: str, thread_ts: str) -> None:
+        self.discussion.clear_completed_scatter_agents(channel_id, thread_ts)
+
+    def get_stop_snapshot(self, channel_id: str, thread_ts: str) -> dict[str, Any] | None:
+        return self.discussion.get_stop_snapshot(channel_id, thread_ts)
+
+    def set_stop_snapshot(self, channel_id: str, thread_ts: str, snapshot: dict[str, Any] | None) -> None:
+        self._touch(channel_id, thread_ts)
+        self.discussion.set_stop_snapshot(channel_id, thread_ts, snapshot)
+
+    def clear_stop_snapshot(self, channel_id: str, thread_ts: str) -> None:
+        self.discussion.clear_stop_snapshot(channel_id, thread_ts)
 
     def get_round_evidence(self, channel_id: str, thread_ts: str) -> list[Any]:
         """Returns all shared evidence items recorded for this thread."""

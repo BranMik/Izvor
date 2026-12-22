@@ -4,10 +4,12 @@ import json
 import logging
 import random
 import sqlite3
+import threading
 import time
 from typing import Any, TypeVar
 
 from core.database import get_connection, get_db_transaction
+from orchestration.state.context_store import _safe_json
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -23,6 +25,12 @@ class DiscussionStateStore:
 
     def __init__(self) -> None:
         self.active_thread_tasks: dict[tuple[str, str], asyncio.Task] = {}
+        # Plan 293: thread-safe in-memory tracking of agents currently executing a turn
+        # (in-flight) and scatter-branch agents that already completed, so a user-initiated
+        # /stop can capture the interrupted speaker(s) first in the resumable stop_snapshot.
+        self._in_flight_lock = threading.RLock()
+        self._in_flight_agents: dict[tuple[str, str], list[str]] = {}
+        self._completed_scatter_agents: dict[tuple[str, str], set[str]] = {}
 
     def _get_row(self, channel_id: str, thread_ts: str) -> dict[str, Any] | None:
         try:
@@ -31,7 +39,7 @@ class DiscussionStateStore:
                 cursor.execute(
                     "SELECT status, remaining_agents, custom_flow, stop_requested, rounds, round_sequence, initial_prompt, "
                     "active_prompt, is_pure_skill_task, workflow_snapshot, open_debate, consensus_reached, convergence_speakers, "
-                    "skill_priority_tiers, created_at, last_activity, last_user_event_ts, initiator_user_id "
+                    "skill_priority_tiers, stop_snapshot, created_at, last_activity, last_user_event_ts, initiator_user_id "
                     "FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?",
                     (channel_id, thread_ts),
                 )
@@ -55,7 +63,8 @@ class DiscussionStateStore:
                 cursor.execute(
                     "SELECT status, remaining_agents, custom_flow, stop_requested, rounds, round_sequence, "
                     "initial_prompt, active_prompt, is_pure_skill_task, workflow_snapshot, open_debate, "
-                    "consensus_reached, convergence_speakers, skill_priority_tiers, created_at, last_user_event_ts, initiator_user_id "
+                    "consensus_reached, convergence_speakers, skill_priority_tiers, stop_snapshot, "
+                    "created_at, last_user_event_ts, initiator_user_id "
                     "FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?",
                     (channel_id, thread_ts),
                 )
@@ -76,6 +85,7 @@ class DiscussionStateStore:
                     "consensus_reached": 0,
                     "convergence_speakers": "[]",
                     "skill_priority_tiers": "[]",
+                    "stop_snapshot": None,
                     "created_at": now,
                     "last_user_event_ts": None,
                     "initiator_user_id": None,
@@ -99,6 +109,7 @@ class DiscussionStateStore:
                     or data["consensus_reached"] == 1
                     or data["convergence_speakers"] not in (None, "[]", "")
                     or data["skill_priority_tiers"] not in (None, "[]", "")
+                    or data.get("stop_snapshot") is not None
                 )
 
                 if not has_data:
@@ -116,7 +127,8 @@ class DiscussionStateStore:
                                 stop_requested = 0, rounds = 0, round_sequence = '[]',
                                 initial_prompt = NULL, active_prompt = NULL, is_pure_skill_task = 0,
                                 workflow_snapshot = NULL, open_debate = 0, consensus_reached = 0,
-                                convergence_speakers = '[]', skill_priority_tiers = '[]', last_activity = ?
+                                convergence_speakers = '[]', skill_priority_tiers = '[]',
+                                stop_snapshot = NULL, last_activity = ?
                             WHERE channel_id = ? AND thread_ts = ?
                             """,
                             (now, channel_id, thread_ts),
@@ -132,8 +144,8 @@ class DiscussionStateStore:
                             stop_requested, rounds, round_sequence, initial_prompt,
                             active_prompt, is_pure_skill_task, workflow_snapshot, open_debate,
                             consensus_reached, convergence_speakers, skill_priority_tiers,
-                            created_at, last_activity, last_user_event_ts, initiator_user_id
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            stop_snapshot, created_at, last_activity, last_user_event_ts, initiator_user_id
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         ON CONFLICT(channel_id, thread_ts) DO UPDATE SET
                             status = excluded.status,
                             remaining_agents = excluded.remaining_agents,
@@ -149,6 +161,7 @@ class DiscussionStateStore:
                             consensus_reached = excluded.consensus_reached,
                             convergence_speakers = excluded.convergence_speakers,
                             skill_priority_tiers = excluded.skill_priority_tiers,
+                            stop_snapshot = excluded.stop_snapshot,
                             last_activity = excluded.last_activity,
                             last_user_event_ts = excluded.last_user_event_ts,
                             initiator_user_id = excluded.initiator_user_id;
@@ -170,6 +183,7 @@ class DiscussionStateStore:
                             data["consensus_reached"],
                             data["convergence_speakers"],
                             data["skill_priority_tiers"],
+                            data.get("stop_snapshot"),
                             data["created_at"],
                             now,
                             data.get("last_user_event_ts"),
@@ -661,6 +675,78 @@ class DiscussionStateStore:
         """Clears the skill-authorized priority tiers for this thread."""
         self._update_fields(channel_id, thread_ts, skill_priority_tiers="[]")
 
+    # --- Plan 293: thread-safe in-flight / completed-scatter tracking (in-memory) ---
+    def mark_agent_in_flight(self, channel_id: str, thread_ts: str, agent_key: str) -> None:
+        """Marks an agent as currently executing a turn for this thread (deduplicated, ordered)."""
+        if not agent_key:
+            return
+        with self._in_flight_lock:
+            in_flight = self._in_flight_agents.setdefault((channel_id, thread_ts), [])
+            if agent_key not in in_flight:
+                in_flight.append(agent_key)
+
+    def clear_agent_in_flight(self, channel_id: str, thread_ts: str, agent_key: str) -> None:
+        """Removes an agent from the in-flight set (defensive cleanup when its turn ends)."""
+        if not agent_key:
+            return
+        with self._in_flight_lock:
+            in_flight = self._in_flight_agents.get((channel_id, thread_ts))
+            if in_flight is not None:
+                if agent_key in in_flight:
+                    in_flight.remove(agent_key)
+                if not in_flight:
+                    self._in_flight_agents.pop((channel_id, thread_ts), None)
+
+    def pop_in_flight_agents(self, channel_id: str, thread_ts: str) -> list[str]:
+        """Atomically drains and returns the ordered in-flight agent keys for this thread."""
+        with self._in_flight_lock:
+            return self._in_flight_agents.pop((channel_id, thread_ts), [])
+
+    def mark_scatter_agent_completed(self, channel_id: str, thread_ts: str, agent_key: str) -> None:
+        """Records a completed isolated-branch (scatter) agent so /stop never re-queues it."""
+        if not agent_key:
+            return
+        with self._in_flight_lock:
+            self._completed_scatter_agents.setdefault((channel_id, thread_ts), set()).add(agent_key)
+
+    def pop_completed_scatter_agents(self, channel_id: str, thread_ts: str) -> set[str]:
+        """Atomically drains and returns the completed scatter agent keys for this thread."""
+        with self._in_flight_lock:
+            return self._completed_scatter_agents.pop((channel_id, thread_ts), set())
+
+    def clear_completed_scatter_agents(self, channel_id: str, thread_ts: str) -> None:
+        """Clears the completed scatter agent set for this thread (e.g. when a scatter wave commits)."""
+        with self._in_flight_lock:
+            self._completed_scatter_agents.pop((channel_id, thread_ts), None)
+
+    # --- Plan 293: resumable /stop snapshot (SQLite stop_snapshot column) ---
+    def get_stop_snapshot(self, channel_id: str, thread_ts: str) -> dict[str, Any] | None:
+        """Returns the persisted stop_snapshot dict, restoring file_context.authorized_agents to a set."""
+        row = self._get_row(channel_id, thread_ts)
+        if row and row.get("stop_snapshot"):
+            try:
+                data = json.loads(row["stop_snapshot"])
+            except (json.JSONDecodeError, TypeError):
+                return None
+            if isinstance(data, dict):
+                file_context = data.get("file_context")
+                if isinstance(file_context, dict) and isinstance(file_context.get("authorized_agents"), list):
+                    file_context["authorized_agents"] = set(file_context["authorized_agents"])
+                return data
+        return None
+
+    def set_stop_snapshot(self, channel_id: str, thread_ts: str, snapshot: dict[str, Any] | None) -> None:
+        """Persists (or clears, when None) the resumable stop_snapshot JSON for this thread."""
+        serialized = _safe_json(snapshot) if snapshot is not None else None
+        self._update_fields(channel_id, thread_ts, stop_snapshot=serialized)
+        logger.info(
+            f"[DISCUSSION STORE] {'Set' if serialized is not None else 'Cleared'} stop_snapshot for {(channel_id, thread_ts)}"
+        )
+
+    def clear_stop_snapshot(self, channel_id: str, thread_ts: str) -> None:
+        """Clears the resumable stop_snapshot for this thread."""
+        self.set_stop_snapshot(channel_id, thread_ts, None)
+
     def clear_thread(
         self,
         channel_id: str,
@@ -670,6 +756,9 @@ class DiscussionStateStore:
     ) -> None:
         """Purges discussion state for this thread in a single atomic operation."""
         self.cancel_active_task(channel_id, thread_ts, skip_task=skip_task)
+        with self._in_flight_lock:
+            self._in_flight_agents.pop((channel_id, thread_ts), None)
+            self._completed_scatter_agents.pop((channel_id, thread_ts), None)
         try:
             with get_db_transaction(immediate=True) as conn:
                 conn.execute(
@@ -682,6 +771,9 @@ class DiscussionStateStore:
     def reset(self) -> None:
         """Resets all discussion states across all threads."""
         self.active_thread_tasks.clear()
+        with self._in_flight_lock:
+            self._in_flight_agents.clear()
+            self._completed_scatter_agents.clear()
         try:
             with get_db_transaction(immediate=True) as conn:
                 conn.execute("DELETE FROM thread_sessions")

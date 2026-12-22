@@ -36,6 +36,7 @@ BASELINE_SCHEMA_STATEMENTS = [
         last_user_event_ts REAL DEFAULT NULL,
         initiator_user_id TEXT DEFAULT NULL,
         skill_priority_tiers TEXT NOT NULL DEFAULT '[]',
+        stop_snapshot TEXT DEFAULT NULL,
         PRIMARY KEY (channel_id, thread_ts)
     );
     """,
@@ -422,6 +423,11 @@ SESSION_SKILL_PRIORITY_STATEMENTS = [
     "ALTER TABLE thread_sessions ADD COLUMN skill_priority_tiers TEXT NOT NULL DEFAULT '[]';",
 ]
 
+SESSION_STOP_SNAPSHOT_STATEMENTS = [
+    # 18. Resumable /stop snapshot for /continue and /resume
+    "ALTER TABLE thread_sessions ADD COLUMN stop_snapshot TEXT DEFAULT NULL;",
+]
+
 MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (1, "baseline_schema", BASELINE_SCHEMA_STATEMENTS),
     (2, "audit_anchors_and_indices", AUDIT_ANCHORS_STATEMENTS),
@@ -439,6 +445,7 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (14, "test_spend_ledger", TEST_SPEND_LEDGER_STATEMENTS),
     (15, "add_principal_event_ts_and_intermediate_msg_columns", PRINCIPAL_EVENT_TS_AND_INTERMEDIATE_MSG_STATEMENTS),
     (16, "thread_sessions_skill_priority_tiers", SESSION_SKILL_PRIORITY_STATEMENTS),
+    (17, "thread_sessions_stop_snapshot", SESSION_STOP_SNAPSHOT_STATEMENTS),
 ]
 
 

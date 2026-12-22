@@ -259,6 +259,32 @@ class TurnCheckpointStore:
             logger.debug(f"[CHECKPOINT] Failed listing active checkpoints for {channel_id}:{thread_ts}: {e}")
             return []
 
+    def list_active_checkpoint_agents(self, channel_id: str, thread_ts: str) -> list[str]:
+        """Plan 293: ordered, deduplicated agent_keys of unexpired PENDING/ACTIVE/RESUMING
+        checkpoints for the thread, so a /stop on a HITL- or circuit-breaker-paused thread
+        includes the paused agent in stop_snapshot.remaining_agents."""
+        now = time.time()
+        agents: list[str] = []
+        try:
+            with get_connection() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT agent_key FROM turn_checkpoints
+                    WHERE channel_id = ? AND thread_ts = ?
+                      AND status IN ('PENDING', 'ACTIVE', 'RESUMING')
+                      AND expires_at > ?
+                    ORDER BY created_at ASC;
+                    """,
+                    (channel_id, thread_ts, now),
+                ).fetchall()
+                for row in rows:
+                    agent_key = str(row["agent_key"])
+                    if agent_key and agent_key not in agents:
+                        agents.append(agent_key)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[CHECKPOINT] Failed listing active checkpoint agents for {channel_id}:{thread_ts}: {e}")
+        return agents
+
     def has_other_active_checkpoints(
         self,
         channel_id: str,
