@@ -601,7 +601,7 @@ def test_dead_action_py_removed_skill_registry_intact():
     assert skill_def is not None
     assert skill_def.action_handler is None
     assert skill_def.requires_admin is True
-    assert len(skill_registry.list_skills()) >= 27
+    assert len(skill_registry.list_skills()) >= 28
 
 
 # ---------------------------------------------------------------------------

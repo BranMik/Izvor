@@ -357,6 +357,35 @@ class SkillRegistry:
                 return True
         return False
 
+    def get_continue_slash_triggers(self) -> list[str]:
+        """Returns normalized slash triggers configured on the built-in continue_discussion skill."""
+        self.ensure_loaded()
+        continue_skill = self._skills.get("continue_discussion")
+        triggers: list[str] = []
+        if continue_skill is not None:
+            slash_list = continue_skill.triggers.get("slash") or []
+            if isinstance(slash_list, str):
+                slash_list = [slash_list]
+            for cmd in slash_list:
+                cleaned = str(cmd).strip().lower()
+                if cleaned:
+                    if not cleaned.startswith("/"):
+                        cleaned = f"/{cleaned}"
+                    triggers.append(cleaned)
+        return triggers or ["/continue", "/resume"]
+
+    def is_continue_command(self, raw_text: str) -> bool:
+        """Detects if raw_text contains an explicit continue/resume slash command configured on the `continue_discussion` skill."""
+        if not raw_text:
+            return False
+
+        continue_triggers = self.get_continue_slash_triggers()
+        for cmd in continue_triggers:
+            pattern = rf"{SLASH_CMD_LEFT_BOUNDARY}{re.escape(cmd)}(?=[\s!.,;?]|$)"
+            if re.search(pattern, raw_text, re.IGNORECASE):
+                return True
+        return False
+
     def get_file_handler_skill(self) -> SkillDefinition | None:
         """Returns the skill configured to handle file attachments, or None."""
         self.ensure_loaded()

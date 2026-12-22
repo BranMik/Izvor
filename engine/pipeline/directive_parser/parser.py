@@ -48,6 +48,19 @@ def is_stop_command(raw_text: str) -> bool:
     return skill_registry.is_stop_command(raw_text)
 
 
+def is_continue_command(raw_text: str) -> bool:
+    """
+    Detects if raw_text contains an explicit continue/resume slash command configured on the `continue_discussion` skill.
+    """
+    if not raw_text:
+        return False
+    from core.registry import get_skill_registry
+
+    skill_registry = get_skill_registry()
+
+    return skill_registry.is_continue_command(raw_text)
+
+
 _CONTROL_AND_ANGLE_RE = re.compile(r"[\r\n\x00-\x1f\x7f<>]")
 MAX_MODIFIER_VALUE_LEN = 128
 
@@ -202,6 +215,12 @@ class ParsedDirectives:
     def is_stop(self) -> bool:
         return any(a.name == "stop_discussion" for a in self.actions)
 
+    @property
+    def is_continue(self) -> bool:
+        return any(
+            a.name == "continue_discussion" and getattr(a, "origin", "slash") == "slash" for a in self.actions
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "cleaned_prompt": self.cleaned_prompt,
@@ -224,6 +243,7 @@ class ParsedDirectives:
             "is_file_req": self.is_file_req,
             "target_filename": self.target_filename,
             "is_stop": self.is_stop,
+            "is_continue": self.is_continue,
         }
 
 
@@ -500,6 +520,9 @@ class DirectiveParser:
         def _is_exclusive_action(a_name: str) -> bool:
             if a_name in _STANDALONE_EXCLUSIVE_ACTIONS:
                 return True
+            if a_name == "continue_discussion":
+                # Bare /continue or /resume (no substantive prompt left) skips micro-LLM extraction
+                return not has_substantive_prompt(text_cleaned)
             try:
                 sk = (
                     skill_registry.resolve_skill(a_name)
@@ -631,7 +654,7 @@ class DirectiveParser:
                 )
                 if (
                     act_name
-                    and act_name not in ("stop_discussion", "exclude_agents", "include_agents")
+                    and act_name not in ("stop_discussion", "continue_discussion", "exclude_agents", "include_agents")
                     and not any(a.name == act_name for a in actions)
                 ):
                     actions.append(ActionDirective(name=act_name, params=act_params, origin=act_origin))
