@@ -275,3 +275,85 @@ async def test_publish_app_home_sanitizes_blocks_and_deduplicates_hashes():
         reset_slack_async_client()
         reset_token()
 
+
+def test_plan291_webhook_stop_directly_after_bot_mention_stops_without_dispatch():
+    """Plan 291 incident regression: `<@U0BR4EH6XMY>/stop` (no space, exact log text) must trigger
+    request_stop_async exactly once and must NOT dispatch a new discussion task."""
+    from adapters.slack.events import PROCESSED_EVENTS
+
+    PROCESSED_EVENTS.clear()
+    client = TestClient(app)
+
+    def _close_coro(channel_id: str, thread_ts: str, coro):
+        coro.close()
+
+    payload = {
+        "type": "event_callback",
+        "authorizations": [{"user_id": "U0BR4EH6XMY"}],
+        "event": {
+            "type": "message",
+            "channel": "C0BQGUCKVPE",
+            "user": "U_HUMAN",
+            "ts": "1797889934.000100",
+            "thread_ts": "1797889933.080309",
+            "text": "<@U0BR4EH6XMY>/stop",
+        },
+    }
+    with (
+        patch("adapters.slack.events.verify_slack_signature", return_value=True),
+        patch(
+            "adapters.slack.events.thread_state_manager.request_stop_async", new_callable=AsyncMock
+        ) as mock_stop,
+        patch(
+            "adapters.slack.events.thread_state_manager.dispatch_discussion_task", side_effect=_close_coro
+        ) as mock_dispatch,
+    ):
+        resp = client.post("/slack/events", json=payload)
+        assert resp.status_code == 200
+        mock_stop.assert_awaited_once_with("C0BQGUCKVPE", "1797889933.080309")
+        assert mock_dispatch.call_count == 0
+
+    PROCESSED_EVENTS.clear()
+
+
+def test_plan291_webhook_url_wrapped_stop_inside_mention_dispatches_normally():
+    """Negative boundary: `<https://example.com>/stop` inside a mention message is NOT a stop
+    command — request_stop_async must not be called and the message must dispatch once."""
+    from adapters.slack.events import PROCESSED_EVENTS
+
+    PROCESSED_EVENTS.clear()
+    client = TestClient(app)
+
+    def _close_coro(channel_id: str, thread_ts: str, coro):
+        coro.close()
+
+    payload = {
+        "type": "event_callback",
+        "authorizations": [{"user_id": "U0BR4EH6XMY"}],
+        "event": {
+            "type": "message",
+            "channel": "C0BQGUCKVPE",
+            "user": "U_HUMAN",
+            "ts": "1797889937.000300",
+            "thread_ts": "1797889936.080309",
+            "text": "<@U0BR4EH6XMY> see <https://example.com>/stop",
+        },
+    }
+    with (
+        patch("adapters.slack.events.verify_slack_signature", return_value=True),
+        patch(
+            "adapters.slack.events.thread_state_manager.request_stop_async", new_callable=AsyncMock
+        ) as mock_stop,
+        patch(
+            "adapters.slack.events.thread_state_manager.dispatch_discussion_task", side_effect=_close_coro
+        ) as mock_dispatch,
+    ):
+        resp = client.post("/slack/events", json=payload)
+        assert resp.status_code == 200
+        assert mock_stop.await_count == 0
+        assert mock_dispatch.call_count == 1
+        assert mock_dispatch.call_args.kwargs["channel_id"] == "C0BQGUCKVPE"
+        assert mock_dispatch.call_args.kwargs["thread_ts"] == "1797889936.080309"
+
+    PROCESSED_EVENTS.clear()
+

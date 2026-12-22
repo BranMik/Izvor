@@ -184,6 +184,29 @@ def _is_trusted_proxy_peer(host: str, cidrs_raw: str) -> bool:
     return False
 
 
+def _is_trust_proxy_headers_enabled(env: Mapping[str, str] | None) -> bool:
+    """Resolves TRUST_PROXY_HEADERS honoring env mapping, DI override, then process env (fail closed)."""
+    if env is not None:
+        return env.get("TRUST_PROXY_HEADERS", "false").lower() in ("1", "true", "yes")
+    if _trust_proxy_headers_override is not None:
+        return _trust_proxy_headers_override
+    return os.environ.get("TRUST_PROXY_HEADERS", "false").lower() in ("1", "true", "yes")
+
+
+def is_trusted_proxy_request(
+    fallback_host: str,
+    env: Mapping[str, str] | None = None,
+) -> bool:
+    """
+    Returns True only when TRUST_PROXY_HEADERS is enabled AND the TCP peer (fallback_host)
+    is itself a trusted proxy IP inside the effective TRUSTED_PROXY_CIDRS.
+    Single source of truth for proxy trust shared by client-IP extraction and origin checks.
+    """
+    if not _is_trust_proxy_headers_enabled(env):
+        return False
+    return _is_trusted_proxy_peer(fallback_host, _get_effective_cidrs(env))
+
+
 def _extract_rightmost_untrusted_xff(xff: str, trusted_networks: list[_IPNetwork]) -> str | None:
     """Returns the rightmost untrusted valid IP from an X-Forwarded-For chain, or None."""
     hops = [h.strip() for h in xff.split(",") if h.strip()]
@@ -212,13 +235,7 @@ def _extract_client_ip(
     (fallback_host) is itself a trusted proxy IP inside TRUSTED_PROXY_CIDRS.
     Only the single header selected by TRUSTED_IP_HEADER is read (fail closed).
     """
-    if env is not None:
-        trust_proxy = env.get("TRUST_PROXY_HEADERS", "false").lower() in ("1", "true", "yes")
-    elif _trust_proxy_headers_override is not None:
-        trust_proxy = _trust_proxy_headers_override
-    else:
-        trust_proxy = os.environ.get("TRUST_PROXY_HEADERS", "false").lower() in ("1", "true", "yes")
-    if not trust_proxy:
+    if not _is_trust_proxy_headers_enabled(env):
         return fallback_host
 
     effective_cidrs = _get_effective_cidrs(env)

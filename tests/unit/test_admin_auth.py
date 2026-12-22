@@ -251,3 +251,260 @@ def test_verify_admin_basic_auth_proxy_ip_extraction_prevents_tunnel_collapse(cl
         config.set_admin_credentials_override(None, None)
         ip_rate_limiter.reset()
 
+
+def _basic_auth_headers(user: str = "testadmin", pw: str = "secret123") -> dict:
+    creds = base64.b64encode(f"{user}:{pw}".encode()).decode("ascii")
+    return {"Authorization": f"Basic {creds}"}
+
+
+def _make_request(
+    method: str,
+    path: str,
+    headers: dict[str, str],
+    client_host: str = "127.0.0.1",
+    scheme: str = "http",
+    server: tuple = ("testserver", 80),
+):
+    from starlette.requests import Request
+
+    raw_headers = [(k.lower().encode("latin-1"), v.encode("latin-1")) for k, v in headers.items()]
+    scope = {
+        "type": "http",
+        "http_version": "1.1",
+        "method": method,
+        "scheme": scheme,
+        "path": path,
+        "raw_path": path.encode("latin-1"),
+        "query_string": b"",
+        "root_path": "",
+        "headers": raw_headers,
+        "client": (client_host, 50000),
+        "server": server,
+    }
+    return Request(scope)
+
+
+def test_normalize_host_authority_default_ports_and_ipv6():
+    from api.dependencies import _normalize_host_authority
+
+    assert _normalize_host_authority("Example.COM:443", "https") == "example.com"
+    assert _normalize_host_authority("example.com:443", "http") == "example.com:443"
+    assert _normalize_host_authority("testserver:80", "http") == "testserver"
+    assert _normalize_host_authority("testserver", "http") == "testserver"
+    assert _normalize_host_authority("[::1]:8000", "http") == "[::1]:8000"
+    assert _normalize_host_authority("[::1]:80", "http") == "[::1]"
+    assert _normalize_host_authority("  Host.EXAMPLE  ", "https") == "host.example"
+    # Malformed / hostile authorities fail closed to None
+    assert _normalize_host_authority("", "http") is None
+    assert _normalize_host_authority("exa mple.com", "http") is None
+    assert _normalize_host_authority("user@example.com", "http") is None
+    assert _normalize_host_authority("example.com:abc", "http") is None
+    assert _normalize_host_authority("[::1", "http") is None
+    assert _normalize_host_authority("a:b:c", "http") is None
+
+
+def test_is_trusted_proxy_request_honors_overrides():
+    from core.slack_security import is_trusted_proxy_request, set_trust_proxy_headers_override, set_trusted_proxy_cidrs_override
+
+    set_trust_proxy_headers_override(False)
+    try:
+        assert is_trusted_proxy_request("127.0.0.1") is False
+    finally:
+        set_trust_proxy_headers_override(None)
+
+    set_trust_proxy_headers_override(True)
+    set_trusted_proxy_cidrs_override("127.0.0.1/8,::1/128")
+    try:
+        assert is_trusted_proxy_request("127.0.0.1") is True
+        assert is_trusted_proxy_request("::1") is True
+        assert is_trusted_proxy_request("198.51.100.99") is False
+        assert is_trusted_proxy_request("testclient") is False
+    finally:
+        set_trust_proxy_headers_override(None)
+        set_trusted_proxy_cidrs_override(None)
+
+
+def test_verify_admin_request_origin_unit_matrix():
+    """Direct Request-level checks: safe methods pass; browser cross-origin headers reject;
+    trusted-proxy X-Forwarded-Host is honored only for trusted peers (fail closed)."""
+    import pytest as _pytest
+    from fastapi import HTTPException
+
+    from api.dependencies import verify_admin_request_origin
+    from core.slack_security import set_trust_proxy_headers_override, set_trusted_proxy_cidrs_override
+
+    set_trust_proxy_headers_override(True)
+    set_trusted_proxy_cidrs_override("127.0.0.1/8,::1/128")
+    try:
+        # Safe method unaffected even with cross-site headers
+        req = _make_request("GET", "/api/skills", {"host": "testserver", "sec-fetch-site": "cross-site", "origin": "https://evil.example"})
+        verify_admin_request_origin(req)  # no exception
+
+        # Trusted proxy peer: X-Forwarded-Host honored
+        req = _make_request(
+            "POST", "/api/rag/reconcile",
+            {
+                "host": "internal.lan",
+                "x-forwarded-host": "public.example",
+                "x-forwarded-proto": "https",
+                "sec-fetch-site": "same-origin",
+                "origin": "https://public.example",
+            },
+            client_host="127.0.0.1",
+        )
+        verify_admin_request_origin(req)  # no exception
+
+        # Same but untrusted peer: X-Forwarded-Host ignored -> origin host mismatch -> 403
+        req = _make_request(
+            "POST", "/api/rag/reconcile",
+            {
+                "host": "internal.lan",
+                "x-forwarded-host": "public.example",
+                "x-forwarded-proto": "https",
+                "origin": "https://public.example",
+            },
+            client_host="198.51.100.99",
+        )
+        with _pytest.raises(HTTPException) as exc_info:
+            verify_admin_request_origin(req)
+        assert exc_info.value.status_code == 403
+
+        # Origin: null rejected
+        req = _make_request("POST", "/api/rag/reconcile", {"host": "testserver", "origin": "null"})
+        with _pytest.raises(HTTPException) as exc_info:
+            verify_admin_request_origin(req)
+        assert exc_info.value.status_code == 403
+
+        # Default port normalization: Host testserver vs Origin http://testserver:80
+        req = _make_request("POST", "/api/x", {"host": "testserver", "origin": "http://testserver:80"})
+        verify_admin_request_origin(req)
+
+        # HTTPS default port: Host example.com:443 vs Origin https://example.com
+        req = _make_request(
+            "POST", "/api/x",
+            {"host": "example.com:443", "origin": "https://example.com"},
+            scheme="https", server=("example.com", 443),
+        )
+        verify_admin_request_origin(req)
+
+        # No browser headers at all -> passes (non-browser clients)
+        req = _make_request("DELETE", "/api/threads/C1/1.0", {"host": "testserver"})
+        verify_admin_request_origin(req)
+
+        # Referer fallback when Origin absent
+        req = _make_request("POST", "/api/x", {"host": "testserver", "referer": "http://testserver/page"})
+        verify_admin_request_origin(req)
+        req = _make_request("POST", "/api/x", {"host": "testserver", "referer": "https://evil.example/page"})
+        with _pytest.raises(HTTPException):
+            verify_admin_request_origin(req)
+    finally:
+        set_trust_proxy_headers_override(None)
+        set_trusted_proxy_cidrs_override(None)
+
+
+def test_admin_csrf_negative_requests_blocked_with_audit_event(client):
+    """F-1: Mutating /api/* routes reject cross-origin browser requests with 403 +
+    ADMIN_CSRF_BLOCKED audit event; the underlying action is never executed."""
+    from unittest.mock import AsyncMock, patch
+
+    from api.dependencies import get_rag_sync_engine
+    from core.slack_security import set_trust_proxy_headers_override, set_trusted_proxy_cidrs_override
+    import main
+
+    config.set_admin_credentials_override("testadmin", "secret123")
+    set_trust_proxy_headers_override(True)
+    set_trusted_proxy_cidrs_override("127.0.0.1/8,::1/128")
+    logged_events = []
+
+    def mock_log_event(**kwargs):
+        logged_events.append(kwargs)
+        return kwargs
+
+    mock_engine = AsyncMock()
+    mock_engine.reconcile = AsyncMock(return_value={"reconciled": 1})
+    main.app.dependency_overrides[get_rag_sync_engine] = lambda: mock_engine
+    try:
+        with patch("services.audit_logger.log_audit_event", side_effect=mock_log_event):
+            base = _basic_auth_headers()
+            cross_site_headers = [
+                {"Sec-Fetch-Site": "cross-site"},
+                {"Sec-Fetch-Site": "same-site"},
+                {"Origin": "https://evil.example"},
+                {"Origin": "null"},
+                {"Referer": "https://evil.example/page"},
+                # Spoofed X-Forwarded-Host from untrusted TestClient peer ("testclient" is not an IP)
+                {"X-Forwarded-Host": "trusted.example", "Origin": "https://trusted.example"},
+            ]
+            for extra in cross_site_headers:
+                headers = {**base, **extra}
+                r = client.post("/api/rag/reconcile", headers=headers)
+                assert r.status_code == 403, f"headers={extra} body={r.text}"
+                assert r.json()["detail"] == "Cross-origin state-changing request rejected"
+
+                r_del = client.delete("/api/threads/C1/1.0", headers=headers)
+                assert r_del.status_code == 403, f"headers={extra}"
+
+            # Reconcile must never have been invoked
+            mock_engine.reconcile.assert_not_called()
+
+            blocked = [e for e in logged_events if e.get("event_type") == "ADMIN_CSRF_BLOCKED"]
+            assert len(blocked) >= len(cross_site_headers)
+            for ev in blocked:
+                assert ev["severity"] == "CRITICAL"
+                assert ev["status"] == "BLOCKED"
+                assert ev["target"] == "/api/*"
+                assert "reason" in ev["details"]
+                assert ev["details"]["client_ip"]
+    finally:
+        main.app.dependency_overrides.pop(get_rag_sync_engine, None)
+        set_trust_proxy_headers_override(None)
+        set_trusted_proxy_cidrs_override(None)
+        config.set_admin_credentials_override(None, None)
+
+
+def test_admin_csrf_positive_same_origin_and_cli_requests_allowed(client):
+    """F-1: Valid Basic auth + same-origin/no browser headers -> 200 on POST /api/rag/reconcile."""
+    from unittest.mock import AsyncMock
+
+    from api.dependencies import get_rag_sync_engine
+    import main
+
+    config.set_admin_credentials_override("testadmin", "secret123")
+    mock_engine = AsyncMock()
+    mock_engine.reconcile = AsyncMock(return_value={"reconciled": 3})
+    main.app.dependency_overrides[get_rag_sync_engine] = lambda: mock_engine
+    try:
+        base = _basic_auth_headers()
+        allowed_headers = [
+            {},  # curl / CI client: no Sec-Fetch-Site/Origin/Referer
+            {"Sec-Fetch-Site": "same-origin", "Origin": "http://testserver"},
+            {"Sec-Fetch-Site": "same-origin", "Origin": "http://testserver:80"},  # default port normalization
+            {"Sec-Fetch-Site": "none"},
+            {"Referer": "http://testserver/admin"},
+        ]
+        for extra in allowed_headers:
+            headers = {**base, **extra}
+            r = client.post("/api/rag/reconcile", headers=headers)
+            assert r.status_code == 200, f"headers={extra} body={r.text}"
+            assert r.json()["status"] == "reconciliation_complete"
+        assert mock_engine.reconcile.call_count == len(allowed_headers)
+    finally:
+        main.app.dependency_overrides.pop(get_rag_sync_engine, None)
+        config.set_admin_credentials_override(None, None)
+
+
+def test_admin_csrf_safe_methods_unaffected(client):
+    """F-1 boundary: GET /api/skills with cross-site browser headers still returns 200."""
+    config.set_admin_credentials_override("testadmin", "secret123")
+    try:
+        headers = {
+            **_basic_auth_headers(),
+            "Sec-Fetch-Site": "cross-site",
+            "Origin": "https://evil.example",
+        }
+        r = client.get("/api/skills", headers=headers)
+        assert r.status_code == 200
+        assert "skills" in r.json()
+    finally:
+        config.set_admin_credentials_override(None, None)
+

@@ -17,6 +17,7 @@ from config_store.startup_diagnostics import startup_diagnostics
 from core.domain import ToolPrincipal
 from core.paths import ENGINE_SKILLS_DIR, SKILLS_DIR
 from core.registry import set_skill_registry_provider
+from core.slash_boundary import SLASH_CMD_LEFT_BOUNDARY
 from prompts.builder import render_prompt_template
 from services.local_tools import execute_local_tool
 from skills.parser import (
@@ -351,7 +352,7 @@ class SkillRegistry:
 
         stop_triggers = self.get_stop_slash_triggers()
         for cmd in stop_triggers:
-            pattern = rf"(?:^|\s){re.escape(cmd)}(?=[\s!.,;?]|$)"
+            pattern = rf"{SLASH_CMD_LEFT_BOUNDARY}{re.escape(cmd)}(?=[\s!.,;?]|$)"
             if re.search(pattern, raw_text, re.IGNORECASE):
                 return True
         return False
@@ -961,6 +962,7 @@ class SkillRegistry:
         ttl_hours: float | None = None,
         agent_name: Any = "",
         token_mapping: dict[str, str] | None = None,
+        authorized_agents: set[str] | list[str] | None = None,
     ) -> str:
         """Asynchronously dispatches tool execution with fail-closed authorization."""
         self.ensure_loaded()
@@ -1018,6 +1020,7 @@ class SkillRegistry:
             arguments,
             agent_name=agent_name,
             authorized_skills=list(effective_authorized_skills),
+            authorized_agents=authorized_agents,
         )
 
 

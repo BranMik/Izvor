@@ -1,6 +1,8 @@
 #!/bin/sh
 # Tracked pre-push hook: runs the full CI suite (scripts/ci_checks.py --stage all)
 # inside a hermetic, clean Linux checkout of every pushed commit.
+# Direct pushes to refs/heads/main are rejected fail-fast below, before any
+# WSL2/Linux CI dispatch.
 #
 #   Windows (MINGW*/MSYS*/CYGWIN*): pipes `git archive --format=tar` of each pushed
 #     oid into WSL2 (`wsl.exe -d "${IZVOR_WSL_DISTRO:-Ubuntu}"`) and fails closed if
@@ -10,11 +12,14 @@
 #     re-parses it.
 #   Native Linux/WSL/macOS: pipes `git archive --format=tar` directly into bash.
 #
-# Inside the Linux side the tar stream is extracted to a fresh
-# /tmp/izvor-prepush-XXXXXX work dir (trap-cleaned), a minimal git index is
-# initialized (git init -q && git add -f -A), an exclusive flock serializes
-# concurrent pushes against the cached Linux venv $HOME/.cache/izvor-prepush-venv,
-# and a scrubbed environment (env -i) runs `uv sync --frozen --group dev` plus
+# Inside the Linux side the tar stream is extracted into a fresh, trap-cleaned
+# disk-backed $HOME/.cache/izvor-prepush/run-XXXXXX/{work,tmp} directory (with
+# TMPDIR, TEMP, and TMP pointed at .../tmp so neither the extracted snapshot nor
+# pytest/uv temp files can exhaust a small /tmp tmpfs such as WSL2's 1.9 GB
+# /tmp), a minimal git index is initialized (git init -q && git add -f -A), an
+# exclusive flock serializes concurrent pushes against the cached Linux venv
+# $HOME/.cache/izvor-prepush-venv, and a scrubbed environment (env -i) runs
+# `uv sync --frozen --group dev` plus
 # `uv run --no-sync python scripts/ci_checks.py --stage all`.
 #
 # Activate locally:   git config --local core.hooksPath .githooks
@@ -38,13 +43,16 @@ set -euo pipefail
 OID="${1:?pre-push runner: missing commit oid argument}"
 SKIP_AUDIT="${2:-0}"
 PYTEST_WORKERS="${3:-}"
-WORK_DIR="$(mktemp -d /tmp/izvor-prepush-XXXXXX)"
-trap 'rm -rf "$WORK_DIR"' EXIT INT TERM
+mkdir -p "$HOME/.cache/izvor-prepush"
+RUN_ROOT="$(mktemp -d "$HOME/.cache/izvor-prepush/run-XXXXXX")"
+trap 'rm -rf "$RUN_ROOT"' EXIT INT TERM
+WORK_DIR="$RUN_ROOT/work"
+RUN_TMP="$RUN_ROOT/tmp"
+mkdir -p "$WORK_DIR" "$RUN_TMP"
 tar -xf - -C "$WORK_DIR"
 cd "$WORK_DIR"
 git init -q
 git add -f -A
-mkdir -p "$HOME/.cache"
 VENV_DIR="$HOME/.cache/izvor-prepush-venv"
 LOCK_FILE="$HOME/.cache/izvor-prepush-venv.lock"
 exec 9>"$LOCK_FILE"
@@ -62,6 +70,9 @@ env -i \
     USER="${USER:-$(id -un)}" \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
+    TMPDIR="$RUN_TMP" \
+    TEMP="$RUN_TMP" \
+    TMP="$RUN_TMP" \
     UV_PROJECT_ENVIRONMENT="$VENV_DIR" \
     SKIP_PIP_AUDIT="$SKIP_AUDIT" \
     uv sync --frozen --group dev
@@ -72,6 +83,9 @@ env -i \
     USER="${USER:-$(id -un)}" \
     LANG=C.UTF-8 \
     LC_ALL=C.UTF-8 \
+    TMPDIR="$RUN_TMP" \
+    TEMP="$RUN_TMP" \
+    TMP="$RUN_TMP" \
     UV_PROJECT_ENVIRONMENT="$VENV_DIR" \
     SKIP_PIP_AUDIT="$SKIP_AUDIT" \
     IZVOR_PYTEST_WORKERS="$PYTEST_WORKERS" \
@@ -87,6 +101,12 @@ if [ ! -t 0 ]; then
     has_non_delete=0
     while read -r local_ref local_oid remote_ref remote_oid || [ -n "${local_ref:-}" ]; do
         [ -n "${local_ref:-}" ] || continue
+        if [ "${remote_ref:-}" = "refs/heads/main" ]; then
+            echo "[pre-push] ERROR: Direct pushes to 'main' (refs/heads/main) are blocked." >&2
+            echo "[pre-push] Push to 'dev' (git push origin dev) and merge via Pull Request instead." >&2
+            echo "[pre-push] (Emergency bypass: git push --no-verify)" >&2
+            exit 1
+        fi
         has_refs=1
         if [ "${local_oid:-}" != "$ZERO40" ] && [ "${local_oid:-}" != "$ZERO64" ]; then
             has_non_delete=1

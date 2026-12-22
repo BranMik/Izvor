@@ -143,6 +143,12 @@ class ControlPlaneHandler:
             ctx.control.clarification_question = question
             ctx.output.halted = True
         elif fn_name == "signal_consensus_convergence":
+            if not is_convergence_fast_forward_enabled():
+                return json.dumps({
+                    "isError": True,
+                    "status": "rejected",
+                    "error": "Consensus convergence fast-forward is disabled by workspace settings.",
+                })
             summary = str(fn_args.get("summary_of_agreement", "")).strip()
             if not summary:
                 return json.dumps({

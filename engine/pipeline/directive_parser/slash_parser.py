@@ -7,18 +7,23 @@ declarative metadata (arg_type, param_name) defined in SKILL.md files.
 import re
 from typing import Any
 
+from core.slash_boundary import (
+    SLASH_CMD_LEFT_BOUNDARY,
+    slash_cmd_start,
+    strip_mentions_for_substantive_check,
+)
 from pipeline.entity_resolver import entity_resolver
 
 
 def has_substantive_prompt(text: str | None) -> bool:
     """
     Returns True if text contains substantive prompt characters beyond Slack user/bot
-    mentions (<@U...>), whitespace, or mention wrappers.
+    mentions (<@U...>, <@U...|label>), explicit app mentions (@Izvor/@app_mention),
+    whitespace, or mention wrappers.
     """
     if not text:
         return False
-    cleaned = re.sub(r"<@[A-Za-z0-9_]+>", " ", text).strip()
-    return bool(cleaned)
+    return bool(strip_mentions_for_substantive_check(text))
 
 
 def remove_command_span(text: str, start: int, end: int) -> str:
@@ -59,10 +64,10 @@ def parse_bare_flag(slash_cmd: str, text: str) -> tuple[bool, str]:
     if not text:
         return False, ""
 
-    pattern = re.compile(rf"(?:^|[\r\n\s]){re.escape(slash_cmd)}(?=[\s!.,;?]|$)", re.IGNORECASE)
+    pattern = re.compile(rf"{SLASH_CMD_LEFT_BOUNDARY}{re.escape(slash_cmd)}(?=[\s!.,;?]|$)", re.IGNORECASE)
     match = pattern.search(text)
     if match:
-        cleaned = remove_command_span(text, match.start(), match.end())
+        cleaned = remove_command_span(text, slash_cmd_start(match), match.end())
         return True, cleaned
     return False, text
 
@@ -82,7 +87,7 @@ def parse_int_or_off(
         return False, None, ""
 
     pattern = re.compile(
-        rf"(?:^|[\r\n\s]){re.escape(slash_cmd)}\s*[:=]?\s*(?:\[?(\d+)(?::(?:int|integer))?\]?|(off)\b)",
+        rf"{SLASH_CMD_LEFT_BOUNDARY}{re.escape(slash_cmd)}\s*[:=]?\s*(?:\[?(\d+)(?::(?:int|integer))?\]?|(off)\b)",
         re.IGNORECASE,
     )
     match = pattern.search(text)
@@ -96,14 +101,14 @@ def parse_int_or_off(
                 val = max(min_val, val)
             if max_val is not None:
                 val = min(max_val, val)
-        cleaned = remove_command_span(text, match.start(), match.end())
+        cleaned = remove_command_span(text, slash_cmd_start(match), match.end())
         return True, val, cleaned
 
     # Fallback: check if command was specified without arguments (e.g. /rounds)
-    bare_pattern = re.compile(rf"(?:^|[\r\n\s]){re.escape(slash_cmd)}(?=[\s:=]|$)", re.IGNORECASE)
+    bare_pattern = re.compile(rf"{SLASH_CMD_LEFT_BOUNDARY}{re.escape(slash_cmd)}(?=[\s:=]|$)", re.IGNORECASE)
     bare_match = bare_pattern.search(text)
     if bare_match:
-        cleaned = remove_command_span(text, bare_match.start(), bare_match.end())
+        cleaned = remove_command_span(text, slash_cmd_start(bare_match), bare_match.end())
         return True, None, cleaned
 
     return False, None, text
@@ -119,7 +124,7 @@ def parse_agent_list(slash_cmd: str, text: str) -> tuple[bool, list[str], bool, 
     if not text:
         return False, [], False, ""
 
-    off_pattern = re.compile(rf"(?:^|[\r\n\s]){re.escape(slash_cmd)}\s*[:=]?\s*off\b", re.IGNORECASE)
+    off_pattern = re.compile(rf"{SLASH_CMD_LEFT_BOUNDARY}{re.escape(slash_cmd)}\s*[:=]?\s*off\b", re.IGNORECASE)
     cleaned_text = text
     is_off = False
     matched_cmd = False
@@ -128,18 +133,18 @@ def parse_agent_list(slash_cmd: str, text: str) -> tuple[bool, list[str], bool, 
     if off_match:
         is_off = True
         matched_cmd = True
-        cleaned_text = remove_command_span(cleaned_text, off_match.start(), off_match.end())
+        cleaned_text = remove_command_span(cleaned_text, slash_cmd_start(off_match), off_match.end())
         return True, [], is_off, cleaned_text
 
     agents: list[str] = []
 
     while True:
-        cmd_match = re.search(rf"(?:^|[\r\n\s]){re.escape(slash_cmd)}(?=[\s:=]|$)", cleaned_text, re.IGNORECASE)
+        cmd_match = re.search(rf"{SLASH_CMD_LEFT_BOUNDARY}{re.escape(slash_cmd)}(?=[\s:=]|$)", cleaned_text, re.IGNORECASE)
         if not cmd_match:
             break
 
         matched_cmd = True
-        start_idx = cmd_match.start()
+        start_idx = slash_cmd_start(cmd_match)
         curr_idx = cmd_match.end()
 
         # Consume optional : or = and spaces immediately following slash_cmd
@@ -200,7 +205,7 @@ def parse_file_target(
         return False, None, ""
 
     cmd_pattern = re.compile(
-        rf"(?:^|[\r\n\s]){re.escape(slash_cmd)}(?:\s*[:=]\s*(\S+)|\s+\[([^\]]+)\]|\s+\(([^)]+)\)|\s+([\w\-.]+\.[a-zA-Z0-9]+))?",
+        rf"{SLASH_CMD_LEFT_BOUNDARY}{re.escape(slash_cmd)}(?![a-zA-Z0-9_-])(?:\s*[:=]\s*(\S+)|\s+\[([^\]]+)\]|\s+\(([^)]+)\)|\s+([\w\-.]+\.[a-zA-Z0-9]+))?",
         re.IGNORECASE,
     )
 
@@ -208,7 +213,7 @@ def parse_file_target(
     if match:
         target = next((g for g in match.groups() if g is not None), None)
         target_filename = target.strip("[]():,; \t") if target else None
-        cleaned = remove_command_span(text, match.start(), match.end())
+        cleaned = remove_command_span(text, slash_cmd_start(match), match.end())
         return True, target_filename, cleaned
 
     return False, None, text
@@ -223,14 +228,14 @@ def parse_token(slash_cmd: str, text: str) -> tuple[bool, str | None, str]:
         return False, None, ""
 
     pattern = re.compile(
-        rf"(?:^|[\r\n\s]){re.escape(slash_cmd)}(?![a-zA-Z0-9_-])\s*[:=]?\s*(?:/?\[?([a-zA-Z0-9_-]+)\]?|(all)\b)?",
+        rf"{SLASH_CMD_LEFT_BOUNDARY}{re.escape(slash_cmd)}(?![a-zA-Z0-9_-])\s*[:=]?\s*(?:/?\[?([a-zA-Z0-9_-]+)\]?|(all)\b)?",
         re.IGNORECASE,
     )
     match = pattern.search(text)
     if match:
         target_candidate = match.group(1) or match.group(2)
         target = target_candidate.strip().lower() if target_candidate else None
-        cleaned = remove_command_span(text, match.start(), match.end())
+        cleaned = remove_command_span(text, slash_cmd_start(match), match.end())
         return True, target, cleaned
 
     return False, None, text
@@ -246,11 +251,11 @@ def parse_single_agent_directive(slash_cmd: str, text: str) -> tuple[bool, str |
     if not text:
         return False, None, False, ""
 
-    cmd_match = re.search(rf"(?:^|[\r\n\s]){re.escape(slash_cmd)}(?=[\s:=]|$)", text, re.IGNORECASE)
+    cmd_match = re.search(rf"{SLASH_CMD_LEFT_BOUNDARY}{re.escape(slash_cmd)}(?=[\s:=]|$)", text, re.IGNORECASE)
     if not cmd_match:
         return False, None, False, text
 
-    start_idx = cmd_match.start()
+    start_idx = slash_cmd_start(cmd_match)
     curr_idx = cmd_match.end()
 
     delim_match = re.match(r"[ \t]*[:=]?[ \t]*", text[curr_idx:])
@@ -296,11 +301,11 @@ def parse_grant_skill(slash_cmd: str, text: str) -> tuple[bool, str, list[str], 
     if not text:
         return False, "", [], ""
 
-    cmd_match = re.search(rf"(?:^|[\r\n\s]){re.escape(slash_cmd)}(?=[\s:=]|$)", text, re.IGNORECASE)
+    cmd_match = re.search(rf"{SLASH_CMD_LEFT_BOUNDARY}{re.escape(slash_cmd)}(?=[\s:=]|$)", text, re.IGNORECASE)
     if not cmd_match:
         return False, "", [], text
 
-    start_idx = cmd_match.start()
+    start_idx = slash_cmd_start(cmd_match)
     curr_idx = cmd_match.end()
 
     delim_match = re.match(r"[ \t]*[:=]?[ \t]*", text[curr_idx:])
@@ -366,11 +371,11 @@ def parse_list(slash_cmd: str, text: str, known_items: set[str] | None = None) -
     if not text:
         return False, [], ""
 
-    cmd_match = re.search(rf"(?:^|[\r\n\s]){re.escape(slash_cmd)}(?=[\s:=]|$)", text, re.IGNORECASE)
+    cmd_match = re.search(rf"{SLASH_CMD_LEFT_BOUNDARY}{re.escape(slash_cmd)}(?=[\s:=]|$)", text, re.IGNORECASE)
     if not cmd_match:
         return False, [], text
 
-    start_idx = cmd_match.start()
+    start_idx = slash_cmd_start(cmd_match)
     curr_idx = cmd_match.end()
 
     delim_match = re.match(r"[ \t]*[:=]?[ \t]*", text[curr_idx:])
@@ -431,14 +436,14 @@ def parse_token_list(
         return False, [], ""
 
     cmd_match = re.search(
-        rf"(?:^|[\r\n\s]){re.escape(slash_cmd)}(?![a-zA-Z0-9_-])",
+        rf"{SLASH_CMD_LEFT_BOUNDARY}{re.escape(slash_cmd)}(?![a-zA-Z0-9_-])",
         text,
         re.IGNORECASE,
     )
     if not cmd_match:
         return False, [], text
 
-    start_idx = cmd_match.start()
+    start_idx = slash_cmd_start(cmd_match)
     curr_idx = cmd_match.end()
 
     delim_match = re.match(r"[ \t]*[:=]?[ \t]*", text[curr_idx:])
@@ -505,14 +510,14 @@ def parse_workflow_target(
         return False, None, ""
 
     cmd_match = re.search(
-        rf"(?:^|[\r\n\s]){re.escape(slash_cmd)}(?![a-zA-Z0-9_-])",
+        rf"{SLASH_CMD_LEFT_BOUNDARY}{re.escape(slash_cmd)}(?![a-zA-Z0-9_-])",
         text,
         re.IGNORECASE,
     )
     if not cmd_match:
         return False, None, text
 
-    start_idx = cmd_match.start()
+    start_idx = slash_cmd_start(cmd_match)
     curr_idx = cmd_match.end()
 
     # Consume optional same-line delimiter (never crossing newlines)
@@ -602,14 +607,14 @@ def parse_create_workflow_fixed(slash_cmd: str, text: str) -> tuple[bool, dict[s
         return False, None, ""
 
     cmd_match = re.search(
-        rf"(?:^|[\r\n\s]){re.escape(slash_cmd)}(?![a-zA-Z0-9_-])",
+        rf"{SLASH_CMD_LEFT_BOUNDARY}{re.escape(slash_cmd)}(?![a-zA-Z0-9_-])",
         text,
         re.IGNORECASE,
     )
     if not cmd_match:
         return False, None, text
 
-    start_idx = cmd_match.start()
+    start_idx = slash_cmd_start(cmd_match)
     curr_idx = cmd_match.end()
 
     # Consume optional same-line delimiter (never crossing newlines)
@@ -812,11 +817,11 @@ def strip_all_slash_commands(text: str) -> str:
             _, _, cleaned = parse_create_workflow_fixed(trigger, cleaned)
         else:
             pattern = re.compile(
-                rf"(?:^|[\r\n\s]){re.escape(trigger)}(?=[\s:=]|$)(?:\s*[:=]?\s*[^\s/]+)?",
+                rf"{SLASH_CMD_LEFT_BOUNDARY}{re.escape(trigger)}(?=[\s:=]|$)(?:\s*[:=]?\s*[^\s/]+)?",
                 re.IGNORECASE,
             )
             m = pattern.search(cleaned)
             if m:
-                cleaned = remove_command_span(cleaned, m.start(), m.end())
+                cleaned = remove_command_span(cleaned, slash_cmd_start(m), m.end())
 
     return cleaned

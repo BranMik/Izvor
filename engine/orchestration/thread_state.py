@@ -917,6 +917,7 @@ class ThreadStateManager:
         arguments: Any,
         result: str,
         agent_key: str,
+        scope_key: str | None = None,
     ) -> Any:
         """Adds verified tool execution result to the thread's round evidence store."""
         rounds = self.get_rounds(channel_id, thread_ts)
@@ -928,6 +929,7 @@ class ThreadStateManager:
             result=result,
             agent_key=agent_key,
             round_index=rounds,
+            scope_key=scope_key,
         )
 
 

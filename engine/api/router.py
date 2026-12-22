@@ -11,6 +11,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from api.dependencies import (
     get_rag_sync_engine,
     verify_admin_basic_auth,
+    verify_admin_request_origin,
     verify_docs_auth_in_production,
 )
 from api.schemas import (
@@ -29,7 +30,10 @@ from core.config import AGENTS_CONFIG
 logger = logging.getLogger(__name__)
 
 public_router = APIRouter(tags=["Public & Docs"])
-api_router = APIRouter(tags=["Admin API"])
+api_router = APIRouter(
+    tags=["Admin API"],
+    dependencies=[Depends(verify_admin_request_origin)],
+)
 
 
 @public_router.get("/", response_model=PublicHealthResponse)

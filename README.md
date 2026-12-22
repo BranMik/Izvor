@@ -41,7 +41,7 @@
 
 ## 1. System Definition
 
-**Izvor** (`v0.12.2`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation and Orchestration Platform for Slack** built on FastAPI, LiteLLM, SQLite (WAL mode), LanceDB + Tantivy hybrid RAG, and Microsoft Presidio privacy filters, with built-in client support for external Model Context Protocol (MCP) servers.
+**Izvor** (`v0.12.5`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation and Orchestration Platform for Slack** built on FastAPI, LiteLLM, SQLite (WAL mode), LanceDB + Tantivy hybrid RAG, and Microsoft Presidio privacy filters, with built-in client support for external Model Context Protocol (MCP) servers.
 
 Instead of relying on a single generic chatbot that is prone to sycophancy or narrow framing, Izvor orchestrates structured, multi-turn discussions among **multiple specialized debate personas** (17 default OOB, such as *Visionary*, *Innovator*, *Sceptic*, *Security Architect*, *ROI Strategist*, *Legal Advisor*, and *Tactician*) and **5 built-in system agents** (*Discussion Scribe*, *Internal Revisor*, *Dialectical Challenger*, *Arbitrator*, and *Pricing Agent*) directly inside Slack threads. Personas critique one another, dynamically nominate peers, invoke sandboxed tools, and synthesize actionable conclusions under strict cost, privacy, and security guardrails.
 
@@ -201,6 +201,7 @@ Copy your public HTTPS tunnel hostname (e.g., `https://izvor.yourdomain.com` or 
    GEMINI_API_KEY=your-gemini-api-key
    MISTRAL_API_KEY=your-mistral-api-key
    ```
+   **Production hardening:** on any internet-exposed deployment, set `ENVIRONMENT=production` (aliases `IZVOR_ENV`/`APP_ENV`), configure a strong `AUDIT_HMAC_SECRET` (or `AUDIT_HMAC_KEYS_JSON`), and change `ADMIN_USERNAME` away from the default `admin`. Production mode enforces HTTP Basic Auth on `/docs`, `/redoc`, and `/openapi.json`, and fails fast at startup if the audit HMAC secret is missing. Mutating `/api/*` endpoints additionally enforce same-origin browser checks (CSRF/origin validation) on top of Basic Auth.
    Your `.env` should contain at least the API keys for the models configured for system agents and platform defaults in [`config/settings/system_settings.json`](config/settings/system_settings.json) (`default_fast_model`, `default_reasoning_model`, and `rag.embedding_model`, which default to `GEMINI_API_KEY` and `MISTRAL_API_KEY` — also used by built-in system agents such as *DiscussionScribe*, *InternalRevisor*, *Challenger*, and *Arbitrator*). Default panel agents use Mistral, Gemini, Anthropic, and OpenAI models; if an agent's configured key is missing from `.env`, it automatically falls back to `default_reasoning_model` (if its key is present) or the first available model in `.env`, adding a brief fallback footer on the Slack message.
 2. Start the FastAPI server (so it can answer Slack's webhook `url_verification` challenge in Step 4):
    ```bash

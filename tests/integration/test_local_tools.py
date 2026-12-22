@@ -506,3 +506,239 @@ def test_local_tools_write_document_append_mode_and_validation():
     finally:
         system_settings_manager.set_max_write_bytes(orig_max_write, save=False)
         target.unlink(missing_ok=True)
+
+
+def test_is_same_resource_document_matching(tmp_path):
+    """F-4: is_same_resource_document matches resolved paths, agents_resources/ prefixes,
+    legacy file_name-only contexts, and fails closed on traversal/empty inputs."""
+    from services.local_tools import configure_paths, is_same_resource_document, reset_paths
+
+    configure_paths(agents_resources_dir=tmp_path)
+    try:
+        (tmp_path / "sub").mkdir(exist_ok=True)
+        (tmp_path / "sub" / "secret.txt").write_text("secret", encoding="utf-8")
+
+        ctx = {"rel_path": "sub/secret.txt", "file_name": "secret.txt"}
+        assert is_same_resource_document("sub/secret.txt", ctx) is True
+        assert is_same_resource_document("agents_resources/sub/secret.txt", ctx) is True
+        assert is_same_resource_document("agents_resources\\sub\\secret.txt", ctx) is True
+
+        # Different file does not match
+        assert is_same_resource_document("public.txt", ctx) is False
+        assert is_same_resource_document("sub/other.txt", ctx) is False
+        # Traversal and empty inputs fail closed
+        assert is_same_resource_document("../main.py", ctx) is False
+        assert is_same_resource_document("", ctx) is False
+        assert is_same_resource_document("sub/secret.txt", None) is False
+        assert is_same_resource_document("sub/secret.txt", "not-a-dict") is False
+        # Unresolvable context rel_path fails closed
+        assert is_same_resource_document("sub/secret.txt", {"rel_path": "../main.py"}) is False
+
+        # Legacy file_name-only fallback compares basenames
+        legacy = {"file_name": "secret.txt"}
+        assert is_same_resource_document("secret.txt", legacy) is True
+        assert is_same_resource_document("sub/secret.txt", legacy) is True
+        assert is_same_resource_document("public.txt", legacy) is False
+    finally:
+        reset_paths()
+
+
+@pytest.mark.anyio
+async def test_local_tools_read_document_authorized_agents_dispatch(tmp_path):
+    """F-4: execute_local_tool and SkillRegistry.execute_tool_async enforce the per-file
+    authorized_agents ACL on read_document; system principal and None ACL pass through."""
+    from core.domain import SYSTEM_PRINCIPAL, ToolPrincipal
+    from services.local_tools import configure_paths, execute_local_tool, reset_paths
+
+    configure_paths(agents_resources_dir=tmp_path)
+    try:
+        (tmp_path / "sub").mkdir(exist_ok=True)
+        (tmp_path / "sub" / "secret.txt").write_text("TOP SECRET", encoding="utf-8")
+
+        caller = ToolPrincipal(kind="agent", id="agent-10003")
+        skills = ["document_reader"]
+
+        # Agent not in authorized_agents -> permission denied
+        denied = await execute_local_tool(
+            "read_document", {"rel_path": "sub/secret.txt"},
+            agent_name=caller, authorized_skills=skills, authorized_agents={"agent-a"},
+        )
+        denied_json = json.loads(denied)
+        assert "Permission denied" in denied_json["error"]
+        assert "agent-10003" in denied_json["error"]
+
+        # Listed agent -> content returned
+        allowed = await execute_local_tool(
+            "read_document", {"rel_path": "sub/secret.txt"},
+            agent_name=caller, authorized_skills=skills, authorized_agents={"agent-10003"},
+        )
+        assert json.loads(allowed).get("content") == "TOP SECRET"
+
+        # System principal bypasses the per-file ACL
+        sys_res = await execute_local_tool(
+            "read_document", {"rel_path": "sub/secret.txt"},
+            agent_name=SYSTEM_PRINCIPAL, authorized_agents={"agent-a"},
+        )
+        assert json.loads(sys_res).get("content") == "TOP SECRET"
+
+        # authorized_agents=None -> unrestricted read as before
+        none_res = await execute_local_tool(
+            "read_document", {"rel_path": "sub/secret.txt"},
+            agent_name=caller, authorized_skills=skills, authorized_agents=None,
+        )
+        assert json.loads(none_res).get("content") == "TOP SECRET"
+
+        # Same enforcement through SkillRegistry.execute_tool_async
+        from core.registry import get_skill_registry
+
+        registry = get_skill_registry()
+        denied2 = await registry.execute_tool_async(
+            "read_document", {"rel_path": "sub/secret.txt"},
+            authorized_skills=skills, agent_name=caller, authorized_agents={"agent-a"},
+        )
+        assert "Permission denied" in json.loads(denied2)["error"]
+
+        allowed2 = await registry.execute_tool_async(
+            "read_document", {"rel_path": "sub/secret.txt"},
+            authorized_skills=skills, agent_name=caller, authorized_agents={"agent-10003"},
+        )
+        assert json.loads(allowed2).get("content") == "TOP SECRET"
+
+        none2 = await registry.execute_tool_async(
+            "read_document", {"rel_path": "sub/secret.txt"},
+            authorized_skills=skills, agent_name=caller, authorized_agents=None,
+        )
+        assert json.loads(none2).get("content") == "TOP SECRET"
+    finally:
+        reset_paths()
+
+
+@pytest.mark.anyio
+async def test_tool_loop_runner_read_document_acl_and_cache_isolation(tmp_path):
+    """F-4 end-to-end: ToolLoopRunner forwards the thread file ACL to read_document, bypasses
+    the shared wildcard evidence cache for ACL-restricted reads, stores their evidence under
+    the agent scope, and never leaks restricted content into shared round evidence."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from orchestration.protocols import PipelineDeps
+    from orchestration.stages.tool_loop_runner import ToolLoopRunner
+    from orchestration.thread_state import thread_state_manager
+    from orchestration.turn_pipeline import TurnContext
+    from services.local_tools import configure_paths, execute_local_tool, reset_paths
+
+    configure_paths(agents_resources_dir=tmp_path)
+    channel_id, thread_ts = "C_ACL", "500.1"
+    captured_calls: list[dict] = []
+
+    async def fake_execute_tool_async(tool_name, arguments, authorized_skills=None, expired_skills=None,
+                                      ttl_hours=None, agent_name=None, token_mapping=None, authorized_agents=None):
+        captured_calls.append({
+            "tool": tool_name,
+            "agent": getattr(agent_name, "id", str(agent_name)),
+            "authorized_agents": authorized_agents,
+        })
+        return await execute_local_tool(
+            tool_name, arguments, agent_name=agent_name,
+            authorized_skills=authorized_skills, authorized_agents=authorized_agents,
+        )
+
+    mock_reg = SimpleNamespace(
+        find_skill_for_tool=lambda fn: "document_reader" if fn in ("read_document", "list_documents") else fn,
+        get=lambda name: None,
+        execute_tool_async=fake_execute_tool_async,
+    )
+
+    async def mock_exec(func, kwargs, **rest):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="done", tool_calls=None))],
+            usage=None,
+        )
+
+    runner = ToolLoopRunner(PipelineDeps(llm_executor=mock_exec, skill_registry=mock_reg, max_tool_iterations=1))
+
+    def make_ctx(agent_key: str, tool_calls: list) -> TurnContext:
+        ctx = TurnContext(channel_id=channel_id, thread_ts=thread_ts, raw_text="read the file")
+        ctx.agent_key = agent_key
+        ctx.agent_cfg = {"model": "mistral/mistral-large-latest", "skills": ["document_reader"]}
+        ctx.messages = [{"role": "user", "content": "read the file"}]
+        ctx.turn_token_mapping = {}
+        initial_msg = SimpleNamespace(
+            content="reading",
+            tool_calls=tool_calls,
+            model_dump=lambda: {"role": "assistant", "content": "reading"},
+        )
+        return ctx, initial_msg
+
+    def make_tc(call_id: str, rel_path: str):
+        return SimpleNamespace(
+            id=call_id,
+            function=SimpleNamespace(name="read_document", arguments=json.dumps({"rel_path": rel_path})),
+        )
+
+    try:
+        (tmp_path / "sub").mkdir(exist_ok=True)
+        (tmp_path / "sub" / "secret.txt").write_text("TOP SECRET CONTENT", encoding="utf-8")
+        (tmp_path / "public.txt").write_text("public info", encoding="utf-8")
+
+        thread_state_manager.set_file_context(channel_id, thread_ts, {
+            "file_name": "secret.txt",
+            "rel_path": "sub/secret.txt",
+            "content": "TOP SECRET CONTENT",
+            "size": 18,
+            "truncated": False,
+            "authorized_agents": {"agent-a"},
+            "required_skill": "document_reader",
+        })
+
+        with patch("services.local_tools.is_agent_authorized_for_tool", return_value=True):
+            # 1. agent-a (authorized) reads the restricted doc -> succeeds, evidence scoped to agent-a
+            ctx_a, init_a = make_ctx("agent-a", [make_tc("call_a1", "sub/secret.txt")])
+            await runner.run(ctx_a, active_tools=[], agent_skills=["document_reader"],
+                             expired_thread_skills=[], thread_ttl_hours=1.0, initial_response_message=init_a)
+            secret_tool_msgs = [m for m in ctx_a.messages if m.get("role") == "tool"]
+            assert len(secret_tool_msgs) == 1
+            assert "TOP SECRET CONTENT" in secret_tool_msgs[0]["content"]
+            assert captured_calls[-1]["authorized_agents"] == {"agent-a"}
+
+            items = thread_state_manager.evidence.get_round_evidence(channel_id, thread_ts)
+            assert any(i.scope_key == "agent-a" and "TOP SECRET CONTENT" in i.result for i in items)
+            shared_block = thread_state_manager.format_round_evidence(channel_id, thread_ts)
+            assert shared_block is None or "TOP SECRET CONTENT" not in shared_block
+
+            # 2. agent-b (unauthorized) tries both path forms -> permission denied, NOT cached content
+            ctx_b, init_b = make_ctx("agent-b", [
+                make_tc("call_b1", "sub/secret.txt"),
+                make_tc("call_b2", "agents_resources/sub/secret.txt"),
+            ])
+            await runner.run(ctx_b, active_tools=[], agent_skills=["document_reader"],
+                             expired_thread_skills=[], thread_ttl_hours=1.0, initial_response_message=init_b)
+            b_tool_msgs = [m for m in ctx_b.messages if m.get("role") == "tool"]
+            assert len(b_tool_msgs) == 2
+            for m in b_tool_msgs:
+                assert "Permission denied" in m["content"]
+                assert "TOP SECRET CONTENT" not in m["content"]
+            assert all(c["authorized_agents"] == {"agent-a"} for c in captured_calls[-2:])
+
+            # Shared round evidence still contains no secret content
+            shared_block = thread_state_manager.format_round_evidence(channel_id, thread_ts)
+            assert shared_block is None or "TOP SECRET CONTENT" not in shared_block
+
+            # 3. agent-b reads an unrelated public file in the same thread -> succeeds, shared cache
+            ctx_c, init_c = make_ctx("agent-b", [make_tc("call_c1", "public.txt")])
+            await runner.run(ctx_c, active_tools=[], agent_skills=["document_reader"],
+                             expired_thread_skills=[], thread_ttl_hours=1.0, initial_response_message=init_c)
+            c_tool_msgs = [m for m in ctx_c.messages if m.get("role") == "tool"]
+            assert len(c_tool_msgs) == 1
+            assert "public info" in c_tool_msgs[0]["content"]
+            assert captured_calls[-1]["authorized_agents"] is None
+
+            items = thread_state_manager.evidence.get_round_evidence(channel_id, thread_ts)
+            assert any(i.scope_key == "*" and "public info" in i.result for i in items)
+            shared_block = thread_state_manager.format_round_evidence(channel_id, thread_ts)
+            assert shared_block is not None and "public info" in shared_block
+            assert "TOP SECRET CONTENT" not in shared_block
+    finally:
+        thread_state_manager.evidence.clear_thread_evidence(channel_id, thread_ts)
+        thread_state_manager.clear_file_context(channel_id, thread_ts)
+        reset_paths()

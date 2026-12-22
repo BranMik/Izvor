@@ -15,6 +15,7 @@ from config_store.agent_settings import settings_manager
 from core.config import AGENTS_CONFIG
 from core.models import OrchestrationMode
 from core.registry import set_initial_agents_provider
+from core.slash_boundary import strip_slack_user_mentions
 from pipeline.directive_parser.slash_parser import strip_all_slash_commands
 from pipeline.entity_resolver import (
     NOMINATION_TAG_REGEX,
@@ -160,7 +161,7 @@ def parse_agent_and_prompt(
         f"[ORCHESTRATOR] Current remaining agents for thread_key {thread_key}: {remaining}"
     )
     cleaned_text = strip_all_slash_commands(text)
-    cleaned_text = re.sub(r"<@[A-Z0-9]+>", "", cleaned_text).strip()
+    cleaned_text = strip_slack_user_mentions(cleaned_text, repl="").strip()
 
     tag_matches = []
     for match in NOMINATION_TAG_REGEX.finditer(cleaned_text):

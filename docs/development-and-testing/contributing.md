@@ -93,13 +93,16 @@ To implement a new skill:
 
 ## 🪝 Clean-Linux Pre-Push Hook (Local CI Parity)
 
-The tracked hook [`.githooks/pre-push`](file:///.githooks/pre-push) runs the exact same stages (`scripts/ci_checks.py --stage all`) on every pushed commit inside a hermetic **clean Linux checkout** of that commit (`git archive --format=tar` piped into a fresh `/tmp/izvor-prepush-XXXXXX` work dir): on Windows it goes through WSL2 (`wsl.exe -d "${IZVOR_WSL_DISTRO:-Ubuntu}"`, failing closed if WSL2/Ubuntu is missing — it never falls back to the dirty Windows working tree), and on native Linux/macOS it runs directly. This matches the `ubuntu-latest` environment of [`.github/workflows/ci.yml`](file:///.github/workflows/ci.yml) exactly: 100% of tracked files in the pushed commit, 0% git-ignored state files, `.env`, or uncommitted edits.
+The tracked hook [`.githooks/pre-push`](file:///.githooks/pre-push) runs the exact same stages (`scripts/ci_checks.py --stage all`) on every pushed commit inside a hermetic **clean Linux checkout** of that commit (`git archive --format=tar` piped into a fresh disk-backed `$HOME/.cache/izvor-prepush/run-XXXXXX/work` dir with `TMPDIR` scoped to `.../tmp`): on Windows it goes through WSL2 (`wsl.exe -d "${IZVOR_WSL_DISTRO:-Ubuntu}"`, failing closed if WSL2/Ubuntu is missing — it never falls back to the dirty Windows working tree), and on native Linux/macOS it runs directly. This matches the `ubuntu-latest` environment of [`.github/workflows/ci.yml`](file:///.github/workflows/ci.yml) exactly: 100% of tracked files in the pushed commit, 0% git-ignored state files, `.env`, or uncommitted edits.
 
-Activate the hook once per clone:
+Direct pushes to `main` are rejected **fail-fast** by [`.githooks/pre-push`](file:///.githooks/pre-push) — before any WSL2/Linux CI dispatch — covering `git push origin main`, `dev:main` refspecs, and remote `main` deletions. Direct local commits on `main` are blocked by the tracked [`.githooks/pre-commit`](file:///.githooks/pre-commit) hook, so all changes flow through `dev` (or feature branches) and Pull Requests targeting `main`.
+
+Activate the hooks once per clone:
 
 ```bash
 git config --local core.hooksPath .githooks
 ```
 
-- Bypass once: `git push --no-verify`
+- Bypass the pre-push hook once: `git push --no-verify`
+- Bypass the pre-commit hook once: `git commit --no-verify`
 - Skip the dependency audit: `SKIP_PIP_AUDIT=1 git push`

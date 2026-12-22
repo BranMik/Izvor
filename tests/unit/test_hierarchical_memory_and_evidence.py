@@ -405,3 +405,90 @@ def test_da1_06_evidence_store_thread_safe_under_concurrent_access():
     assert errors == []
     store.reset_all()
     assert store.get_round_evidence("C_T", "t.1") == []
+
+
+def test_round_evidence_exclusion_matches_normalized_paths_and_basenames():
+    """F-4: exclude_file_names matches evidence recorded with 'agents_resources/'-prefixed,
+    nested, or backslash rel_path variants, and bare-filename exclusions match basenames."""
+    store = RoundEvidenceStore()
+    channel_id = "C_NORM"
+    thread_ts = "600.0"
+
+    store.add_evidence(
+        channel_id, thread_ts, "read_document",
+        {"rel_path": "agents_resources/secret.txt"},
+        json.dumps({"document": "agents_resources/secret.txt", "content": "prefixed secret"}),
+        "agent-1",
+    )
+    store.add_evidence(
+        channel_id, thread_ts, "read_document",
+        {"rel_path": "sub/secret.txt"},
+        json.dumps({"document": "sub/secret.txt", "content": "nested secret"}),
+        "agent-2",
+    )
+    store.add_evidence(
+        channel_id, thread_ts, "read_document",
+        {"rel_path": "agents_resources\\win\\secret.txt"},
+        json.dumps({"document": "win/secret.txt", "content": "backslash secret"}),
+        "agent-3",
+    )
+    store.add_evidence(
+        channel_id, thread_ts, "read_document",
+        {"rel_path": "public.txt"},
+        json.dumps({"document": "public.txt", "content": "public content"}),
+        "agent-4",
+    )
+
+    # Bare-filename exclusion catches all variants (prefix-stripped basename match)
+    block = store.format_evidence_block(channel_id, thread_ts, exclude_file_names={"secret.txt"})
+    assert block is not None
+    assert "public content" in block
+    assert "secret" not in block.lower()
+
+    # Path-style exclusion entry matches the normalized full ref
+    block2 = store.format_evidence_block(
+        channel_id, thread_ts, exclude_file_names={"agents_resources/sub/secret.txt"}
+    )
+    assert block2 is not None
+    assert "nested secret" not in block2
+    assert "prefixed secret" in block2
+    assert "public content" in block2
+
+    # Without exclusions everything is present
+    block_all = store.format_evidence_block(channel_id, thread_ts)
+    assert block_all is not None
+    assert "prefixed secret" in block_all
+    assert "nested secret" in block_all
+    assert "backslash secret" in block_all
+
+
+def test_round_evidence_add_evidence_explicit_scope_key_isolates_from_shared():
+    """F-4: add_evidence(scope_key=...) overrides the default wildcard scope so ACL-restricted
+    evidence is stored under the agent scope and never appears in shared evidence."""
+    store = RoundEvidenceStore()
+    channel_id = "C_SCOPE"
+    thread_ts = "700.0"
+
+    item_restricted = store.add_evidence(
+        channel_id, thread_ts, "read_document",
+        {"rel_path": "sub/secret.txt"}, "restricted content", "agent-a",
+        scope_key="agent-a",
+    )
+    assert item_restricted is not None
+    assert item_restricted.scope_key == "agent-a"
+
+    item_shared = store.add_evidence(
+        channel_id, thread_ts, "read_document",
+        {"rel_path": "public.txt"}, "public content", "agent-b",
+    )
+    assert item_shared is not None
+    assert item_shared.scope_key == "*"
+
+    # Unrestricted lookup with wildcard scope must NOT return the agent-scoped item
+    assert store.get_evidence(channel_id, thread_ts, "read_document", {"rel_path": "sub/secret.txt"}) is None
+    # Agent-scoped lookup (AGENT_SCOPED tools) is not used for read_document, so also None there
+    assert store.get_evidence(channel_id, thread_ts, "read_document", {"rel_path": "sub/secret.txt"}, agent_key="agent-a") is None
+    assert store.get_evidence(channel_id, thread_ts, "read_document", {"rel_path": "public.txt"}) is not None
+
+    shared = store.get_shared_evidence_items(channel_id, thread_ts)
+    assert [i.result for i in shared] == ["public content"]

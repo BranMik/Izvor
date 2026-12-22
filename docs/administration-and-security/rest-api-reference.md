@@ -31,6 +31,8 @@ This document provides complete technical specifications for the HTTP endpoints 
   - Password: Set by `ADMIN_PASSWORD` in environment/.env.
   - Pass credentials in standard `Authorization: Basic <base64>` header.
   - Validated using `secrets.compare_digest` to defend against timing attacks. Emits structured non-repudiable audit events (`AUTH_SUCCESS`, `AUTH_FAILURE`).
+  - **Origin/CSRF protection**: mutating (`POST`/`PUT`/`PATCH`/`DELETE`) `/api/*` requests originating from a browser are additionally validated against the request host (`Sec-Fetch-Site`, `Origin` — including rejection of `Origin: null`, and `Referer` fallback; `X-Forwarded-Host` is honored only from trusted proxies). Cross-site browser requests are rejected with HTTP `403` and an `ADMIN_CSRF_BLOCKED` audit event; non-browser clients (curl, CI, scripts) that send none of these headers are unaffected.
+- **Documentation Endpoints** (`/docs`, `/redoc`, `/openapi.json`): Open in `development` (default); require Admin Basic Auth when `ENVIRONMENT=production`.
 
 ---
 

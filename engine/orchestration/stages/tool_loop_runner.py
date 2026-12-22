@@ -412,6 +412,7 @@ class ToolLoopRunner:
                         else raw_args
                     )
                     cached_evidence = None
+                    doc_authorized_agents: set[str] | None = None
 
                     from core.domain import ToolPrincipal
 
@@ -567,7 +568,18 @@ class ToolLoopRunner:
                                         ctx.output.skills_used.append(s_name)
                                     break
 
-                            if thread_state_manager.evidence.is_cacheable_tool(fn_name):
+                            if fn_name == "read_document":
+                                from services.local_tools import is_same_resource_document
+
+                                file_ctx = getattr(ctx, "file_context", None) or thread_state_manager.get_file_context(
+                                    ctx.input.channel_id, ctx.input.thread_ts
+                                )
+                                if isinstance(file_ctx, dict) and file_ctx.get("authorized_agents") is not None:
+                                    req_rel_path = str(fn_args.get("rel_path", "") or "")
+                                    if is_same_resource_document(req_rel_path, file_ctx):
+                                        doc_authorized_agents = set(file_ctx["authorized_agents"])
+
+                            if doc_authorized_agents is None and thread_state_manager.evidence.is_cacheable_tool(fn_name):
                                 cached_evidence = thread_state_manager.evidence.get_evidence(
                                     ctx.input.channel_id, ctx.input.thread_ts, fn_name, fn_args, agent_key=ctx.agent_key
                                 )
@@ -585,6 +597,8 @@ class ToolLoopRunner:
                                         kwargs["agent_name"] = ctx.agent_key
                                     if "authorized_skills" in sig.parameters:
                                         kwargs["authorized_skills"] = agent_skills
+                                    if "authorized_agents" in sig.parameters:
+                                        kwargs["authorized_agents"] = doc_authorized_agents
                                     if inspect.iscoroutinefunction(custom_tool_executor):
                                         tool_result = await custom_tool_executor(fn_name, fn_args, **kwargs)
                                     else:
@@ -600,6 +614,7 @@ class ToolLoopRunner:
                                         ttl_hours=thread_ttl_hours,
                                         agent_name=principal,
                                         token_mapping=getattr(ctx, "turn_token_mapping", None),
+                                        authorized_agents=doc_authorized_agents,
                                     )
 
                     if fn_name == "load_skill":
@@ -653,6 +668,7 @@ class ToolLoopRunner:
                                 arguments=fn_args,
                                 result=screened_str,
                                 agent_key=ctx.agent_key,
+                                scope_key=ctx.agent_key if doc_authorized_agents is not None else None,
                             )
 
                     ctx.messages.append(
