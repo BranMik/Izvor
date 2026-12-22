@@ -141,6 +141,18 @@ def test_shared_ci_runner_and_prepush_hook_parity() -> None:
     assert hook_text.index("refs/heads/main") < hook_text.index("git archive --format=tar"), (
         ".githooks/pre-push must reject refs/heads/main before any CI dispatch (git archive)."
     )
+    assert "$HOME/.cache/izvor-prepush" in hook_text, (
+        ".githooks/pre-push must place its workdir and run temp dir under disk-backed $HOME/.cache/izvor-prepush."
+    )
+    assert 'TMPDIR="$RUN_TMP"' in hook_text, (
+        ".githooks/pre-push must pass disk-backed TMPDIR=\"$RUN_TMP\" into scrubbed env -i runs."
+    )
+    assert 'trap \'rm -rf "$RUN_ROOT"\'' in hook_text, (
+        ".githooks/pre-push must clean up both workdir and run-scoped TMPDIR via trap."
+    )
+    assert "/tmp/izvor-prepush-" not in hook_text, (
+        ".githooks/pre-push must not place workdirs on /tmp tmpfs."
+    )
 
 
 def test_ci_runner_memory_aware_pytest_worker_sizing(tmp_path) -> None:
