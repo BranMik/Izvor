@@ -14,8 +14,9 @@ from core.slack_security import verify_slack_signature
 from core.slash_boundary import EXPLICIT_APP_MENTION_PATTERN
 from orchestration.agent_router import process_and_respond
 from orchestration.thread_state import thread_state_manager
-from pipeline.directive_parser import is_stop_command
+from pipeline.directive_parser import is_continue_command, is_stop_command
 from pipeline.entity_resolver import entity_resolver
+from services.slack import post_system_message
 from services.slack.views import safe_publish_home as _safe_publish_home
 
 logger = logging.getLogger("IzvorBackend.SlackEvents")
@@ -467,6 +468,26 @@ async def handle_slack_events(request: Request, background_tasks: BackgroundTask
                                 content=json.dumps({"ok": True, "ignored": "stale_event"}),
                                 media_type="application/json",
                             )
+
+                    # Plan 293: a /continue or /resume arriving while a discussion is already
+                    # running must NOT interrupt it — acknowledge and return 200.
+                    if (
+                        is_continue_command(raw_text)
+                        and thread_state_manager.is_discussion_active(channel_id, thread_ts)
+                        and not thread_state_manager.is_stopped(channel_id, thread_ts)
+                    ):
+                        logger.info(
+                            f"[WEBHOOK] /continue or /resume received while discussion already active in {channel_id}:{thread_ts}; not interrupting."
+                        )
+                        if event_ts is not None:
+                            await thread_state_manager.record_user_event_ts_if_newer_async(channel_id, thread_ts, event_ts)
+                        background_tasks.add_task(
+                            post_system_message,
+                            channel_id=channel_id,
+                            thread_ts=thread_ts,
+                            text="ℹ️ *Discussion Already Active*: This thread is currently running and does not need to be resumed.",
+                        )
+                        return Response(status_code=200)
 
                     if thread_state_manager.is_discussion_active(channel_id, thread_ts):
                         logger.info(

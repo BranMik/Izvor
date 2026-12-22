@@ -214,6 +214,12 @@ async def handle_slash_directives(
         validated_actions.append(act)
     ctx.actions = validated_actions
 
+    # Plan 293: slash-origin /continue or /resume combined with other directives in the same
+    # message (e.g. "/grant_skill_for_all document_reader /resume") must not halt early below.
+    has_resume_action = any(
+        a.name == "continue_discussion" and getattr(a, "origin", "slash") == "slash" for a in ctx.actions
+    )
+
     # Pre-dispatch exclusive command-only actions (e.g. create_workflow_fixed) before any
     # mutating inline directive so they abort cleanly with zero side-effects when combined
     # with other directives, modifiers, or prompt text.
@@ -372,7 +378,7 @@ async def handle_slash_directives(
             if lines:
                 await _safe_post_sys_msg("\n\n".join(lines))
 
-            if not valid_skills or not has_substantive_prompt(ctx.raw_text_cleaned):
+            if (not valid_skills or not has_substantive_prompt(ctx.raw_text_cleaned)) and not has_resume_action:
                 return {"ok": True, "halted": True, "action": "grant_skill_for_all"}
 
     # Process /grant_skill action
@@ -479,7 +485,7 @@ async def handle_slash_directives(
         if lines:
             await _safe_post_sys_msg("\n\n".join(lines))
 
-        if not (is_valid_skill and resolved_agents) or not has_substantive_prompt(ctx.raw_text_cleaned):
+        if (not (is_valid_skill and resolved_agents) or not has_substantive_prompt(ctx.raw_text_cleaned)) and not has_resume_action:
             return {"ok": True, "halted": True, "action": "grant_skill"}
 
     # Process /revoke_skill_for_all action
@@ -520,7 +526,7 @@ async def handle_slash_directives(
                 rem_str = ", ".join(f"`{s}`" for s in remaining)
                 msg = f"🗑️ *Revoked specified thread-global skills*. Remaining active in thread: {rem_str}"
             await _safe_post_sys_msg(msg)
-            if not has_substantive_prompt(ctx.raw_text_cleaned):
+            if not has_substantive_prompt(ctx.raw_text_cleaned) and not has_resume_action:
                 return {"ok": True, "halted": True, "action": "revoke_skill_for_all"}
 
     # Check if user prompt attempts to refer to an expired thread skill
@@ -769,10 +775,96 @@ async def handle_slash_directives(
             or include_off
         )
         and not has_substantive_prompt(ctx.raw_text_cleaned)
+        and not has_resume_action
     )
     if is_pure_toggle:
         msg = "⚙️ *Thread Configuration Updated*: Requested directive constraints have been turned off for this thread."
         await _safe_post_sys_msg(msg)
         return {"ok": True, "halted": True, "action": "directive_toggle"}
+
+    # Plan 293: /continue or /resume (slash-origin continue_discussion) restores the persisted
+    # /stop snapshot after all grants/exclusions/inclusions/modifiers above have been persisted,
+    # then resumes the discussion from the interrupted speaker.
+    if has_resume_action:
+        from core.slash_boundary import strip_slack_user_mentions
+        from pipeline.entity_resolver import entity_resolver
+
+        snapshot = thread_state_manager.get_stop_snapshot(ctx.input.channel_id, ctx.input.thread_ts)
+        if snapshot is None:
+            await _safe_post_sys_msg(
+                "ℹ️ *Nothing to Resume*: There is no stopped discussion to continue in this thread."
+            )
+            return {"ok": True, "halted": True, "action": "continue_discussion", "reason": "no_stop_snapshot"}
+
+        effective_excluded = {
+            entity_resolver.resolve_internal_key(str(a)) or str(a)
+            for a in thread_state_manager.get_excluded_agents(ctx.input.channel_id, ctx.input.thread_ts)
+        }
+        resume_remaining = [
+            a for a in (snapshot.get("remaining_agents") or []) if a and a not in effective_excluded
+        ]
+        for ag in _normalize_agent_refs(ctx.included_agents):
+            if ag not in resume_remaining:
+                resume_remaining.append(ag)
+
+        restored_rounds = int(snapshot.get("rounds", 0) or 0)
+        if not resume_remaining and restored_rounds > 1:
+            # Multi-round wraparound: the stopped round was exhausted, so resume from the
+            # snapshotted round sequence with one round left.
+            restored_rounds -= 1
+            resume_remaining = [
+                a for a in (snapshot.get("round_sequence") or []) if a and a not in effective_excluded
+            ]
+
+        if not resume_remaining:
+            thread_state_manager.clear_stop_snapshot(ctx.input.channel_id, ctx.input.thread_ts)
+            await _safe_post_sys_msg(
+                "⚠️ *Cannot Resume*: All remaining agents in the stopped discussion are currently excluded."
+            )
+            return {"ok": True, "halted": True, "action": "continue_discussion", "reason": "all_agents_excluded"}
+
+        restored_prompt = (
+            snapshot.get("active_prompt")
+            or thread_state_manager.get_initial_prompt(ctx.input.channel_id, ctx.input.thread_ts)
+            or ""
+        )
+        if has_substantive_prompt(ctx.raw_text_cleaned):
+            extra_guidance = strip_slack_user_mentions(ctx.raw_text_cleaned).strip()
+            if extra_guidance:
+                restored_prompt = f"{restored_prompt}\n\n[User Continuation Guidance]: {extra_guidance}"
+
+        first_agent, remaining_after = thread_state_manager.restore_stop_snapshot(
+            ctx.input.channel_id,
+            ctx.input.thread_ts,
+            snapshot=snapshot,
+            resume_remaining=resume_remaining,
+            restored_prompt=restored_prompt,
+            restored_rounds=restored_rounds,
+        )
+
+        ctx.resumed_from_stop = True
+        ctx.agent_key = first_agent
+        ctx.prompt = restored_prompt
+        ctx.raw_text_cleaned = restored_prompt
+        ctx.was_explicit_target = False
+        ctx.is_custom_flow = bool(snapshot.get("custom_flow"))
+        ctx.is_open_debate = bool(snapshot.get("open_debate"))
+        ctx.is_pure_skill_task = bool(snapshot.get("is_pure_skill_task"))
+        file_context = snapshot.get("file_context")
+        if file_context is not None:
+            restored_fc = dict(file_context)
+            authorized = restored_fc.get("authorized_agents")
+            if isinstance(authorized, list):
+                restored_fc["authorized_agents"] = set(authorized)
+            ctx.file_context = restored_fc
+        ctx.thread_language = (
+            thread_state_manager.get_language(ctx.input.channel_id, ctx.input.thread_ts) or "English"
+        )
+
+        first_display = entity_resolver.get_username(first_agent)
+        await _safe_post_sys_msg(
+            f"▶️ *Resuming Discussion*: Continuing from *{first_display}* ({len(remaining_after)} remaining in queue)."
+        )
+        return None
 
     return None

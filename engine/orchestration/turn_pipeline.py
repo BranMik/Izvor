@@ -167,6 +167,7 @@ class TurnContext:
     next_designated_agent: str | None
     target_agent_override: str | None
     has_sibling_pauses: bool  # DA1-08: another scatter-gather branch is still paused on a checkpoint
+    resumed_from_stop: bool  # Plan 293: turn resumed from a persisted /stop snapshot via /continue or /resume
 
     # LLM & Conversation Context
     effective_history: list[dict[str, Any]]
@@ -295,6 +296,7 @@ class TurnContext:
         self.next_designated_agent: str | None = kwargs.get("next_designated_agent")
         self.target_agent_override: str | None = kwargs.get("target_agent_override", self.input.target_agent_override)
         self.has_sibling_pauses: bool = bool(kwargs.get("has_sibling_pauses", False))
+        self.resumed_from_stop: bool = bool(kwargs.get("resumed_from_stop", False))
 
         # LLM & Conversation Context
         self.effective_history: list[dict[str, Any]] = list(kwargs.get("effective_history", []))
@@ -519,6 +521,11 @@ class TurnPipeline:
             if halt:
                 return halt
 
+            # Plan 293: track the in-flight speaker so a user /stop captures it first in the
+            # resumable stop_snapshot (pop_in_flight_agents runs before cancel_active_task).
+            if ctx.agent_key:
+                thread_state_manager.mark_agent_in_flight(ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key)
+
             # DA1-10 (DEEP-214): a bot-triggered retry of an agent that still has an unexpired
             # ACTIVE checkpoint (e.g. after a 429/503 released claim) resumes directly from the
             # post-tool checkpoint instead of re-running the turn from scratch or re-triggering HITL.
@@ -597,6 +604,19 @@ class TurnPipeline:
             # Stage 5: Format response, enforce nominations, post to Slack, and audit
             t0 = time.time()
             slack_res = await self.post_record_stage.stage_post_and_record(ctx)
+            # Plan 293: a turn that posted cleanly is no longer in flight; an isolated scatter
+            # branch that completed is excluded from any later /stop snapshot re-queue.
+            if (
+                isinstance(slack_res, dict)
+                and not slack_res.get("cancelled")
+                and not slack_res.get("halted")
+                and not slack_res.get("waiting_hitl")
+            ):
+                thread_state_manager.clear_agent_in_flight(ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key)
+                if ctx.input.isolated_branch:
+                    thread_state_manager.mark_scatter_agent_completed(
+                        ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key
+                    )
             record_turn_trace(
                 session_id=getattr(ctx, "session_id", f"{ctx.input.channel_id}:{ctx.input.thread_ts}"),
                 channel_id=ctx.input.channel_id,
@@ -648,6 +668,9 @@ class TurnPipeline:
         except Exception as e:  # noqa: BLE001 - Pipeline error boundary catches unexpected stage errors and delegates to handle_error
             return await self.post_record_stage.handle_error(ctx, e)
         finally:
+            # Plan 293: defensive in-flight cleanup on every exit path (on /stop the agent was
+            # already captured by pop_in_flight_agents before cancel_active_task, so this is a no-op).
+            thread_state_manager.clear_agent_in_flight(ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key)
             if (
                 ctx.current_task
                 and thread_state_manager.get_active_task(ctx.input.channel_id, ctx.input.thread_ts) == ctx.current_task
@@ -811,6 +834,9 @@ class TurnPipeline:
             ctx.current_task = asyncio.current_task()
             ctx.session_id = chk.session_id
             ctx.agent_key = chk.agent_key
+            # Plan 293: mirror in-flight tracking for checkpoint resumes so a /stop during a
+            # resumed HITL/circuit-breaker turn still captures the speaker first.
+            thread_state_manager.mark_agent_in_flight(chk.channel_id, chk.thread_ts, chk.agent_key)
             ctx.messages = list(chk.messages or [])
             ctx.turn_token_mapping = dict(chk.token_mapping or {})
             ctx.output.skills_used = list(chk.skills_used or [])
@@ -1006,6 +1032,18 @@ class TurnPipeline:
             ctx.has_sibling_pauses = bool(sibling_checkpoints)
 
             slack_res = await self.post_record_stage.stage_post_and_record(ctx)
+            # Plan 293: mirror the in-flight clear / scatter-completed marking from _run_in_scope.
+            if (
+                isinstance(slack_res, dict)
+                and not slack_res.get("cancelled")
+                and not slack_res.get("halted")
+                and not slack_res.get("waiting_hitl")
+            ):
+                thread_state_manager.clear_agent_in_flight(ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key)
+                if ctx.input.isolated_branch:
+                    thread_state_manager.mark_scatter_agent_completed(
+                        ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key
+                    )
             # Revisor barrier first, ephemeral-state cleanup afterwards (same ordering as run()).
             try:
                 await self._execute_revisor_barrier(ctx, slack_res)
@@ -1055,6 +1093,10 @@ class TurnPipeline:
                 return result
             turn_checkpoint_store.mark_failed_resume(chk.checkpoint_id)
             raise
+        finally:
+            # Plan 293: defensive in-flight cleanup on every checkpoint-resume exit path.
+            if ctx is not None:
+                thread_state_manager.clear_agent_in_flight(chk.channel_id, chk.thread_ts, chk.agent_key)
 
     async def _run_claim_heartbeat(self, checkpoint_id: str, interval_secs: float = 60.0) -> None:
         """DA1-11 (DEEP-217): periodically refreshes claimed_at on a RESUMING checkpoint."""

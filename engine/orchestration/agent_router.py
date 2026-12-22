@@ -327,7 +327,9 @@ async def process_and_respond(
                         thread_ts=thread_ts,
                         text="⚠️ *Security Guardrail Triggered*\nThis request violates safety policies and has been blocked.",
                     )
-                    thread_state_manager.request_stop(channel_id, thread_ts)
+                    # Plan 293: guardrail blocks must never leave resumable state behind
+                    # (stop_snapshot cleared, RoundEvidenceStore wiped).
+                    thread_state_manager.request_stop(channel_id, thread_ts, preserve_resumable_state=False)
                     return {"status": "blocked_by_guardrail"}
 
                 # DA-302: fail-open is preserved, but a semantic-layer failure during this
@@ -384,7 +386,8 @@ async def process_and_respond(
                         thread_ts=thread_ts,
                         text="⚠️ *Security Guardrail Error*\nGuardrail verification failed in fail-closed mode. This request has been blocked.",
                     )
-                    thread_state_manager.request_stop(channel_id, thread_ts)
+                    # Plan 293: fail-closed guardrail blocks wipe resumable state too.
+                    thread_state_manager.request_stop(channel_id, thread_ts, preserve_resumable_state=False)
                     return {"status": "blocked_by_guardrail"}
                 logger.error(f"[GUARDRAIL] Check failed, allowing request: {e}")
                 # DA-302: the open-mode outer-exception path is also loud — Slack notice +

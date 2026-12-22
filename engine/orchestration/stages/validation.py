@@ -134,6 +134,21 @@ class ValidationStage:
             if directive_res is not None:
                 return directive_res
 
+            # Plan 293: a turn resumed via /continue or /resume bypasses every new-prompt state
+            # reset below (active_prompt overwrite, clear_skill_priority_tiers,
+            # parse_agent_and_prompt, clear_file_context) — handle_slash_directives already
+            # restored queue/prompt/context/flags from the persisted stop_snapshot.
+            if getattr(ctx, "resumed_from_stop", False):
+                ctx.thread_language = (
+                    thread_state_manager.get_language(ctx.input.channel_id, ctx.input.thread_ts) or "English"
+                )
+                return None
+            # Plan 293 pivot guard: any normal non-resume human prompt discards a stale
+            # stop_snapshot so old queues/rounds/file contexts never leak into a new topic.
+            # Command-only directives halt inside handle_slash_directives above and never reach
+            # this point, so intervening commands between /stop and /continue preserve it.
+            thread_state_manager.clear_stop_snapshot(ctx.input.channel_id, ctx.input.thread_ts)
+
             # Snapshot active workflow at Turn 1 for mid-thread concurrency isolation
             # (after slash directives so read-only commands like /list_workflows, /list_agents, /list_skills, /usage do not lock the snapshot)
             if not thread_state_manager.get_workflow_snapshot(ctx.input.channel_id, ctx.input.thread_ts):

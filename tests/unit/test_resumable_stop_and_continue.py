@@ -12,16 +12,23 @@ tracking, `request_stop(preserve_resumable_state=...)` snapshot capture + RoundE
 preservation/isolation, `clear_round_execution_state(preserve_stop=...)` guard,
 `restore_stop_snapshot`, and `turn_checkpoint_store.list_active_checkpoint_agents`.
 
-Phase 3 (pipeline/ingress wiring) tests land with that phase.
+Phase 3 covers plan section 6.1 items 4, 5, 6: end-to-end `/stop` -> `/continue` (`/resume`)
+pipeline restoration through ValidationStage + ContextPrepStage (interrupted speaker first,
+file_context with `authorized_agents` as a set, history limit preserved, pruned priority tiers,
+RoundEvidenceStore injected as `<shared_round_evidence>`, thread skill grants honored, combined
+`/grant_skill_for_all ... /resume`), pivot-to-new-prompt snapshot discard, and the edge cases
+(no snapshot, all agents excluded, already-active ingress guard, multi-round wraparound).
 
 Test hygiene: no monkeypatch fixture, no direct private-attribute mutation — DI via
 `configure_intent_extractor()` / `reset_intent_extractor()`, the registry's
 `snapshot_skills_for_tests()` / `restore_skills_for_tests()` helpers, the `agents` package
-`configure_trigger_*` DI hooks, and the autouse per-test isolated SQLite DB from conftest.
+`configure_trigger_*` DI hooks, `configure_task_dispatcher()`, `set_admin_slack_user_ids_override()`,
+and the autouse per-test isolated SQLite DB from conftest.
 """
 
 import concurrent.futures
 import time
+from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
@@ -30,6 +37,7 @@ from core.domain import TurnCheckpoint
 from core.models import ActionDirective, ExtractedIntent
 from core.registry import get_skill_registry
 from orchestration.thread_state import thread_state_manager
+from orchestration.turn_pipeline import TurnContext, TurnPipeline
 from pipeline.directive_parser import DirectiveParser, ParsedDirectives, is_continue_command, is_stop_command
 from services.thread_skills_store import ThreadSkillsManager
 from services.turn_checkpoint_store import turn_checkpoint_store
@@ -802,3 +810,407 @@ def test_revoke_all_clears_stop_snapshot():
 
     thread_state_manager.revoke_all(CH, TS)
     assert thread_state_manager.get_stop_snapshot(CH, TS) is None
+
+
+# ==============================================================================
+# Phase 3: orchestration pipeline wiring (plan 6.1 items 4, 5, 6)
+# ==============================================================================
+
+PCH = "C_PIPE293"
+PTS = "1794900100.000001"
+
+
+def _seed_pipeline_discussion(channel_id: str, thread_ts: str, **kwargs) -> None:
+    """Phase 3 seed: active discussion plus a realistic workflow snapshot (sandwich/fixed
+    configs) so downstream nomination / context-prep paths see production-shaped state."""
+    from config_store.agent_settings import get_workflow_snapshot
+
+    _seed_active_discussion(channel_id, thread_ts, **kwargs)
+    thread_state_manager.set_workflow_snapshot(channel_id, thread_ts, get_workflow_snapshot())
+
+
+def _make_pipeline(history: list[dict] | None = None):
+    """DI-only pipeline double: fake file/history fetchers + captured system-message posts."""
+    post_mock = AsyncMock()
+    pipeline = TurnPipeline(
+        files_fetcher=AsyncMock(return_value=[]),
+        history_fetcher=AsyncMock(return_value=list(history or [])),
+    )
+    pipeline.post_system_message_fn = post_mock
+    return pipeline, post_mock
+
+
+async def _run_validation(
+    pipeline,
+    raw_text: str,
+    *,
+    channel_id: str = PCH,
+    thread_ts: str = PTS,
+    user_id: str = "U_USER",
+):
+    """Runs Stage 1 (ValidationStage) exactly like TurnPipeline._run_in_scope does for a
+    human turn: fresh TurnContext, generation synced, stage_validate_and_parse."""
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+
+    llm_calls: list[str] = []
+    configure_intent_extractor(_counting_extractor(llm_calls))
+    try:
+        ctx = TurnContext(channel_id=channel_id, thread_ts=thread_ts, raw_text=raw_text, user_id=user_id)
+        ctx.my_generation = thread_state_manager.get_generation(channel_id, thread_ts)
+        res = await pipeline.validation_stage.stage_validate_and_parse(ctx)
+        return ctx, res, llm_calls
+    finally:
+        reset_intent_extractor()
+
+
+def _posted_texts(post_mock) -> list[str]:
+    return [str(call.kwargs.get("text", "")) for call in post_mock.await_args_list]
+
+
+# --- 6.1 item 4: end-to-end /stop -> /continue (/resume) pipeline restoration (positive) ---
+
+
+@pytest.mark.anyio
+async def test_e2e_stop_then_continue_restores_full_turn_state():
+    """User /stop followed by /continue through ValidationStage restores the interrupted
+    speaker as agent_key, the remaining queue, rounds, prompt, file_context (authorized_agents
+    back as a set), history limit and pruned tiers; evidence + thread skills survive; the
+    ContextPrepStage then strips the /continue trigger, keeps the restored history limit,
+    and injects <shared_round_evidence> into the LLM messages."""
+    ch, ts = PCH, PTS
+    _seed_pipeline_discussion(ch, ts, in_flight="agent-10001", remaining=["agent-10003", "agent-10007"], rounds=2)
+    ThreadSkillsManager().grant_skills(ch, ts, ["document_reader"])
+    evidence = thread_state_manager.add_round_evidence(
+        ch, ts, "document_reader", {"file_name": "01_AI_Maturity_Assessment.pdf"}, "Extracted PDF text ...", "agent-10002"
+    )
+    assert evidence is not None
+    thread_state_manager.request_stop(ch, ts)
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
+
+    history = [
+        {"role": "user", "content": "Discuss the AI maturity assessment"},
+        {"role": "assistant", "content": "[Visionary]: initial take"},
+        {"role": "user", "content": f"{BOT_MENTION} /continue"},
+    ]
+    pipeline, post_mock = _make_pipeline(history)
+    ctx, res, llm_calls = await _run_validation(pipeline, f"{BOT_MENTION} /continue", channel_id=ch, thread_ts=ts)
+
+    # Bare /continue: zero micro-LLM cost, turn continues into the next stages
+    assert res is None
+    assert llm_calls == []
+    assert ctx.resumed_from_stop is True
+    assert ctx.agent_key == "agent-10001"  # interrupted in-flight speaker resumes first
+    assert ctx.prompt == "Discuss the AI maturity assessment"
+    assert ctx.raw_text_cleaned == "Discuss the AI maturity assessment"
+    assert ctx.was_explicit_target is False
+    assert ctx.file_context is not None
+    assert ctx.file_context["file_name"] == "01_AI_Maturity_Assessment.pdf"
+    assert ctx.file_context["authorized_agents"] == {"agent-10001"}
+    assert isinstance(ctx.file_context["authorized_agents"], set)
+    assert ctx.thread_language  # populated on the resume bypass
+
+    # Live thread state restored atomically by restore_stop_snapshot
+    assert thread_state_manager.is_stopped(ch, ts) is False
+    assert thread_state_manager.is_discussion_active(ch, ts) is True
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is None
+    assert thread_state_manager.get_remaining_agents(ch, ts) == ["agent-10003", "agent-10007"]
+    assert thread_state_manager.get_rounds(ch, ts) == 2
+    assert thread_state_manager.get_round_sequence(ch, ts) == ["agent-10001", "agent-10003"]
+    assert thread_state_manager.get_active_prompt(ch, ts) == "Discuss the AI maturity assessment"
+    fc = thread_state_manager.get_file_context(ch, ts)
+    assert fc is not None and fc["authorized_agents"] == {"agent-10001"}
+    assert thread_state_manager.get_history_limit(ch, ts) == {"limit": 5, "prior_cutoff_index": 2}
+    assert thread_state_manager.get_skill_priority_tiers(ch, ts) == [["agent-10003"], ["agent-10007"]]
+
+    # RoundEvidenceStore + thread skill grants survived the user /stop and are visible on resume
+    round_evidence = thread_state_manager.get_round_evidence(ch, ts)
+    assert len(round_evidence) == 1 and round_evidence[0].result == "Extracted PDF text ..."
+    assert ThreadSkillsManager().get_active_skills(ch, ts) == ["document_reader"]
+
+    # User-facing resume notice posted
+    assert any("Resuming Discussion" in t for t in _posted_texts(post_mock))
+
+    # ContextPrepStage: trailing /continue trigger stripped, restored history limit preserved
+    # (NOT cleared), restored queue picked up, evidence injected into the LLM messages.
+    ctx.agent_cfg = {"username": "Visionary", "skills": [], "model": "test-model"}
+    halt = await pipeline.context_prep_stage.stage_prepare_context(ctx)
+    assert halt is None
+    assert ctx.remaining == ["agent-10003", "agent-10007"]
+    assert thread_state_manager.get_history_limit(ch, ts) == {"limit": 5, "prior_cutoff_index": 2}
+    assert len(ctx.effective_history) == 2  # the two pre-/continue messages only
+    assert all("/continue" not in str(m.get("content", "")) for m in ctx.effective_history)
+    assert ctx.shared_round_evidence and "Extracted PDF text" in ctx.shared_round_evidence
+    assert any("<shared_round_evidence>" in str(m.get("content", "")) for m in ctx.messages)
+
+
+@pytest.mark.anyio
+async def test_e2e_resume_alias_with_continuation_guidance():
+    """6.1 item 4: /resume works as an alias and trailing guidance is appended to the
+    restored active_prompt as [User Continuation Guidance] (mentions stripped)."""
+    ch, ts = PCH, "1794900100.000002"
+    _seed_pipeline_discussion(ch, ts)
+    thread_state_manager.request_stop(ch, ts)
+
+    pipeline, _post_mock = _make_pipeline()
+    ctx, res, llm_calls = await _run_validation(
+        pipeline, f"{BOT_MENTION} /resume focus on security", channel_id=ch, thread_ts=ts
+    )
+    assert res is None
+    assert llm_calls == [f"{BOT_MENTION} focus on security"]  # guidance triggers exactly one micro-LLM pass
+    assert ctx.resumed_from_stop is True
+    assert ctx.agent_key == "agent-10001"
+    expected_prompt = "Discuss the AI maturity assessment\n\n[User Continuation Guidance]: focus on security"
+    assert ctx.prompt == expected_prompt
+    assert thread_state_manager.get_active_prompt(ch, ts) == expected_prompt
+    assert thread_state_manager.get_remaining_agents(ch, ts) == ["agent-10003", "agent-10007"]
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is None
+
+
+@pytest.mark.anyio
+async def test_e2e_grant_between_stop_and_resume_preserves_snapshot():
+    """6.1 item 4: a command-only /grant_skill_for_all executed BETWEEN /stop and /resume halts
+    its own turn but must NOT discard the stop_snapshot; the later /resume still works and the
+    newly granted thread skill is active on resume."""
+    from core.config import set_admin_slack_user_ids_override
+
+    ch, ts = PCH, "1794900100.000003"
+    _seed_pipeline_discussion(ch, ts)
+    thread_state_manager.request_stop(ch, ts)
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
+
+    set_admin_slack_user_ids_override("U_ADMIN")
+    try:
+        pipeline, post_mock = _make_pipeline()
+        _ctx_g, res_grant, _ = await _run_validation(
+            pipeline, "/grant_skill_for_all document_reader", channel_id=ch, thread_ts=ts, user_id="U_ADMIN"
+        )
+        assert res_grant is not None and res_grant.get("halted") is True
+        assert res_grant.get("action") == "grant_skill_for_all"
+        assert any("Thread-Global Skills Granted" in t for t in _posted_texts(post_mock))
+        # Invariant 5: intervening command-only directive preserved the snapshot
+        assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
+        assert ThreadSkillsManager().get_active_skills(ch, ts) == ["document_reader"]
+
+        ctx, res, _ = await _run_validation(pipeline, f"{BOT_MENTION} /continue", channel_id=ch, thread_ts=ts, user_id="U_ADMIN")
+        assert res is None
+        assert ctx.resumed_from_stop is True
+        assert ctx.agent_key == "agent-10001"
+        assert thread_state_manager.get_stop_snapshot(ch, ts) is None
+        assert ThreadSkillsManager().get_active_skills(ch, ts) == ["document_reader"]
+    finally:
+        set_admin_slack_user_ids_override(None)
+
+
+@pytest.mark.anyio
+async def test_e2e_combined_grant_and_resume_in_one_message():
+    """6.1 item 4: `/grant_skill_for_all document_reader /resume` in ONE message grants the
+    skill and resumes in the same turn without halting early on the grant."""
+    from core.config import set_admin_slack_user_ids_override
+
+    ch, ts = PCH, "1794900100.000004"
+    _seed_pipeline_discussion(ch, ts)
+    thread_state_manager.request_stop(ch, ts)
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
+
+    set_admin_slack_user_ids_override("U_ADMIN")
+    try:
+        pipeline, post_mock = _make_pipeline()
+        ctx, res, llm_calls = await _run_validation(
+            pipeline,
+            f"{BOT_MENTION} /grant_skill_for_all document_reader /resume",
+            channel_id=ch, thread_ts=ts,
+            user_id="U_ADMIN",
+        )
+        assert res is None  # not halted by the grant guard
+        assert llm_calls == []  # bare-exclusive combination skips the micro-LLM
+        assert ctx.resumed_from_stop is True
+        assert ctx.agent_key == "agent-10001"
+        assert ThreadSkillsManager().get_active_skills(ch, ts) == ["document_reader"]
+        assert thread_state_manager.get_stop_snapshot(ch, ts) is None
+        assert thread_state_manager.is_stopped(ch, ts) is False
+        texts = _posted_texts(post_mock)
+        assert any("Thread-Global Skills Granted" in t for t in texts)
+        assert any("Resuming Discussion" in t for t in texts)
+    finally:
+        set_admin_slack_user_ids_override(None)
+
+
+# --- 6.1 item 5: pivot to a new prompt discards stop_snapshot (negative/boundary) ---
+
+
+@pytest.mark.anyio
+async def test_pivot_to_new_prompt_discards_snapshot_and_later_resume_halts():
+    """After /stop, a normal non-resume prompt clears stop_snapshot (no stale queue/rounds/
+    file context leak into the new topic), and a subsequent /resume halts with
+    reason='no_stop_snapshot' and a 'Nothing to Resume' notice."""
+    ch, ts = PCH, "1794900100.000005"
+    _seed_pipeline_discussion(ch, ts)
+    thread_state_manager.set_language(ch, ts, "English")  # avoid language-detection LLM path
+    thread_state_manager.request_stop(ch, ts)
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
+
+    pipeline, post_mock = _make_pipeline()
+    ctx, res, _ = await _run_validation(
+        pipeline, f"{BOT_MENTION} Let's discuss pricing instead", channel_id=ch, thread_ts=ts
+    )
+    assert res is None  # normal new-prompt turn proceeds
+    assert getattr(ctx, "resumed_from_stop", False) is False
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is None  # pivot discarded it
+    assert thread_state_manager.get_active_prompt(ch, ts).endswith("Let's discuss pricing instead")
+
+    post_mock.reset_mock()
+    _ctx2, res2, _ = await _run_validation(pipeline, f"{BOT_MENTION} /resume", channel_id=ch, thread_ts=ts)
+    assert res2 is not None
+    assert res2.get("ok") is True
+    assert res2.get("halted") is True
+    assert res2.get("action") == "continue_discussion"
+    assert res2.get("reason") == "no_stop_snapshot"
+    assert any("Nothing to Resume" in t for t in _posted_texts(post_mock))
+
+
+# --- 6.1 item 6: edge / boundary cases ---
+
+
+@pytest.mark.anyio
+async def test_resume_without_snapshot_halts_with_nothing_to_resume():
+    """Boundary: /continue on a thread with no stop_snapshot halts cleanly with a
+    'Nothing to Resume' notice (reason no_stop_snapshot), never raising."""
+    ch, ts = PCH, "1794900100.000006"
+    pipeline, post_mock = _make_pipeline()
+    ctx, res, _ = await _run_validation(pipeline, f"{BOT_MENTION} /continue", channel_id=ch, thread_ts=ts)
+    assert res is not None
+    assert res.get("ok") is True
+    assert res.get("halted") is True
+    assert res.get("action") == "continue_discussion"
+    assert res.get("reason") == "no_stop_snapshot"
+    assert any("Nothing to Resume" in t for t in _posted_texts(post_mock))
+    assert getattr(ctx, "resumed_from_stop", False) is False
+
+
+@pytest.mark.anyio
+async def test_resume_with_all_remaining_agents_excluded_halts():
+    """Boundary: /resume when every agent left in the stopped queue has since been /exclude d
+    halts with reason='all_agents_excluded', posts 'Cannot Resume', and clears the snapshot."""
+    ch, ts = PCH, "1794900100.000007"
+    _seed_pipeline_discussion(ch, ts, in_flight="agent-10001", remaining=["agent-10003", "agent-10007"], rounds=2)
+    thread_state_manager.request_stop(ch, ts)
+    snapshot = thread_state_manager.get_stop_snapshot(ch, ts)
+    assert snapshot is not None
+    thread_state_manager.set_excluded_agents(ch, ts, list(snapshot["remaining_agents"]))
+
+    pipeline, post_mock = _make_pipeline()
+    ctx, res, _ = await _run_validation(pipeline, f"{BOT_MENTION} /continue", channel_id=ch, thread_ts=ts)
+    assert res is not None
+    assert res.get("halted") is True
+    assert res.get("action") == "continue_discussion"
+    assert res.get("reason") == "all_agents_excluded"
+    assert any("Cannot Resume" in t for t in _posted_texts(post_mock))
+    assert getattr(ctx, "resumed_from_stop", False) is False
+    # Snapshot discarded; the /continue message itself cleared the stop flag (clear_stop runs
+    # for every non-stop human message), so the thread is no longer marked stopped.
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is None
+    assert thread_state_manager.is_stopped(ch, ts) is False
+
+
+@pytest.mark.anyio
+async def test_resume_multi_round_wraparound_restarts_round_sequence():
+    """Boundary: stopping after the last speaker with rounds=2 stores an empty queue;
+    /continue wraps around to the snapshotted round_sequence with rounds decremented to 1."""
+    ch, ts = PCH, "1794900100.000008"
+    _seed_pipeline_discussion(ch, ts, in_flight=None, remaining=[], rounds=2)
+    thread_state_manager.request_stop(ch, ts)
+    snapshot = thread_state_manager.get_stop_snapshot(ch, ts)
+    assert snapshot is not None
+    assert snapshot["remaining_agents"] == []
+    assert snapshot["rounds"] == 2
+    assert snapshot["round_sequence"] == ["agent-10001", "agent-10003"]
+
+    pipeline, _post_mock = _make_pipeline()
+    ctx, res, _ = await _run_validation(pipeline, f"{BOT_MENTION} /continue", channel_id=ch, thread_ts=ts)
+    assert res is None
+    assert ctx.resumed_from_stop is True
+    assert ctx.agent_key == "agent-10001"  # first speaker of the wrapped round
+    assert thread_state_manager.get_rounds(ch, ts) == 1
+    assert thread_state_manager.get_remaining_agents(ch, ts) == ["agent-10003"]
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is None
+
+
+@pytest.mark.anyio
+async def test_continue_while_discussion_active_does_not_interrupt():
+    """6.1 item 6: a /resume webhook arriving while a discussion is already active must NOT
+    interrupt the running task — events.py records the watermark, schedules a
+    'Discussion Already Active' system notice, returns HTTP 200, and dispatches nothing."""
+    import hashlib
+    import hmac as hmac_mod
+    import json as _json
+    import os
+
+    from adapters.slack.events import handle_slack_events, reset_thread_ingress_locks
+    from core.database import get_db_transaction
+    from starlette.requests import Request
+
+    ch, ts = "C_EVT293", "1794900200.000001"
+    secret = "test-signing-secret-plan-293"
+    old_secret = os.environ.get("SLACK_SIGNING_SECRET")
+    os.environ["SLACK_SIGNING_SECRET"] = secret
+
+    dispatched: list = []
+    thread_state_manager.set_remaining_agents(ch, ts, ["agent-10003", "agent-10007"])
+    thread_state_manager.set_rounds(ch, ts, 2)
+    assert thread_state_manager.is_discussion_active(ch, ts) is True
+    assert thread_state_manager.is_stopped(ch, ts) is False
+    thread_state_manager.configure_task_dispatcher(lambda cid, tts, coro: dispatched.append(coro))
+    reset_thread_ingress_locks()
+
+    def _req(payload: dict):
+        body = _json.dumps(payload).encode("utf-8")
+        timestamp = str(int(time.time()))
+        sig = "v0=" + hmac_mod.new(secret.encode("utf-8"), f"v0:{timestamp}:".encode("utf-8") + body, hashlib.sha256).hexdigest()
+        req = MagicMock(spec=Request)
+        req.body = AsyncMock(return_value=body)
+        req.json = AsyncMock(return_value=payload)
+        req.headers = {"x-slack-request-timestamp": timestamp, "x-slack-signature": sig}
+        req.client = None
+        return req
+
+    def _payload(text: str, event_ts: str, event_id: str) -> dict:
+        return {
+            "type": "event_callback",
+            "event_id": event_id,
+            "event": {
+                "type": "app_mention",
+                "user": "U_USER",
+                "channel": ch,
+                "ts": event_ts,
+                "thread_ts": ts,
+                "text": text,
+            },
+            "authorizations": [{"user_id": "U_BOT"}],
+        }
+
+    try:
+        background = MagicMock()
+        resp = await handle_slack_events(_req(_payload("<@U_BOT> /resume", "100.5", "Ev_293A")), background)
+        assert resp.status_code == 200
+        assert dispatched == []  # no new discussion task dispatched
+        assert thread_state_manager.is_stopped(ch, ts) is False  # active discussion NOT interrupted
+        assert thread_state_manager.get_remaining_agents(ch, ts) == ["agent-10003", "agent-10007"]
+        assert thread_state_manager.get_rounds(ch, ts) == 2
+        # Event watermark recorded and the already-active notice scheduled as a background task
+        assert thread_state_manager.get_last_user_event_ts(ch, ts) == 100.5
+        assert background.add_task.called
+        notice = background.add_task.call_args
+        assert notice.args[0] is not None
+        assert notice.kwargs.get("channel_id") == ch
+        assert notice.kwargs.get("thread_ts") == ts
+        assert "Discussion Already Active" in notice.kwargs.get("text", "")
+    finally:
+        thread_state_manager.reset_task_dispatcher()
+        reset_thread_ingress_locks()
+        if old_secret is None:
+            os.environ.pop("SLACK_SIGNING_SECRET", None)
+        else:
+            os.environ["SLACK_SIGNING_SECRET"] = old_secret
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM event_dedup WHERE channel_id = ?;", (ch,))
+        thread_state_manager.cleanup_thread(ch, ts)

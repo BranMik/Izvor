@@ -162,6 +162,16 @@ class DiscussionLoop:
                 last_res = turn_res
                 if "agent_key" in turn_res and turn_res["agent_key"]:
                     spoken_agents.add(turn_res["agent_key"])
+                if turn_res.get("resumed_from_stop"):
+                    # Plan 293: seed prior-round speakers so convergence stress-testing does not
+                    # re-inject a Challenger/Arbitrator who already spoke before the /stop.
+                    current_remaining = thread_state_manager.get_remaining_agents(channel_id, thread_ts)
+                    round_seq = thread_state_manager.get_round_sequence(channel_id, thread_ts)
+                    spoken_agents.update(
+                        a
+                        for a in round_seq
+                        if a not in current_remaining and a != turn_res.get("agent_key")
+                    )
 
                 if isinstance(turn_res, dict) and turn_res.get("ok", True) is not False and "final_text" in turn_res:
                     agent_name = turn_res.get("displayname", turn_res.get("username", "Unknown Agent"))
@@ -427,6 +437,9 @@ class DiscussionLoop:
                             # branches see this wave's responses in accumulated_history + evidence.
                             remaining = [a for a in remaining if a not in wave]
                             thread_state_manager.set_remaining_agents(channel_id, thread_ts, remaining)
+                            # Plan 293: the committed wave drained the completed-scatter markers, so
+                            # a later /stop snapshot never re-queues agents from this wave.
+                            thread_state_manager.clear_completed_scatter_agents(channel_id, thread_ts)
 
                         remaining_after = list(remaining)
 
@@ -546,6 +559,16 @@ class DiscussionLoop:
 
                 if "agent_key" in turn_res and turn_res["agent_key"]:
                     spoken_agents.add(turn_res["agent_key"])
+                if turn_res.get("resumed_from_stop"):
+                    # Plan 293: seed prior-round speakers so convergence stress-testing does not
+                    # re-inject a Challenger/Arbitrator who already spoke before the /stop.
+                    current_remaining = thread_state_manager.get_remaining_agents(channel_id, thread_ts)
+                    round_seq = thread_state_manager.get_round_sequence(channel_id, thread_ts)
+                    spoken_agents.update(
+                        a
+                        for a in round_seq
+                        if a not in current_remaining and a != turn_res.get("agent_key")
+                    )
 
                 if isinstance(turn_res, dict) and turn_res.get("ok", True) is not False and "final_text" in turn_res:
                     agent_name = turn_res.get("displayname", turn_res.get("username", "Unknown Agent"))
@@ -658,6 +681,16 @@ class DiscussionLoop:
 
                 if "agent_key" in turn_res and turn_res["agent_key"]:
                     spoken_agents.add(turn_res["agent_key"])
+                if turn_res.get("resumed_from_stop"):
+                    # Plan 293: seed prior-round speakers so convergence stress-testing does not
+                    # re-inject a Challenger/Arbitrator who already spoke before the /stop.
+                    current_remaining = thread_state_manager.get_remaining_agents(channel_id, thread_ts)
+                    round_seq = thread_state_manager.get_round_sequence(channel_id, thread_ts)
+                    spoken_agents.update(
+                        a
+                        for a in round_seq
+                        if a not in current_remaining and a != turn_res.get("agent_key")
+                    )
 
                 if isinstance(turn_res, dict) and turn_res.get("ok", True) is not False and "final_text" in turn_res:
                     agent_name = turn_res.get("displayname", turn_res.get("username", "Unknown Agent"))

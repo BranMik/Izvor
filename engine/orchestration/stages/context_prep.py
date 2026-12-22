@@ -93,6 +93,27 @@ class ContextPrepStage:
                 logger.info(
                     f"[ROUTER] Applying /history {ctx.history_limit}: kept {len(effective_prior)} of {len(prior_messages)} prior messages for user prompt."
                 )
+            elif getattr(ctx, "resumed_from_stop", False):
+                # Plan 293: on a /continue or /resume turn the trailing slash trigger message is
+                # already stripped above (prior_messages = history[:-1]); an explicit /history N
+                # in the resume message took the branch above, otherwise the restored
+                # history_limit_config from the stop_snapshot is preserved (never cleared here).
+                hist_limit_info = thread_state_manager.get_history_limit(
+                    ctx.input.channel_id, ctx.input.thread_ts
+                )
+                if hist_limit_info is not None:
+                    limit = hist_limit_info["limit"]
+                    cutoff = hist_limit_info["prior_cutoff_index"]
+                    prior_part = prior_messages[:cutoff]
+                    discussion_part = prior_messages[cutoff:]
+                    kept_prior = prior_part[-limit:] if limit > 0 else []
+                    effective_prior = kept_prior + discussion_part
+                    logger.info(
+                        f"[ROUTER] Resumed from /stop: applying restored history limit ({limit}): kept "
+                        f"{len(kept_prior)}/{len(prior_part)} prior messages + {len(discussion_part)} discussion messages."
+                    )
+                else:
+                    effective_prior = prior_messages
             else:
                 thread_state_manager.clear_history_limit(ctx.input.channel_id, ctx.input.thread_ts)
                 effective_prior = prior_messages

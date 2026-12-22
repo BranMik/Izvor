@@ -81,7 +81,8 @@ Workspace administrators (`SLACK_ADMIN_USER_IDS`) can grant or revoke tool capab
 
 | Slash Command | Registered Slash Aliases | Scope | Effect |
 |---|---|---|---|
-| `/stop` | — | `orchestrator` (short-circuit stop) | Immediately halts automated agent debate turns in the thread. |
+| `/stop` | — | `orchestrator` (short-circuit stop) | Immediately halts automated agent debate turns in the thread, preserving shared round evidence and persisting a resumable stop snapshot. |
+| `/continue` | `/resume` | `orchestrator` (resume) | Restores the persisted `/stop` snapshot and resumes the discussion from the interrupted speaker; optional trailing text is appended as `[User Continuation Guidance]`. Posts "Nothing to Resume" when no snapshot exists. |
 | `/list_skills` | `/list-skills`, `/skills` | `orchestrator` | Deterministically posts a thread-aware directory of skills and authorized personas directly from `SkillRegistry` (no LLM call) and halts further agent turns. |
 | `/list_agents [thread\|workflow\|active\|system\|all] [detailed]` | `/list-agents`, `/agents` | `orchestrator` | Deterministically posts the agent roster for the requested scope (default `thread`) directly from thread state and workspace settings — with optional `detailed` model/skills/objective breakdown extracted from persona files (no LLM call) — and halts further agent turns. |
 | `/list_workflows [all\|active\|system\|custom] [detailed]` | `/list-workflows`, `/workflows` | `orchestrator` | Deterministically posts built-in and custom workflow presets with active thread override/snapshot status (default `all`) directly from the workflow manager (no LLM call) and halts further agent turns. |
@@ -101,4 +102,4 @@ Izvor's [`nlp/intent_extractor.py`](file:///engine/nlp/intent_extractor.py) extr
 - *"Have the security architect look at this"* ➔ Automatically includes `SecurityArchitect` (`include_agents`).
 - *"Search our internal docs for the rollback runbook"* ➔ Automatically infers action `knowledge_base_rag` and prioritizes RAG-equipped agents.
 
-**Privilege Boundary Safeguard**: Directives inferred from natural language are tagged with `origin: "inferred"`. Any skill configured with `requires_admin: true` or `auto_detect: false` (such as `/grant_skill`, `/grant_skill_for_all`, `/revoke_skill_for_all`, `/revoke_constraint`, `/select_workflow`, `/create_workflow_fixed`, `/forget_thread`, `/rounds`, `/stop`, `/first`, `/open_debate`, `/list_skills`, `/list_agents`, `/list_workflows`, `/usage`) strictly requires `origin: "slash"` and fails closed if inferred from natural language.
+**Privilege Boundary Safeguard**: Directives inferred from natural language are tagged with `origin: "inferred"`. Any skill configured with `requires_admin: true` or `auto_detect: false` (such as `/grant_skill`, `/grant_skill_for_all`, `/revoke_skill_for_all`, `/revoke_constraint`, `/select_workflow`, `/create_workflow_fixed`, `/forget_thread`, `/rounds`, `/stop`, `/continue`, `/resume`, `/first`, `/open_debate`, `/list_skills`, `/list_agents`, `/list_workflows`, `/usage`) strictly requires `origin: "slash"` and fails closed if inferred from natural language.

@@ -1,6 +1,6 @@
 # Built-in Skills & Directives Reference
 
-This document provides a complete reference guide for all **27 platform skills and directives** (**4 configurable** in `config/skills/` and **23 built-in** in `engine/skills/builtin/`) supported by **Izvor**, including their tool names, slash command syntax, parameter constraints, and security privilege requirements.
+This document provides a complete reference guide for all **28 platform skills and directives** (**4 configurable** in `config/skills/` and **24 built-in** in `engine/skills/builtin/`) supported by **Izvor**, including their tool names, slash command syntax, parameter constraints, and security privilege requirements.
 
 ---
 
@@ -18,7 +18,8 @@ This document provides a complete reference guide for all **27 platform skills a
 | [`rounds`](#rounds) | Constraint | Sets the number of debate rounds in Sandwich mode (clamped 1–5). | `/rounds 3` | `[rounds: 3]` | **Slash Origin Only** |
 | [`first`](#first) | Directive | Designates the opening speaker while preserving normal workflow chain progression. | `/first Agent` | `[first: Agent]` | **Slash Origin Only** |
 | [`open_debate`](#open_debate) | Directive | Designates opening speaker and runs open debate with dynamic peer nominations (bypassing fixed chains). | `/open_debate Agent` | `[open_debate: Agent]` | **Slash Origin Only** |
-| [`stop_discussion`](#stop_discussion) | Directive | Immediately halts automated agent debate turns in the thread. | `/stop` | `[stop_discussion]` or `[stop]` | **Slash Origin Only** |
+| [`stop_discussion`](#stop_discussion--continue_discussion) | Directive | Immediately halts automated agent debate turns in the thread and persists a resumable stop snapshot (shared round evidence and thread skill grants are preserved). | `/stop` | `[stop_discussion]` or `[stop]` | **Slash Origin Only** |
+| [`continue_discussion`](#stop_discussion--continue_discussion) | Directive | Resumes a `/stop`-ped thread from the interrupted speaker, restoring the persisted stop snapshot (queue, rounds, prompt, file context, priority tiers). | `/continue`, `/resume` | — *(Slash Only)* | **Slash Origin Only (All Users)** |
 | [`scribe_min_words`](#scribe_min_words) | Constraint | Sets a minimum word count specifically for the Scribe closing synthesis (`off` requires Slack Admin). | `/scribe_min_words 300` | `[scribe_min_words: 300]` | Standard (`off` = **Slack Admin**) |
 | [`scribe_max_words`](#scribe_max_words) | Constraint | Sets a maximum word count specifically for the Scribe closing synthesis (`off` requires Slack Admin). | `/scribe_max_words 600` | `[scribe_max_words: 600]` | Standard (`off` = **Slack Admin**) |
 | [`thread_history`](#thread_history) | Constraint | Constrains the Tier 1 history slicing window for turn context (clamped $\le 50$). | `/history 10` | `[history: 10]` | Standard |
@@ -90,6 +91,11 @@ This document provides a complete reference guide for all **27 platform skills a
 - **Location**: [`skills/open_debate/SKILL.md`](file:///engine/skills/builtin/open_debate/SKILL.md)
 - **Triggers**: `/open_debate <Agent>`, `/open-debate <Agent>`, or `/opendebate <Agent>`
 - **Description**: Designates the specified agent as the opening speaker and bypasses fixed start/end workflow chains. All agents participate in an open dynamic debate (up to 3 rounds) where each speaker nominates the next peer.
+
+### `stop_discussion` & `continue_discussion`
+- **Locations**: [`skills/stop_discussion/SKILL.md`](file:///engine/skills/builtin/stop_discussion/SKILL.md), [`skills/continue_discussion/SKILL.md`](file:///engine/skills/builtin/continue_discussion/SKILL.md)
+- **Triggers**: `/stop` for `stop_discussion`; `/continue` and `/resume` for `continue_discussion` (both `auto_detect: false`, `requires_admin: false`, slash-origin only, zero LLM calls).
+- **Behavior & Privilege Boundary**: `/stop` immediately halts active agent turns in the thread, preserves the in-memory shared round evidence and active thread skill grants, and persists a resumable `stop_snapshot` in SQLite (`thread_sessions.stop_snapshot`, Migration 17) capturing the interrupted in-flight speaker first, then paused checkpoint agents, then the remaining queue — plus the original prompt, file context, skill priority tiers, workflow snapshot, rounds, and flags. Security-guardrail blocks call `request_stop(..., preserve_resumable_state=False)` and instead wipe evidence and clear the snapshot. `/continue` (`/resume`) restores that snapshot and resumes seamlessly from the interrupted speaker; it can be combined with other directives in one message (e.g. `/grant_skill_for_all document_reader /resume`), posts a "Nothing to Resume" notice when no snapshot exists, and a "Cannot Resume" notice when every remaining agent has since been excluded. Sending any new normal prompt after `/stop` discards the snapshot, and a `/continue` arriving while a discussion is already running is acknowledged without interrupting it.
 
 ### `list_agents`
 - **Location**: [`skills/list_agents/SKILL.md`](file:///engine/skills/builtin/list_agents/SKILL.md)

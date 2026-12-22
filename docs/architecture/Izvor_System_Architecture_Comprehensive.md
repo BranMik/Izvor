@@ -1,4 +1,4 @@
-# Izvor — Comprehensive System Specification, Features & Architecture Reference (`v0.12.5`)
+# Izvor — Comprehensive System Specification, Features & Architecture Reference (`v0.13.0`)
 
 ## Table of Contents
 
@@ -42,7 +42,7 @@
 
 ## 1. Executive Definition & Platform Vision
 
-**Izvor** (`v0.12.5`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation & Slack Orchestration Platform**. It integrates Slack workspaces (via the Slack Events API, Interactive Block Kit Components, and Slack App Home) with heterogeneous Large Language Model (LLM) providers through [LiteLLM](https://github.com/BerriAI/litellm), an embedded ACID SQLite state engine (WAL mode), a serverless hybrid vector + full-text Retrieval-Augmented Generation (RAG) engine (LanceDB + Tantivy BM25), two-way privacy masking (Microsoft Presidio + deterministic regex), and external Model Context Protocol (MCP) tool servers.
+**Izvor** (`v0.13.0`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation & Slack Orchestration Platform**. It integrates Slack workspaces (via the Slack Events API, Interactive Block Kit Components, and Slack App Home) with heterogeneous Large Language Model (LLM) providers through [LiteLLM](https://github.com/BerriAI/litellm), an embedded ACID SQLite state engine (WAL mode), a serverless hybrid vector + full-text Retrieval-Augmented Generation (RAG) engine (LanceDB + Tantivy BM25), two-way privacy masking (Microsoft Presidio + deterministic regex), and external Model Context Protocol (MCP) tool servers.
 
 ### 1.1 The Problem Izvor Solves
 Conventional single-agent chat assistants suffer from three structural limitations in complex decision-making:
@@ -96,7 +96,7 @@ All filesystem paths are centrally anchored in [engine/core/paths.py](../../engi
 | Pillar | Canonical Path Constant | Contents & Responsibility |
 | :--- | :--- | :--- |
 | **`config/`** *(Implementer Tier)* | `CONFIG_DIR` | Declarative domain customization: [agent_settings.json](../../config/settings/agent_settings.json), [system_settings.json](../../config/settings/system_settings.json), 17 persona prompts in [config/personas/](../../config/personas), 4 configurable agent skills in [config/skills/](../../config/skills), custom workflow presets in [config/workflows/](../../config/workflows), RAG documents in [config/rag_knowledge/](../../config/rag_knowledge), and custom avatars in [config/avatars/](../../config/avatars). |
-| **`engine/`** *(Core Engine Tier)* | `ENGINE_DIR` | Immutable application logic (**155 Python modules** across 11 packages), built-in system agent definitions in [engine/settings/system_agent_settings.json](../../engine/settings/system_agent_settings.json), 3 protected seed workflows in [engine/workflows/](../../engine/workflows), **23 built-in** directive/control-plane skills in [engine/skills/builtin/](../../engine/skills/builtin), system agent prompts in [engine/prompts/system_agents/](../../engine/prompts/system_agents), and fallback avatars in [engine/avatars/](../../engine/avatars). |
+| **`engine/`** *(Core Engine Tier)* | `ENGINE_DIR` | Immutable application logic (**155 Python modules** across 11 packages), built-in system agent definitions in [engine/settings/system_agent_settings.json](../../engine/settings/system_agent_settings.json), 3 protected seed workflows in [engine/workflows/](../../engine/workflows), **24 built-in** directive/control-plane skills in [engine/skills/builtin/](../../engine/skills/builtin), system agent prompts in [engine/prompts/system_agents/](../../engine/prompts/system_agents), and fallback avatars in [engine/avatars/](../../engine/avatars). |
 | **`data/`** *(Runtime & UI Tier)* | `DATA_DIR` | Mutable operational state: SQLite WAL database (`data/izvor.db`), Slack App Home settings ([data/state/app_settings.json](../../data/state/app_settings.json)), Presidio skill vocabulary exclusions (`data/state/presidio_skill_exclusions.json`), monthly HMAC audit logs (`data/audit/`), rolling backups (`data/backups/`), startup warnings (`data/startup_warnings.md`), credential-redacted (`0o600`) archived invalid settings (`data/invalid_settings/`), pricing cache (`data/pricing/`), exported Markdown transcripts (`data/flat-histories/`), Scribe thread notes (`data/thread_notes/`), thread-scoped attachment downloads (`data/downloads/`), and LanceDB vector indices (`data/.rag_cache/lancedb/`). |
 | **`agents_resources/`** *(Sandbox)* | `AGENTS_RESOURCES_DIR` | Strictly sandboxed read/write workspace for agent document tools (`read_document`, `write_document`, `list_documents`). |
 
@@ -445,7 +445,8 @@ Every skill in Izvor is defined by a `SKILL.md` file with mandatory YAML frontma
 | [`first`](../../engine/skills/builtin/first/SKILL.md) | `orchestrator` | `/first` | No | Designates the first speaker for the debate while preserving the remaining panel (`auto_detect: false`). |
 | [`open_debate`](../../engine/skills/builtin/open_debate/SKILL.md) | `orchestrator` | `/open_debate`, `/open-debate`, `/opendebate` | No | Starts an open debate with a designated speaker without fixed start/end chains (`auto_detect: false`). |
 | [`rounds`](../../engine/skills/builtin/rounds/SKILL.md) | `orchestrator` | `/rounds`, `/round`, `/next_round`, `/next-round`, `/nextround` | No | Sets or advances deliberation rounds (`1..5`) for the thread (`auto_detect: false`, slash-origin gated). |
-| [`stop_discussion`](../../engine/skills/builtin/stop_discussion/SKILL.md) | `orchestrator` | `/stop` | No | Short-circuit stop command (`auto_detect: false`) that immediately halts active tasks in the thread. |
+| [`stop_discussion`](../../engine/skills/builtin/stop_discussion/SKILL.md) | `orchestrator` | `/stop` | No | Short-circuit stop command (`auto_detect: false`) that immediately halts active tasks in the thread and persists a resumable stop snapshot (shared round evidence + thread skill grants preserved). |
+| [`continue_discussion`](../../engine/skills/builtin/continue_discussion/SKILL.md) | `orchestrator` | `/continue`, `/resume` | No | Resumes a `/stop`-ped thread from the interrupted speaker by restoring the persisted stop snapshot (`auto_detect: false`, slash-origin only, zero LLM cost). |
 | [`exclude_agents`](../../engine/skills/builtin/exclude_agents/SKILL.md) | `orchestrator` | `/exclude` | No (`off`=Admin) | Excludes specified personas from participating in the thread (`auto_detect: true`). |
 | [`include_agents`](../../engine/skills/builtin/include_agents/SKILL.md) | `orchestrator` | `/include` | No (`off`=Admin) | Explicitly adds personas to the thread's active deliberation pool (`auto_detect: true`). |
 | [`grant_skill`](../../engine/skills/builtin/grant_skill/SKILL.md) | `orchestrator` | `/grant_skill`, `/grant-skill` | **Yes** | Grants an ephemeral thread-scoped skill to specific agent(s) (`auto_detect: false`). |
@@ -566,7 +567,7 @@ Workspace administrators (`SLACK_ADMIN_USER_IDS`) manage the platform live insid
 | `/api/health/ready` | `GET` | Basic Auth | `api.router.admin_readiness_check` | Detailed subsystem readiness breakdown (`database`, `config_integrity`, `audit_integrity`, `pricing_cache`, `rag_sync`, `retention_prune`, `pii_masker`, `mcp_discovery`) and `startup_warnings`. |
 | `/api/traces` | `GET` | Basic Auth | `api.router.list_turn_traces` | Queries recorded `TurnPipeline` stage execution spans after flushing buffered telemetry. |
 | `/api/metrics` | `GET` | Basic Auth | `api.router.get_prometheus_metrics` | Exposes Prometheus `text/plain; version=0.0.4` runtime, readiness, telemetry, session, spend, and checkpoint metrics. |
-| `/api/skills` | `GET` | Basic Auth | `api.router.get_registered_skills` | Lists all `27` registered skills, descriptions, and LiteLLM tool schemas. |
+| `/api/skills` | `GET` | Basic Auth | `api.router.get_registered_skills` | Lists all `28` registered skills, descriptions, and LiteLLM tool schemas. |
 | `/api/rag/status` | `GET` | Basic Auth | `api.router.get_rag_status` | Returns RAG manifest status and indexed document records. |
 | `/api/rag/reconcile` | `POST` | Basic Auth | `api.router.trigger_rag_reconciliation` | Triggers on-demand `rag_sync_engine.reconcile()`, returning `new`/`modified`/`deleted`/`unchanged` counts and logging `RAG_RECONCILE_COMPLETED`. |
 | `/api/audit/status` | `GET` | Basic Auth | `api.router.get_audit_status` | Runs `AppIntegrityValidator.check_audit_log_integrity()` and returns verification report. |

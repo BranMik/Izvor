@@ -594,6 +594,8 @@ class PostRecordStage:
             slack_res["clarification_question"] = getattr(
                 ctx, "control_plane_clarification_question", None
             ) or getattr(ctx.control, "clarification_question", None)
+            # Plan 293: surface the resume flag so DiscussionLoop can seed prior-round speakers.
+            slack_res["resumed_from_stop"] = bool(getattr(ctx, "resumed_from_stop", False))
 
         logger.info(
             f"[{time.time()}] <<< END process_and_respond for thread_ts: {ctx.input.thread_ts} (Total: {time.time() - ctx.start_time:.2f}s) <<<\n"
