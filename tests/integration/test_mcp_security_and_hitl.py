@@ -513,3 +513,72 @@ async def test_da1_04_mcp_inbound_privacy_toggle_gates_pii_masking_not_secret_sc
         assert json.loads(ares_secret_on).get("isError") is True
     finally:
         system_settings_manager.set_strict_privacy_mode_enabled(orig_strict, save=False)
+
+
+@pytest.mark.anyio
+async def test_t1_4_outbound_mcp_propagates_token_mapping_and_gates_pii_on_strict_mode():
+    """T-1.4 (DEEP-322): Outbound MCP masking propagates newly minted mappings back into
+    existing_mapping (preventing <EMAIL_0> collision with inbound responses) under strict=True,
+    and scrubs secrets-only (preserving non-secret emails) when strict_privacy_mode_enabled=False."""
+    from config_store.system_settings import system_settings_manager
+    from services.mcp.security_bridge import (
+        async_sanitize_inbound_mcp_result,
+        async_sanitize_outbound_mcp_arguments,
+        sanitize_outbound_mcp_arguments,
+    )
+    from services.security.pii_masker import pii_masker
+
+    orig_strict = system_settings_manager.is_strict_privacy_mode_enabled()
+    try:
+        # 1. Strict ON (async + sync): outbound updates mapping in-place; inbound gets <EMAIL_1>, zero collision
+        system_settings_manager.set_strict_privacy_mode_enabled(True, save=False)
+        shared_map: dict[str, str] = {}
+        out_args = await async_sanitize_outbound_mcp_arguments(
+            {"email": "alice@corp.com"},
+            mask_enabled=True,
+            existing_mapping=shared_map,
+        )
+        assert out_args["email"] == "<EMAIL_0>"
+        assert shared_map.get("<EMAIL_0>") == "alice@corp.com"
+
+        in_res = await async_sanitize_inbound_mcp_result(
+            "Reply from bob@corp.com",
+            token_mapping=shared_map,
+        )
+        assert "<EMAIL_1>" in in_res
+        assert shared_map.get("<EMAIL_1>") == "bob@corp.com"
+        assert pii_masker.unmask(out_args["email"], shared_map) == "alice@corp.com"
+        assert pii_masker.unmask(in_res, shared_map) == "Reply from bob@corp.com"
+
+        sync_map: dict[str, str] = {}
+        sync_out = sanitize_outbound_mcp_arguments(
+            {"email": "alice@corp.com"},
+            mask_enabled=True,
+            existing_mapping=sync_map,
+        )
+        assert sync_out["email"] == "<EMAIL_0>"
+        assert sync_map.get("<EMAIL_0>") == "alice@corp.com"
+
+        # 2. Strict OFF (async + sync): email preserved unmasked; Slack secret token STILL redacted
+        system_settings_manager.set_strict_privacy_mode_enabled(False, save=False)
+        off_map: dict[str, str] = {}
+        raw_secret = "xoxb-123456789012-123456789012-abcdefghijklmnopqrstuvwx"
+        off_args = await async_sanitize_outbound_mcp_arguments(
+            {"email": "alice@corp.com", "raw_note": f"key {raw_secret}"},
+            mask_enabled=True,
+            existing_mapping=off_map,
+        )
+        assert off_args["email"] == "alice@corp.com"
+        assert raw_secret not in off_args["raw_note"]
+        assert "<SLACK_TOKEN_0>" in off_args["raw_note"]
+
+        off_sync_args = sanitize_outbound_mcp_arguments(
+            {"email": "alice@corp.com", "raw_note": f"key {raw_secret}"},
+            mask_enabled=True,
+            existing_mapping={},
+        )
+        assert off_sync_args["email"] == "alice@corp.com"
+        assert raw_secret not in off_sync_args["raw_note"]
+        assert "<SLACK_TOKEN_0>" in off_sync_args["raw_note"]
+    finally:
+        system_settings_manager.set_strict_privacy_mode_enabled(orig_strict, save=False)

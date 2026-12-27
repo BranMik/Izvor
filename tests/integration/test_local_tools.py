@@ -742,3 +742,138 @@ async def test_tool_loop_runner_read_document_acl_and_cache_isolation(tmp_path):
         thread_state_manager.evidence.clear_thread_evidence(channel_id, thread_ts)
         thread_state_manager.clear_file_context(channel_id, thread_ts)
         reset_paths()
+
+
+@pytest.mark.anyio
+async def test_t1_2_hitl_read_document_acl_enforced_before_card_and_on_resume():
+    """T-1.2 (DEEP-320): Unauthorized agent invoking a HITL-gated read_document on a restricted file
+    is denied BEFORE register_hitl_request creates a HITL row; direct HITL execution passes
+    authorized_agents to skill_registry.execute_tool_async and denies access."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from core.llm_utils import configure_llm_completion_fn, reset_llm_completion_fn
+    from orchestration.protocols import PipelineDeps
+    from orchestration.stages.tool_loop_runner import ToolLoopRunner
+    from orchestration.thread_state import thread_state_manager
+    from orchestration.turn_pipeline import TurnContext
+    from services.hitl import has_pending_request_for_thread, register_hitl_request
+    from services.local_tools import configure_paths, reset_paths
+    from skills.registry import SkillDefinition, skill_registry
+    from adapters.slack.actions.hitl_actions import _execute_and_resume_hitl_approval_in_scope
+    import tempfile
+    from pathlib import Path
+
+    channel_id = "C_T1_2_HITL_ACL"
+    thread_ts = "1700001200.0001"
+    test_skill = "t1_2_hitl_doc_reader"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        res_dir = Path(tmpdir) / "agents_resources"
+        res_dir.mkdir()
+        (res_dir / "restricted_ma.txt").write_text("CONFIDENTIAL ACQUISITION TERMS", encoding="utf-8")
+        configure_paths(workspace_dir=Path(tmpdir), agents_resources_dir=res_dir)
+
+        skill_registry.register_skill_definition_for_tests(
+            SkillDefinition(
+                name=test_skill,
+                display_name="HITL Doc Reader",
+                description="test",
+                tools=["read_document"],
+                requires_human_ITL=True,
+            )
+        )
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+        thread_state_manager.set_file_context(
+            channel_id,
+            thread_ts,
+            {
+                "file_name": "restricted_ma.txt",
+                "rel_path": "restricted_ma.txt",
+                "content": "CONFIDENTIAL ACQUISITION TERMS",
+                "size": 30,
+                "authorized_agents": {"agent-10001"},
+                "required_skill": test_skill,
+            },
+        )
+        try:
+            # 1. ToolLoopRunner denies unauthorized agent-10003 BEFORE creating a HITL request
+            async def _fake_llm(*args, **kwargs):
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="Denied.", tool_calls=None))],
+                    usage=None,
+                )
+
+            configure_llm_completion_fn(_fake_llm)
+            runner = ToolLoopRunner(
+                PipelineDeps(llm_executor=_fake_llm, skill_registry=skill_registry, max_tool_iterations=1),
+                control_plane_handler=MagicMock(),
+            )
+            ctx = TurnContext(channel_id=channel_id, thread_ts=thread_ts, raw_text="read it", user_id="U_TEST")
+            ctx.agent_key = "agent-10003"
+            ctx.agent_cfg = {"username": "Sceptic", "skills": [test_skill], "model": "gpt-4o"}
+            ctx.messages = [{"role": "user", "content": "read it"}]
+            init_msg = SimpleNamespace(
+                content="",
+                tool_calls=[
+                    SimpleNamespace(
+                        id="call_hitl_acl_1",
+                        function=SimpleNamespace(
+                            name="read_document",
+                            arguments=json.dumps({"rel_path": "restricted_ma.txt"}),
+                        ),
+                    )
+                ],
+            )
+            with patch("services.audit_logger.log_audit_event_async", new_callable=AsyncMock):
+                await runner.run(
+                    ctx,
+                    active_tools=[],
+                    agent_skills=[test_skill],
+                    expired_thread_skills=[],
+                    thread_ttl_hours=1.0,
+                    initial_response_message=init_msg,
+                )
+
+            assert ctx.output.waiting_hitl is False
+            assert has_pending_request_for_thread(channel_id, thread_ts) is False
+            tool_msgs = [m for m in ctx.messages if m.get("role") == "tool"]
+            assert len(tool_msgs) == 1
+            assert "CONFIDENTIAL ACQUISITION TERMS" not in tool_msgs[0]["content"]
+            assert "Permission denied" in tool_msgs[0]["content"]
+
+            # 2. Direct HITL execution path also enforces authorized_agents on read_document
+            req = register_hitl_request(
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                fn_name="read_document",
+                fn_args={"rel_path": "restricted_ma.txt"},
+                agent_name="agent-10003",
+                skill_name=test_skill,
+                initiator_user_id="U_TEST",
+            )
+            from services.hitl import approve_hitl_request
+            approved = approve_hitl_request(req.request_id)
+            assert approved is not None
+
+            captured_posted: list[str] = []
+
+            async def _capture_post(**kwargs):
+                captured_posted.append(str(kwargs.get("text", "")))
+
+            with (
+                patch("adapters.slack.actions.hitl_actions.post_message_to_slack", side_effect=_capture_post),
+                patch("services.audit_logger.log_audit_event_async", new_callable=AsyncMock),
+            ):
+                await _execute_and_resume_hitl_approval_in_scope(approved, "U_ADMIN")
+                active_task = thread_state_manager.get_active_task(channel_id, thread_ts)
+                if active_task is not None:
+                    await active_task
+
+            combined = "\n".join(captured_posted)
+            assert "CONFIDENTIAL ACQUISITION TERMS" not in combined
+            assert "Permission denied" in combined
+        finally:
+            reset_llm_completion_fn()
+            skill_registry.remove_skill_definition_for_tests(test_skill)
+            thread_state_manager.cleanup_thread(channel_id, thread_ts)
+            reset_paths()

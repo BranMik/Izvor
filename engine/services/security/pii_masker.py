@@ -917,21 +917,11 @@ class PIIMasker:
         """True if any masking is configured."""
         return self.mode in {"AT_INGESTION", "AT_RETRIEVAL"}
 
-    def mask(
-        self,
+    @staticmethod
+    def _init_mask_state(
         text: str,
         existing_mapping: dict[str, str] | None = None,
-    ) -> tuple[str, dict[str, str]]:
-        """
-        Masks secrets, credentials, and PII in the given text.
-        Applies deterministic pattern scrubbers first, followed by Presidio NER (if installed).
-        Returns a tuple of (masked_text, token_mapping).
-        Accepts optional existing_mapping to continue indexing without token collisions.
-        """
-        if not text or not isinstance(text, str):
-            return text or "", dict(existing_mapping or {})
-
-        masked_text = text
+    ) -> tuple[dict[str, str], dict[str, int]]:
         token_mapping: dict[str, str] = dict(existing_mapping or {})
         counts: dict[str, int] = {}
 
@@ -947,7 +937,15 @@ class PIIMasker:
                 if m:
                     base_type, idx_str = m.group(1), m.group(2)
                     counts[base_type] = max(counts.get(base_type, 0), int(idx_str) + 1)
+        return token_mapping, counts
 
+    @staticmethod
+    def _apply_regex_patterns(
+        text: str,
+        patterns: list[tuple[re.Pattern, str]],
+        token_mapping: dict[str, str],
+        counts: dict[str, int],
+    ) -> str:
         def get_replacer(base_token: str):
             base_token_bare = base_token.strip("<>")
 
@@ -968,13 +966,43 @@ class PIIMasker:
 
             return replacer
 
-        # 1. Mask deterministic secrets and credentials
-        for pattern, replacement in _SECRET_PATTERNS:
+        masked_text = text
+        for pattern, replacement in patterns:
             masked_text = pattern.sub(get_replacer(replacement), masked_text)
+        return masked_text
 
+    def mask_secrets_only(
+        self,
+        text: str,
+        existing_mapping: dict[str, str] | None = None,
+    ) -> tuple[str, dict[str, str]]:
+        """Masks deterministic credentials/secrets (_SECRET_PATTERNS only) without PII/NER tokenization."""
+        if not text or not isinstance(text, str):
+            return text or "", dict(existing_mapping or {})
+
+        token_mapping, counts = self._init_mask_state(text, existing_mapping)
+        masked_text = self._apply_regex_patterns(text, _SECRET_PATTERNS, token_mapping, counts)
+        return masked_text, token_mapping
+
+    def mask(
+        self,
+        text: str,
+        existing_mapping: dict[str, str] | None = None,
+    ) -> tuple[str, dict[str, str]]:
+        """
+        Masks secrets, credentials, and PII in the given text.
+        Applies deterministic pattern scrubbers first, followed by Presidio NER (if installed).
+        Returns a tuple of (masked_text, token_mapping).
+        Accepts optional existing_mapping to continue indexing without token collisions.
+        """
+        if not text or not isinstance(text, str):
+            return text or "", dict(existing_mapping or {})
+
+        token_mapping, counts = self._init_mask_state(text, existing_mapping)
+        # 1. Mask deterministic secrets and credentials
+        masked_text = self._apply_regex_patterns(text, _SECRET_PATTERNS, token_mapping, counts)
         # 2. Mask deterministic PII (emails, phones, SSNs, credit cards, IPs)
-        for pattern, replacement in _PII_PATTERNS:
-            masked_text = pattern.sub(get_replacer(replacement), masked_text)
+        masked_text = self._apply_regex_patterns(masked_text, _PII_PATTERNS, token_mapping, counts)
 
         # 3. Presidio enhancement (for NER: PERSON, LOCATION, ORGANIZATION)
         if self._ner_enabled:

@@ -1119,6 +1119,7 @@ class ThreadStateManager:
         file_name: str | None = None,
         tool_names: set[str] | list[str] | None = None,
         exclude_file_names: set[str] | None = None,
+        agent_key: str | None = None,
     ) -> list[str]:
         """Returns deduplicated agent keys whose shared evidence matches file_name or tool_names."""
         return self.evidence.find_matching_evidence_agents(
@@ -1127,6 +1128,7 @@ class ThreadStateManager:
             file_name=file_name,
             tool_names=tool_names,
             exclude_file_names=exclude_file_names,
+            agent_key=agent_key,
         )
 
     def format_round_evidence(
@@ -1136,6 +1138,7 @@ class ThreadStateManager:
         max_items: int = 5,
         max_chars: int | None = None,
         exclude_file_names: set[str] | None = None,
+        agent_key: str | None = None,
     ) -> str | None:
         """Formats the latest verified round evidence into a structured string block."""
         return self.evidence.format_evidence_block(
@@ -1144,6 +1147,7 @@ class ThreadStateManager:
             max_items=max_items,
             max_chars=max_chars,
             exclude_file_names=exclude_file_names,
+            agent_key=agent_key,
         )
 
     def add_round_evidence(
@@ -1155,6 +1159,7 @@ class ThreadStateManager:
         result: str,
         agent_key: str,
         scope_key: str | None = None,
+        allowed_agents: Any = None,
     ) -> Any:
         """Adds verified tool execution result to the thread's round evidence store."""
         rounds = self.get_rounds(channel_id, thread_ts)
@@ -1167,6 +1172,7 @@ class ThreadStateManager:
             agent_key=agent_key,
             round_index=rounds,
             scope_key=scope_key,
+            allowed_agents=allowed_agents,
         )
 
 

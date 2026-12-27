@@ -32,7 +32,7 @@ logger = logging.getLogger(__name__)
 public_router = APIRouter(tags=["Public & Docs"])
 api_router = APIRouter(
     tags=["Admin API"],
-    dependencies=[Depends(verify_admin_request_origin)],
+    dependencies=[Depends(verify_admin_basic_auth), Depends(verify_admin_request_origin)],
 )
 
 

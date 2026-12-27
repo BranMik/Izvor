@@ -11,6 +11,7 @@ import logging
 import threading
 import time
 from collections import OrderedDict
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -41,6 +42,7 @@ class EvidenceItem:
     timestamp: float = field(default_factory=time.time)
     round_index: int = 0
     scope_key: str = "*"
+    allowed_agents: frozenset[str] | None = None
 
     @property
     def args_hash(self) -> str:
@@ -86,6 +88,23 @@ class RoundEvidenceStore:
     def is_cacheable_tool(self, tool_name: str) -> bool:
         return tool_name in READ_ONLY_CACHEABLE_TOOLS
 
+    @staticmethod
+    def _canonical_agent_key(agent_key: str) -> str:
+        from pipeline.entity_resolver import entity_resolver
+
+        return entity_resolver.resolve_internal_key(str(agent_key)) or str(agent_key)
+
+    @classmethod
+    def _is_item_allowed_for_agent(cls, item: EvidenceItem, agent_key: str | None) -> bool:
+        if item.allowed_agents is None:
+            return True
+        if not agent_key:
+            return False
+        if agent_key in item.allowed_agents:
+            return True
+        canon = cls._canonical_agent_key(agent_key)
+        return canon in item.allowed_agents
+
     def get_evidence(
         self,
         channel_id: str,
@@ -105,6 +124,8 @@ class RoundEvidenceStore:
                 if (time.time() - item.timestamp) > self.ttl_seconds:
                     self._cache.pop(key, None)
                     return None
+                if not self._is_item_allowed_for_agent(item, agent_key):
+                    return None
                 self._cache.move_to_end(key)
             return item
 
@@ -118,6 +139,7 @@ class RoundEvidenceStore:
         agent_key: str,
         round_index: int = 0,
         scope_key: str | None = None,
+        allowed_agents: Iterable[str] | None = None,
     ) -> EvidenceItem | None:
         if not self.is_cacheable_tool(tool_name):
             return None
@@ -140,6 +162,11 @@ class RoundEvidenceStore:
                 agent_key if tool_name in AGENT_SCOPED_CACHEABLE_TOOLS else "*"
             )
             scope_key = effective_scope
+            normalized_allowed: frozenset[str] | None = None
+            if allowed_agents is not None:
+                normalized_allowed = frozenset(
+                    self._canonical_agent_key(str(a)) for a in allowed_agents if a and str(a).strip()
+                )
 
             item = EvidenceItem(
                 channel_id=channel_id,
@@ -150,6 +177,7 @@ class RoundEvidenceStore:
                 agent_key=agent_key,
                 round_index=round_index,
                 scope_key=scope_key,
+                allowed_agents=normalized_allowed,
             )
             cache_key = (channel_id, thread_ts, scope_key, tool_name, args_hash)
 
@@ -223,10 +251,13 @@ class RoundEvidenceStore:
         thread_ts: str,
         *,
         exclude_file_names: set[str] | None = None,
+        agent_key: str | None = None,
     ) -> list[EvidenceItem]:
-        """Returns valid shared (scope_key == '*') evidence items, optionally excluding files."""
+        """Returns valid shared (scope_key == '*') evidence items allowed for agent_key, optionally excluding files."""
         items = self.get_round_evidence(channel_id, thread_ts)
-        shared_items = [x for x in items if x.scope_key == "*"]
+        shared_items = [
+            x for x in items if x.scope_key == "*" and self._is_item_allowed_for_agent(x, agent_key)
+        ]
         if exclude_file_names:
             excluded = {self._normalize_evidence_file_ref(f) for f in exclude_file_names if f and str(f).strip()}
             excluded = {e for e in excluded if e}
@@ -253,12 +284,14 @@ class RoundEvidenceStore:
         file_name: str | None = None,
         tool_names: set[str] | list[str] | None = None,
         exclude_file_names: set[str] | None = None,
+        agent_key: str | None = None,
     ) -> list[str]:
         """Returns deduplicated agent keys whose shared evidence matches file_name or tool_names."""
         shared_items = self.get_shared_evidence_items(
             channel_id,
             thread_ts,
             exclude_file_names=exclude_file_names,
+            agent_key=agent_key,
         )
         target_file_lower = file_name.strip().lower() if file_name and str(file_name).strip() else None
         tool_set = {str(t).strip() for t in (tool_names or ()) if str(t).strip()}
@@ -283,11 +316,13 @@ class RoundEvidenceStore:
         max_items: int = 5,
         max_chars: int | None = None,
         exclude_file_names: set[str] | None = None,
+        agent_key: str | None = None,
     ) -> str | None:
         shared_items = self.get_shared_evidence_items(
             channel_id,
             thread_ts,
             exclude_file_names=exclude_file_names,
+            agent_key=agent_key,
         )
         if not shared_items:
             return None

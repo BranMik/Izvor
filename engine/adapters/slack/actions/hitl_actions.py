@@ -193,6 +193,15 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
                 if (active_token_mapping and _should_unmask_tool_args(fn_name))
                 else fn_args
             )
+            doc_authorized_agents: set[str] | None = None
+            if fn_name == "read_document":
+                from services.local_tools import is_same_resource_document
+
+                file_ctx = thread_state_manager.get_file_context(channel_id, thread_ts)
+                if isinstance(file_ctx, dict) and file_ctx.get("authorized_agents") is not None:
+                    req_rel_path = str(exec_fn_args.get("rel_path", "") or "") if isinstance(exec_fn_args, dict) else ""
+                    if is_same_resource_document(req_rel_path, file_ctx):
+                        doc_authorized_agents = set(file_ctx["authorized_agents"])
             tool_result = await skill_registry.execute_tool_async(
                 fn_name,
                 exec_fn_args,
@@ -201,6 +210,7 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
                 ttl_hours=ttl_hours,
                 agent_name=principal,
                 token_mapping=active_token_mapping,
+                authorized_agents=doc_authorized_agents,
             )
         except Exception as e:  # noqa: BLE001 - Resilient tool execution error capture
             logger.error(f"[HITL] Error executing tool '{fn_name}': {e}", exc_info=True)

@@ -492,3 +492,46 @@ def test_round_evidence_add_evidence_explicit_scope_key_isolates_from_shared():
 
     shared = store.get_shared_evidence_items(channel_id, thread_ts)
     assert [i.result for i in shared] == ["public content"]
+
+
+def test_t1_2_allowed_agents_acl_survives_file_context_clear():
+    """T-1.2 (DEEP-320): allowed_agents restricts wildcard shared evidence across follow-up turns
+    even after file_context is cleared, supporting multi-agent allowlists cleanly."""
+    store = RoundEvidenceStore()
+    channel_id = "C_ALLOWED_ACL"
+    thread_ts = "800.0"
+
+    item = store.add_evidence(
+        channel_id,
+        thread_ts,
+        "document_reader",
+        {"file": "m_and_a_secret.pdf"},
+        json.dumps({"status": "success", "document": "m_and_a_secret.pdf", "content": "Project Titan $2B"}),
+        "agent-10001",
+        allowed_agents=frozenset({"agent-10001", "agent-10002"}),
+    )
+    assert item is not None
+    assert item.scope_key == "*"
+    assert item.allowed_agents == frozenset({"agent-10001", "agent-10002"})
+
+    # Authorized peer (agent-10002) CAN read shared evidence without exclude_file_names
+    block_peer = store.format_evidence_block(channel_id, thread_ts, agent_key="agent-10002")
+    assert block_peer is not None
+    assert "Project Titan $2B" in block_peer
+
+    # Unauthorized agent (agent-10003) and anonymous lookup (agent_key=None) CANNOT see it
+    assert store.format_evidence_block(channel_id, thread_ts, agent_key="agent-10003") is None
+    assert store.format_evidence_block(channel_id, thread_ts) is None
+    assert store.get_shared_evidence_items(channel_id, thread_ts, agent_key="agent-10003") == []
+    assert store.find_matching_evidence_agents(
+        channel_id, thread_ts, file_name="m_and_a_secret.pdf", agent_key="agent-10003"
+    ) == []
+    assert store.find_matching_evidence_agents(
+        channel_id, thread_ts, file_name="m_and_a_secret.pdf", agent_key="agent-10002"
+    ) == ["agent-10001"]
+    assert store.get_evidence(
+        channel_id, thread_ts, "document_reader", {"file": "m_and_a_secret.pdf"}, agent_key="agent-10003"
+    ) is None
+    assert store.get_evidence(
+        channel_id, thread_ts, "document_reader", {"file": "m_and_a_secret.pdf"}, agent_key="agent-10002"
+    ) is not None

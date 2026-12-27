@@ -462,6 +462,30 @@ class ToolLoopRunner:
                                 agent_name=principal,
                             )
                         else:
+                            if fn_name == "read_document":
+                                from services.local_tools import is_same_resource_document
+
+                                file_ctx = getattr(ctx, "file_context", None) or thread_state_manager.get_file_context(
+                                    ctx.input.channel_id, ctx.input.thread_ts
+                                )
+                                if isinstance(file_ctx, dict) and file_ctx.get("authorized_agents") is not None:
+                                    req_rel_path = str(fn_args.get("rel_path", "") or "")
+                                    if is_same_resource_document(req_rel_path, file_ctx):
+                                        doc_authorized_agents = set(file_ctx["authorized_agents"])
+
+                            is_doc_acl_denied = False
+                            if doc_authorized_agents is not None:
+                                from pipeline.entity_resolver import entity_resolver
+
+                                canon_agent = entity_resolver.resolve_internal_key(str(ctx.agent_key)) or str(ctx.agent_key)
+                                norm_allowed = {
+                                    entity_resolver.resolve_internal_key(str(a)) or str(a)
+                                    for a in doc_authorized_agents
+                                }
+                                is_doc_acl_denied = (
+                                    ctx.agent_key not in doc_authorized_agents and canon_agent not in norm_allowed
+                                )
+
                             s_name = skill_registry.find_skill_for_tool(fn_name)
                             skill_def = skill_registry.get(s_name) if s_name else None
 
@@ -470,7 +494,7 @@ class ToolLoopRunner:
                             is_mcp_mutating = get_mcp_client_manager().is_tool_mutating(fn_name)
                             requires_hitl = bool(skill_def and skill_def.requires_human_ITL) or is_mcp_mutating
 
-                            if requires_hitl:
+                            if requires_hitl and not is_doc_acl_denied:
                                 from core.database import get_db_transaction
                                 from services.hitl import (
                                     consume_tool_approval,
@@ -568,17 +592,6 @@ class ToolLoopRunner:
                                         ctx.output.skills_used.append(s_name)
                                     break
 
-                            if fn_name == "read_document":
-                                from services.local_tools import is_same_resource_document
-
-                                file_ctx = getattr(ctx, "file_context", None) or thread_state_manager.get_file_context(
-                                    ctx.input.channel_id, ctx.input.thread_ts
-                                )
-                                if isinstance(file_ctx, dict) and file_ctx.get("authorized_agents") is not None:
-                                    req_rel_path = str(fn_args.get("rel_path", "") or "")
-                                    if is_same_resource_document(req_rel_path, file_ctx):
-                                        doc_authorized_agents = set(file_ctx["authorized_agents"])
-
                             if doc_authorized_agents is None and thread_state_manager.evidence.is_cacheable_tool(fn_name):
                                 cached_evidence = thread_state_manager.evidence.get_evidence(
                                     ctx.input.channel_id, ctx.input.thread_ts, fn_name, fn_args, agent_key=ctx.agent_key
@@ -669,6 +682,7 @@ class ToolLoopRunner:
                                 result=screened_str,
                                 agent_key=ctx.agent_key,
                                 scope_key=ctx.agent_key if doc_authorized_agents is not None else None,
+                                allowed_agents=frozenset(doc_authorized_agents) if doc_authorized_agents is not None else None,
                             )
 
                     ctx.messages.append(

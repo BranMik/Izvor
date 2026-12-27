@@ -407,13 +407,14 @@ def test_admin_csrf_negative_requests_blocked_with_audit_event(client):
     ADMIN_CSRF_BLOCKED audit event; the underlying action is never executed."""
     from unittest.mock import AsyncMock, patch
 
-    from api.dependencies import get_rag_sync_engine
+    from api.dependencies import get_rag_sync_engine, reset_csrf_audit_tracker
     from core.slack_security import set_trust_proxy_headers_override, set_trusted_proxy_cidrs_override
     import main
 
     config.set_admin_credentials_override("testadmin", "secret123")
     set_trust_proxy_headers_override(True)
     set_trusted_proxy_cidrs_override("127.0.0.1/8,::1/128")
+    reset_csrf_audit_tracker()
     logged_events = []
 
     def mock_log_event(**kwargs):
@@ -436,6 +437,7 @@ def test_admin_csrf_negative_requests_blocked_with_audit_event(client):
                 {"X-Forwarded-Host": "trusted.example", "Origin": "https://trusted.example"},
             ]
             for extra in cross_site_headers:
+                reset_csrf_audit_tracker()
                 headers = {**base, **extra}
                 r = client.post("/api/rag/reconcile", headers=headers)
                 assert r.status_code == 403, f"headers={extra} body={r.text}"
@@ -448,7 +450,7 @@ def test_admin_csrf_negative_requests_blocked_with_audit_event(client):
             mock_engine.reconcile.assert_not_called()
 
             blocked = [e for e in logged_events if e.get("event_type") == "ADMIN_CSRF_BLOCKED"]
-            assert len(blocked) >= len(cross_site_headers)
+            assert len(blocked) == len(cross_site_headers) * 2
             for ev in blocked:
                 assert ev["severity"] == "CRITICAL"
                 assert ev["status"] == "BLOCKED"
@@ -456,9 +458,90 @@ def test_admin_csrf_negative_requests_blocked_with_audit_event(client):
                 assert "reason" in ev["details"]
                 assert ev["details"]["client_ip"]
     finally:
+        reset_csrf_audit_tracker()
         main.app.dependency_overrides.pop(get_rag_sync_engine, None)
         set_trust_proxy_headers_override(None)
         set_trusted_proxy_cidrs_override(None)
+        config.set_admin_credentials_override(None, None)
+
+
+def test_t1_3_unauthenticated_cross_origin_returns_401_without_csrf_audit(client):
+    """T-1.3 (DEEP-321): verify_admin_basic_auth runs before verify_admin_request_origin so
+    unauthenticated cross-origin requests return 401 and emit zero ADMIN_CSRF_BLOCKED audits."""
+    from unittest.mock import patch
+    from api.dependencies import reset_csrf_audit_tracker
+
+    config.set_admin_credentials_override("testadmin", "secret123")
+    reset_csrf_audit_tracker()
+    logged_events = []
+
+    def mock_log_event(**kwargs):
+        logged_events.append(kwargs)
+        return kwargs
+
+    try:
+        with patch("services.audit_logger.log_audit_event", side_effect=mock_log_event):
+            headers = {"Origin": "https://evil.example", "Sec-Fetch-Site": "cross-site"}
+            r_post = client.post("/api/rag/reconcile", headers=headers)
+            assert r_post.status_code == 401
+            r_del = client.delete("/api/threads/C1/1.0", headers=headers)
+            assert r_del.status_code == 401
+        assert [e for e in logged_events if e.get("event_type") == "ADMIN_CSRF_BLOCKED"] == []
+    finally:
+        reset_csrf_audit_tracker()
+        config.set_admin_credentials_override(None, None)
+
+
+def test_t1_3_csrf_burst_suppression_and_header_sanitization(client):
+    """T-1.3 (DEEP-321): Bursting authenticated cross-origin requests returns 403 for all 10
+    requests while capping ADMIN_CSRF_BLOCKED audits at auth_failure_burst_limit (5), and
+    sanitizes/truncates referer (stripping query/fragment), origin, and control/mrkdwn chars."""
+    from unittest.mock import patch
+    from api.dependencies import reset_csrf_audit_tracker
+    from config_store.system_settings import system_settings_manager
+
+    config.set_admin_credentials_override("testadmin", "secret123")
+    reset_csrf_audit_tracker()
+    burst_limit = int(system_settings_manager.get_security_burst_limits().get("auth_failure_burst_limit", 5))
+    logged_events = []
+
+    def mock_log_event(**kwargs):
+        logged_events.append(kwargs)
+        return kwargs
+
+    try:
+        with patch("services.audit_logger.log_audit_event", side_effect=mock_log_event):
+            long_origin = "https://evil.example/" + ("a" * 1000)
+            dirty_referer = "https://evil.example/path?token=supersecret#frag"
+            headers = {
+                **_basic_auth_headers(),
+                "Origin": long_origin,
+                "Referer": dirty_referer,
+                "Sec-Fetch-Site": "cross-site",
+            }
+            for _ in range(10):
+                r = client.post("/api/rag/reconcile", headers=headers)
+                assert r.status_code == 403
+
+            blocked = [e for e in logged_events if e.get("event_type") == "ADMIN_CSRF_BLOCKED"]
+            assert len(blocked) == burst_limit
+            details = blocked[0]["details"]
+            assert "supersecret" not in details["referer"]
+            assert "#frag" not in details["referer"]
+            assert details["referer"] == "https://evil.example/path"
+            assert len(details["origin"]) <= 256
+            assert "<" not in details["origin"] and ">" not in details["origin"]
+            assert "\r" not in details["origin"] and "\n" not in details["origin"]
+
+            # Direct sanitizer check for control chars & Slack mrkdwn links
+            from api.dependencies import _sanitize_csrf_header_value
+
+            cleaned = _sanitize_csrf_header_value("https://evil.example/\r\n<https://phish|click>?secret=1#x", strip_query=True)
+            assert "\r" not in cleaned and "\n" not in cleaned
+            assert "<" not in cleaned and ">" not in cleaned
+            assert "secret=1" not in cleaned
+    finally:
+        reset_csrf_audit_tracker()
         config.set_admin_credentials_override(None, None)
 
 

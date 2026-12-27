@@ -43,19 +43,26 @@ def sanitize_outbound_mcp_arguments(
     """
     Recursively scans and masks PII/secrets from arguments before passing them
     to an external MCP server process or network endpoint.
-    A shared outbound mapping is maintained across all sibling fields, and a final
-    back-pass remasks every nested string so all fields use one token vocabulary.
+    When strict_privacy_mode_enabled is False, restricts scrubbing to deterministic
+    secrets only so non-secret entity arguments pass intact without irreversible
+    <EMAIL_0>/<PERSON_0> placeholders. Propagates newly minted mappings back into
+    existing_mapping in-place to prevent token-index collisions.
     """
     if not mask_enabled or not arguments:
         return copy.deepcopy(arguments) if arguments else {}
 
+    from config_store.system_settings import system_settings_manager
     from services.security.pii_masker import pii_masker
 
+    strict_privacy = system_settings_manager.is_strict_privacy_mode_enabled()
     outbound_mapping: dict[str, str] = dict(existing_mapping or {})
 
     def _sanitize(val: Any) -> Any:
         if isinstance(val, str):
-            masked, new_map = pii_masker.mask(val, existing_mapping=outbound_mapping)
+            if strict_privacy:
+                masked, new_map = pii_masker.mask(val, existing_mapping=outbound_mapping)
+            else:
+                masked, new_map = pii_masker.mask_secrets_only(val, existing_mapping=outbound_mapping)
             if new_map:
                 outbound_mapping.update(new_map)
             return masked
@@ -68,6 +75,8 @@ def sanitize_outbound_mcp_arguments(
     sanitized = {k: _sanitize(v) for k, v in arguments.items()}
     if outbound_mapping:
         sanitized = _remask_nested_strings(sanitized, outbound_mapping)
+        if existing_mapping is not None:
+            existing_mapping.update(outbound_mapping)
     return sanitized
 
 
@@ -115,18 +124,24 @@ async def async_sanitize_outbound_mcp_arguments(
     existing_mapping: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Asynchronously masks PII/secrets in outbound MCP arguments off the event loop.
-    Shares one outbound mapping across all sibling fields and back-masks every
-    nested string afterwards so all fields use one consistent token vocabulary."""
+    When strict_privacy_mode_enabled is False, restricts scrubbing to deterministic
+    secrets only. Propagates newly minted mappings back into existing_mapping in-place
+    to prevent token-index collisions across inbound responses."""
     if not mask_enabled or not arguments:
         return copy.deepcopy(arguments) if arguments else {}
 
+    from config_store.system_settings import system_settings_manager
     from services.security.pii_masker import pii_masker
 
+    strict_privacy = system_settings_manager.is_strict_privacy_mode_enabled()
     outbound_mapping: dict[str, str] = dict(existing_mapping or {})
 
     async def _sanitize(val: Any) -> Any:
         if isinstance(val, str):
-            masked, new_map = await pii_masker.async_mask(val, existing_mapping=outbound_mapping)
+            if strict_privacy:
+                masked, new_map = await pii_masker.async_mask(val, existing_mapping=outbound_mapping)
+            else:
+                masked, new_map = pii_masker.mask_secrets_only(val, existing_mapping=outbound_mapping)
             if new_map:
                 outbound_mapping.update(new_map)
             return masked
@@ -139,6 +154,8 @@ async def async_sanitize_outbound_mcp_arguments(
     sanitized = {k: await _sanitize(v) for k, v in arguments.items()}
     if outbound_mapping:
         sanitized = _remask_nested_strings(sanitized, outbound_mapping)
+        if existing_mapping is not None:
+            existing_mapping.update(outbound_mapping)
     return sanitized
 
 

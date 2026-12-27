@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import logging
 import secrets
+import threading
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -224,28 +226,186 @@ def _expected_request_hosts(request: Request) -> set[str]:
     return expected
 
 
-def _reject_cross_origin(request: Request, reason: str, sec_fetch_site: str, origin: str, referer: str) -> None:
-    """Emits a structured ADMIN_CSRF_BLOCKED audit event and raises HTTP 403."""
-    from services.audit_logger import log_audit_event
+_csrf_audit_lock = threading.Lock()
+_csrf_audit_tracker: dict[str, dict[str, Any]] = {}
+_csrf_global_window_start: float = 0.0
+_csrf_global_count: int = 0
 
+
+def reset_csrf_audit_tracker() -> None:
+    """Clears in-memory CSRF burst suppression state (for test isolation)."""
+    global _csrf_global_window_start, _csrf_global_count
+    with _csrf_audit_lock:
+        _csrf_audit_tracker.clear()
+        _csrf_global_window_start = 0.0
+        _csrf_global_count = 0
+
+
+def _sanitize_csrf_header_value(raw: str, *, strip_query: bool = False, max_len: int = 256) -> str:
+    """Strips query/fragment (optional), ASCII control chars, and Slack mrkdwn angle brackets, bounded to max_len."""
+    if not raw:
+        return ""
+    value = str(raw)
+    if strip_query:
+        parsed = urlsplit(value)
+        if parsed.scheme and parsed.netloc:
+            value = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+        else:
+            value = value.split("?", 1)[0].split("#", 1)[0]
+    cleaned = "".join(ch for ch in value if ord(ch) >= 0x20 and ord(ch) != 0x7F and ch not in "<>")
+    return cleaned[:max_len]
+
+
+def _record_csrf_blocked_audit(
+    request: Request,
+    client_ip: str,
+    reason: str,
+    sec_fetch_site: str,
+    origin: str,
+    referer: str,
+) -> None:
+    """Logs an ADMIN_CSRF_BLOCKED audit event with sliding-window burst suppression and sanitized headers."""
+    global _csrf_global_window_start, _csrf_global_count
+    from services.audit_logger import log_audit_event
+    from services.rate_limiter import ip_rate_limiter
+
+    limits = system_settings_manager.get_security_burst_limits()
+    window_secs = float(limits.get("auth_failure_window_seconds", 60.0))
+    burst_limit = int(limits.get("auth_failure_burst_limit", 5))
+    global_burst_limit = int(limits.get("global_auth_failure_burst_limit", 25))
+    max_entries = int(limits.get("max_tracker_entries", 1000))
+
+    is_blocked, _attempts = ip_rate_limiter.is_blocked(
+        client_ip=client_ip,
+        max_requests=burst_limit,
+        window_seconds=window_secs,
+    )
+    if is_blocked:
+        return
+
+    now = time.time()
+    should_log = False
+    summary_to_log: int | None = None
+    evicted_summaries: list[tuple[str, int]] = []
+    collapsed_overflow_count = 0
+
+    with _csrf_audit_lock:
+        if now - _csrf_global_window_start >= window_secs:
+            _csrf_global_window_start = now
+            _csrf_global_count = 0
+
+        expired_keys = [
+            k
+            for k, v in _csrf_audit_tracker.items()
+            if now - v.get("window_start", 0.0) >= window_secs
+        ]
+        for k in expired_keys:
+            if k != client_ip:
+                old_val = _csrf_audit_tracker.pop(k, None)
+                if old_val and old_val.get("suppressed_count", 0) > 0:
+                    if _csrf_global_count < global_burst_limit:
+                        _csrf_global_count += 1
+                        evicted_summaries.append((k, int(old_val["suppressed_count"])))
+                    else:
+                        collapsed_overflow_count += int(old_val["suppressed_count"])
+
+        while len(_csrf_audit_tracker) >= max_entries and client_ip not in _csrf_audit_tracker:
+            oldest_key = min(
+                _csrf_audit_tracker.keys(),
+                key=lambda k: _csrf_audit_tracker[k].get("window_start", 0.0),
+            )
+            old_val = _csrf_audit_tracker.pop(oldest_key, None)
+            if old_val and old_val.get("suppressed_count", 0) > 0:
+                if _csrf_global_count < global_burst_limit:
+                    _csrf_global_count += 1
+                    evicted_summaries.append((oldest_key, int(old_val["suppressed_count"])))
+                else:
+                    collapsed_overflow_count += int(old_val["suppressed_count"])
+
+        state = _csrf_audit_tracker.get(client_ip)
+        if not state or (now - state["window_start"]) >= window_secs:
+            if state and state.get("suppressed_count", 0) > 0:
+                summary_to_log = int(state["suppressed_count"])
+            _csrf_audit_tracker[client_ip] = {
+                "window_start": now,
+                "logged_count": 1,
+                "suppressed_count": 0,
+            }
+            if _csrf_global_count < global_burst_limit:
+                _csrf_global_count += 1
+                should_log = True
+        else:
+            if state["logged_count"] < burst_limit:
+                state["logged_count"] += 1
+                if _csrf_global_count < global_burst_limit:
+                    _csrf_global_count += 1
+                    should_log = True
+                else:
+                    state["suppressed_count"] += 1
+            else:
+                state["suppressed_count"] += 1
+
+    if collapsed_overflow_count > 0:
+        logger.warning(
+            f"[SECURITY] Collapsed {collapsed_overflow_count} suppressed CSRF block attempts "
+            "from evicted tracker entries due to global burst limit."
+        )
+
+    for ev_ip, ev_count in evicted_summaries:
+        log_audit_event(
+            event_type="ADMIN_CSRF_BLOCKED",
+            actor={"type": "api_client", "id": ev_ip},
+            action=f"{request.method.upper()} {request.url.path}",
+            target="/api/*",
+            details={
+                "reason": "csrf_burst_summary_evicted",
+                "suppressed_attempts_count": ev_count,
+                "evicted_from_cache": True,
+                "client_ip": ev_ip,
+            },
+            severity="WARNING",
+            status="BLOCKED",
+        )
+
+    if summary_to_log:
+        log_audit_event(
+            event_type="ADMIN_CSRF_BLOCKED",
+            actor={"type": "api_client", "id": client_ip},
+            action=f"{request.method.upper()} {request.url.path}",
+            target="/api/*",
+            details={
+                "reason": "csrf_burst_summary_rollover",
+                "suppressed_attempts_count": summary_to_log,
+                "client_ip": client_ip,
+            },
+            severity="WARNING",
+            status="BLOCKED",
+        )
+
+    if should_log:
+        log_audit_event(
+            event_type="ADMIN_CSRF_BLOCKED",
+            actor={"type": "api_client", "id": client_ip},
+            action=f"{request.method.upper()} {request.url.path}",
+            target="/api/*",
+            details={
+                "reason": reason,
+                "sec_fetch_site": _sanitize_csrf_header_value(sec_fetch_site),
+                "origin": _sanitize_csrf_header_value(origin),
+                "referer": _sanitize_csrf_header_value(referer, strip_query=True),
+                "host": _sanitize_csrf_header_value(request.headers.get("host", "")),
+                "client_ip": client_ip,
+            },
+            severity="CRITICAL",
+            status="BLOCKED",
+        )
+
+
+def _reject_cross_origin(request: Request, reason: str, sec_fetch_site: str, origin: str, referer: str) -> None:
+    """Emits a rate-limited, sanitized ADMIN_CSRF_BLOCKED audit event and raises HTTP 403."""
     fallback_ip = request.client.host if request.client and request.client.host else "unknown_ip"
     client_ip = extract_client_ip(request.headers, fallback_host=fallback_ip)
-    log_audit_event(
-        event_type="ADMIN_CSRF_BLOCKED",
-        actor={"type": "api_client", "id": client_ip},
-        action=f"{request.method.upper()} {request.url.path}",
-        target="/api/*",
-        details={
-            "reason": reason,
-            "sec_fetch_site": sec_fetch_site,
-            "origin": origin,
-            "referer": referer,
-            "host": request.headers.get("host", ""),
-            "client_ip": client_ip,
-        },
-        severity="CRITICAL",
-        status="BLOCKED",
-    )
+    _record_csrf_blocked_audit(request, client_ip, reason, sec_fetch_site, origin, referer)
     raise HTTPException(
         status_code=status.HTTP_403_FORBIDDEN,
         detail="Cross-origin state-changing request rejected",

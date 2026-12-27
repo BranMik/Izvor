@@ -736,6 +736,7 @@ class ValidationStage:
                 chosen_file = resolve_target_file(ctx.thread_files, ctx.target_filename)
                 if chosen_file:
                     if chosen_file.get("is_resource_file"):
+                        source_tool = "read_document"
                         logger.info(
                             f"[ROUTER] Target file '{chosen_file.get('name')}' resolved from default resources directory."
                         )
@@ -773,6 +774,7 @@ class ValidationStage:
                                 "rel_path": resource_rel_path,
                             }
                     else:
+                        source_tool = "download_slack_file"
                         logger.info(
                             f"[ROUTER] User requested file reading for thread {ctx.thread_key}. Downloading file: {chosen_file.get('name')}"
                         )
@@ -780,17 +782,27 @@ class ValidationStage:
                         dl_res = await download_file_fn(chosen_file)
 
                     if dl_res.get("ok"):
+                        raw_content = str(dl_res.get("content", "") or "")
+                        screening_method: str | None = None
+                        if raw_content and not raw_content.startswith(("[Error", "[No attached file")):
+                            from services.security.guardrail import guardrail_service
+
+                            screening = await guardrail_service.screen_untrusted_tool_output(source_tool, raw_content)
+                            raw_content = screening.sanitized_content
+                            screening_method = screening.method
+
                         thread_state_manager.set_file_context(
                             ctx.input.channel_id,
                             ctx.input.thread_ts,
                             {
                                 "file_name": dl_res.get("file_name", chosen_file.get("name")),
-                                "content": dl_res.get("content", ""),
+                                "content": raw_content,
                                 "size": dl_res.get("size", 0),
                                 "truncated": dl_res.get("truncated", False),
                                 "authorized_agents": authorized_agents,
                                 "required_skill": required_skill,
                                 "rel_path": dl_res.get("rel_path"),
+                                "screening_method": screening_method,
                             },
                         )
                     else:

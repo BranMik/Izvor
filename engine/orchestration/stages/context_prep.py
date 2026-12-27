@@ -377,27 +377,30 @@ class ContextPrepStage:
                 if file_req_skill not in ctx.output.skills_used:
                     ctx.output.skills_used.append(file_req_skill)
                 file_name = file_name_for_ctx or "unknown"
-                file_size = ctx.file_context.get("size", len(file_content))
-                # Persist the FULL document payload (not just a metadata stub) so the InternalRevisor
-                # and later turns/rounds retain ground truth after file_context is cleared.
-                evidence_payload = json.dumps(
-                    {
-                        "status": "success",
-                        "document": file_name,
-                        "size": file_size,
-                        "content": file_content,
-                    }
-                )
-                thread_state_manager.add_round_evidence(
-                    channel_id=ctx.input.channel_id,
-                    thread_ts=ctx.input.thread_ts,
-                    tool_name=file_req_skill,
-                    arguments={"file": file_name},
-                    result=evidence_payload,
-                    agent_key=ctx.agent_key,
-                )
+                screening_method = ctx.file_context.get("screening_method")
+                if screening_method != "fail_closed":
+                    file_size = ctx.file_context.get("size", len(file_content))
+                    # Persist the FULL document payload (not just a metadata stub) so the InternalRevisor
+                    # and later turns/rounds retain ground truth after file_context is cleared.
+                    evidence_payload = json.dumps(
+                        {
+                            "status": "success",
+                            "document": file_name,
+                            "size": file_size,
+                            "content": file_content,
+                        }
+                    )
+                    thread_state_manager.add_round_evidence(
+                        channel_id=ctx.input.channel_id,
+                        thread_ts=ctx.input.thread_ts,
+                        tool_name=file_req_skill,
+                        arguments={"file": file_name},
+                        result=evidence_payload,
+                        agent_key=ctx.agent_key,
+                        allowed_agents=frozenset(auth_agents) if auth_agents is not None else None,
+                    )
                 # The same file is injected directly into file_block this turn; exclude it from the
-                # shared evidence block to avoid paying duplicate prompt tokens for identical content.
+                # shared evidence block to avoid paying duplicate prompt tokens (or leaking stale data).
                 exclude_evidence_files = {file_name}
 
         # Check if history is truncated (episodic summary tier 2)
@@ -421,6 +424,7 @@ class ContextPrepStage:
             ctx.input.channel_id,
             ctx.input.thread_ts,
             exclude_file_names=exclude_evidence_files,
+            agent_key=ctx.agent_key,
         )
 
         # Resolve source agent usernames when shared round evidence covers a missing skill
@@ -447,6 +451,7 @@ class ContextPrepStage:
                     file_name=target_file_for_match,
                     tool_names=missing_tool_names,
                     exclude_file_names=exclude_evidence_files,
+                    agent_key=ctx.agent_key,
                 )
                 seen_sources: set[str] = set()
                 for src_key in raw_source_keys:
