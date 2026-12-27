@@ -86,6 +86,22 @@ _THREAD_ERASURE_EPOCHS_MAX = 2048
 _io_locks_guard = threading.Lock()
 
 
+def _is_rlock_unheld(lk: threading.RLock) -> bool:
+    """Safe non-blocking probe: True only when the RLock is held by NO thread.
+
+    RLock._is_owned() reports just the CALLING thread, so it returns False when another
+    worker thread holds the lock — using it as an eviction probe could evict an actively held
+    lock at capacity. acquire(blocking=False) detects cross-thread holders: it fails when
+    another thread holds the lock and succeeds otherwise (releasing immediately)."""
+    if lk._is_owned():  # noqa: SLF001
+        return False
+    acquired = lk.acquire(blocking=False)
+    if not acquired:
+        return False
+    lk.release()
+    return True
+
+
 def get_thread_io_lock(channel_id: str, thread_ts: str) -> threading.RLock:
     """Returns the bounded per-thread disk I/O lock (serializes thread file writes/unlinks)."""
     key = (channel_id, thread_ts)
@@ -95,8 +111,11 @@ def get_thread_io_lock(channel_id: str, thread_ts: str) -> threading.RLock:
             _THREAD_IO_LOCKS.move_to_end(key)
             return lock
         while len(_THREAD_IO_LOCKS) >= _THREAD_IO_LOCKS_MAX:
-            oldest_unlocked = next((k for k, lk in _THREAD_IO_LOCKS.items() if not lk._is_owned()), None)  # noqa: SLF001
-            evict_key = oldest_unlocked if oldest_unlocked is not None else next(iter(_THREAD_IO_LOCKS))
+            # Evict the oldest entry whose RLock is held by NO thread; only if every entry
+            # is currently held fall back to the oldest overall (the holder still finishes
+            # safely because the lock object itself remains alive after registry eviction).
+            oldest_unheld = next((k for k, lk in _THREAD_IO_LOCKS.items() if _is_rlock_unheld(lk)), None)
+            evict_key = oldest_unheld if oldest_unheld is not None else next(iter(_THREAD_IO_LOCKS))
             _THREAD_IO_LOCKS.pop(evict_key, None)
         lock = threading.RLock()
         _THREAD_IO_LOCKS[key] = lock
@@ -104,15 +123,14 @@ def get_thread_io_lock(channel_id: str, thread_ts: str) -> threading.RLock:
 
 
 def get_thread_erasure_epoch(channel_id: str, thread_ts: str) -> int:
-    """Returns the current erasure epoch for the thread (0 until the first GDPR erasure)."""
+    """Returns the current erasure epoch for the thread (0 until the first GDPR erasure).
+
+    Pure read: a cache miss returns 0 WITHOUT inserting into the bounded registry (only
+    bump_thread_erasure_epoch mutates it), so reads can neither grow memory nor evict a
+    real bumped epoch at capacity."""
     key = (channel_id, thread_ts)
     with _io_locks_guard:
-        epoch = _THREAD_ERASURE_EPOCHS.get(key)
-        if epoch is not None:
-            _THREAD_ERASURE_EPOCHS.move_to_end(key)
-            return epoch
-        _THREAD_ERASURE_EPOCHS[key] = 0
-        return 0
+        return _THREAD_ERASURE_EPOCHS.get(key, 0)
 
 
 def bump_thread_erasure_epoch(channel_id: str, thread_ts: str) -> int:

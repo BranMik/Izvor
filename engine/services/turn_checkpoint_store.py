@@ -181,29 +181,33 @@ class TurnCheckpointStore:
         hitl_request_id: str,
         *,
         include_expired: bool = False,
+        include_abandoned: bool = False,
     ) -> TurnCheckpoint | None:
         """Retrieves an active checkpoint associated with a specific HITL approval request.
 
         DEEP-225 (T-2.4): with ``include_expired=True`` the expiry filter is dropped so
         callers can still find (and abandon) a paired checkpoint whose hitl_approvals
-        row already expired."""
+        row already expired. R-2: with ``include_abandoned=True`` the status filter also
+        matches ABANDONED rows, so an expired-button handler can still find the
+        just-pruned checkpoint's intermediate_msg_ts to clean up its Slack status text."""
         now = time.time()
+        statuses = "('PENDING', 'ACTIVE', 'ABANDONED')" if include_abandoned else "('PENDING', 'ACTIVE')"
         try:
             with get_connection() as conn:
                 if include_expired:
                     row = conn.execute(
-                        """
+                        f"""
                         SELECT * FROM turn_checkpoints
-                        WHERE hitl_request_id = ? AND status IN ('PENDING', 'ACTIVE')
+                        WHERE hitl_request_id = ? AND status IN {statuses}
                         ORDER BY created_at DESC LIMIT 1;
                         """,
                         (hitl_request_id,),
                     ).fetchone()
                 else:
                     row = conn.execute(
-                        """
+                        f"""
                         SELECT * FROM turn_checkpoints
-                        WHERE hitl_request_id = ? AND status IN ('PENDING', 'ACTIVE') AND expires_at > ?
+                        WHERE hitl_request_id = ? AND status IN {statuses} AND expires_at > ?
                         ORDER BY created_at DESC LIMIT 1;
                         """,
                         (hitl_request_id, now),

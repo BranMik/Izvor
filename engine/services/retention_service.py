@@ -445,14 +445,23 @@ def forget_thread(channel_id: str, thread_ts: str, *, caller_task: Any | None = 
             # Slack X-Slack-Retry-Num retries still dedup but the raw event_id is gone.
             from core.thread_locks import make_erased_event_tombstone_id
 
+            # R-4 (DEEP-230 follow-up): fallback rows keyed by event_id = "channel:thread"
+            # (channel_id/thread_ts NULL) are tombstoned uniformly with the scoped rows
+            # instead of being hard-deleted, so no PII-bearing raw event_id survives.
             event_rows = conn.execute(
-                "SELECT event_id, received_at FROM event_dedup WHERE channel_id = ? AND thread_ts = ?;",
-                (cid, tts),
+                "SELECT event_id, received_at FROM event_dedup WHERE (channel_id = ? AND thread_ts = ?) OR event_id = ?;",
+                (cid, tts, thread_identifier),
             ).fetchall()
-            tombstoned = 0
+            # A scoped row and a fallback row can share event_id == "channel:thread"; collapse
+            # them so each raw event_id is tombstoned exactly once, keeping the earliest received_at.
+            by_event: dict[str, float] = {}
             for ev_row in event_rows:
                 ev_id = str(ev_row["event_id"])
                 received_at = float(ev_row["received_at"])
+                if ev_id not in by_event or received_at < by_event[ev_id]:
+                    by_event[ev_id] = received_at
+            tombstoned = 0
+            for ev_id, received_at in by_event.items():
                 conn.execute(
                     "DELETE FROM event_dedup WHERE event_id = ?;",
                     (ev_id,),
@@ -462,11 +471,7 @@ def forget_thread(channel_id: str, thread_ts: str, *, caller_task: Any | None = 
                     (make_erased_event_tombstone_id(ev_id), received_at),
                 )
                 tombstoned += 1
-            cur = conn.execute(
-                "DELETE FROM event_dedup WHERE event_id = ?;",
-                (thread_identifier,),
-            )
-            purged_counts["event_dedup"] = tombstoned + cur.rowcount
+            purged_counts["event_dedup"] = tombstoned
     except Exception as e:
         logger.error(f"[RETENTION] Database error during forget_thread for {thread_identifier}: {e}")
         raise

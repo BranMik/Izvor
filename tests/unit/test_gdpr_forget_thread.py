@@ -806,3 +806,133 @@ def test_deep230_delayed_disk_writers_blocked_after_erasure_epoch_bump(tmp_path:
         thread_notes_writer.reset_paths()
         set_downloads_dir_override(None)
 
+
+
+@pytest.mark.anyio
+async def test_r4_async_flat_history_write_aborted_by_concurrent_erasure(tmp_path: Path):
+    """Positive (R-4 / DEEP-230 follow-up): async_record_flat_history with NO explicit
+    expected_erasure_epoch must capture get_thread_erasure_epoch BEFORE asyncio.to_thread,
+    so a concurrent forget_thread bumping the epoch makes the worker abort — zero .md files
+    are re-created on disk after erasure."""
+    import asyncio
+
+    from core.thread_locks import get_thread_io_lock, get_thread_erasure_epoch, reset_thread_io_locks
+
+    flat_dir = tmp_path / "flat"
+    notes_dir = tmp_path / "notes"
+    dl_dir = tmp_path / "downloads"
+    flat_history_recorder.configure_paths(flat_dir)
+    thread_notes_writer.configure_paths(thread_notes_dir=notes_dir)
+    set_downloads_dir_override(dl_dir)
+
+    cid = "C_R4_RACE"
+    tts = "1712346600.00999"
+    try:
+        reset_thread_io_locks()
+        # Seed an on-disk artifact so the erasure has something to delete
+        written = flat_history_recorder.record_flat_history(
+            cid, tts, initial_prompt="Topic", messages=[{"role": "user", "content": "hi"}]
+        )
+        assert written is not None
+        assert list(flat_dir.glob("*.md"))
+        assert get_thread_erasure_epoch(cid, tts) == 0
+
+        # Hold the per-thread I/O lock in THIS thread so the async writer's worker blocks
+        # inside record_flat_history after the epoch was captured.
+        lock = get_thread_io_lock(cid, tts)
+        lock.acquire()
+        try:
+            task = asyncio.create_task(
+                flat_history_recorder.async_record_flat_history(
+                    cid,
+                    tts,
+                    initial_prompt="Topic",
+                    messages=[{"role": "assistant", "content": "resurrected"}],
+                )
+            )
+            # Let the coroutine capture epoch 0 and the worker block on the I/O lock
+            await asyncio.sleep(0.2)
+            assert list(flat_dir.glob("*.md"))  # still only the original file
+
+            # Concurrent GDPR erasure bumps the epoch (same-thread RLock re-entry lets
+            # forget_thread proceed and delete the files despite the held lock)
+            result = forget_thread(cid, tts)
+            assert result.is_complete is True
+            assert get_thread_erasure_epoch(cid, tts) == 1
+            assert list(flat_dir.glob("*.md")) == []
+        finally:
+            lock.release()
+
+        out = await task
+        assert out is None  # captured epoch 0 != current epoch 1 -> write aborted
+        assert list(flat_dir.glob("*.md")) == []  # zero .md re-created on disk
+    finally:
+        reset_thread_io_locks()
+        flat_history_recorder.reset_paths()
+        thread_notes_writer.reset_paths()
+        set_downloads_dir_override(None)
+
+
+def test_r4_erasure_epoch_read_is_zero_allocation_on_miss():
+    """Boundary (R-4): get_thread_erasure_epoch on a cache miss returns 0 WITHOUT inserting
+    into the bounded _THREAD_ERASURE_EPOCHS registry — 3,000 misses leave the registry holding
+    only the real bumped entry and never evict it."""
+    from core.thread_locks import (
+        _THREAD_ERASURE_EPOCHS,
+        bump_thread_erasure_epoch,
+        get_thread_erasure_epoch,
+        reset_thread_io_locks,
+    )
+
+    reset_thread_io_locks()
+    try:
+        assert bump_thread_erasure_epoch("C_BUMP", "1.0") == 1
+        for i in range(3000):
+            assert get_thread_erasure_epoch("C_NEW", f"{i}") == 0
+        # No zero-insertion on miss: the registry holds ONLY the bumped entry
+        assert len(_THREAD_ERASURE_EPOCHS) == 1
+        assert ("C_NEW", "0") not in _THREAD_ERASURE_EPOCHS
+        # The real bumped epoch was not evicted by the 3,000 reads
+        assert get_thread_erasure_epoch("C_BUMP", "1.0") == 1
+    finally:
+        reset_thread_io_locks()
+
+
+def test_r4_io_lock_never_evicts_cross_thread_held_lock():
+    """Boundary (R-4): get_thread_io_lock must never evict an RLock held by ANOTHER thread
+    (RLock._is_owned() only reports the calling thread). Flood the registry past capacity
+    while a worker thread holds one thread's lock — the held lock object survives and is
+    still returned for that thread."""
+    import threading
+
+    from core.thread_locks import (
+        _THREAD_IO_LOCKS,
+        _THREAD_IO_LOCKS_MAX,
+        get_thread_io_lock,
+        reset_thread_io_locks,
+    )
+
+    reset_thread_io_locks()
+    held = get_thread_io_lock("C_HELD", "1.0")
+    acquired = threading.Event()
+    release = threading.Event()
+
+    def _worker() -> None:
+        held.acquire()
+        acquired.set()
+        release.wait(10.0)
+        held.release()
+
+    worker = threading.Thread(target=_worker)
+    worker.start()
+    try:
+        assert acquired.wait(10.0)
+        for i in range(_THREAD_IO_LOCKS_MAX + 10):
+            get_thread_io_lock("C_FLOOD", f"{i}.0")
+        assert len(_THREAD_IO_LOCKS) <= _THREAD_IO_LOCKS_MAX  # registry stays bounded
+        assert ("C_HELD", "1.0") in _THREAD_IO_LOCKS  # cross-thread held lock NOT evicted
+        assert get_thread_io_lock("C_HELD", "1.0") is held  # same RLock object still returned
+    finally:
+        release.set()
+        worker.join(10.0)
+        reset_thread_io_locks()

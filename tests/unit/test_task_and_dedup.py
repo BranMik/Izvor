@@ -187,3 +187,62 @@ async def test_deep230_erased_event_tombstone_blocks_retry_replay_and_pii(tmp_pa
         flat_history_recorder.reset_paths()
         thread_notes_writer.reset_paths()
         set_downloads_dir_override(None)
+
+
+@pytest.mark.anyio
+async def test_r4_event_dedup_fallback_row_tombstoned_with_received_at(tmp_path):
+    """Positive (R-4 / DEEP-230 follow-up): a fallback event_dedup row keyed by
+    event_id = "channel:thread" (channel_id/thread_ts NULL, written via __setitem__) is
+    tombstoned uniformly by forget_thread instead of hard-deleted: result.deleted["event_dedup"]
+    counts it and the opaque tombstone row retains the original received_at."""
+    from adapters.slack.events import PROCESSED_EVENTS
+    from core.database import get_connection
+    from core.paths import set_downloads_dir_override
+    from core.thread_locks import make_erased_event_tombstone_id
+    from services import flat_history_recorder, thread_notes_writer
+    from services.retention_service import forget_thread
+
+    cid, tts = "C9", "1700.999"
+    event_id = "C9:1700.999"  # fallback key == thread identifier
+    tombstone = make_erased_event_tombstone_id(event_id)
+    original_received_at = time.time() - 5.0
+
+    flat_history_recorder.configure_paths(tmp_path / "flat")
+    thread_notes_writer.configure_paths(thread_notes_dir=tmp_path / "notes")
+    set_downloads_dir_override(tmp_path / "downloads")
+    try:
+        PROCESSED_EVENTS[event_id] = original_received_at  # __setitem__ fallback row
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT event_id, received_at, channel_id, thread_ts FROM event_dedup WHERE event_id = ?",
+                (event_id,),
+            ).fetchone()
+            assert row is not None
+            assert row["channel_id"] is None and row["thread_ts"] is None  # fallback row shape
+
+        result = forget_thread(cid, tts)
+        assert result.is_complete is True
+        assert result.deleted["event_dedup"] >= 1  # fallback row tombstoned, not just deleted
+
+        with get_connection() as conn:
+            raw = conn.execute(
+                "SELECT COUNT(*) AS n FROM event_dedup WHERE event_id = ?", (event_id,)
+            ).fetchone()
+            assert raw["n"] == 0  # raw PII-bearing event_id hard-gone
+            tomb = conn.execute(
+                "SELECT event_id, received_at, channel_id, thread_ts FROM event_dedup WHERE event_id = ?",
+                (tombstone,),
+            ).fetchone()
+            assert tomb is not None  # opaque tombstone present
+            assert tomb["channel_id"] is None and tomb["thread_ts"] is None
+            assert float(tomb["received_at"]) == original_received_at  # original received_at retained
+            assert event_id not in tomb["event_id"]  # raw id not recoverable
+
+        # A Slack retry replay of the erased event still dedups via the tombstone
+        assert await PROCESSED_EVENTS.claim_event_async(event_id, thread_ts=tts) is False
+    finally:
+        PROCESSED_EVENTS.pop(event_id)
+        PROCESSED_EVENTS.pop(tombstone)
+        flat_history_recorder.reset_paths()
+        thread_notes_writer.reset_paths()
+        set_downloads_dir_override(None)

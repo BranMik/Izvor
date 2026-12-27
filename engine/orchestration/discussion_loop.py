@@ -95,13 +95,22 @@ class DiscussionLoop:
         active_mode = wf_snap.get("mode") if wf_snap else get_orchestration_mode()
         if active_mode not in (OrchestrationMode.SCATTER_GATHER, "scatter_gather"):
             return None
-        remaining = thread_state_manager.get_remaining_agents(channel_id, thread_ts)
-        if not remaining:
-            # Nothing queued at all (neither scatter nor Gather speakers): preserve the
-            # legacy fall-through to the standard main loop instead of terminating here.
-            return None
         sandwich_cfg = wf_snap.get("sandwich_config") if wf_snap else get_sandwich_config()
         end_chain = sandwich_cfg.get("end_chain", [])
+        remaining = thread_state_manager.get_remaining_agents(channel_id, thread_ts)
+        if not remaining:
+            # R-1 (DEEP-224 follow-up): a Gather-phase /continue resume can legitimately have
+            # an empty queue — the interrupted Gather speaker was already popped. When rounds
+            # remain and the last turn was a Gather (end_chain) turn, fall through to the
+            # flat-history sync + single-authority decrement_rounds + next-round recursion
+            # below instead of bailing into the sequential main loop.
+            gather_phase_resume = thread_state_manager.get_rounds(channel_id, thread_ts) > 0 and (
+                last_res.get("agent_key") in end_chain or bool(last_res.get("resumed_gather_turn"))
+            )
+            if not gather_phase_resume:
+                # Nothing queued at all (neither scatter nor Gather speakers): preserve the
+                # legacy fall-through to the standard main loop instead of terminating here.
+                return None
         scatter_agents = [a for a in remaining if a not in end_chain]
         # On the /continue resume path initial_raw_text is empty; fall back to the persisted
         # active/initial prompt for branch prompts and flat-history sync.
@@ -333,8 +342,12 @@ class DiscussionLoop:
                             isolated_branch=True,
                         )
                         _tcs.save_checkpoint(chk)
+                        # R-3 (DEEP-226 follow-up): stamp the persisted checkpoint_id ONLY onto
+                        # the denied_agent branch — stamping every reservation_denied sibling
+                        # would prune them all out of remaining_agents below, permanently
+                        # dropping them even though Continue Sequence resumes only denied_agent.
                         for h_res, _h_agent in halted_branches:
-                            if h_res.get("reservation_denied"):
+                            if h_res.get("reservation_denied") and _h_agent == denied_agent:
                                 h_res["checkpoint_id"] = chk.checkpoint_id
                         from services.audit_logger import log_audit_event_async
 
@@ -365,6 +378,9 @@ class DiscussionLoop:
                         if h_res.get("checkpoint_id"):
                             pruned_agents.add(h_agent)
                             checkpointed_halted = True
+                            # R-3: the returned halted result must be the checkpointed branch
+                            # so callers receive checkpoint_id = chk.checkpoint_id.
+                            wave_halted_res = h_res
                     remaining_on_pause = [a for a in remaining if a not in pruned_agents]
                     thread_state_manager.set_remaining_agents(channel_id, thread_ts, remaining_on_pause)
                     if checkpointed_halted:

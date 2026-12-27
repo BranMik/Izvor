@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from agents import record_thread_tokens
@@ -27,7 +27,7 @@ __all__ = [
     "TurnPipeline",
     "apply_agent_model_fallback",
 ]
-from core.models import ActionDirective, MediaAttachment
+from core.models import ActionDirective, MediaAttachment, OrchestrationMode
 from core.registry import active_thread_scope
 from orchestration.protocols import (
     PipelineDeps,
@@ -833,6 +833,22 @@ class TurnPipeline:
                 # so PostRecordStage never appends nomination tags to scatter specialists.
                 isolated_branch=bool(getattr(chk, "isolated_branch", False)),
             )
+            # R-1 (DEEP-224 follow-up): a resumed final Gather (end_chain) turn of a
+            # SCATTER_GATHER workflow must defer the round decrement — the scatter-gather
+            # driver owns the single-authority decrement — otherwise PostRecordStage resets
+            # remaining_agents = round_seq prematurely and Round N+1's opener is scattered
+            # concurrently with the specialists.
+            _resume_wf_snap = thread_state_manager.get_workflow_snapshot(chk.channel_id, chk.thread_ts)
+            _resume_mode = _resume_wf_snap.get("mode") if _resume_wf_snap else settings_manager.get_orchestration_mode()
+            _resume_sandwich = (
+                _resume_wf_snap.get("sandwich_config") if _resume_wf_snap else settings_manager.get_sandwich_config()
+            )
+            _resume_end_chain = (_resume_sandwich or {}).get("end_chain", [])
+            if (
+                _resume_mode in (OrchestrationMode.SCATTER_GATHER, "scatter_gather")
+                and chk.agent_key in _resume_end_chain
+            ):
+                ctx.input = replace(ctx.input, defer_round_decrement=True)
             ctx.my_generation = thread_state_manager.get_generation(ctx.input.channel_id, ctx.input.thread_ts)
             ctx.current_task = asyncio.current_task()
             ctx.session_id = chk.session_id

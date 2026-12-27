@@ -127,6 +127,46 @@ def has_pending_request_for_thread(channel_id: str, thread_ts: str) -> bool:
         return False
 
 
+def get_hitl_request_status(request_id: str) -> str | None:
+    """DEEP-225 (R-2): returns the current status of a hitl_approvals row WITHOUT pruning,
+    or None when the row was deleted (fully expired). Lets button handlers distinguish a
+    genuinely expired request from one already APPROVED/DENIED/CONSUMED by a live execution."""
+    try:
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT status FROM hitl_approvals WHERE request_id = ?;",
+                (request_id,),
+            ).fetchone()
+            if row:
+                return str(row["status"])
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"[HITL] SQLite get_hitl_request_status failed: {e}")
+    return None
+
+
+def has_live_or_in_flight_hitl_request_for_thread(channel_id: str, thread_ts: str) -> bool:
+    """DEEP-225 (R-2): True when the thread has a live unexpired PENDING request OR an
+    APPROVED request whose background execution may still be in flight (unclaimed checkpoint).
+    Used by Continue Sequence so it never abandons a just-approved unclaimed checkpoint."""
+    _prune_expired()
+    now = time.time()
+    try:
+        with get_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM hitl_approvals
+                WHERE channel_id = ? AND thread_ts = ?
+                  AND ((status = 'PENDING' AND expires_at > ?) OR status = 'APPROVED')
+                LIMIT 1;
+                """,
+                (channel_id, thread_ts, now),
+            ).fetchone()
+            return row is not None
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"[HITL] SQLite has_live_or_in_flight_hitl_request_for_thread failed: {e}")
+        return False
+
+
 def expire_hitl_request(request_id: str) -> bool:
     """Immediately invalidates a single PENDING HITL approval request by ID."""
     now = time.time()

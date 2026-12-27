@@ -26,7 +26,6 @@ logger = logging.getLogger("IzvorBackend.SlackInteractivity.HITL")
 # Approve on two scatter-gather branch cards simultaneously never cancels a running sibling.
 # DEEP-230 (T-2.6): the registry now lives in L1 core.thread_locks (single source of truth);
 # the names above are re-exported here for existing callers/tests.
-_get_sibling_resume_lock = get_sibling_resume_lock
 
 
 async def _update_orphaned_hitl_message(chk: Any, text: str) -> None:
@@ -279,7 +278,7 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
             async def _run_resumption():
                 # DA1-08 (DEEP-212): serialize sibling checkpoint resumptions per thread so two
                 # simultaneous Approve clicks on scatter-gather branch cards never cancel each other.
-                async with _get_sibling_resume_lock(channel_id, thread_ts):
+                async with get_sibling_resume_lock(channel_id, thread_ts):
                     turn_res = await pipeline.resume_from_checkpoint(
                         checkpoint=chk,
                         tool_result=screened_tool_result,
@@ -403,7 +402,7 @@ async def _resume_hitl_denial(req: Any, user_id: str) -> None:
     if chk and chk.status in ("ACTIVE", "PENDING"):
 
         async def _run_denial_resumption():
-            async with _get_sibling_resume_lock(channel_id, thread_ts):
+            async with get_sibling_resume_lock(channel_id, thread_ts):
                 turn_res = await pipeline.resume_from_checkpoint(
                     checkpoint=chk,
                     tool_result=denial_result,
@@ -526,14 +525,31 @@ async def _handle_hitl_approve_tool(
                     text="⚠️ *Request Expired or Handled:* This approval request is either invalid, already processed, or has expired.",
                 )
     else:
-        # DEEP-225 (T-2.4): the hitl_approvals row is gone/expired — abandon any still-active
-        # paired checkpoint and update orphaned status messages so nothing stays paused.
+        # DEEP-225 (T-2.4) + R-2: the hitl_approvals row is gone/expired. ONLY when the request
+        # is genuinely expired/missing (not APPROVED/DENIED/CONSUMED — those belong to a live
+        # in-flight execution whose checkpoint a double-click/unauthorized click must never
+        # sabotage) may we abandon the paired checkpoint and update orphaned messages.
+        from services.hitl import get_hitl_request_status
         from services.turn_checkpoint_store import turn_checkpoint_store
 
-        orphan_chk = turn_checkpoint_store.get_checkpoint_by_hitl_request(val, include_expired=True)
-        if orphan_chk is not None:
-            turn_checkpoint_store.mark_abandoned(orphan_chk.checkpoint_id)
-            await _update_orphaned_hitl_message(orphan_chk, "_⏹️ Approval request expired; paused turn abandoned._")
+        req_status = get_hitl_request_status(val)
+        if req_status not in ("APPROVED", "DENIED", "CONSUMED"):
+            orphan_chk = turn_checkpoint_store.get_checkpoint_by_hitl_request(
+                val, include_expired=True, include_abandoned=True
+            )
+            if orphan_chk is not None:
+                if orphan_chk.status in ("PENDING", "ACTIVE"):
+                    turn_checkpoint_store.mark_abandoned(orphan_chk.checkpoint_id)
+                await _update_orphaned_hitl_message(orphan_chk, "_⏹️ Approval request expired; paused turn abandoned._")
+                msg_ts = (payload.get("message") or {}).get("ts")
+                if msg_ts:
+                    background_tasks.add_task(
+                        update_slack_message,
+                        channel_id=orphan_chk.channel_id,
+                        ts=msg_ts,
+                        text="_⏹️ Approval request expired; paused turn abandoned._",
+                        blocks=[],
+                    )
         channel_id = payload.get("channel", {}).get("id") or ""
         if channel_id and user_id:
             background_tasks.add_task(
@@ -617,14 +633,31 @@ async def _handle_hitl_deny_tool(
                     text="⚠️ *Request Expired or Handled:* This denial request is either invalid, already processed, or has expired.",
                 )
     else:
-        # DEEP-225 (T-2.4): the hitl_approvals row is gone/expired — abandon any still-active
-        # paired checkpoint and update orphaned status messages so nothing stays paused.
+        # DEEP-225 (T-2.4) + R-2: the hitl_approvals row is gone/expired. ONLY when the request
+        # is genuinely expired/missing (not APPROVED/DENIED/CONSUMED — those belong to a live
+        # in-flight execution whose checkpoint a double-click/unauthorized click must never
+        # sabotage) may we abandon the paired checkpoint and update orphaned messages.
+        from services.hitl import get_hitl_request_status
         from services.turn_checkpoint_store import turn_checkpoint_store
 
-        orphan_chk = turn_checkpoint_store.get_checkpoint_by_hitl_request(val, include_expired=True)
-        if orphan_chk is not None:
-            turn_checkpoint_store.mark_abandoned(orphan_chk.checkpoint_id)
-            await _update_orphaned_hitl_message(orphan_chk, "_⏹️ Denial request expired; paused turn abandoned._")
+        req_status = get_hitl_request_status(val)
+        if req_status not in ("APPROVED", "DENIED", "CONSUMED"):
+            orphan_chk = turn_checkpoint_store.get_checkpoint_by_hitl_request(
+                val, include_expired=True, include_abandoned=True
+            )
+            if orphan_chk is not None:
+                if orphan_chk.status in ("PENDING", "ACTIVE"):
+                    turn_checkpoint_store.mark_abandoned(orphan_chk.checkpoint_id)
+                await _update_orphaned_hitl_message(orphan_chk, "_⏹️ Denial request expired; paused turn abandoned._")
+                msg_ts = (payload.get("message") or {}).get("ts")
+                if msg_ts:
+                    background_tasks.add_task(
+                        update_slack_message,
+                        channel_id=orphan_chk.channel_id,
+                        ts=msg_ts,
+                        text="_⏹️ Denial request expired; paused turn abandoned._",
+                        blocks=[],
+                    )
         channel_id = payload.get("channel", {}).get("id") or ""
         if channel_id and user_id:
             background_tasks.add_task(

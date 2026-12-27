@@ -140,21 +140,28 @@ async def _handle_resume_sequence(
             channel_id, thread_ts, pause_reason="hitl"
         )
         if active_hitl is not None:
-            # DEEP-225 (T-2.4): has_pending_request_for_thread triggers _prune_expired(),
-            # which abandons the paired checkpoint when the 600s hitl_approvals row expired.
-            # Only a LIVE pending hitl_approvals row blocks Continue Sequence; an orphaned
-            # ACTIVE checkpoint without one is abandoned here and the sequence proceeds.
-            from services.hitl import has_pending_request_for_thread
+            # DEEP-225 (T-2.4) + R-2: has_live_or_in_flight_hitl_request_for_thread triggers
+            # _prune_expired() (abandoning checkpoints whose 600s hitl_approvals row expired)
+            # and also reports APPROVED in-flight requests, so a just-approved unclaimed
+            # checkpoint is never abandoned. Only when NO live/in-flight request exists are
+            # ALL orphaned hitl checkpoints on the thread abandoned (not just the latest).
+            from services.hitl import (
+                get_hitl_request_status,
+                has_live_or_in_flight_hitl_request_for_thread,
+            )
 
-            if not has_pending_request_for_thread(channel_id, thread_ts):
-                still_active = turn_checkpoint_store.get_latest_checkpoint_for_thread(
-                    channel_id, thread_ts, pause_reason="hitl"
-                )
-                if still_active is not None:
-                    turn_checkpoint_store.mark_abandoned(still_active.checkpoint_id)
+            if not has_live_or_in_flight_hitl_request_for_thread(channel_id, thread_ts):
+                for orphan_chk in turn_checkpoint_store.list_active_checkpoints_for_thread(
+                    channel_id, thread_ts
+                ):
+                    if orphan_chk.pause_reason != "hitl":
+                        continue
+                    if get_hitl_request_status(orphan_chk.hitl_request_id or "") in ("APPROVED", "DENIED"):
+                        continue
+                    turn_checkpoint_store.mark_abandoned(orphan_chk.checkpoint_id)
                     logger.info(
-                        f"[GOVERNANCE] Abandoned orphaned HITL checkpoint {still_active.checkpoint_id} "
-                        f"on {channel_id}:{thread_ts} (no live pending hitl_approvals row); resuming sequence."
+                        f"[GOVERNANCE] Abandoned orphaned HITL checkpoint {orphan_chk.checkpoint_id} "
+                        f"on {channel_id}:{thread_ts} (no live hitl_approvals row); resuming sequence."
                     )
             else:
                 if user_id:

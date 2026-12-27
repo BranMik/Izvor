@@ -1061,3 +1061,133 @@ async def test_deep224_multi_wave_hitl_resume_runs_isolated_branch_then_wave1_th
         if orig_sandwich:
             set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False)
         thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_r1_final_gather_hitl_resume_defers_round_decrement_across_two_rounds():
+    """Positive (R-1 / DEEP-224 follow-up): resuming a paused FINAL end_chain Gather
+    checkpoint (remaining=[], rounds=2) via TurnPipeline.resume_from_checkpoint must set
+    defer_round_decrement so PostRecordStage does NOT decrement rounds or reset
+    remaining_agents=round_seq prematurely. Continuing via DiscussionLoop.run(initial_turn_res=...)
+    then runs Round 2's start_chain[0] sequentially first, scatters the specialists, and
+    never scatters start_chain[0]."""
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from config_store.agent_settings import get_workflow_snapshot
+    from core.domain import TurnCheckpoint
+    from orchestration.discussion_loop import DiscussionLoop
+    from orchestration.turn_pipeline import TurnPipeline
+
+    ch = "C_R1_GATHER_RESUME"
+    ts = "1700030001.0001"
+    orig_mode = get_orchestration_mode()
+    orig_sandwich = get_sandwich_config()
+    thread_state_manager.cleanup_thread(ch, ts)
+
+    async def _noop_sleep(_sec: float) -> None:
+        return None
+
+    async def _capture_post(channel_id, thread_ts, text, username, icon_url=None, blocks=None):
+        return {"ok": True, "ts": "930.1"}
+
+    async def _mock_llm(*args, **kwargs):
+        return MagicMock(
+            choices=[MagicMock(message=MagicMock(content="Gather synthesis complete.", tool_calls=None))],
+            usage=MagicMock(prompt_tokens=8, completion_tokens=4),
+        )
+
+    try:
+        set_orchestration_mode("scatter_gather", save=False)
+        set_sandwich_config(["agent-10001"], ["agent-10006"], save=False)
+        round_seq = ["agent-10001", "agent-10002", "agent-10003", "agent-10006"]
+        thread_state_manager.set_rounds(ch, ts, 2)
+        thread_state_manager.set_round_sequence(ch, ts, round_seq)
+        # The final Gather speaker paused on HITL and was already popped from the queue
+        thread_state_manager.set_remaining_agents(ch, ts, [])
+        thread_state_manager.set_initial_prompt(ch, ts, "Topic")
+        thread_state_manager.set_active_prompt(ch, ts, "Topic")
+        thread_state_manager.set_workflow_snapshot(ch, ts, get_workflow_snapshot())
+        gen = thread_state_manager.get_generation(ch, ts)
+
+        chk = TurnCheckpoint(
+            checkpoint_id="chk_r1_gather_hitl",
+            session_id=f"{ch}:{ts}",
+            channel_id=ch,
+            thread_ts=ts,
+            agent_key="agent-10006",
+            pause_reason="hitl",
+            hitl_request_id="req_r1_gather",
+            messages=[{"role": "user", "content": "approve please"}],
+            pending_tool_call={"id": "call_r1", "name": "dangerous_tool", "args": {}},
+            accumulated_history=[{"role": "user", "content": "Topic"}],
+            my_generation=gen,
+            initiator_user_id="U_USER",
+            isolated_branch=False,
+            expires_at=time.time() + 3600.0,
+        )
+        turn_checkpoint_store.save_checkpoint(chk)
+
+        pipeline = TurnPipeline(
+            llm_executor=AsyncMock(side_effect=_mock_llm),
+            slack_poster=_capture_post,
+            files_fetcher=AsyncMock(return_value=[]),
+            history_fetcher=AsyncMock(return_value=[]),
+        )
+        turn_res = await pipeline.resume_from_checkpoint(
+            checkpoint=chk, tool_result="approved", user_id="U_ADMIN"
+        )
+        assert isinstance(turn_res, dict) and turn_res.get("agent_key") == "agent-10006"
+        assert "Gather synthesis complete." in (turn_res.get("final_text") or "")
+
+        # R-1: the resumed final Gather turn deferred the round decrement — rounds and the
+        # empty queue are untouched (pre-fix PostRecordStage would have set rounds=1 and
+        # remaining_agents=round_seq here).
+        assert thread_state_manager.get_rounds(ch, ts) == 2
+        assert thread_state_manager.get_remaining_agents(ch, ts) == []
+
+        # Continue the loop from the resumed result: Round 2 must open sequentially with
+        # start_chain[0], scatter the specialists, then re-run the Gather speaker.
+        calls: list[dict] = []
+
+        async def _exec(**kwargs):
+            target = kwargs.get("target_agent_override")
+            if target is None:
+                rem = thread_state_manager.get_remaining_agents(ch, ts)
+                target = rem[0] if rem else "agent-10001"
+                thread_state_manager.pop_remaining_agent(ch, ts)
+            calls.append(
+                {
+                    "target": target,
+                    "raw_text": kwargs.get("raw_text"),
+                    "isolated": bool(kwargs.get("isolated_branch", False)),
+                    "rounds": thread_state_manager.get_rounds(ch, ts),
+                }
+            )
+            return {"ok": True, "agent_key": target, "displayname": target, "final_text": f"Out from {target}"}
+
+        loop = DiscussionLoop(turn_executor=_exec, sleep_fn=_noop_sleep)
+        with patch("orchestration.discussion_loop.fetch_thread_history", AsyncMock(return_value=[])):
+            res = await loop.run(
+                channel_id=ch,
+                thread_ts=ts,
+                initial_turn_res=turn_res,
+                accumulated_history=[{"role": "user", "content": "Topic"}],
+                max_turns=20,
+            )
+
+        targets = [c["target"] for c in calls]
+        assert targets[0] == "agent-10001"  # Round 2 opener sequential first
+        assert calls[0]["isolated"] is False
+        assert calls[0]["rounds"] == 1  # driver decremented 2 -> 1 before Round 2
+        scattered = [c["target"] for c in calls if c["isolated"]]
+        assert scattered == ["agent-10002", "agent-10003"]
+        assert "agent-10001" not in scattered  # start_chain[0] never scattered
+        assert targets[-1] == "agent-10006"  # Gather speaker re-ran last, with synthesis prompt
+        assert "Synthesize the parallel specialist perspectives" in (calls[-1]["raw_text"] or "")
+        assert res.get("agent_key") == "agent-10006"
+        assert thread_state_manager.get_rounds(ch, ts) == 0
+    finally:
+        set_orchestration_mode(orig_mode, save=False)
+        if orig_sandwich:
+            set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False)
+        thread_state_manager.cleanup_thread(ch, ts)

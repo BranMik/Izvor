@@ -1017,3 +1017,261 @@ async def test_deep225_continue_sequence_after_hitl_expiry_abandons_orphan_check
             coro.close()
         thread_state_manager.reset_task_dispatcher()
         thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_r2_resume_sequence_abandons_every_orphaned_hitl_checkpoint():
+    """Boundary (R-2 / DEEP-225 follow-up): with TWO expired orphaned HITL checkpoints on
+    one thread (prune throttle primed so the rows are still present but expired),
+    _handle_resume_sequence abandons BOTH (not just LIMIT 1) and the sequence proceeds."""
+    import asyncio
+    import time
+    from unittest.mock import MagicMock
+
+    from adapters.slack.actions.governance_actions import _handle_resume_sequence
+    from core.database import get_db_transaction
+    from core.domain import TurnCheckpoint
+    from services.hitl import has_pending_request_for_thread, register_hitl_request
+    from services.turn_checkpoint_store import turn_checkpoint_store
+
+    ch = "C_R2_MULTI_ORPHAN"
+    ts = "1700000700.0001"
+    thread_state_manager.cleanup_thread(ch, ts)
+    set_circuit_breaker_enabled(False)
+    set_circuit_breaker_threshold(1000.0)
+    with get_db_transaction(immediate=True) as conn:
+        conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch,))
+
+    dispatched: list = []
+    thread_state_manager.configure_task_dispatcher(lambda cid, tts, coro: dispatched.append(coro))
+
+    req1 = register_hitl_request(
+        channel_id=ch, thread_ts=ts, fn_name="tool_a", fn_args={"k": 1},
+        agent_name="agent-10002", skill_name="s", ttl_seconds=0.2,
+    )
+    req2 = register_hitl_request(
+        channel_id=ch, thread_ts=ts, fn_name="tool_b", fn_args={"k": 2},
+        agent_name="agent-10003", skill_name="s", ttl_seconds=0.2,
+    )
+    for chk_id, rid in (("chk_r2_orphan_a", req1.request_id), ("chk_r2_orphan_b", req2.request_id)):
+        turn_checkpoint_store.save_checkpoint(
+            TurnCheckpoint(
+                checkpoint_id=chk_id,
+                session_id=f"{ch}:{ts}",
+                channel_id=ch,
+                thread_ts=ts,
+                agent_key="agent-10002",
+                pause_reason="hitl",
+                hitl_request_id=rid,
+                messages=[{"role": "user", "content": "x"}],
+                status="ACTIVE",
+                expires_at=time.time() + 86400.0,
+            )
+        )
+    thread_state_manager.set_remaining_agents(ch, ts, ["agent-10002"])
+
+    # Prime the prune throttle so the handler's internal prune is skipped (30s window)
+    assert has_pending_request_for_thread(ch, ts) is True
+    await asyncio.sleep(0.3)  # both hitl_approvals rows now expired
+
+    background_tasks = MagicMock()
+    payload = {
+        "channel": {"id": ch},
+        "container": {"thread_ts": ts},
+        "message": {"ts": "1700000700.0001"},
+    }
+    try:
+        res = await _handle_resume_sequence(
+            action={"action_id": "resume_sequence_action"},
+            payload=payload,
+            user_id="U_ADMIN",
+            background_tasks=background_tasks,
+            view_state={},
+        )
+        assert res is None
+        # BOTH orphaned HITL checkpoints abandoned (not just the latest one)
+        a = turn_checkpoint_store.get_checkpoint("chk_r2_orphan_a")
+        b = turn_checkpoint_store.get_checkpoint("chk_r2_orphan_b")
+        assert a is not None and a.status == "ABANDONED"
+        assert b is not None and b.status == "ABANDONED"
+        # No "pending HITL" lockout ephemeral; the sequence proceeded and dispatched
+        ephemeral_texts = [
+            str(c.kwargs.get("text", "")) for c in background_tasks.add_task.call_args_list
+        ]
+        assert not any("pending HITL tool approval is active" in t for t in ephemeral_texts)
+        assert len(dispatched) == 1
+    finally:
+        for coro in dispatched:
+            coro.close()
+        thread_state_manager.reset_task_dispatcher()
+        thread_state_manager.cleanup_thread(ch, ts)
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch,))
+
+
+@pytest.mark.anyio
+async def test_r2_resume_sequence_keeps_approved_in_flight_hitl_checkpoint():
+    """Boundary (R-2): with one APPROVED (unclaimed, in-flight) HITL checkpoint on the
+    thread, _handle_resume_sequence must NOT abandon it — it keeps the live lockout and
+    returns without dispatching."""
+    import time
+    from unittest.mock import MagicMock
+
+    from adapters.slack.actions.governance_actions import _handle_resume_sequence
+    from core.database import get_db_transaction
+    from core.domain import TurnCheckpoint
+    from services.hitl import approve_hitl_request, register_hitl_request
+    from services.turn_checkpoint_store import turn_checkpoint_store
+
+    ch = "C_R2_APPROVED_INFLIGHT"
+    ts = "1700000700.0002"
+    thread_state_manager.cleanup_thread(ch, ts)
+    set_circuit_breaker_enabled(False)
+    set_circuit_breaker_threshold(1000.0)
+    with get_db_transaction(immediate=True) as conn:
+        conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch,))
+
+    dispatched: list = []
+    thread_state_manager.configure_task_dispatcher(lambda cid, tts, coro: dispatched.append(coro))
+
+    req = register_hitl_request(
+        channel_id=ch, thread_ts=ts, fn_name="tool_x", fn_args={"k": 1},
+        agent_name="agent-10002", skill_name="s", ttl_seconds=600.0,
+    )
+    approved = approve_hitl_request(req.request_id)
+    assert approved is not None and approved.status == "APPROVED"
+    turn_checkpoint_store.save_checkpoint(
+        TurnCheckpoint(
+            checkpoint_id="chk_r2_inflight",
+            session_id=f"{ch}:{ts}",
+            channel_id=ch,
+            thread_ts=ts,
+            agent_key="agent-10002",
+            pause_reason="hitl",
+            hitl_request_id=req.request_id,
+            messages=[{"role": "user", "content": "x"}],
+            status="ACTIVE",
+            expires_at=time.time() + 86400.0,
+        )
+    )
+    thread_state_manager.set_remaining_agents(ch, ts, ["agent-10002"])
+
+    background_tasks = MagicMock()
+    payload = {
+        "channel": {"id": ch},
+        "container": {"thread_ts": ts},
+        "message": {"ts": "1700000700.0002"},
+    }
+    try:
+        res = await _handle_resume_sequence(
+            action={"action_id": "resume_sequence_action"},
+            payload=payload,
+            user_id="U_ADMIN",
+            background_tasks=background_tasks,
+            view_state={},
+        )
+        assert res is None
+        # The APPROVED in-flight checkpoint was NOT abandoned
+        after = turn_checkpoint_store.get_checkpoint("chk_r2_inflight")
+        assert after is not None and after.status == "ACTIVE"
+        # Lockout ephemeral sent and no discussion dispatched
+        ephemeral_texts = [
+            str(c.kwargs.get("text", "")) for c in background_tasks.add_task.call_args_list
+        ]
+        assert any("pending HITL tool approval is active" in t for t in ephemeral_texts)
+        assert len(dispatched) == 0
+    finally:
+        for coro in dispatched:
+            coro.close()
+        thread_state_manager.reset_task_dispatcher()
+        thread_state_manager.cleanup_thread(ch, ts)
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch,))
+
+
+@pytest.mark.anyio
+async def test_r3_multi_branch_budget_denial_stamps_checkpoint_only_on_denied_agent():
+    """Boundary (R-3 / DEEP-226 follow-up): 4 scatter agents on a $0.11 budget — 2 run, 2 are
+    denied by reserve_budget. Only the denied_agent branch carries the Stage-2
+    checkpoint_id; the other uncheckpointed denied sibling and the end_chain remain in
+    remaining_agents (not permanently dropped)."""
+    import asyncio
+    from unittest.mock import patch
+
+    from orchestration.discussion_loop import DiscussionLoop
+    from pipeline.spend_governance.circuit_breaker import spend_governance
+    from services.turn_checkpoint_store import turn_checkpoint_store
+
+    channel_id = "C_R3_BUDGET"
+    thread_ts = "1700000800.0001"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    spend_governance.clear_all_sessions()
+    configure_fetch_thread_history(AsyncMock(return_value=[]))
+
+    set_circuit_breaker_enabled(True)
+    set_circuit_breaker_threshold(0.11)  # allows 2 x $0.05 reservations, denies the rest
+    set_orchestration_mode("scatter_gather", save=False)
+    set_sandwich_config(["agent-10001"], ["agent-10006"])
+    thread_state_manager.set_remaining_agents(
+        channel_id,
+        thread_ts,
+        ["agent-10002", "agent-10003", "agent-10004", "agent-10005", "agent-10006"],
+    )
+
+    executed_scatter: list[str] = []
+    audit_events: list[dict] = []
+
+    async def fake_executor(**kwargs):
+        agent_target = kwargs.get("target_agent_override") or "agent-10001"
+        if agent_target in ("agent-10002", "agent-10003", "agent-10004", "agent-10005"):
+            executed_scatter.append(agent_target)
+            await asyncio.sleep(0)
+        return {
+            "ok": True,
+            "agent_key": agent_target,
+            "final_text": f"Output from {agent_target}",
+            "username": agent_target,
+            "channel_id": channel_id,
+            "thread_ts": thread_ts,
+        }
+
+    configure_post_agent_response(AsyncMock(return_value={"ok": True, "ts": "940.1"}))
+    loop = DiscussionLoop(turn_executor=fake_executor, sleep_fn=async_noop_sleep)
+    try:
+        with patch("services.audit_logger.log_audit_event", side_effect=lambda **kw: audit_events.append(kw)):
+            res = await loop.run(
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                initial_raw_text="Topic",
+            )
+        assert isinstance(res, dict)
+        assert res.get("circuit_breaker_triggered") is True
+        assert res.get("halted") is True
+        # Exactly 2 branches executed; 2 were denied
+        assert executed_scatter == ["agent-10002", "agent-10003"]
+        # The returned halted result carries the Stage-2 checkpoint of the denied_agent
+        chk_id = res.get("checkpoint_id")
+        assert chk_id, "reservation-denied wave must return the denied_agent's checkpoint_id"
+        chk = turn_checkpoint_store.get_checkpoint(chk_id)
+        assert chk is not None
+        assert chk.agent_key == "agent-10004"  # first denied branch owns the checkpoint
+        assert chk.pause_reason == "circuit_breaker"
+        assert chk.isolated_branch is True
+        # R-3: only the checkpointed denied_agent is pruned — the 2nd uncheckpointed
+        # denied sibling (agent-10005) and the end_chain (agent-10006) stay queued
+        assert thread_state_manager.get_remaining_agents(channel_id, thread_ts) == [
+            "agent-10005",
+            "agent-10006",
+        ]
+        assert thread_state_manager.discussion.is_paused(channel_id, thread_ts) is True
+        cb_audits = [
+            e for e in audit_events
+            if e.get("event_type") == "CIRCUIT_BREAKER_TRIGGERED"
+            and e.get("action") == "scatter_reserve_budget_denied"
+        ]
+        assert len(cb_audits) == 1
+        assert cb_audits[0]["details"]["agent_key"] == "agent-10004"
+        assert cb_audits[0]["details"]["checkpoint_id"] == chk_id
+    finally:
+        spend_governance.clear_all_sessions()
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)

@@ -238,6 +238,17 @@ async def async_record_flat_history(
     expected_erasure_epoch: int | None = None,
 ) -> Path | None:
     """Asynchronous wrapper for record_flat_history."""
+    from core.thread_locks import get_thread_erasure_epoch
+
+    # DEEP-230 (R-4): capture the erasure epoch BEFORE hopping to the worker thread, so the
+    # epoch-guarded write inside record_flat_history is protected even when the caller did
+    # not supply an explicit expected_erasure_epoch — otherwise a concurrent GDPR erasure
+    # bumping the epoch after the hop would go unnoticed and the .md file would be re-created.
+    epoch = (
+        expected_erasure_epoch
+        if expected_erasure_epoch is not None
+        else get_thread_erasure_epoch(channel_id, thread_ts)
+    )
     return await asyncio.to_thread(
         record_flat_history,
         channel_id=channel_id,
@@ -245,5 +256,5 @@ async def async_record_flat_history(
         initial_prompt=initial_prompt,
         messages=messages,
         force=force,
-        expected_erasure_epoch=expected_erasure_epoch,
+        expected_erasure_epoch=epoch,
     )
