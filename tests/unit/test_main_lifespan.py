@@ -231,8 +231,14 @@ async def test_lifespan_fails_fast_when_system_settings_missing(tmp_path):
 
 @pytest.mark.anyio
 async def test_t38_shutdown_drains_both_task_and_future_audit_alerts():
-    """DEEP-231 (T-3.8): main shutdown drains both an asyncio.Task and a
-    concurrent.futures.Future security alert (no TypeError swallowed)."""
+    """DEEP-231 (T-3.8) + R3-5: main shutdown drains both an asyncio.Task and a
+    concurrent.futures.Future security alert. A REAL bot token plus a genuinely suspending async
+    delivery hook (await asyncio.sleep) proves the alerts were still in flight when the drain
+    ran: `delivered` is empty before `_drain_active_tasks_and_close_db` and holds BOTH alerts
+    immediately after it returns (a token-less run would complete synchronously and pass hollow)."""
+    from types import SimpleNamespace
+
+    from core.config import configure_token, reset_token, set_admin_slack_user_ids_override
     from core.database import db_manager
     from services.audit_logger import (
         drain_background_audit_tasks,
@@ -241,8 +247,25 @@ async def test_t38_shutdown_drains_both_task_and_future_audit_alerts():
         log_audit_event_async,
         set_main_event_loop,
     )
+    from services.slack.client_core import configure_slack_async_client, reset_slack_async_client
+    from services.slack.messages import configure_post_agent_response, reset_post_agent_response
+
+    delivered: list[str] = []
+
+    class _MockSlack:
+        async def conversations_open(self, users):
+            await asyncio.sleep(0.05)  # real suspension inside open_dm_channel
+            return SimpleNamespace(data={"channel": {"id": "D_MOCK_ALERT"}})
+
+    async def suspending_post(channel_id, thread_ts, text, username, **kwargs):
+        await asyncio.sleep(0.2)  # real suspension: alert is genuinely in flight
+        delivered.append(str(text))
 
     set_main_event_loop(asyncio.get_running_loop())
+    configure_token("xoxb-real-token-1234567890")  # real token -> send_admin_audit_alert awaits
+    set_admin_slack_user_ids_override("U_ADMIN")
+    configure_slack_async_client(_MockSlack())
+    configure_post_agent_response(suspending_post)
     prev_db_path = db_manager.db_path
     try:
         # asyncio.Task path: dispatched on the running loop by a sync CRITICAL log.
@@ -265,19 +288,31 @@ async def test_t38_shutdown_drains_both_task_and_future_audit_alerts():
             status="BLOCKED",
         )
 
+        # Both alerts are still in flight (suspended on the delivery hook) — none delivered yet.
+        assert delivered == []
+
         # main.py shutdown path must drain both alert kinds without raising.
         await main._drain_active_tasks_and_close_db(timeout=2.0)
 
-        # Both alerts completed during shutdown -> nothing remains pending.
+        # Both alerts completed during the drain -> both delivery hooks fired.
+        assert len(delivered) == 2
+        assert any("tool:task" in t for t in delivered)
+        assert any("tool:future" in t for t in delivered)
+
+        # Nothing remains pending afterwards.
         remaining = await drain_background_audit_tasks(timeout=0.5)
         assert remaining == 0
-        # The events were actually recorded (non-hollow positive signal).
+        # The events were actually recorded in the audit trail (non-hollow signal).
         targets = {e.get("target") for e in get_audit_trail()}
         assert {"tool:task", "tool:future"} <= targets
     finally:
         set_main_event_loop(None)
         db_manager.close_all_connections()
         db_manager.configure_paths(db_path=prev_db_path)
+        reset_post_agent_response()
+        reset_slack_async_client()
+        set_admin_slack_user_ids_override(None)
+        reset_token()
 
 
 @pytest.mark.anyio

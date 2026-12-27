@@ -910,3 +910,37 @@ def test_da323_read_document_bad_max_chars_returns_error_instead_of_raising():
     parsed = json.loads(res)
     assert "error" in parsed
     assert "invalid max_chars" in parsed["error"]
+
+
+@pytest.mark.parametrize("bad_max_chars", [True, False, None, float("inf"), float("-inf")])
+def test_r3_3_read_document_bool_none_inf_max_chars_return_error(tmp_path, bad_max_chars):
+    """R3-3 / DEEP-323 boundary: bool (True/False subclass int), None, and float('inf'/'-inf')
+    max_chars all return a clean JSON error payload — never crash, never silently clamp True to 500."""
+    from services.local_tools import configure_paths, reset_paths, write_document
+
+    configure_paths(agents_resources_dir=tmp_path)
+    try:
+        write_document("doc.txt", "x" * 100, principal=SYSTEM_PRINCIPAL)
+        res = read_document("doc.txt", principal=SYSTEM_PRINCIPAL, max_chars=bad_max_chars)
+        parsed = json.loads(res)
+        assert "error" in parsed
+        assert "invalid max_chars" in parsed["error"]
+        # The file content must NOT be returned (no silent clamp of True to 500).
+        assert "content" not in parsed
+    finally:
+        reset_paths()
+
+
+def test_r3_3_read_document_valid_max_chars_still_works(tmp_path):
+    """Positive control: a valid int max_chars still returns/truncates content normally."""
+    from services.local_tools import configure_paths, reset_paths, write_document
+
+    configure_paths(agents_resources_dir=tmp_path)
+    try:
+        write_document("doc.txt", "y" * 1000, principal=SYSTEM_PRINCIPAL)
+        res = read_document("doc.txt", principal=SYSTEM_PRINCIPAL, max_chars=600)
+        parsed = json.loads(res)
+        assert "error" not in parsed
+        assert "content" in parsed  # valid max_chars -> content returned (truncated to 600)
+    finally:
+        reset_paths()

@@ -163,13 +163,14 @@ class ValidationStage:
                 # directive handler — mark it in-flight immediately on this bypass path.
                 _track_in_flight(ctx.agent_key)
                 return None
-            # Plan 293 pivot guard: any normal non-resume human prompt with a substantive new
-            # topic discards a stale stop_snapshot so old queues/rounds/file contexts never leak
-            # into the new topic. Command-only directive messages (no substantive prompt) keep
-            # the snapshot so an intervening /rounds N between /stop and /continue still applies
-            # on resume (DEEP-227 / T-3.1).
-            if has_substantive_prompt(ctx.raw_text_cleaned):
-                thread_state_manager.clear_stop_snapshot(ctx.input.channel_id, ctx.input.thread_ts)
+            # Plan 293 pivot guard (R3-1 / DEEP-227): any normal non-resume human turn that
+            # reaches this point — handle_slash_directives returned None (no halt) and the
+            # resumed_from_stop bypass above already returned — unconditionally discards a stale
+            # stop_snapshot so old queues/rounds/file contexts never leak into the new turn.
+            # Promptless new-turn directives (/first, /open_debate, /exclude, ...) also clear it.
+            # A standalone /rounds N on a stopped thread halts inside the directive handler, so it
+            # never reaches here and the snapshot is preserved for a later /continue.
+            thread_state_manager.clear_stop_snapshot(ctx.input.channel_id, ctx.input.thread_ts)
 
             # Snapshot active workflow at Turn 1 for mid-thread concurrency isolation
             # (after slash directives so read-only commands like /list_workflows, /list_agents, /list_skills, /usage do not lock the snapshot)
@@ -928,7 +929,14 @@ class ValidationStage:
                 }
                 if agent_key and (entity_resolver.resolve_internal_key(str(agent_key)) or str(agent_key)) in excluded_canon:
                     remaining = thread_state_manager.get_remaining_agents(ctx.input.channel_id, ctx.input.thread_ts)
-                    eligible = [a for a in remaining if a not in excluded]
+                    # R3-2 / DEEP-229: filter the fallback pool against the canonical excluded set,
+                    # not the raw alias spellings, so an excluded agent referenced by a display
+                    # name (e.g. "Sceptic" vs "agent-10003") is never selected as eligible[0].
+                    eligible = [
+                        a
+                        for a in remaining
+                        if (entity_resolver.resolve_internal_key(str(a)) or str(a)) not in excluded_canon
+                    ]
                     agent_key = eligible[0] if eligible else None
                     # DEEP-229 (T-3.3): remove the fallback speaker (plus canonical aliases)
                     # from remaining_agents so it is never executed twice consecutively.

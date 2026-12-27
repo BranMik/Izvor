@@ -262,11 +262,15 @@ def read_document(
         return raw, False
 
     try:
-        # DEEP-323 (T-3.4): coerce max_chars inside the try so a non-int value returns a clean
-        # error string instead of raising an uncaught ValueError/TypeError.
+        # DEEP-323 (T-3.4) + R3-3: coerce max_chars inside the try so a non-int value returns a
+        # clean error string instead of raising. bool is rejected explicitly (bool subclasses int,
+        # so int(True) would silently clamp to 500) and OverflowError is caught so float("inf")
+        # cannot escape as an uncaught exception.
         try:
+            if isinstance(max_chars, bool):
+                raise ValueError("bool max_chars not allowed")
             effective_max_chars = max(500, min(int(max_chars), 200000))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return json.dumps({"error": "Error: invalid max_chars value"})
         path = _resolve_resource_path(rel_path)
         if not path.exists():

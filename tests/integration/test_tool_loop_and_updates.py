@@ -507,3 +507,144 @@ def test_da323_control_plane_non_object_args_rejected():
     for bad in ([], ["x"], "report.pdf", 42):
         out = handler.apply_tool_effect(fn_name="nominate_next_speaker", fn_args=bad, ctx=ctx)
         assert out == "TOOL EXECUTION ERROR: Tool arguments must be a JSON object."
+
+
+# ---------- R3-3 / DEEP-323: null coerced to {} and non-object args on all tool kinds ----------
+
+
+@pytest.mark.anyio
+async def test_r3_3_tool_loop_null_args_invokes_tool_with_empty_dict_not_none():
+    """R3-3 positive: arguments="null" coerces raw_args AND fn_args to {} so the tool is invoked
+    with args == {} (never None, never the non-object rejection). Uses an authorized control-plane
+    tool so the captured args land in the custom executor mock."""
+    mock_llm = AsyncMock(
+        side_effect=[_da323_resp_with_tool("null", tool_name="nominate_next_speaker"), _da323_final_resp("done")]
+    )
+    executed: list = []
+
+    async def tool_exec(name, args, **kwargs):
+        executed.append((name, args))
+        return "ok"
+
+    pipeline = TurnPipeline(
+        timeout_secs=5.0,
+        intermediate_delay_secs=10.0,
+        llm_executor=mock_llm,
+        tool_executor=tool_exec,
+    )
+    ctx = _da323_ctx()
+    res = await pipeline.execution_stage.stage_execute_llm(ctx)
+
+    assert res is None
+    assert ctx.output.final_text == "done"
+    # Invoked exactly once, with an empty dict (not None, not the non-object error).
+    assert executed == [("nominate_next_speaker", {})]
+    tool_msgs = [m for m in ctx.messages if isinstance(m, dict) and m.get("role") == "tool"]
+    assert not any("Tool arguments must be a JSON object." in str(m.get("content", "")) for m in tool_msgs)
+
+
+@pytest.mark.anyio
+async def test_r3_3_tool_loop_null_args_on_list_documents_dispatched_not_rejected():
+    """R3-3 positive (list_documents): arguments="null" on list_documents is coerced to {} and the
+    tool is actually dispatched (a tool result message is produced) — NOT rejected with the
+    non-object JSON error — and the turn recovers."""
+    mock_llm = AsyncMock(
+        side_effect=[_da323_resp_with_tool("null", tool_name="list_documents"), _da323_final_resp("recovered")]
+    )
+    pipeline = TurnPipeline(
+        timeout_secs=5.0,
+        intermediate_delay_secs=10.0,
+        llm_executor=mock_llm,
+        tool_executor=AsyncMock(return_value="ok"),
+    )
+    ctx = _da323_ctx()
+    res = await pipeline.execution_stage.stage_execute_llm(ctx)
+
+    assert res is None
+    assert ctx.output.final_text == "recovered"
+    tool_msgs = [m for m in ctx.messages if isinstance(m, dict) and m.get("role") == "tool"]
+    # The null-args call was dispatched as a real tool invocation (a tool message exists)...
+    assert any(m.get("name") == "list_documents" for m in tool_msgs)
+    # ...and was NOT rejected as a non-object payload.
+    assert not any("Tool arguments must be a JSON object." in str(m.get("content", "")) for m in tool_msgs)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("tool_name", ["load_skill", "read_document", "nominate_next_speaker"])
+@pytest.mark.parametrize("args_str", ["[]", '"x"', "42"])
+async def test_r3_3_tool_loop_non_object_args_on_all_tool_kinds_inline_error_and_recover(tool_name, args_str):
+    """R3-3 negative: non-object JSON args on load_skill / read_document / nominate_next_speaker
+    through ToolLoopRunner produce an inline TOOL EXECUTION ERROR, are never dispatched to the
+    executor, and the turn recovers on the next LLM iteration (no AttributeError)."""
+    mock_llm = AsyncMock(side_effect=[_da323_resp_with_tool(args_str, tool_name=tool_name), _da323_final_resp()])
+    executed: list = []
+
+    async def tool_exec(name, args, **kwargs):
+        executed.append((name, args))
+        return "ok"
+
+    pipeline = TurnPipeline(
+        timeout_secs=5.0,
+        intermediate_delay_secs=10.0,
+        llm_executor=mock_llm,
+        tool_executor=tool_exec,
+    )
+    ctx = _da323_ctx()
+    res = await pipeline.execution_stage.stage_execute_llm(ctx)
+
+    assert res is None
+    assert ctx.output.final_text == "Recovered final answer."  # turn recovered
+    assert executed == []  # the bad-args call was never dispatched to the executor
+    tool_msgs = [m for m in ctx.messages if isinstance(m, dict) and m.get("role") == "tool"]
+    assert any(
+        "TOOL EXECUTION ERROR: Tool arguments must be a JSON object." in str(m.get("content", ""))
+        for m in tool_msgs
+    )
+
+
+@pytest.mark.anyio
+async def test_r3_3_hitl_non_dict_fn_args_abandons_paired_active_checkpoint():
+    """R3-3 boundary: _execute_and_resume_hitl_approval_in_scope with non-dict fn_args=["bad"]
+    abandons the paired ACTIVE TurnCheckpoint (no AttributeError, no stranded 600s TTL)."""
+    from core.domain import TurnCheckpoint
+    from orchestration.thread_state import thread_state_manager
+    from services.hitl import PendingHITLRequest
+    from services.turn_checkpoint_store import turn_checkpoint_store
+    from adapters.slack.actions.hitl_actions import _execute_and_resume_hitl_approval_in_scope
+
+    ch, ts = "C_R3_3_HITL", "1.1"
+    thread_state_manager.cleanup_thread(ch, ts)
+
+    req = PendingHITLRequest(
+        request_id="req_r3_3_bad",
+        channel_id=ch,
+        thread_ts=ts,
+        agent_name="agent-10001",
+        skill_name="local_tools",
+        fn_name="read_document",
+        fn_args=["bad"],  # non-dict
+        args_hash="h",
+        initiator_user_id="U_ADMIN",
+    )
+    chk = TurnCheckpoint(
+        checkpoint_id="chk_r3_3_bad",
+        session_id=f"{ch}:{ts}",
+        channel_id=ch,
+        thread_ts=ts,
+        agent_key="agent-10001",
+        pause_reason="hitl",
+        hitl_request_id=req.request_id,
+        messages=[],
+        pending_tool_call={"id": "c1", "name": "read_document", "args": ["bad"]},
+        active_tools=[],
+        accumulated_history=[],
+    )
+    turn_checkpoint_store.save_checkpoint(chk)
+    assert turn_checkpoint_store.get_checkpoint("chk_r3_3_bad").status == "ACTIVE"
+
+    # Must not raise AttributeError; must abandon the paired ACTIVE checkpoint.
+    await _execute_and_resume_hitl_approval_in_scope(req, "U_ADMIN")
+
+    after = turn_checkpoint_store.get_checkpoint("chk_r3_3_bad")
+    assert after is not None
+    assert after.status == "ABANDONED"

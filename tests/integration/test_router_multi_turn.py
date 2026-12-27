@@ -835,3 +835,43 @@ async def test_da229_all_remaining_excluded_halts_cleanly():
         assert res.get("reason") == "no_agents_available"
     finally:
         reset_intent_extractor()
+
+
+@pytest.mark.anyio
+async def test_r3_2_excluded_alias_skipped_in_bot_trigger_fallback():
+    """R3-2 / DEEP-229 boundary: when the excluded set uses a display-name alias ("Sceptic" ->
+    canonical agent-10003) while remaining_agents holds canonical keys, the bot-trigger fallback
+    must filter against the canonical excluded set — skipping the excluded agent-10003 and
+    selecting agent-10007 (which is then removed from remaining_agents)."""
+    from conftest import noop_intent_extractor
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+    from orchestration.turn_pipeline import TurnContext, TurnPipeline
+
+    ch, ts = "C_R3_2", "1.1"
+    thread_state_manager.reset_all()
+    thread_state_manager.set_language(ch, ts, "English")
+    # Exclude via display-name aliases: "Sceptic" -> agent-10003 (which IS in remaining_agents) and
+    # "Innovator" -> agent-10002 (NOT in remaining_agents). Nominating Innovator triggers the
+    # excluded-agent fallback while agent-10003 stays in the remaining pool.
+    thread_state_manager.set_excluded_agents(ch, ts, ["Sceptic", "Innovator"])
+    thread_state_manager.set_remaining_agents(ch, ts, ["agent-10003", "agent-10007"])
+
+    pipeline = TurnPipeline(
+        files_fetcher=AsyncMock(return_value=[]),
+        history_fetcher=AsyncMock(return_value=[]),
+    )
+    pipeline.post_system_message_fn = AsyncMock()
+
+    configure_intent_extractor(noop_intent_extractor)
+    try:
+        # Nominate the excluded Innovator (agent-10002, not in remaining) -> triggers the fallback.
+        ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="/[Innovator]", user_id="U_BOT", is_bot_trigger=True)
+        ctx.my_generation = thread_state_manager.get_generation(ch, ts)
+        res = await pipeline.validation_stage.stage_validate_and_parse(ctx)
+        assert res is None  # turn proceeds
+        # The excluded canonical agent-10003 (via the "Sceptic" alias) is skipped; agent-10007 selected.
+        assert ctx.agent_key == "agent-10007"
+        # The selected fallback was removed from remaining_agents (agent-10003 remains).
+        assert thread_state_manager.get_remaining_agents(ch, ts) == ["agent-10003"]
+    finally:
+        reset_intent_extractor()

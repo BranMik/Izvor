@@ -356,7 +356,7 @@ def test_dar03_webhook_503_when_outer_writer_transaction_fails():
 def test_da326_pinned_ip_backend_rejects_empty_blocked_and_invalid_ips():
     from services.mcp.client_manager import _PinnedIPBackendHttpx2
 
-    for bad in ("", "   ", "127.0.0.1", "169.254.169.254", "10.0.0.1", "::1", "not-an-ip"):
+    for bad in ("", "   ", "127.0.0.1", "::ffff:127.0.0.1", "169.254.169.254", "10.0.0.1", "::1", "not-an-ip"):
         with pytest.raises(ValueError):
             _PinnedIPBackendHttpx2(bad)
 
@@ -403,10 +403,10 @@ async def test_da326_create_client_session_runs_url_validation_off_event_loop():
     )
 
     main_thread = threading.current_thread()
-    seen: dict = {}
+    seen_threads: list = []
 
     def stub(url):
-        seen["thread"] = threading.current_thread()
+        seen_threads.append(threading.current_thread())
         return (False, "", "blocked-by-stub", None)
 
     configure_url_security_validator(stub)
@@ -417,7 +417,8 @@ async def test_da326_create_client_session_runs_url_validation_off_event_loop():
             with pytest.raises(ValueError, match="SSRF"):
                 async with mgr._create_client_session("srv_offloop", cfg):
                     pass
-        assert "thread" in seen
-        assert seen["thread"] is not main_thread
+        # Both transports ran the validator off the event-loop thread (not just the last one).
+        assert len(seen_threads) == 2
+        assert all(t is not main_thread for t in seen_threads)
     finally:
         reset_url_security_validator()

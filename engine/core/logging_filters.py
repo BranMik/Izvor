@@ -62,16 +62,22 @@ _CREDENTIAL_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     ),
     # URL userinfo credentials: https://user:pass@host/... -> https://user:[REDACTED_CREDENTIAL]@host/...
     # (DEEP-324 / T-3.5: strip the password while preserving scheme, user, host and path)
+    # (R3-4 / DEEP-324: userinfo char classes also stop at ?, #, quotes, comma, } and ] so a
+    # port number followed by JSON/URI delimiters and an unrelated @ is NOT over-matched,
+    # e.g. {"url":"https://mcp.example:8080","email":"alice@corp.com"} stays byte-identical.)
     (
-        re.compile(r"\b(https?)://([^/\s:@]+):([^/\s@]+)@"),
+        re.compile(r"\b(https?)://([^/\s:@?#\"',}\]]+):([^/\s@?#\"',}\]]+)@"),
         r"\1://\2:[REDACTED_CREDENTIAL]@",
     ),
     # Common secret assignments: password=..., api_key=..., client_secret=... — including quoted
     # JSON keys ("api_key": "...") where surrounding quotes are captured and re-emitted so valid
     # JSON stays parseable and non-secret text remains byte-identical (DEEP-324 / T-3.5).
+    # (R3-4 / DEEP-324: the negative lookahead also excludes a pure ${ENV_VAR} placeholder value
+    # terminated by the same quote as \4, so "api_key": "${MCP_API_KEY}" is preserved instead of
+    # being clobbered with [REDACTED_CREDENTIAL]; mixed values like "${FOO}extra" still redact.)
     (
         re.compile(
-            r"""(?i)(["']?)\b([A-Za-z0-9_]*(?:password|passwd|secret|api_key|access_token|client_secret|auth_token))\1\s*([:=])\s*(["']?)(?!\[REDACTED_)([^\s"']{6,})\4"""
+            r"""(?i)(["']?)\b([A-Za-z0-9_]*(?:password|passwd|secret|api_key|access_token|client_secret|auth_token))\1\s*([:=])\s*(["']?)(?!\[REDACTED_|\$\{[A-Za-z_][A-Za-z0-9_]*\}\4)([^\s"']{6,})\4"""
         ),
         r"""\1\2\1\3 \4[REDACTED_CREDENTIAL]\4""",
     ),

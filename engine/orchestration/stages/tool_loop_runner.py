@@ -417,6 +417,9 @@ class ToolLoopRunner:
                     # DEEP-323 (T-3.4): valid non-object JSON (null / [] / "str" / 42) must not
                     # crash downstream .get()/.keys() — coerce null to {} and reject others inline.
                     if raw_args is None:
+                        # R3-3 / DEEP-323: keep raw_args consistent with fn_args so the None
+                        # never propagates into hitl_args / pending_tool_call downstream.
+                        raw_args = {}
                         fn_args = {}
                     elif not isinstance(raw_args, dict):
                         logger.warning(f"[TOOL CALL] Non-object JSON arguments for {fn_name}: {raw_args!r}")

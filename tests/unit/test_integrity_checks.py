@@ -1132,3 +1132,24 @@ class TestDA324UnclosedBlockRedaction:
         assert "${MCP_TOKEN}" in text  # env-ref template preserved
         assert "literal-abc123" not in text
         assert '"X-Key": "[REDACTED]"' in text
+
+
+def test_r3_4_redact_archive_bytes_preserves_env_placeholders_on_credential_named_keys():
+    """R3-4 / DEEP-324: _redact_archive_bytes preserves pure ${ENV_VAR} placeholders even on
+    credential-named env keys (OPENAI_API_KEY / CLIENT_SECRET), while a literal secret on a
+    non-credential key (RAW_KEY) is still redacted by the env-block redactor."""
+    from config_store.startup_diagnostics import _redact_archive_bytes
+
+    raw = (
+        b'{"mcp_servers": {"s": {"env": {"OPENAI_API_KEY": "${OPENAI_API_KEY}", '
+        b'"CLIENT_SECRET": "${SECRET}", "RAW_KEY": "raw-secret-999999"}}}}'
+    )
+    out = _redact_archive_bytes(raw).decode("utf-8")
+
+    # Pure placeholders on credential-named keys survive redact_text + the env-block redactor.
+    assert "${OPENAI_API_KEY}" in out
+    assert "${SECRET}" in out
+    assert "[REDACTED_CREDENTIAL]" not in out  # redact_text no longer clobbers them
+    # The literal secret value is redacted (by _redact_secret_blocks).
+    assert "raw-secret-999999" not in out
+    assert '"RAW_KEY": "[REDACTED]"' in out

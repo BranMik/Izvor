@@ -66,6 +66,18 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
         logger.error(
             f"[HITL] Non-object tool arguments for '{fn_name}' ({type(fn_args).__name__}); aborting approved tool execution."
         )
+        # R3-3 / DEEP-323: abandon the paired ACTIVE TurnCheckpoint so it is not stranded
+        # until the 600s TTL instead of being cleaned up immediately.
+        try:
+            from services.turn_checkpoint_store import turn_checkpoint_store
+
+            bad_chk = turn_checkpoint_store.get_checkpoint_by_hitl_request(
+                req.request_id, include_expired=True
+            )
+            if bad_chk is not None:
+                turn_checkpoint_store.mark_abandoned(bad_chk.checkpoint_id)
+        except Exception as chk_err:  # noqa: BLE001
+            logger.error(f"[HITL] Failed abandoning paired checkpoint for non-object fn_args: {chk_err}")
         return
 
     logger.info(
@@ -504,7 +516,10 @@ async def _handle_hitl_approve_tool(
                     "agent": approved_req.agent_name,
                     "skill": approved_req.skill_name,
                     # DA-308: never log raw tool args in audit records — hash + keys only
-                    "args_keys": list((approved_req.fn_args or {}).keys()),
+                    # R3-3: guard .keys() so a non-dict fn_args cannot raise AttributeError.
+                    "args_keys": (
+                        list(approved_req.fn_args.keys()) if isinstance(approved_req.fn_args, dict) else []
+                    ),
                     "args_sha256": compute_args_hash(approved_req.fn_args),
                 },
                 severity="WARNING",
@@ -612,7 +627,10 @@ async def _handle_hitl_deny_tool(
                     "agent": denied_req.agent_name,
                     "skill": denied_req.skill_name,
                     # DA-308: never log raw tool args in audit records — hash + keys only
-                    "args_keys": list((denied_req.fn_args or {}).keys()),
+                    # R3-3: guard .keys() so a non-dict fn_args cannot raise AttributeError.
+                    "args_keys": (
+                        list(denied_req.fn_args.keys()) if isinstance(denied_req.fn_args, dict) else []
+                    ),
                     "args_sha256": compute_args_hash(denied_req.fn_args),
                 },
                 severity="WARNING",

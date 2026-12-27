@@ -1422,7 +1422,8 @@ async def test_da227_workflow_mutation_then_continue_reports_nothing_to_resume()
 
 @pytest.mark.anyio
 async def test_da227_continue_honors_newer_rounds_in_same_message():
-    """Positive: /stop then /rounds 3 /continue restores rounds == 3 (not the pre-stop 2)."""
+    """R3-1 positive: /stop then "/rounds 3 /continue" in ONE message does NOT halt on the
+    rounds action — it resumes immediately (resumed_from_stop=True, res=None) with rounds == 3."""
     ch, ts = PCH, "1794900202.000001"
     _seed_pipeline_discussion(ch, ts, in_flight="agent-10001", remaining=["agent-10003", "agent-10007"], rounds=2)
     thread_state_manager.request_stop(ch, ts)
@@ -1433,27 +1434,108 @@ async def test_da227_continue_honors_newer_rounds_in_same_message():
     ctx, res, _llm = await _run_validation(
         pipeline, f"{BOT_MENTION} /rounds 3 /continue", channel_id=ch, thread_ts=ts
     )
-    assert res is None  # resumed into the next stages
+    assert res is None  # resumed into the next stages (NOT halted on the rounds action)
+    assert getattr(ctx, "resumed_from_stop", False) is True  # proves the resume path ran
     assert thread_state_manager.get_rounds(ch, ts) == 3  # newer /rounds 3 wins over snapshot's 2
     assert thread_state_manager.get_stop_snapshot(ch, ts) is None
 
 
 @pytest.mark.anyio
 async def test_da227_rounds_then_continue_separately_honors_newer_rounds():
-    """Positive: /stop, then /rounds 3 (alone), then /continue restores rounds == 3."""
+    """R3-1 positive: /stop, then standalone /rounds 3 HALTS (res1 halted, action=="rounds"),
+    preserving the stop_snapshot and setting live rounds=3 with a posted confirmation; a later
+    /continue then resumes with rounds == 3."""
     ch, ts = PCH, "1794900202.000002"
     _seed_pipeline_discussion(ch, ts, in_flight="agent-10001", remaining=["agent-10003", "agent-10007"], rounds=2)
     thread_state_manager.request_stop(ch, ts)
-
-    pipeline, _post = _make_pipeline()
-    # /rounds 3 alone halts but preserves the snapshot and sets live rounds = 3
-    ctx1, res1, _ = await _run_validation(pipeline, f"{BOT_MENTION} /rounds 3", channel_id=ch, thread_ts=ts)
-    assert thread_state_manager.get_rounds(ch, ts) == 3
     assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
 
-    ctx2, res2, _ = await _run_validation(pipeline, f"{BOT_MENTION} /continue", channel_id=ch, thread_ts=ts)
-    assert res2 is None
+    posted: list[str] = []
+
+    async def _cap_post(channel_id, thread_ts, text, **kw):
+        posted.append(text)
+
+    configure_post_system_message(_cap_post)
+    try:
+        pipeline, _post = _make_pipeline()
+        ctx1, res1, _ = await _run_validation(pipeline, f"{BOT_MENTION} /rounds 3", channel_id=ch, thread_ts=ts)
+    finally:
+        reset_post_system_message()
+    # Standalone /rounds 3 on a stopped thread halts instead of launching a fresh discussion.
+    assert res1 is not None and res1.get("halted") is True
+    assert res1.get("action") == "rounds"
     assert thread_state_manager.get_rounds(ch, ts) == 3
+    # The stop_snapshot is preserved so a later /continue can resume.
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
+    # A confirmation notice was posted via the system-message channel.
+    assert any("Rounds Updated" in t and "/continue" in t for t in posted)
+
+    pipeline, _post = _make_pipeline()
+    ctx2, res2, _ = await _run_validation(pipeline, f"{BOT_MENTION} /continue", channel_id=ch, thread_ts=ts)
+    assert res2 is None  # resumed into the next stages
+    assert getattr(ctx2, "resumed_from_stop", False) is True
+    assert thread_state_manager.get_rounds(ch, ts) == 3
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is None
+
+
+@pytest.mark.anyio
+async def test_r3_1_rounds_action_halts_on_stopped_thread_but_not_on_live_thread():
+    """R3-1 direct unit test of the rounds action run(): on a stopped thread it returns a halted
+    result and preserves the snapshot (posting a confirmation); on a live thread it returns None."""
+    from skills.builtin.rounds.action import run as rounds_run
+
+    # Positive: stopped thread -> halt, snapshot preserved, rounds persisted, notice posted.
+    ch, ts = PCH, "1794900203.000001"
+    _t31_seed_stopped(ch, ts)
+    ctx = _t31_ctx(ch, ts)
+    ctx.actions = [ActionDirective(name="rounds", params={"rounds": 3, "slash_cmd": "/rounds"}, origin="slash")]
+    result, posted = await _t31_run_action(rounds_run, ctx, {"rounds": 3, "slash_cmd": "/rounds"})
+    assert result is not None and result.get("halted") is True
+    assert result.get("action") == "rounds"
+    assert thread_state_manager.get_rounds(ch, ts) == 3
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
+    assert any("Rounds Updated" in t for t in posted)
+
+    # Boundary: live (non-stopped) thread -> no halt, no notice, rounds still persisted.
+    ch2, ts2 = PCH, "1794900203.000002"
+    _seed_active_discussion(ch2, ts2)
+    assert thread_state_manager.get_stop_snapshot(ch2, ts2) is None
+    ctx2 = _t31_ctx(ch2, ts2)
+    ctx2.actions = [ActionDirective(name="rounds", params={"rounds": 4, "slash_cmd": "/rounds"}, origin="slash")]
+    result2, posted2 = await _t31_run_action(rounds_run, ctx2, {"rounds": 4, "slash_cmd": "/rounds"})
+    assert result2 is None
+    assert thread_state_manager.get_rounds(ch2, ts2) == 4
+    assert posted2 == []
+
+    # Boundary: stopped thread but WITH a slash /continue in the same message -> no halt.
+    ch3, ts3 = PCH, "1794900203.000003"
+    _t31_seed_stopped(ch3, ts3)
+    ctx3 = _t31_ctx(ch3, ts3)
+    ctx3.actions = [
+        ActionDirective(name="rounds", params={"rounds": 5, "slash_cmd": "/rounds"}, origin="slash"),
+        ActionDirective(name="continue_discussion", params={}, origin="slash"),
+    ]
+    result3, posted3 = await _t31_run_action(rounds_run, ctx3, {"rounds": 5, "slash_cmd": "/rounds"})
+    assert result3 is None  # does not halt when /continue is present
+    assert thread_state_manager.get_rounds(ch3, ts3) == 5
+    assert thread_state_manager.get_stop_snapshot(ch3, ts3) is not None
+    assert posted3 == []
+
+
+@pytest.mark.anyio
+async def test_r3_1_promptless_first_directive_clears_stop_snapshot_unconditionally():
+    """R3-1 negative: a promptless new-turn directive (/first [Visionary]) on a stopped thread
+    clears the stop_snapshot unconditionally — the pivot guard is no longer gated on a substantive
+    prompt, so stale snapshots cannot leak into the new pivot."""
+    ch, ts = PCH, "1794900203.000004"
+    _seed_pipeline_discussion(ch, ts, in_flight="agent-10001", remaining=["agent-10003", "agent-10007"], rounds=2)
+    thread_state_manager.request_stop(ch, ts)
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
+
+    pipeline, _post = _make_pipeline()
+    ctx, res, _ = await _run_validation(pipeline, f"{BOT_MENTION} /first [Visionary]", channel_id=ch, thread_ts=ts)
+    assert not getattr(ctx, "resumed_from_stop", False)  # this was a new pivot, not a resume
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is None  # cleared unconditionally
 
 
 def test_da227_stopped_snapshot_exempt_from_ttl_eviction_but_retention_prunes():

@@ -1105,8 +1105,6 @@ def _da325_llm_tools(llm_mock) -> set:
 async def test_da325_resume_retains_active_skill_load_skill_and_control_plane_tools():
     """Positive: on resume, tools for a still-authorized thread skill, load_skill, and a
     control-plane tool are all retained in the tools= payload sent to the LLM."""
-    import json  # noqa: F401
-
     from services.thread_skills_store import ThreadSkillsManager
 
     channel_id = "C_DA325_POS"

@@ -978,7 +978,9 @@ class TurnPipeline:
             active_tools = [
                 t
                 for t in (chk.active_tools or [])
-                if (t.get("function", {}) if isinstance(t, dict) else {}).get("name") in permitted_names
+                # R3-5 / T-3.6: a malformed entry with {"function": None} must not raise
+                # AttributeError on .get("name"); require both t and t["function"] to be dicts.
+                if isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name") in permitted_names
             ]
 
             pending_tool = chk.pending_tool_call

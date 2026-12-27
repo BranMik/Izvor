@@ -322,3 +322,44 @@ def test_da324_redact_text_non_secret_text_stays_byte_identical():
     assert redact_text(raw_json) == raw_json
     plain = "plain log line with no secrets at all"
     assert redact_text(plain) == plain
+
+
+# ---------- R3-4 / DEEP-324: ${ENV_VAR} placeholders preserved, no port+@ overmatch ----------
+
+
+def test_r3_4_redact_text_preserves_env_var_placeholder_on_credential_key():
+    """R3-4 positive: a pure ${ENV_VAR} placeholder on a credential-named key is preserved, not
+    clobbered with [REDACTED_CREDENTIAL]."""
+    out = redact_text('{"api_key": "${MCP_API_KEY}"}')
+    assert out == '{"api_key": "${MCP_API_KEY}"}'  # byte-identical, placeholder preserved
+    assert "[REDACTED_CREDENTIAL]" not in out
+    # Unquoted pure placeholder is preserved too.
+    assert redact_text("api_key=${FOO}") == "api_key=${FOO}"
+
+
+def test_r3_4_redact_text_mixed_placeholder_value_still_redacted():
+    """R3-4 boundary: a value that is NOT a pure ${VAR} (extra text after the placeholder) is still
+    redacted — only pure placeholders are exempt."""
+    out = redact_text('"api_key": "${MCP_API_KEY}extra"')
+    assert "${MCP_API_KEY}extra" not in out
+    assert "[REDACTED_CREDENTIAL]" in out
+
+
+def test_r3_4_redact_text_literal_secret_on_credential_key_still_redacted():
+    """R3-4 negative control: a real literal on a credential-named key is still redacted."""
+    out = redact_text('{"api_key": "live_secret_987654"}')
+    assert "live_secret_987654" not in out
+    assert '{"api_key": "[REDACTED_CREDENTIAL]"}' == out
+
+
+def test_r3_4_redact_text_no_port_at_overmatch_in_json_or_query():
+    """R3-4 negative: a port followed by JSON delimiters / a query '?' and an unrelated '@' is NOT
+    treated as URL userinfo — the payload stays byte-identical, while real userinfo still redacts."""
+    json_payload = '{"url":"https://mcp.example:8080","email":"alice@corp.com"}'
+    assert redact_text(json_payload) == json_payload  # unmodified
+    query = "https://host:8080?user=a@b.com"
+    assert redact_text(query) == query  # unmodified
+    # Real userinfo credentials still redact the password.
+    out = redact_text("https://admin:hunter2@mcp.example:8443/sse")
+    assert "hunter2" not in out
+    assert out == "https://admin:[REDACTED_CREDENTIAL]@mcp.example:8443/sse"
