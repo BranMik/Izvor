@@ -20,12 +20,10 @@ from config_store.agent_settings import (
 )
 from config_store.startup_diagnostics import startup_diagnostics
 from core.llm_utils import (
-    configure_default_llm_guard,
     configure_llm_settings_file,
     get_llm_settings_file_override,
     llm_providers_are_set,
     llm_settings_file_is_overridden,
-    reset_default_llm_guard,
     reset_llm_completion_fn,
     reset_llm_settings_file,
     reset_llm_sleep_fn,
@@ -707,12 +705,14 @@ def assert_llm_settings_reads_stay_isolated():
         assert llm_providers_are_set() or (
             llm_settings_file_is_overridden()
             and override_path is not None
+            and override_path.exists()
             and override_path.resolve() != REAL_SYS_SETTINGS_FILE.resolve()
         ), (
             "DA-406 guard tripped: system_settings_manager is isolated to a temp file but "
             "core.llm_utils fallback reads would use the tracked production "
             "config/settings/system_settings.json. Register the DI providers or call "
-            "configure_llm_settings_file() in the test/fixture that unsets them."
+            "configure_llm_settings_file() in the test/fixture that unsets them. "
+            "DEEP-415 (T-4.1): an override pointing at a deleted temp path also trips this guard."
         )
 
 
@@ -939,26 +939,13 @@ def guard_unmocked_llm_calls_for_tests():
     """
     Fail-closed guard preventing unmocked live LLM API calls during unit/integration tests.
     Records hits so silent exception fallbacks (e.g. IntentExtractor / LanguageDetector)
-    cannot mask accidental live API calls.
+    cannot mask accidental live API calls. Shared implementation lives in
+    tests/_llm_guard_helper.py so tests/e2e/conftest.py can reuse it under --mock (DEEP-416).
     """
-    unmocked_hits: list[str] = []
+    from tests._llm_guard_helper import fail_closed_llm_guard_scope
 
-    def _fail_closed_llm_guard(*, agent_key: str = "unknown", kwargs: dict | None = None) -> None:
-        model = (kwargs or {}).get("model", "<unspecified>")
-        unmocked_hits.append(f"{agent_key}(model={model})")
-        raise RuntimeError(
-            f"Real LLM API call blocked during pytest run (agent={agent_key}, model={model}): "
-            "mock litellm.acompletion, configure_llm_completion_fn(...), or configure_intent_extractor(...) first."
-        )
-
-    configure_default_llm_guard(_fail_closed_llm_guard)
-    try:
+    with fail_closed_llm_guard_scope() as unmocked_hits:
         yield unmocked_hits
-    finally:
-        reset_default_llm_guard()
-        assert not unmocked_hits, (
-            f"Test attempted {len(unmocked_hits)} unmocked live LLM call(s): {unmocked_hits}"
-        )
 
 
 @pytest.fixture(autouse=True)
@@ -1046,6 +1033,17 @@ def reset_router_and_llm_di_for_tests(_session_skill_registry_baseline):
 
     if "adapters.slack.events" in sys.modules:
         sys.modules["adapters.slack.events"].reset_thread_ingress_locks()
+    # DEEP-420 (T-4.6): clear the remaining cross-test singletons via public reset helpers —
+    # sibling-resume + thread-IO locks (core.thread_locks, T-2.6), live checkpoint claims,
+    # and the CSRF burst tracker (api.dependencies, T-1.3).
+    from core.thread_locks import reset_sibling_resume_locks, reset_thread_io_locks
+
+    reset_sibling_resume_locks()
+    reset_thread_io_locks()
+    if "services.turn_checkpoint_store" in sys.modules:
+        sys.modules["services.turn_checkpoint_store"].turn_checkpoint_store.reset_live_claims()
+    if "api.dependencies" in sys.modules:
+        sys.modules["api.dependencies"].reset_csrf_audit_tracker()
     if "services.audit_logger" in sys.modules:
         sys.modules["services.audit_logger"].set_main_event_loop(None)
     skill_registry.restore_skills_for_tests(_session_skill_registry_baseline)

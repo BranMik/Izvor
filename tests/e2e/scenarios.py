@@ -1,7 +1,7 @@
 """
 E2E Behavioural Test Scenarios.
 
-Defines 44 comprehensive test scenarios (`TC-01`..`TC-44`) matching
+Defines 45 comprehensive test scenarios (`TC-01`..`TC-45`) matching
 `tests/e2e/SLACK_BEHAVIOURAL_TEST_CASES.md`, supporting both live-LLM execution
 (default) and offline deterministic simulation (`--mock`).
 """
@@ -2238,6 +2238,96 @@ async def tc_44_sandwich_end_chain_skill_fallback(client: SlackProtocolClient) -
         )
 
 
+async def tc_45_resumable_stop_and_continue(client: SlackProtocolClient) -> ScenarioResult:
+    """TC-45 (DEEP-417): /stop mid-discussion captures a resumable stop snapshot; /continue
+    resumes the interrupted speaker and completes the remaining speakers without duplicating
+    any already-finished speaker."""
+    channel = client.get_channel("C_TEST_45")
+    thread_ts = client.get_thread_ts()
+
+    interceptor = getattr(client, "interceptor", None)
+    if interceptor is not None:
+        # Slow the in-flight turn down so the /stop reliably lands mid-discussion.
+        interceptor.simulated_turn_delay_seconds = 0.5
+
+    await client.send_mention(
+        "/max_words 15 Debate whether to adopt event sourcing for the inventory service.",
+        channel_id=channel,
+        thread_ts=thread_ts,
+        wait_for_task=False,
+    )
+    actual_thread = _resolve_thread_ts(client, thread_ts)
+
+    # Wait until the first AGENT turn is inside its (simulated) LLM call — not the intent
+    # extractor — so the /stop captures the in-flight speaker and the set remaining queue
+    # in the resumable stop snapshot.
+    def _agent_turn_in_flight() -> bool:
+        if interceptor is None:
+            return False
+        for call in interceptor.call_history:
+            for m in call.get("messages") or []:
+                if isinstance(m, dict) and m.get("role") == "system" and 'id="agent-' in str(
+                    m.get("content", "")
+                ):
+                    return True
+        return False
+
+    turn_in_flight = False
+    for _ in range(60):  # up to ~3s
+        if _agent_turn_in_flight():
+            turn_in_flight = True
+            break
+        await asyncio.sleep(0.05)
+
+    await client.send_mention("/stop", channel_id=channel, thread_ts=actual_thread)
+    await asyncio.sleep(0.2)
+
+    snapshot = thread_state_manager.get_stop_snapshot(channel, actual_thread)
+    stopped_ok = (
+        snapshot is not None
+        and bool(snapshot.get("remaining_agents"))
+        and thread_state_manager.is_stopped(channel, actual_thread)
+    )
+
+    speakers_before = [
+        m.get("username") for m in client.bus.get_messages_for_thread(channel, actual_thread)
+    ]
+
+    await client.send_mention("/continue", channel_id=channel, thread_ts=actual_thread)
+    await client.drain_background_tasks()
+
+    sys_msgs_after = [
+        s["text"] for s in client.bus.system_messages if s.get("channel_id") == channel
+    ]
+    has_resume_notice = any("Resuming Discussion" in m for m in sys_msgs_after)
+
+    speakers_after = [
+        m.get("username") for m in client.bus.get_messages_for_thread(channel, actual_thread)
+    ]
+    # No speaker may appear twice: finished speakers are not re-run after /continue.
+    unique_speakers_ok = len(speakers_after) == len(set(speakers_after))
+    finished_preserved = set(speakers_before).issubset(set(speakers_after))
+    resumed_progressed = len(speakers_after) > len(speakers_before)
+
+    passed = bool(
+        turn_in_flight
+        and stopped_ok
+        and has_resume_notice
+        and unique_speakers_ok
+        and finished_preserved
+        and resumed_progressed
+    )
+    return ScenarioResult(
+        "TC-45",
+        "Resumable /stop -> /continue Without Duplicating Finished Speakers",
+        passed,
+        f"turn_in_flight={turn_in_flight}, snapshot={bool(snapshot)}, "
+        f"remaining={snapshot.get('remaining_agents') if snapshot else None}, stopped={stopped_ok}, "
+        f"resume_notice={has_resume_notice}, "
+        f"speakers_before={speakers_before}, speakers_after={speakers_after}",
+    )
+
+
 ALL_SCENARIOS: list[Scenario] = [
     Scenario(
         "TC-01",
@@ -2546,5 +2636,12 @@ ALL_SCENARIOS: list[Scenario] = [
         "Topology & Skills",
         tc_44_sandwich_end_chain_skill_fallback,
         capability="Sandwich workflow (>5 agents) promoting sole skill-holding end_chain closer to Turn 1, resuming start -> middle order, and never repeating the closer",
+    ),
+    Scenario(
+        "TC-45",
+        "Resumable /stop -> /continue Without Duplicating Finished Speakers",
+        "Concurrency & Lifecycle",
+        tc_45_resumable_stop_and_continue,
+        capability="Mid-discussion /stop captures a resumable stop snapshot (stop notice posted); /continue posts the Resuming Discussion notice, resumes the interrupted speaker, and finishes remaining speakers without re-running finished ones",
     ),
 ]

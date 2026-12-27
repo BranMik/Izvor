@@ -151,6 +151,11 @@ def reset_default_llm_guard() -> None:
     _default_llm_guard = None
 
 
+def get_default_llm_guard() -> Callable[..., Any] | None:
+    """Returns the currently configured fail-closed default LLM guard (None when unset)."""
+    return _default_llm_guard
+
+
 def configure_llm_completion_fn(fn: Any) -> None:
     """Configures an in-memory LLM completion function override for tests and dependency injection."""
     global _llm_completion_fn

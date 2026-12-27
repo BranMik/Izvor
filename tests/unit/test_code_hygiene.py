@@ -307,46 +307,37 @@ def test_no_unittest_mock_introspection_in_production_code():
     assert not violations, "\n".join(violations)
 
 
-def test_no_monkeypatch_setattr_on_module_paths_or_managers():
+def _get_forbidden_patch_targets() -> frozenset[str]:
     """
-    Ensures test files and conftest.py do not use monkeypatch.setattr on module-level path constants
-    or manager singletons, enforcing dependency injection and IZVOR_* environment overrides instead.
+    DEEP-420 (T-4.6): single source of truth for forbidden patch/monkeypatch targets —
+    every uppercase path constant exported in core.paths.__all__ (derived dynamically so new
+    constants are covered automatically) plus the complete manager/service singleton set.
     """
-    import ast
+    import core.paths as core_paths
 
-    root_dir = Path(__file__).resolve().parents[2]
-
-    forbidden_targets = {
-        "DOWNLOADS_DIR",
-        "SETTINGS_FILE",
-        "AGENT_SETTINGS_CUSTOM_FILE",
-        "AGENT_CUSTOM_BACKUP_FILE",
-        "AGENT_STATE_FILE",
-        "AGENT_STATE_BACKUP_FILE",
-        "SYSTEM_SETTINGS_FILE",
-        "SYSTEM_BACKUP_FILE",
-        "SYSTEM_AGENT_SETTINGS_FILE",
-        "SYSTEM_AGENT_BACKUP_FILE",
-        "APP_SETTINGS_FILE",
-        "APP_BACKUP_FILE",
-        "PRICING_CACHE_FILE",
-        "USAGE_STORE_FILE",
-        "WORKFLOWS_DIR",
-        "ENGINE_WORKFLOWS_DIR",
-        "THREAD_NOTES_DIR",
-        "AGENTS_RESOURCES_DIR",
-        "WORKSPACE_DIR",
+    path_constants = {name for name in core_paths.__all__ if name.isupper()}
+    secrets = {
         "SLACK_BOT_TOKEN",
         "SLACK_SIGNING_SECRET",
         "ADMIN_USERNAME",
         "ADMIN_PASSWORD",
         "AUDIT_HMAC_SECRET",
+    }
+    singletons = {
+        "settings_manager",
         "system_settings_manager",
         "app_settings_manager",
         "workflow_manager",
         "db_manager",
         "usage_tracker",
         "pricing_service",
+        "thread_state_manager",
+        "turn_checkpoint_store",
+        "guardrail_service",
+        "pii_masker",
+        "skill_registry",
+        "vector_store",
+        "rag_sync_engine",
         "thread_notes_writer",
         "flat_history_recorder",
         "local_tools",
@@ -357,6 +348,49 @@ def test_no_monkeypatch_setattr_on_module_paths_or_managers():
         "audit_logger",
         "slack_async_client",
     }
+    return frozenset(path_constants | secrets | singletons)
+
+
+def test_forbidden_patch_targets_cover_core_paths_all_and_singletons():
+    """DEEP-420 (T-4.6) unit assertion: the derived forbidden set contains every uppercase
+    constant from core.paths.__all__ (incl. DB_PATH, LANCEDB_DIR, INVALID_SETTINGS_DIR,
+    STARTUP_WARNINGS_FILE, PRESIDIO_SKILL_EXCLUSIONS_FILE) and the previously omitted
+    singletons (settings_manager, thread_state_manager, turn_checkpoint_store,
+    guardrail_service, pii_masker, skill_registry, vector_store, rag_sync_engine)."""
+    import core.paths as core_paths
+
+    targets = _get_forbidden_patch_targets()
+    for name in core_paths.__all__:
+        if name.isupper():
+            assert name in targets, f"core.paths.__all__ constant {name} missing from forbidden targets"
+    for singleton in (
+        "settings_manager",
+        "thread_state_manager",
+        "turn_checkpoint_store",
+        "guardrail_service",
+        "pii_masker",
+        "skill_registry",
+        "vector_store",
+        "rag_sync_engine",
+        "DB_PATH",
+        "LANCEDB_DIR",
+        "INVALID_SETTINGS_DIR",
+        "STARTUP_WARNINGS_FILE",
+        "PRESIDIO_SKILL_EXCLUSIONS_FILE",
+    ):
+        assert singleton in targets, f"{singleton} missing from forbidden targets"
+
+
+def test_no_monkeypatch_setattr_on_module_paths_or_managers():
+    """
+    Ensures test files and conftest.py do not use monkeypatch.setattr on module-level path constants
+    or manager singletons, enforcing dependency injection and IZVOR_* environment overrides instead.
+    """
+    import ast
+
+    root_dir = Path(__file__).resolve().parents[2]
+
+    forbidden_targets = _get_forbidden_patch_targets()
 
     violations = []
 
@@ -686,44 +720,7 @@ def test_no_patch_on_module_paths_or_managers():
     """
     root_dir = Path(__file__).resolve().parents[2]
 
-    forbidden_targets = {
-        "DOWNLOADS_DIR",
-        "SETTINGS_FILE",
-        "AGENT_SETTINGS_CUSTOM_FILE",
-        "AGENT_CUSTOM_BACKUP_FILE",
-        "AGENT_STATE_FILE",
-        "AGENT_STATE_BACKUP_FILE",
-        "SYSTEM_SETTINGS_FILE",
-        "SYSTEM_BACKUP_FILE",
-        "SYSTEM_AGENT_SETTINGS_FILE",
-        "SYSTEM_AGENT_BACKUP_FILE",
-        "APP_SETTINGS_FILE",
-        "APP_BACKUP_FILE",
-        "PRICING_CACHE_FILE",
-        "USAGE_STORE_FILE",
-        "WORKFLOWS_DIR",
-        "ENGINE_WORKFLOWS_DIR",
-        "THREAD_NOTES_DIR",
-        "AGENTS_RESOURCES_DIR",
-        "WORKSPACE_DIR",
-        "SLACK_BOT_TOKEN",
-        "SLACK_SIGNING_SECRET",
-        "ADMIN_USERNAME",
-        "ADMIN_PASSWORD",
-        "AUDIT_HMAC_SECRET",
-        "system_settings_manager",
-        "app_settings_manager",
-        "workflow_manager",
-        "db_manager",
-        "usage_tracker",
-        "thread_notes_writer",
-        "flat_history_recorder",
-        "mcp_client_manager",
-        "thread_skills_manager",
-        "spend_governance",
-        "audit_logger",
-        "slack_async_client",
-    }
+    forbidden_targets = _get_forbidden_patch_targets()
 
     violations: list[str] = []
 

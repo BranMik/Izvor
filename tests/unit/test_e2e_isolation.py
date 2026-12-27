@@ -95,3 +95,127 @@ def test_eval_isolation_restores_active_exclusions_file_and_syncs_when_missing()
 
     assert pii_masker.active_exclusions_file == prev
     assert pii_masker.active_exclusions_file.resolve() != PRESIDIO_SKILL_EXCLUSIONS_FILE.resolve()
+
+
+def test_t4_1_eval_isolation_teardown_restores_conftest_snapshot_paths_under_pytest() -> None:
+    """DEEP-415 (T-4.1) Positive: entering and exiting eval_isolation() under pytest restores
+    the exact pre-entry overrides via the public snapshot APIs — llm settings file (pointing
+    at an EXISTING temp file, never a deleted one), security settings file, local_tools
+    workspace/agents_resources, thread notes, and flat histories — back to the per-test
+    _conftest_iso paths, NOT live repo dirs and NOT the deleted eval temp dir."""
+    from core.llm_utils import get_llm_settings_file_override
+    from core.paths import (
+        AGENTS_RESOURCES_DIR as CANONICAL_RES,
+        FLAT_HISTORIES_DIR as CANONICAL_FLAT,
+        SYSTEM_SETTINGS_FILE as CANONICAL_SYS_SETTINGS,
+        THREAD_NOTES_DIR as CANONICAL_NOTES,
+    )
+    from services import flat_history_recorder, local_tools, thread_notes_writer
+    from services.security import get_security_settings_file_override
+    from tests.evals.isolation import eval_isolation
+
+    assert os.environ.get("PYTEST_CURRENT_TEST"), "this test must run under pytest"
+
+    prev_llm = get_llm_settings_file_override()
+    prev_sec = get_security_settings_file_override()
+    prev_lt = local_tools.snapshot_paths()
+    prev_notes = thread_notes_writer.snapshot_paths()
+    prev_flat = flat_history_recorder.snapshot_paths()
+
+    # Pre-entry: conftest autouse isolation points every override at an existing per-test temp dir.
+    assert prev_llm is not None and prev_llm.exists()
+    assert prev_llm.resolve() != CANONICAL_SYS_SETTINGS.resolve()
+    assert prev_sec is not None and prev_sec.exists()
+    assert prev_sec.resolve() != CANONICAL_SYS_SETTINGS.resolve()
+    assert prev_lt[1] is not None and prev_lt[1].exists()
+    assert prev_lt[1].resolve() != CANONICAL_RES.resolve()
+    assert prev_notes is not None and prev_notes.exists()
+    assert prev_notes.resolve() != CANONICAL_NOTES.resolve()
+    assert prev_flat is not None and prev_flat.exists()
+    assert prev_flat.resolve() != CANONICAL_FLAT.resolve()
+
+    with eval_isolation(record_test_spend=False) as iso:
+        # Inside: everything points at the isolated eval temp dir (which exists while inside).
+        assert get_llm_settings_file_override() == iso.root / "system_settings.json"
+        assert get_llm_settings_file_override().exists()
+        assert get_security_settings_file_override() == iso.root / "system_settings.json"
+        assert local_tools.get_agents_resources_dir() == iso.agents_resources_dir
+        assert thread_notes_writer.get_thread_notes_dir() == iso.root / "thread_notes"
+        assert flat_history_recorder.get_flat_histories_dir() == iso.root / "flat-histories"
+
+    # After exit: exact pre-entry restoration via snapshot APIs (no reset to live repo dirs,
+    # no leftover deleted eval temp path).
+    assert get_llm_settings_file_override() == prev_llm
+    assert get_llm_settings_file_override() is not None and get_llm_settings_file_override().exists()
+    assert get_security_settings_file_override() == prev_sec
+    assert local_tools.snapshot_paths() == prev_lt
+    assert local_tools.get_agents_resources_dir() == prev_lt[1]
+    assert local_tools.get_agents_resources_dir().resolve() != CANONICAL_RES.resolve()
+    assert thread_notes_writer.snapshot_paths() == prev_notes
+    assert thread_notes_writer.get_thread_notes_dir().resolve() != CANONICAL_NOTES.resolve()
+    assert flat_history_recorder.snapshot_paths() == prev_flat
+    assert flat_history_recorder.get_flat_histories_dir().resolve() != CANONICAL_FLAT.resolve()
+
+
+def test_t4_1_eval_isolation_standalone_mode_wires_production_ioc_hooks(
+    isolate_database_for_tests,
+) -> None:
+    """DEEP-415 (T-4.1) Positive: entering eval_isolation() in simulated standalone CLI mode
+    (PYTEST_CURRENT_TEST popped) wires the full production IoC hook set (main.py:55-73), so
+    the secret_scanner_hook is installed and sanitize_slack_blocks flags an embedded Slack token."""
+    from core.slack_security import sanitize_slack_blocks, set_secret_scanner_hook
+    from services.security import scan_output_for_secrets
+    from tests.evals.isolation import eval_isolation
+
+    prev_env = os.environ.pop("PYTEST_CURRENT_TEST", None)
+
+    # Snapshot every path the standalone teardown branch reset_paths()s, so the conftest
+    # per-test isolation can be restored in finally.
+    from core.database import db_manager
+    from core.llm_utils import configure_llm_settings_file, get_llm_settings_file_override
+    from config_store.agent_settings import settings_manager
+    from config_store.app_settings import app_settings_manager
+    from config_store.system_settings import system_settings_manager
+    from services import flat_history_recorder, local_tools, thread_notes_writer
+    from services.audit_logger import audit_logger
+    from services.pricing_service import pricing_service
+    from services.security.guardrail import guardrail_service
+    from services.security.pii_masker import pii_masker
+
+    prev_audit_dir = audit_logger.audit_dir
+    prev_pricing = pricing_service.active_cache_file
+    prev_agent = settings_manager.snapshot_paths()
+    prev_app = app_settings_manager.snapshot_paths()
+    prev_sys = system_settings_manager.snapshot_paths()
+    prev_excl = pii_masker.active_exclusions_file
+    prev_guardrail = guardrail_service.db_dir
+    prev_llm = get_llm_settings_file_override()
+    prev_lt = local_tools.snapshot_paths()
+    prev_notes = thread_notes_writer.snapshot_paths()
+    prev_flat = flat_history_recorder.snapshot_paths()
+
+    # Prove eval_isolation re-wires the hook in standalone mode: unset it first (public DI API).
+    set_secret_scanner_hook(None)
+    try:
+        with eval_isolation(record_test_spend=False):
+            _sanitized, rule = sanitize_slack_blocks(
+                [{"type": "section", "text": {"type": "mrkdwn", "text": "leak xoxb-1234567890-abcdefghijkl"}}]
+            )
+            assert rule == "slack_token"
+    finally:
+        if prev_env is not None:
+            os.environ["PYTEST_CURRENT_TEST"] = prev_env
+        # Restore the conftest wiring + every per-test isolated path the standalone branch reset.
+        set_secret_scanner_hook(scan_output_for_secrets)
+        db_manager.configure_paths(db_path=isolate_database_for_tests)
+        audit_logger.configure_paths(audit_dir=prev_audit_dir)
+        pricing_service.configure_paths(cache_file=prev_pricing)
+        settings_manager.restore_paths(prev_agent)
+        app_settings_manager.restore_paths(prev_app)
+        system_settings_manager.restore_paths(prev_sys)
+        pii_masker.configure_paths(exclusions_file=prev_excl)
+        guardrail_service.configure_paths(db_dir=prev_guardrail)
+        configure_llm_settings_file(prev_llm)
+        local_tools.restore_paths(prev_lt)
+        thread_notes_writer.restore_paths(prev_notes)
+        flat_history_recorder.restore_paths(prev_flat)

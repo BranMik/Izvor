@@ -563,16 +563,47 @@ def _da1_08_make_checkpoint(ch: str, ts: str, chk_id: str, agent_key: str, gen: 
     return chk
 
 
+async def _continue_into_synth(ch: str, ts: str, turn_res: dict, accumulated_history: list, user_id: str = "U_ADMIN"):
+    """DEEP-418 (T-4.4): passes the final resumed turn_res into continue_discussion_from_turn_result
+    (real DiscussionLoop.run(initial_turn_res=...) with the real process_and_respond per turn),
+    recording the raw_text of every Gather (end_chain) turn so tests can assert the
+    scatter_gather_synthesis_prompt reached the turn executor. Returns (final_res, gather_raw_texts)."""
+    from orchestration import agent_router as _agent_router
+    from orchestration.agent_router import continue_discussion_from_turn_result
+
+    real_par = _agent_router.process_and_respond
+    gather_raw_texts: list[str] = []
+
+    async def _recording_exec(*args, **kwargs):
+        if kwargs.get("target_agent_override") == "agent-10006":
+            gather_raw_texts.append(str(kwargs.get("raw_text") or ""))
+        return await real_par(*args, **kwargs)
+
+    with patch("orchestration.agent_router.process_and_respond", _recording_exec):
+        final_res = await continue_discussion_from_turn_result(
+            channel_id=ch,
+            thread_ts=ts,
+            turn_res=turn_res,
+            user_id=user_id,
+            accumulated_history=accumulated_history,
+        )
+    return final_res, gather_raw_texts
+
+
 @pytest.mark.anyio
 async def test_da1_08_case_a_approve_branch0_then_branch1_runs_synth_with_both_histories():
     """DA1-08 (DEEP-212) Case A: both SpecB and SpecC pause during SCATTER_GATHER with end_chain=[Synth].
     Approving SpecB first runs only SpecB (folds its output into SpecC's checkpoint, waits for siblings);
     approving SpecC then runs and the last sibling sees no remaining siblings."""
+    import re
     from unittest.mock import MagicMock
 
+    from conftest import make_mock_acompletion
     from core.llm_utils import configure_llm_completion_fn, reset_llm_completion_fn
+    from orchestration.agent_router import configure_guardrail_checker
     from orchestration.discussion_loop import DiscussionLoop
     from orchestration.turn_pipeline import TurnPipeline
+    from services.slack import configure_fetch_thread_history
     from services.slack.messages import configure_post_agent_response, reset_post_agent_response
 
     from core.config import set_internal_revisor_enabled_override
@@ -591,9 +622,24 @@ async def test_da1_08_case_a_approve_branch0_then_branch1_runs_synth_with_both_h
         posted.append(str(username))
         return {"ok": True, "ts": f"900.{len(posted)}"}
 
+    def _agent_id_of(messages) -> str:
+        sys_content = "".join(
+            str(m.get("content", "")) for m in messages if isinstance(m, dict) and m.get("role") == "system"
+        )
+        am = re.search(r'id="(agent-\d+)"', sys_content)
+        return am.group(1) if am else ""
+
     async def _mock_llm(*args, **kwargs):
+        pos_kwargs = args[1] if len(args) > 1 and isinstance(args[1], dict) else {}
+        messages = pos_kwargs.get("messages") or kwargs.get("messages") or []
+        raw_key = str(kwargs.get("agent_key") or pos_kwargs.get("agent_key") or "")
+        km = re.match(r"(agent-\d+)", raw_key)
+        aid = km.group(1) if km else _agent_id_of(messages)
+        text = {"agent-10002": "SpecB branch output.", "agent-10003": "SpecC branch output."}.get(
+            aid, "Branch contribution."
+        )
         return MagicMock(
-            choices=[MagicMock(message=MagicMock(content="Branch contribution.", tool_calls=None))],
+            choices=[MagicMock(message=MagicMock(content=text, tool_calls=None))],
             usage=MagicMock(prompt_tokens=10, completion_tokens=5),
         )
 
@@ -623,7 +669,7 @@ async def test_da1_08_case_a_approve_branch0_then_branch1_runs_synth_with_both_h
         assert "agent-10006" in thread_state_manager.get_remaining_agents(ch, ts)  # Synth not run yet
         chk_c_after = turn_checkpoint_store.get_checkpoint("chk_da108_c")
         assert chk_c_after is not None and chk_c_after.status == "ACTIVE"  # not expired/abandoned
-        assert any("Branch contribution." in str(m.get("content", "")) for m in chk_c_after.accumulated_history)
+        assert any("SpecB branch output." in str(m.get("content", "")) for m in chk_c_after.accumulated_history)
         assert turn_checkpoint_store.get_checkpoint("chk_da108_b").status == "RESUMED"
 
         # Approve Branch 1 (SpecC) second: no siblings remain
@@ -632,6 +678,44 @@ async def test_da1_08_case_a_approve_branch0_then_branch1_runs_synth_with_both_h
         assert not res_c.get("waiting_sibling_checkpoints")
         assert res_c.get("agent_key") == "agent-10003"
         assert turn_checkpoint_store.get_checkpoint("chk_da108_c").status == "RESUMED"
+
+        # DEEP-418 (T-4.4): pass the final resumed turn into the REAL continuation —
+        # continue_discussion_from_turn_result -> DiscussionLoop.run(initial_turn_res=...)
+        # with process_and_respond as the executor, so Synth (agent-10006) actually executes.
+        llm_agent_calls: list[tuple[str, list[dict]]] = []
+
+        def _capture_handler(*args, **kwargs):
+            messages = kwargs.get("messages") or (args[0].get("messages") if args and isinstance(args[0], dict) else [])
+            msgs = [m for m in (messages or []) if isinstance(m, dict)]
+            raw_key = str(kwargs.get("agent_key") or "")
+            km = re.match(r"(agent-\d+)", raw_key)
+            aid = km.group(1) if km else _agent_id_of(msgs)
+            llm_agent_calls.append((aid, msgs))
+            text = "Final synthesis." if aid == "agent-10006" else "Branch contribution."
+            return MagicMock(
+                choices=[MagicMock(message=MagicMock(content=text, tool_calls=None))],
+                usage=MagicMock(prompt_tokens=10, completion_tokens=5),
+            )
+
+        configure_llm_completion_fn(make_mock_acompletion(_capture_handler))
+        configure_fetch_thread_history(AsyncMock(return_value=[]))
+        configure_guardrail_checker(AsyncMock(return_value=False))
+
+        # chk_c_after was captured while chk_da108_c was still ACTIVE (with the SpecB fold);
+        # the checkpoint payload is redacted once RESUMED, so use the pre-resume history.
+        final_res, gather_raw_texts = await _continue_into_synth(
+            ch, ts, res_c, list(chk_c_after.accumulated_history)
+        )
+        # Synth really ran as the last speaker through the real pipeline, with the synthesis prompt.
+        assert final_res.get("agent_key") == "agent-10006"
+        assert thread_state_manager.get_remaining_agents(ch, ts) == []
+        assert any("Synthesize the parallel specialist perspectives" in t for t in gather_raw_texts)
+        synth_calls = [msgs for aid, msgs in llm_agent_calls if aid == "agent-10006"]
+        assert synth_calls, "Synth (agent-10006) never executed in the real continuation"
+        synth_text = "\n".join(str(m.get("content", "")) for m in synth_calls[-1])
+        # Both branch histories reached Synth's prompt context (SpecB folded + SpecC appended).
+        assert "SpecB branch output." in synth_text
+        assert "SpecC branch output." in synth_text
     finally:
         reset_llm_completion_fn()
         reset_post_agent_response()
@@ -697,6 +781,51 @@ async def test_da1_08_case_b_reverse_approval_order_and_case_c_no_end_chain():
         res_b = await pipeline.resume_from_checkpoint(checkpoint=chk_b, tool_result="B ok", user_id="U_ADMIN")
         assert not res_b.get("waiting_sibling_checkpoints")
         assert res_b.get("agent_key") == "agent-10002"
+
+        # DEEP-418 (T-4.4): continue the real loop so Synth (agent-10006) actually executes
+        # with the synthesis prompt and both sibling branch outputs in its prompt context.
+        import re as _re
+        from conftest import make_mock_acompletion as _mm
+        from orchestration.agent_router import configure_guardrail_checker as _cgc
+        from services.slack import configure_fetch_thread_history as _cfth
+
+        llm_agent_calls: list[tuple[str, list[dict]]] = []
+
+        def _capture_handler(*args, **kwargs):
+            messages = kwargs.get("messages") or (args[0].get("messages") if args and isinstance(args[0], dict) else [])
+            msgs = [m for m in (messages or []) if isinstance(m, dict)]
+            raw_key = str(kwargs.get("agent_key") or "")
+            km = _re.match(r"(agent-\d+)", raw_key)
+            if km:
+                aid = km.group(1)
+            else:
+                sys_content = "".join(str(m.get("content", "")) for m in msgs if m.get("role") == "system")
+                am = _re.search(r'id="(agent-\d+)"', sys_content)
+                aid = am.group(1) if am else ""
+            llm_agent_calls.append((aid, msgs))
+            text = "Final synthesis." if aid == "agent-10006" else "Sibling branch output."
+            return MagicMock(
+                choices=[MagicMock(message=MagicMock(content=text, tool_calls=None))],
+                usage=MagicMock(prompt_tokens=8, completion_tokens=4),
+            )
+
+        configure_llm_completion_fn(_mm(_capture_handler))
+        _cfth(AsyncMock(return_value=[]))
+        _cgc(AsyncMock(return_value=False))
+
+        # chk_b_after was captured while chk_da108b_b was still ACTIVE (with the SpecC fold);
+        # the checkpoint payload is redacted once RESUMED, so use the pre-resume history.
+        final_res, gather_raw_texts_b = await _continue_into_synth(
+            ch, ts, res_b, list(chk_b_after.accumulated_history)
+        )
+        assert final_res.get("agent_key") == "agent-10006"
+        assert thread_state_manager.get_remaining_agents(ch, ts) == []
+        assert any("Synthesize the parallel specialist perspectives" in t for t in gather_raw_texts_b)
+        synth_calls = [msgs for aid, msgs in llm_agent_calls if aid == "agent-10006"]
+        assert synth_calls, "Synth (agent-10006) never executed in the real continuation"
+        synth_text = "\n".join(str(m.get("content", "")) for m in synth_calls[-1])
+        # Both sibling branch outputs (SpecC folded into SpecB's checkpoint + SpecB appended) reached Synth.
+        assert synth_text.count("Sibling branch output.") >= 2
         thread_state_manager.cleanup_thread(ch, ts)
 
         # --- Case C: no end_chain, two paused branches ---
@@ -1191,3 +1320,301 @@ async def test_r1_final_gather_hitl_resume_defers_round_decrement_across_two_rou
         if orig_sandwich:
             set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False)
         thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_t44_real_tool_loop_runner_hitl_pause_approve_synth_and_600s_expiry():
+    """DEEP-418 (T-4.4): full real-pipeline SCATTER_GATHER HITL integration with a real
+    ToolLoopRunner and real register_hitl_request (600s TTL) + real spend_governance
+    reserve_budget in the scatter driver:
+    (a) both scatter branches pause via REAL HITL tool calls (load_skill -> dangerous_probe),
+        each persisting a pause_reason="hitl" checkpoint with isolated_branch=True and
+        expires_at aligned to the 600s hitl_approvals TTL;
+    (b) approving both via real checkpoint resumption -> continue_discussion_from_turn_result
+        executes Synth (agent-10006) with the synthesis prompt and BOTH branch outputs;
+    (c) a branch whose HITL request expires past 600s gets its checkpoint ABANDONED by
+        _prune_expired, so the surviving branch resumes with no sibling wait and proceeds to
+        Synth without deadlocking."""
+    import json as _json
+    import re as _re
+    from unittest.mock import MagicMock
+
+    from conftest import make_mock_acompletion
+    from core.config import set_internal_revisor_enabled_override
+    from core.database import get_connection, get_db_transaction
+    from core.llm_utils import configure_llm_completion_fn, reset_llm_completion_fn
+    from core.models import ExtractedIntent
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+    from orchestration.agent_router import (
+        configure_guardrail_checker,
+        configure_router_deps,
+        configure_router_sleep_fn,
+        process_and_respond,
+        reset_router_deps,
+        reset_router_sleep_fn,
+    )
+    from orchestration.discussion_loop import DiscussionLoop
+    from orchestration.protocols import PipelineDeps
+    from orchestration.turn_pipeline import TurnPipeline
+    from config_store.agent_settings import get_workflow_snapshot
+    from pipeline.spend_governance import spend_governance
+    from services.hitl import (
+        HITL_DEFAULT_TTL_SECONDS,
+        approve_hitl_request,
+        get_pending_request,
+        has_pending_request_for_thread,
+        reset_hitl_prune_throttle,
+    )
+    from services.slack import (
+        configure_fetch_thread_history,
+        configure_post_agent_response,
+        configure_post_system_message,
+        reset_post_agent_response,
+    )
+    from services.turn_checkpoint_store import turn_checkpoint_store
+    from skills.parser import SkillDefinition
+    from skills.registry import get_skill_registry
+
+    orig_mode = get_orchestration_mode()
+    orig_sandwich = get_sandwich_config()
+
+    async def _noop_sleep(_sec: float) -> None:
+        return None
+
+    posted_usernames: list[str] = []
+
+    async def _capture_post(channel_id, thread_ts, text, username, icon_url=None, blocks=None):
+        posted_usernames.append(str(username))
+        return {"ok": True, "ts": f"950.{len(posted_usernames)}"}
+
+    async def _capture_sys(channel_id, thread_ts, text, **kw):
+        return {"ok": True}
+
+    # Real global HITL-requiring probe skill (restored by conftest's per-test registry baseline).
+    registry = get_skill_registry()
+    registry.register_skill_definition_for_tests(
+        SkillDefinition(
+            name="hitl_probe",
+            display_name="HITL Probe",
+            description="probe skill requiring human approval",
+            is_global=True,
+            requires_human_ITL=True,
+            tools=[],
+            custom_tool_schemas=[
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "dangerous_probe",
+                        "description": "Requires human approval before execution",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                }
+            ],
+        )
+    )
+
+    call_counts: dict[str, int] = {}
+    llm_agent_calls: list[tuple[str, list[dict]]] = []
+
+    def _handler(*args, **kwargs):
+        messages = kwargs.get("messages") or (args[0].get("messages") if args and isinstance(args[0], dict) else [])
+        msgs = [m for m in (messages or []) if isinstance(m, dict)]
+        raw_key = str(kwargs.get("agent_key") or "")
+        km = _re.match(r"(agent-\d+)", raw_key)
+        if km:
+            aid = km.group(1)
+        else:
+            sys_content = "".join(str(m.get("content", "")) for m in msgs if m.get("role") == "system")
+            am = _re.search(r'id="(agent-\d+)"', sys_content)
+            aid = am.group(1) if am else "unknown"
+        call_counts[aid] = call_counts.get(aid, 0) + 1
+        llm_agent_calls.append((aid, msgs))
+        n = call_counts[aid]
+        tool_calls = None
+        if aid in ("agent-10002", "agent-10003"):
+            if n == 1:  # load the HITL skill first so its tool schema unlocks
+                tc = MagicMock()
+                tc.id = f"call_load_{aid}"
+                tc.function.name = "load_skill"
+                tc.function.arguments = _json.dumps({"skill_name": "hitl_probe"})
+                tool_calls = [tc]
+                content = ""
+            elif n == 2:  # invoke the HITL-gated tool -> real pause
+                tc = MagicMock()
+                tc.id = f"call_probe_{aid}"
+                tc.function.name = "dangerous_probe"
+                tc.function.arguments = _json.dumps({})
+                tool_calls = [tc]
+                content = ""
+            else:  # resumed after approval -> final branch output
+                content = f"{aid} branch output."
+        elif aid == "agent-10006":
+            content = "Final synthesis."
+        else:
+            content = f"{aid} says something."
+        msg = MagicMock()
+        msg.content = content
+        msg.tool_calls = tool_calls
+        msg.model_dump.return_value = {"role": "assistant"}
+        return MagicMock(choices=[MagicMock(message=msg)], usage=MagicMock(prompt_tokens=10, completion_tokens=5))
+
+    deps = PipelineDeps(
+        slack_poster=_capture_post,
+        history_fetcher=AsyncMock(return_value=[]),
+        files_fetcher=AsyncMock(return_value=[]),
+        debate_turn_pacing_seconds=0.0,
+        slack_post_pause_seconds=0.0,
+        sleep_fn=_noop_sleep,
+        token_recorder=lambda **kw: None,
+        notes_updater=lambda **kw: None,
+        usage_updater=lambda **kw: None,
+    )
+
+    def _setup_thread(ch: str, ts: str) -> None:
+        thread_state_manager.cleanup_thread(ch, ts)
+        thread_state_manager.set_remaining_agents(ch, ts, ["agent-10001", "agent-10002", "agent-10003", "agent-10006"])
+        thread_state_manager.set_rounds(ch, ts, 1)
+        thread_state_manager.set_round_sequence(ch, ts, ["agent-10001", "agent-10002", "agent-10003", "agent-10006"])
+        thread_state_manager.set_workflow_snapshot(ch, ts, get_workflow_snapshot())
+
+    try:
+        set_orchestration_mode("scatter_gather", save=False)
+        set_sandwich_config(["agent-10001"], ["agent-10006"], save=False)
+        configure_router_deps(deps)
+        configure_router_sleep_fn(_noop_sleep)
+        configure_llm_completion_fn(make_mock_acompletion(_handler))
+        configure_post_agent_response(_capture_post)
+        configure_post_system_message(_capture_sys)
+        configure_fetch_thread_history(AsyncMock(return_value=[]))
+        configure_guardrail_checker(AsyncMock(return_value=False))
+        configure_intent_extractor(AsyncMock(return_value=ExtractedIntent()))
+        set_internal_revisor_enabled_override(False)
+        spend_governance.clear_all_sessions()
+
+        # ---------- (a) both branches pause via REAL HITL tool calls ----------
+        ch, ts = "C_T44_HITL", "1700020001.0001"
+        _setup_thread(ch, ts)
+        with patch("services.hitl.post_message_to_slack", AsyncMock(return_value={"ok": True, "ts": "h.1"})):
+            loop = DiscussionLoop(turn_executor=process_and_respond, sleep_fn=_noop_sleep)
+            pause_res = await loop.run(channel_id=ch, thread_ts=ts, initial_raw_text="Probe topic", max_turns=10)
+        assert pause_res.get("waiting_hitl") is True
+
+        active = turn_checkpoint_store.list_active_checkpoints_for_thread(ch, ts)
+        assert len(active) == 2
+        assert {c.agent_key for c in active} == {"agent-10002", "agent-10003"}
+        reqs = []
+        for chk in active:
+            assert chk.pause_reason == "hitl"
+            assert chk.isolated_branch is True  # schema v18 persisted on scatter branches
+            req = get_pending_request(chk.hitl_request_id)
+            assert req is not None and req.status == "PENDING"
+            # T-2.4: 600s HITL TTL aligned between request and paired checkpoint
+            assert req.expires_at - req.created_at == pytest.approx(HITL_DEFAULT_TTL_SECONDS, abs=1.0)
+            assert chk.expires_at == pytest.approx(req.expires_at, abs=1.0)
+            reqs.append(req)
+        assert thread_state_manager.get_remaining_agents(ch, ts) == ["agent-10006"]
+        assert thread_state_manager.discussion.is_paused(ch, ts) is True
+        # Real spend_governance integration: attempted LLM calls landed in spend_ledger,
+        # and all $0.05 branch reservations were released after the wave.
+        with get_connection() as conn:
+            ledger_rows = conn.execute(
+                "SELECT COUNT(*) AS c FROM spend_ledger WHERE channel_id = ? AND thread_ts = ?",
+                (ch, ts),
+            ).fetchone()["c"]
+        assert ledger_rows > 0
+        assert spend_governance.get_active_reservations_usd() == 0.0
+
+        # ---------- (b) approve both via real checkpoint resumption -> real Synth ----------
+        pipeline = TurnPipeline()
+        req_by_chk = {chk.hitl_request_id: req for chk, req in zip(active, reqs)}
+        chk_first, chk_second = sorted(active, key=lambda c: c.agent_key)
+        approve_hitl_request(req_by_chk[chk_first.hitl_request_id].request_id)
+        res_first = await pipeline.resume_from_checkpoint(
+            checkpoint=chk_first, tool_result="Approved by admin", user_id="U_ADMIN"
+        )
+        assert res_first.get("waiting_sibling_checkpoints") is True
+        assert res_first.get("agent_key") == chk_first.agent_key
+
+        # Capture the folded branch history BEFORE resuming chk_second (payload is redacted
+        # once the checkpoint is RESUMED).
+        chk_second_history = list(
+            turn_checkpoint_store.get_checkpoint(chk_second.checkpoint_id).accumulated_history
+        )
+        approve_hitl_request(req_by_chk[chk_second.hitl_request_id].request_id)
+        res_second = await pipeline.resume_from_checkpoint(
+            checkpoint=chk_second, tool_result="Approved by admin", user_id="U_ADMIN"
+        )
+        assert not res_second.get("waiting_sibling_checkpoints")
+        assert res_second.get("agent_key") == chk_second.agent_key
+        assert any("agent-10002 branch output." in str(m.get("content", "")) for m in chk_second_history)
+
+        final_res, gather_raw_texts = await _continue_into_synth(ch, ts, res_second, chk_second_history)
+        assert final_res.get("agent_key") == "agent-10006"
+        assert thread_state_manager.get_remaining_agents(ch, ts) == []
+        assert any("Synthesize the parallel specialist perspectives" in t for t in gather_raw_texts)
+        synth_calls = [msgs for aid, msgs in llm_agent_calls if aid == "agent-10006"]
+        assert synth_calls, "Synth (agent-10006) never executed after HITL approvals"
+        synth_text = "\n".join(str(m.get("content", "")) for m in synth_calls[-1])
+        assert "agent-10002 branch output." in synth_text
+        assert "agent-10003 branch output." in synth_text
+
+        # ---------- (c) 600s HITL expiry abandons the paired checkpoint; survivor proceeds ----------
+        ch2, ts2 = "C_T44_HITL_EXP", "1700020002.0001"
+        call_counts.clear()  # fresh per-agent LLM call sequence for the expiry scenario
+        _setup_thread(ch2, ts2)
+        with patch("services.hitl.post_message_to_slack", AsyncMock(return_value={"ok": True, "ts": "h.2"})):
+            loop2 = DiscussionLoop(turn_executor=process_and_respond, sleep_fn=_noop_sleep)
+            pause_res2 = await loop2.run(channel_id=ch2, thread_ts=ts2, initial_raw_text="Probe topic 2", max_turns=10)
+        assert pause_res2.get("waiting_hitl") is True
+        active2 = turn_checkpoint_store.list_active_checkpoints_for_thread(ch2, ts2)
+        assert len(active2) == 2
+        chk_exp = next(c for c in active2 if c.agent_key == "agent-10003")
+        chk_surv = next(c for c in active2 if c.agent_key == "agent-10002")
+        req_exp = get_pending_request(chk_exp.hitl_request_id)
+        assert req_exp is not None
+        # Simulate the 600s TTL elapsing (SQL time-travel — no monkeypatch, no private attrs).
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute(
+                "UPDATE hitl_approvals SET expires_at = ? WHERE request_id = ?",
+                (time.time() - 1.0, req_exp.request_id),
+            )
+        reset_hitl_prune_throttle()
+        assert has_pending_request_for_thread(ch2, ts2) is True  # triggers _prune_expired
+        assert get_pending_request(req_exp.request_id) is None  # expired request pruned
+        chk_exp_after = turn_checkpoint_store.get_checkpoint_by_hitl_request(
+            req_exp.request_id, include_abandoned=True
+        )
+        assert chk_exp_after is not None and chk_exp_after.status == "ABANDONED"
+        assert turn_checkpoint_store.list_active_checkpoints_for_thread(
+            ch2, ts2, exclude_checkpoint_id=chk_surv.checkpoint_id
+        ) == []
+
+        chk_surv_history = list(
+            turn_checkpoint_store.get_checkpoint(chk_surv.checkpoint_id).accumulated_history
+        )
+        req_surv = get_pending_request(chk_surv.hitl_request_id)
+        assert req_surv is not None
+        approve_hitl_request(req_surv.request_id)
+        res_surv = await pipeline.resume_from_checkpoint(
+            checkpoint=chk_surv, tool_result="Approved by admin", user_id="U_ADMIN"
+        )
+        # Expired sibling no longer blocks: no deadlock, no waiting_sibling_checkpoints.
+        assert not res_surv.get("waiting_sibling_checkpoints")
+        final_res2, gather_raw_texts2 = await _continue_into_synth(ch2, ts2, res_surv, chk_surv_history)
+        assert final_res2.get("agent_key") == "agent-10006"
+        assert any("Synthesize the parallel specialist perspectives" in t for t in gather_raw_texts2)
+        synth_calls2 = [msgs for aid, msgs in llm_agent_calls if aid == "agent-10006"]
+        assert len(synth_calls2) >= 2  # Synth ran in BOTH scenarios
+        assert thread_state_manager.get_remaining_agents(ch2, ts2) == []
+    finally:
+        reset_llm_completion_fn()
+        reset_post_agent_response()
+        reset_intent_extractor()
+        reset_router_deps()
+        reset_router_sleep_fn()
+        set_internal_revisor_enabled_override(None)
+        set_orchestration_mode(orig_mode, save=False)
+        if orig_sandwich:
+            set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False)
+        thread_state_manager.cleanup_thread("C_T44_HITL", "1700020001.0001")
+        thread_state_manager.cleanup_thread("C_T44_HITL_EXP", "1700020002.0001")

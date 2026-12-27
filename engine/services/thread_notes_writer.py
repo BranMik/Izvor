@@ -36,6 +36,17 @@ def reset_paths() -> None:
     _configured_thread_notes_dir = None
 
 
+def snapshot_paths() -> Path | None:
+    """Returns the active configured thread notes dir override for later restore_paths()."""
+    return _configured_thread_notes_dir
+
+
+def restore_paths(snapshot: Path | None) -> None:
+    """Restores a snapshot_paths() value exactly (unlike reset_paths(), which drops to defaults)."""
+    global _configured_thread_notes_dir
+    _configured_thread_notes_dir = snapshot
+
+
 def get_thread_notes_dir() -> Path:
     """Resolves the active thread notes directory taking configured paths and IZVOR_THREAD_NOTES_DIR into account."""
     if _configured_thread_notes_dir is not None:

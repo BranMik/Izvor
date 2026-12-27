@@ -36,6 +36,16 @@ class TurnCheckpointStore:
         with self._live_claims_lock:
             self._live_claim_ids.discard(checkpoint_id)
 
+    def has_live_claim(self, checkpoint_id: str) -> bool:
+        """Read-only check whether a checkpoint_id is currently claimed by a live task."""
+        with self._live_claims_lock:
+            return checkpoint_id in self._live_claim_ids
+
+    def reset_live_claims(self) -> None:
+        """Clears all live claim markers (test isolation between tests)."""
+        with self._live_claims_lock:
+            self._live_claim_ids.clear()
+
     @contextmanager
     def live_claim_scope(self, checkpoint_id: str) -> Iterator[None]:
         """Marks a checkpoint claim as live for the duration of the block (L2-clean DI)."""

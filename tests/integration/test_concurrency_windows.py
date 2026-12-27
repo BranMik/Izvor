@@ -59,20 +59,32 @@ def _slow_real_timing_env():
     system_settings_manager.set_debate_turn_pacing_seconds(PACING_SECONDS, save=False)
     configure_post_agent_response(AsyncMock(return_value={"ok": True, "ts": "1.0"}))
     configure_post_system_message(AsyncMock(return_value={"ok": True}))
+    # DEEP-419 (T-4.5): mock must match the production fetch_thread_history schema
+    # (engine/services/slack/messages.py:427-439): {"role", "content"} plus "username"
+    # for assistant entries — NOT Slack-raw {"user", "text", "ts"} dicts.
     configure_fetch_thread_history(
         AsyncMock(
             return_value=[
-                {"role": "user", "user": "U_HUMAN", "text": "hello team", "ts": "slow.0001"},
-                {"role": "assistant", "user": "agent-10001", "text": "ok", "ts": "slow.0002"},
+                {"role": "user", "content": "hello team"},
+                {"role": "assistant", "username": "Visionary", "content": "[Visionary]: ok"},
             ]
         )
     )
     configure_record_thread_tokens(MagicMock())
     configure_intent_extractor(AsyncMock(return_value=ExtractedIntent()))
-    configure_llm_completion_fn(make_mock_acompletion(lambda *a, **k: _mock_llm_response()))
+    captured_llm_messages: list[list[dict]] = []
+
+    def _recording_llm_handler(*a, **k):
+        msgs = k.get("messages")
+        if msgs is None and a and isinstance(a[0], dict):
+            msgs = a[0].get("messages")
+        captured_llm_messages.append([m for m in (msgs or []) if isinstance(m, dict)])
+        return _mock_llm_response()
+
+    configure_llm_completion_fn(make_mock_acompletion(_recording_llm_handler))
     reset_trigger_thread_notes_update()  # real background notes trigger (not a MagicMock stub)
     configure_guardrail_checker(AsyncMock(return_value=False))  # guardrail covered by test_guardrail_semantic_e2e
-    yield
+    yield captured_llm_messages
     thread_state_manager.reset_all()
 
 
@@ -127,7 +139,7 @@ async def test_turn_superseded_during_real_pacing_window():
 
 
 @pytest.mark.anyio
-async def test_background_thread_notes_task_runs_with_real_trigger():
+async def test_background_thread_notes_task_runs_with_real_trigger(_slow_real_timing_env):
     """The real (unstubbed) thread-notes background task must run and persist a note after a turn."""
     channel_id, thread_ts = "C_SLOW", "slow.0002"
     try:
@@ -152,6 +164,14 @@ async def test_background_thread_notes_task_runs_with_real_trigger():
                     break
                 await asyncio.sleep(0.05)
             assert note, "real background thread-notes task never persisted a note"
+        # DEEP-419 (T-4.5): the production-schema fetch_thread_history mock must deliver the
+        # history entries into the rendered LLM payload (not empty strings).
+        assert _slow_real_timing_env, "LLM mock captured zero message payloads"
+        all_text = "\n".join(
+            str(m.get("content", "")) for payload in _slow_real_timing_env for m in payload
+        )
+        assert "hello team" in all_text
+        assert "[Visionary]: ok" in all_text
     finally:
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
 

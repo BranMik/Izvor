@@ -49,6 +49,17 @@ def reset_paths() -> None:
     configure_paths(None, None)
 
 
+def snapshot_paths() -> tuple[Path | None, Path | None]:
+    """Returns the active (workspace_dir, agents_resources_dir) overrides for later restore_paths()."""
+    return (_custom_workspace_dir, _custom_agents_resources_dir)
+
+
+def restore_paths(snapshot: tuple[Path | None, Path | None]) -> None:
+    """Restores a snapshot_paths() tuple exactly (unlike reset_paths(), which drops to defaults)."""
+    workspace_dir, agents_resources_dir = snapshot
+    configure_paths(workspace_dir, agents_resources_dir)
+
+
 def get_workspace_dir() -> Path:
     """Returns active workspace directory, checking override first."""
     if _custom_workspace_dir is not None:

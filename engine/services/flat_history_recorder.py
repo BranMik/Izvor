@@ -37,6 +37,17 @@ def reset_paths() -> None:
     _configured_flat_histories_dir = None
 
 
+def snapshot_paths() -> Path | None:
+    """Returns the active configured flat histories dir override for later restore_paths()."""
+    return _configured_flat_histories_dir
+
+
+def restore_paths(snapshot: Path | None) -> None:
+    """Restores a snapshot_paths() value exactly (unlike reset_paths(), which drops to defaults)."""
+    global _configured_flat_histories_dir
+    _configured_flat_histories_dir = snapshot
+
+
 def get_flat_histories_dir() -> Path:
     """Resolves the active flat histories directory taking configured paths and IZVOR_HISTORIES_DIR into account."""
     if _configured_flat_histories_dir is not None:

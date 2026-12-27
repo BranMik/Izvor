@@ -1,6 +1,6 @@
 # Izvor Slack Hub — End-to-End Behavioural Test Suite
 
-A comprehensive testing guide with **44 behavioural test scenarios** (`TC-01`–`TC-44`) validating agent personas, skills, directives, RBAC governance, InternalRevisor verification, Challenger/Arbitrator convergence, MCP tool integration, HITL checkpoints, and interactive Slack workflows.
+A comprehensive testing guide with **45 behavioural test scenarios** (`TC-01`–`TC-45`) validating agent personas, skills, directives, RBAC governance, InternalRevisor verification, Challenger/Arbitrator convergence, MCP tool integration, HITL checkpoints, resumable `/stop` -> `/continue`, and interactive Slack workflows.
 **This entire test matrix runs automatically via `tests/e2e/`.**
 
 ---
@@ -72,6 +72,7 @@ cmd /c .venv\Scripts\python.exe -u -m tests.e2e.runner --live-slack --channel C0
 | **TC-42** | Topology & Skills | Scatter-Gather (>5 Agents) Two-Wave Parallel Skill Priority + Gather | 7-agent `scatter_gather`: authorized Wave 1 parallel, unauthorized Wave 2 parallel, anchored Gather closer |
 | **TC-43** | Topology & Skills | Pure-Skill Routing Filter Preserving Authorized Sandwich Order | 6-agent `sandwich` pure-skill task: `Skill Routing Filter` notice + authorized-only start -> middle -> end order |
 | **TC-44** | Topology & Skills | Sandwich (>5 Agents) Unique End-Chain Skill Fallback | 6-agent `sandwich` with sole `document_reader` in `end_chain`: closer promoted to Turn 1, never repeated |
+| **TC-45** | Concurrency & Lifecycle | Resumable `/stop` -> `/continue` Without Duplicating Finished Speakers | Mid-discussion `/stop` (slowed turn via `simulated_turn_delay_seconds`) captures a resumable stop snapshot + stop notice; `/continue` posts the `Resuming Discussion` notice, resumes the interrupted speaker, and finishes the remaining speakers with zero duplicate speakers |
 
 ---
 

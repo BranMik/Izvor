@@ -73,9 +73,11 @@ def eval_isolation(
     from core.database import db_manager
     from core.llm_utils import (
         configure_llm_settings_file,
+        get_llm_settings_file_override,
         get_pii_masker_instance,
         reset_default_llm_guard,
         reset_llm_completion_fn,
+        reset_llm_settings_file,
         set_pii_masker_instance,
     )
     from core.model_catalog import reset_env_provider
@@ -89,10 +91,14 @@ def eval_isolation(
     from services.flat_history_recorder import (
         configure_paths as configure_flat_paths,
         reset_paths as reset_flat_paths,
+        restore_paths as restore_flat_paths,
+        snapshot_paths as snapshot_flat_paths,
     )
     from services.local_tools import (
         configure_paths as configure_local_tools_paths,
         reset_paths as reset_local_tools_paths,
+        restore_paths as restore_local_tools_paths,
+        snapshot_paths as snapshot_local_tools_paths,
     )
     from services.pricing_service import (
         PRICING_CACHE_FILE as REAL_PRICING_CACHE_FILE,
@@ -100,13 +106,14 @@ def eval_isolation(
     )
     from services.rag.config import LANCEDB_DIR as REAL_LANCEDB_DIR
     from services.rag.embeddings import EmbeddingService
-    import services.security as _security_module
-    from services.security import configure_security_settings_file
+    from services.security import configure_security_settings_file, get_security_settings_file_override
     from services.security.guardrail import guardrail_service
     from services.security.pii_masker import pii_masker
     from services.thread_notes_writer import (
         configure_paths as configure_note_paths,
         reset_paths as reset_note_paths,
+        restore_paths as restore_note_paths,
+        snapshot_paths as snapshot_note_paths,
     )
     from skills.registry import skill_registry
 
@@ -142,8 +149,14 @@ def eval_isolation(
     prev_pii_masker = get_pii_masker_instance()
     prev_ner_enabled = pii_masker.ner_enabled
     prev_guardrail_dir = guardrail_service.db_dir
-    # DA1-24: snapshot the current security settings-file override so it can be restored.
-    prev_security_settings_file = _security_module._settings_file_override
+    # DEEP-415 (T-4.1): snapshot every path override via public snapshot/getter APIs so the
+    # finally block can restore the exact pre-entry state — never leaving a deleted temp
+    # path behind and never reverting conftest isolation back to live repo directories.
+    prev_llm_settings_file = get_llm_settings_file_override()
+    prev_security_settings_file = get_security_settings_file_override()
+    prev_local_tools_paths = snapshot_local_tools_paths()
+    prev_note_paths = snapshot_note_paths()
+    prev_flat_paths = snapshot_flat_paths()
 
     with tempfile.TemporaryDirectory(prefix="izvor_eval_", ignore_cleanup_errors=True) as tmp_str:
         iso = Path(tmp_str)
@@ -270,6 +283,10 @@ def eval_isolation(
         configure_local_tools_paths(workspace_dir=PROJECT_ROOT, agents_resources_dir=temp_res)
         guardrail_service.clear_cache()
         guardrail_service.configure_paths(db_dir=temp_lancedb)
+        if not in_pytest:
+            # DEEP-415 (T-4.1): standalone eval CLI runs never import main.py/conftest, so
+            # wire the same production IoC hooks here (main.py:55-73) with lazy imports.
+            _wire_standalone_ioc_hooks()
 
         try:
             yield EvalIsolationPaths(
@@ -302,6 +319,9 @@ def eval_isolation(
                     pass
             configure_security_settings_file(prev_security_settings_file)
             if in_pytest:
+                # DEEP-415 (T-4.1): restore the exact pre-entry overrides (snapshot APIs),
+                # never reset_paths() which would drop back to live repo directories.
+                configure_llm_settings_file(prev_llm_settings_file)
                 db_manager.configure_paths(db_path=prev_db_path)
                 audit_logger.configure_paths(audit_dir=prev_audit_dir)
                 pricing_service.configure_paths(cache_file=prev_pricing_cache)
@@ -326,11 +346,12 @@ def eval_isolation(
                 )
                 pii_masker.configure_paths(exclusions_file=prev_exclusions_file)
                 guardrail_service.configure_paths(db_dir=prev_guardrail_dir)
-                reset_local_tools_paths()
-                reset_note_paths()
-                reset_flat_paths()
+                restore_local_tools_paths(prev_local_tools_paths)
+                restore_note_paths(prev_note_paths)
+                restore_flat_paths(prev_flat_paths)
             else:
                 guardrail_service.reset_paths()
+                reset_llm_settings_file()
                 reset_local_tools_paths()
                 reset_note_paths()
                 reset_flat_paths()
@@ -357,4 +378,98 @@ def inspect_eval_custom_settings(
         custom_settings_source=custom_settings_source,
     ) as iso:
         return iso.custom_settings_applied, dict(iso.custom_agent_models)
+
+
+def _wire_standalone_ioc_hooks() -> None:
+    """DEEP-415 (T-4.1): wires the production IoC hooks (mirroring main.py:55-73) for
+    standalone eval CLI runs that never import main.py or tests/conftest.py. All imports
+    are lazy so loading this module stays cheap."""
+    from config_store.agent_settings import register_on_agents_changed, set_prompt_builder_hook
+    from core.llm_utils import set_pii_masker_instance
+    from core.registry import (
+        register_llm_attempted_call_recorder,
+        register_token_recorder,
+        set_default_workspace_adapter_factory,
+        set_initial_agents_provider,
+        set_thread_state_provider,
+    )
+    from core.slack_security import set_audit_logger_hook, set_secret_scanner_hook
+    from prompts.builder import build_agent_prompt
+    from services.audit_logger import log_audit_event
+    from services.retention_service import register_thread_drain_hook, register_thread_purge_hook
+    from services.security import scan_output_for_secrets
+    from services.security.pii_masker import pii_masker
+    from skills.registry import skill_registry
+
+    def _lazy_record_thread_tokens(*args, **kwargs):
+        from agents.usage_agent import record_thread_tokens
+
+        return record_thread_tokens(*args, **kwargs)
+
+    def _lazy_cleanup_thread_usage(*args, **kwargs):
+        from agents.usage_agent import cleanup_thread_usage
+
+        return cleanup_thread_usage(*args, **kwargs)
+
+    def _lazy_clear_thread_note(*args, **kwargs):
+        from agents.thread_notes_agent import clear_thread_note
+
+        return clear_thread_note(*args, **kwargs)
+
+    def _lazy_get_initial_agents(*args, **kwargs):
+        from orchestration.nomination import get_initial_agents
+
+        return get_initial_agents(*args, **kwargs)
+
+    def _lazy_thread_state_provider():
+        from orchestration.thread_state import thread_state_manager
+
+        return thread_state_manager
+
+    def _lazy_workspace_adapter(*args, **kwargs):
+        from adapters.slack.workspace_adapter import SlackWorkspaceAdapter
+
+        return SlackWorkspaceAdapter(*args, **kwargs)
+
+    def _lazy_cleanup_thread_state(channel_id: str, thread_ts: str, *, skip_task=None):
+        from orchestration.thread_state import thread_state_manager
+
+        return thread_state_manager.cleanup_thread(channel_id, thread_ts, skip_task=skip_task)
+
+    def _lazy_drain_thread_state(channel_id: str, thread_ts: str, caller_task=None):
+        from orchestration.thread_state import thread_state_manager
+
+        return thread_state_manager.drain_thread_task(channel_id, thread_ts, caller_task)
+
+    def _lazy_drain_thread_note(channel_id: str, thread_ts: str, caller_task=None):
+        from agents.thread_notes_agent import drain_thread_note_task
+
+        return drain_thread_note_task(channel_id, thread_ts, caller_task)
+
+    def _lazy_drain_thread_usage(channel_id: str, thread_ts: str, caller_task=None):
+        from agents.usage_agent import usage_tracker
+
+        return usage_tracker.drain_thread_usage_task(channel_id, thread_ts, caller_task)
+
+    from pipeline.spend_governance import spend_governance
+
+    set_audit_logger_hook(log_audit_event)
+    set_secret_scanner_hook(scan_output_for_secrets)
+    set_pii_masker_instance(pii_masker)
+    set_prompt_builder_hook(build_agent_prompt)
+    register_on_agents_changed(pii_masker.refresh_allowlist)
+    set_default_workspace_adapter_factory(_lazy_workspace_adapter)
+    register_token_recorder(_lazy_record_thread_tokens)
+    register_llm_attempted_call_recorder(spend_governance.record_attempted_call)
+    set_initial_agents_provider(_lazy_get_initial_agents)
+    set_thread_state_provider(_lazy_thread_state_provider)
+    register_thread_purge_hook("usage_tracker", _lazy_cleanup_thread_usage)
+    register_thread_purge_hook("thread_notes", _lazy_clear_thread_note)
+    register_thread_purge_hook("thread_state", _lazy_cleanup_thread_state)
+    # DEEP-230 (T-2.6): causal drain order mirroring main.py — thread_state (10) before
+    # thread_notes (20) before usage_tracker (30).
+    register_thread_drain_hook("thread_state", _lazy_drain_thread_state, order=10)
+    register_thread_drain_hook("thread_notes", _lazy_drain_thread_note, order=20)
+    register_thread_drain_hook("usage_tracker", _lazy_drain_thread_usage, order=30)
+    skill_registry.ensure_loaded()
 

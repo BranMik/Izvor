@@ -376,3 +376,61 @@ def test_pii_masker_exclusions_isolated_and_synced_from_oob_skills() -> None:
     # Negative: non-auto-detect skill stems must never leak into the allowlist.
     assert "grant" not in pii_masker._sentence_start_allowlist
     assert "rounds" not in pii_masker._sentence_start_allowlist
+
+
+def test_t4_6_conftest_isolation_seed_locks_claims_and_csrf_tracker() -> None:
+    """DEEP-420 (T-4.6) seed: holds a sibling-resume lock and a thread-IO lock, marks a live
+    checkpoint claim, and records a CSRF burst-tracker entry — all state the conftest teardown
+    (reset_router_and_llm_di_for_tests) must clear before the next test."""
+    import asyncio
+
+    from core.thread_locks import get_sibling_resume_lock, get_thread_io_lock
+    from services.turn_checkpoint_store import turn_checkpoint_store
+
+    sib_lock = get_sibling_resume_lock("C_T46", "1")
+    asyncio.run(sib_lock.acquire())  # leave held; reset must drop the whole entry
+    io_lock = get_thread_io_lock("C_T46", "1")
+    io_lock.acquire()
+    assert sib_lock.locked() and io_lock.locked()
+
+    turn_checkpoint_store.mark_claim_live("chk_t46_leak")
+    assert turn_checkpoint_store.has_live_claim("chk_t46_leak") is True
+
+    # CSRF burst tracker entry via the real record path (no private-state mutation).
+    from starlette.requests import Request
+
+    from api.dependencies import _record_csrf_blocked_audit
+
+    req = Request(
+        {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/probe",
+            "headers": [(b"origin", b"https://evil.example")],
+            "query_string": b"",
+            "client": ("10.9.9.9", 5555),
+        }
+    )
+    _record_csrf_blocked_audit(
+        req, "10.9.9.9", "cross_origin", "cross-site", "https://evil.example", ""
+    )
+    import api.dependencies as api_deps
+
+    assert "10.9.9.9" in api_deps._csrf_audit_tracker  # read-only observation of seeded state
+
+
+def test_t4_6_conftest_isolation_verifies_locks_claims_and_csrf_tracker_cleared() -> None:
+    """DEEP-420 (T-4.6) verify: reset_sibling_resume_locks(), reset_thread_io_locks(),
+    turn_checkpoint_store.reset_live_claims(), and reset_csrf_audit_tracker() (all invoked from
+    tests/conftest.py teardown) cleared the seeded cross-test state."""
+    from core.thread_locks import get_sibling_resume_lock, get_thread_io_lock
+    from services.turn_checkpoint_store import turn_checkpoint_store
+
+    # After reset, the getters return fresh unlocked lock objects (seeded held locks are gone).
+    assert get_sibling_resume_lock("C_T46", "1").locked() is False
+    assert get_thread_io_lock("C_T46", "1").locked() is False
+    assert turn_checkpoint_store.has_live_claim("chk_t46_leak") is False
+
+    import api.dependencies as api_deps
+
+    assert api_deps._csrf_audit_tracker == {}  # read-only assertion (no mutation)

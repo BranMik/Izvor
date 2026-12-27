@@ -1,4 +1,4 @@
-# Izvor — Comprehensive System Specification, Features & Architecture Reference (`v0.13.0`)
+# Izvor — Comprehensive System Specification, Features & Architecture Reference (`v0.13.1`)
 
 ## Table of Contents
 
@@ -42,7 +42,7 @@
 
 ## 1. Executive Definition & Platform Vision
 
-**Izvor** (`v0.13.0`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation & Slack Orchestration Platform**. It integrates Slack workspaces (via the Slack Events API, Interactive Block Kit Components, and Slack App Home) with heterogeneous Large Language Model (LLM) providers through [LiteLLM](https://github.com/BerriAI/litellm), an embedded ACID SQLite state engine (WAL mode), a serverless hybrid vector + full-text Retrieval-Augmented Generation (RAG) engine (LanceDB + Tantivy BM25), two-way privacy masking (Microsoft Presidio + deterministic regex), and external Model Context Protocol (MCP) tool servers.
+**Izvor** (`v0.13.1`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation & Slack Orchestration Platform**. It integrates Slack workspaces (via the Slack Events API, Interactive Block Kit Components, and Slack App Home) with heterogeneous Large Language Model (LLM) providers through [LiteLLM](https://github.com/BerriAI/litellm), an embedded ACID SQLite state engine (WAL mode), a serverless hybrid vector + full-text Retrieval-Augmented Generation (RAG) engine (LanceDB + Tantivy BM25), two-way privacy masking (Microsoft Presidio + deterministic regex), and external Model Context Protocol (MCP) tool servers.
 
 ### 1.1 The Problem Izvor Solves
 Conventional single-agent chat assistants suffer from three structural limitations in complex decision-making:
@@ -412,7 +412,7 @@ flowchart LR
         TB6[("6. event_dedup\n(event_id, received_at)\n+ in-memory LRU fallback")]
         TB7[("7. thread_usage_meta\n(channel_name, usage_msg_ts,\nis_completed, last_updated)")]
         TB8[("8. thread_notes_state\n(live_note_ts/content,\nconclusion_note_ts/content, is_live_pinned)")]
-        TB9[("9. turn_checkpoints\n(checkpoint_id, pause_reason, messages_json,\npending_tool_call_json, token_mapping_json, status)")]
+        TB9[("9. turn_checkpoints\n(checkpoint_id, pause_reason, messages_json,\npending_tool_call_json, token_mapping_json, status,\nisolated_branch (schema v18), expires_at — HITL-paired rows align to the 600s hitl_approvals TTL)")]
         TB10[("10. turn_traces\n(trace_id, stage_name, duration_ms,\ntokens, tools_called, status)")]
         TB11[("11. audit_anchors\n(month, seq, entry_hash, anchored_at)")]
         TB12[("12. thread_retry_state\n(retry_queue_json, already_retried_json,\nerrored_503_json, updated_at)")]

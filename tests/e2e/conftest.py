@@ -26,10 +26,14 @@ def guard_unmocked_llm_calls_for_tests(request):
     """
     DA1-21: shadows tests/conftest.py's fail-closed LLM guard, lifting it ONLY for live
     (non-mock) E2E runs so real LLM APIs can be exercised. In mock mode the fail-closed
-    guard behavior is preserved.
+    guard stays installed (DEEP-416 / T-4.2): any unmocked live LLM call raises
+    RuntimeError instead of reaching litellm.acompletion.
     """
     if _e2e_mock_requested(request):
-        yield []
+        from tests._llm_guard_helper import fail_closed_llm_guard_scope
+
+        with fail_closed_llm_guard_scope() as unmocked_hits:
+            yield unmocked_hits
         return
     reset_default_llm_guard()
     reset_llm_completion_fn()
