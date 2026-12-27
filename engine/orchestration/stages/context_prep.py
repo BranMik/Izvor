@@ -230,6 +230,9 @@ class ContextPrepStage:
                 (ctx.was_explicit_target and not ctx.input.is_bot_trigger and not ctx.remaining)
                 or (ctx.is_custom_flow and not ctx.remaining)
                 or (ctx.input.is_bot_trigger and not ctx.remaining and not pending_retries)
+                # DEEP-222 (T-2.1): resuming the final speaker from a /stop snapshot enforces
+                # clean turn termination (strips hallucinated nominations) in any workflow.
+                or (getattr(ctx, "resumed_from_stop", False) and not ctx.remaining and not pending_retries)
             )
             and active_rounds <= 1
             or thread_state_manager.is_stopped(ctx.input.channel_id, ctx.input.thread_ts)

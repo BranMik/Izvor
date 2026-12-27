@@ -337,7 +337,32 @@ class McpClientManager:
         owner_task = asyncio.get_running_loop().create_task(
             _session_owner_loop(), name=f"mcp-session:{server_name}"
         )
-        session = await ready_fut
+        try:
+            session = await ready_fut
+        except BaseException:
+            # DEEP-223 (T-2.2): the caller was cancelled (or failed) while the owner task was
+            # still initializing. Signal the stop event and cancel the owner task so the
+            # AsyncExitStack unwinds on the owner task's own context (preserving anyio
+            # cancel-scope affinity), tearing down the child MCP subprocess / socket instead
+            # of leaking a task blocked forever on stop_event.wait().
+            stop_event.set()
+            if not owner_task.done():
+                owner_task.cancel()
+            if ready_fut.done() and not ready_fut.cancelled():
+                # Mark a concurrently-set exception as retrieved to avoid
+                # "Future exception was never retrieved" warnings on the orphaned future.
+                ready_fut.exception()
+            try:
+                # Shielded + bounded so a re-raised cancellation of THIS caller task cannot
+                # interrupt the owner teardown mid-unwind; all teardown errors are suppressed
+                # so the original caller BaseException always re-raises cleanly below.
+                await asyncio.wait_for(asyncio.shield(owner_task), timeout=5.0)
+            except (asyncio.CancelledError, TimeoutError, Exception):  # noqa: BLE001
+                logger.debug(
+                    f"[MCP_CLIENT] Owner task teardown after caller cancellation for '{server_name}' "
+                    "completed with a suppressed error."
+                )
+            raise
         return _ManagedServerSession(
             server_name=server_name,
             config_signature=sig,

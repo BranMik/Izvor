@@ -829,6 +829,9 @@ class TurnPipeline:
                 user_id=effective_user_id,
                 is_bot_trigger=True,
                 in_memory_history=list(chk.accumulated_history or []),
+                # DEEP-224 (T-2.3, schema v18): scatter branches resume as isolated branches
+                # so PostRecordStage never appends nomination tags to scatter specialists.
+                isolated_branch=bool(getattr(chk, "isolated_branch", False)),
             )
             ctx.my_generation = thread_state_manager.get_generation(ctx.input.channel_id, ctx.input.thread_ts)
             ctx.current_task = asyncio.current_task()

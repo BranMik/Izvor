@@ -345,6 +345,18 @@ async def test_circuit_breaker_resume_sequence_stage2_and_stage4_checkpoints(tmp
                 messages=[],
             )
         )
+        # DEEP-225 (T-2.4): a hitl checkpoint only blocks when a LIVE pending hitl_approvals
+        # row exists, so register a real request (not a bare request id).
+        from services.hitl import expire_hitl_request, register_hitl_request
+
+        block_req = register_hitl_request(
+            channel_id=ch_lock,
+            thread_ts=ts_lock,
+            fn_name="blocking_tool",
+            fn_args={"x": 1},
+            agent_name="agent-10002",
+            skill_name="s",
+        )
         turn_checkpoint_store.save_checkpoint(
             TurnCheckpoint(
                 checkpoint_id="chk_hitl_block",
@@ -353,7 +365,7 @@ async def test_circuit_breaker_resume_sequence_stage2_and_stage4_checkpoints(tmp
                 thread_ts=ts_lock,
                 agent_key="agent-10002",
                 pause_reason="hitl",
-                hitl_request_id="req_block",
+                hitl_request_id=block_req.request_id,
                 messages=[{"role": "user", "content": "Approve first"}],
             )
         )
@@ -372,8 +384,10 @@ async def test_circuit_breaker_resume_sequence_stage2_and_stage4_checkpoints(tmp
             assert resp_blocked.status_code == 200
             assert len(dispatched_coros) == 0
 
-        # Resolve competing HITL, set stop_requested=1, then verify CB resume clears stop_requested and only consumes circuit_breaker
+        # Resolve competing HITL (checkpoint RESOLVED + approval row expired), set
+        # stop_requested=1, then verify CB resume clears stop_requested and only consumes circuit_breaker
         turn_checkpoint_store.mark_resolved("chk_hitl_block")
+        expire_hitl_request(block_req.request_id)
         thread_state_manager.discussion.request_stop(ch_lock, ts_lock)
         assert thread_state_manager.is_stopped(ch_lock, ts_lock) is True
         with (
@@ -480,10 +494,15 @@ async def test_mid_turn_budget_does_not_double_count_persisted_tokens():
 
 @pytest.mark.anyio
 async def test_scatter_gather_enforces_reserve_budget_with_tight_threshold():
-    """TKT-1214: scatter-gather branches check reserve_budget() against thread threshold and halt excess branches."""
+    """TKT-1214 + DEEP-226 (T-2.5): scatter-gather branches check reserve_budget() against the
+    thread threshold and halt excess branches. A reserve_budget-denied branch now gets a
+    persisted Stage-2 circuit_breaker checkpoint (isolated_branch=True), a pause, a
+    CIRCUIT_BREAKER_TRIGGERED audit event, and exactly one budget-halt Continue Sequence card."""
     import asyncio
+    from unittest.mock import patch
     from orchestration.discussion_loop import DiscussionLoop
     from pipeline.spend_governance.circuit_breaker import spend_governance
+    from services.turn_checkpoint_store import turn_checkpoint_store
 
     channel_id = "C_SCATTER_BUDGET"
     thread_ts = "1700000400.0001"
@@ -502,6 +521,8 @@ async def test_scatter_gather_enforces_reserve_budget_with_tight_threshold():
     )
 
     executed_scatter: list[str] = []
+    posted_cards: list[dict] = []
+    audit_events: list[dict] = []
 
     async def fake_executor(**kwargs):
         agent_target = kwargs.get("target_agent_override") or "agent-10001"
@@ -517,17 +538,127 @@ async def test_scatter_gather_enforces_reserve_budget_with_tight_threshold():
             "thread_ts": thread_ts,
         }
 
+    async def _capture_card(channel_id, thread_ts, text, username, icon_url=None, blocks=None):
+        posted_cards.append({"text": str(text), "blocks": blocks})
+        return {"ok": True, "ts": "940.1"}
+
+    configure_post_agent_response(_capture_card)
     loop = DiscussionLoop(turn_executor=fake_executor, sleep_fn=async_noop_sleep)
     try:
-        res = await loop.run(
-            channel_id=channel_id,
-            thread_ts=thread_ts,
-            initial_raw_text="Topic",
-        )
+        with patch("services.audit_logger.log_audit_event", side_effect=lambda **kw: audit_events.append(kw)):
+            res = await loop.run(
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                initial_raw_text="Topic",
+            )
         assert isinstance(res, dict)
         assert res.get("circuit_breaker_triggered") is True
         assert res.get("halted") is True
         assert len(executed_scatter) == 2
+
+        # DEEP-226 negative assertions: reservation-denied branch produced a Stage-2 checkpoint
+        chk_id = res.get("checkpoint_id")
+        assert chk_id, "reservation-denied wave must return a persisted checkpoint_id"
+        chk = turn_checkpoint_store.get_checkpoint(chk_id)
+        assert chk is not None
+        assert chk.pause_reason == "circuit_breaker"
+        assert chk.isolated_branch is True  # schema v18: scatter branch checkpoints are isolated
+        assert chk.agent_key in ("agent-10002", "agent-10003", "agent-10004")
+        # Thread paused so Continue Sequence can resume it
+        assert thread_state_manager.discussion.is_paused(channel_id, thread_ts) is True
+        # Exactly one CIRCUIT_BREAKER_TRIGGERED / scatter_reserve_budget_denied audit event
+        cb_audits = [
+            e for e in audit_events
+            if e.get("event_type") == "CIRCUIT_BREAKER_TRIGGERED"
+            and e.get("action") == "scatter_reserve_budget_denied"
+        ]
+        assert len(cb_audits) == 1
+        assert cb_audits[0]["details"]["checkpoint_id"] == chk_id
+        # Exactly ONE budget-halt Continue Sequence card posted (deduplicated)
+        halt_cards = [
+            c for c in posted_cards
+            if "EXPENSE LIMIT REACHED" in c["text"]
+            and any(
+                el.get("action_id") == "resume_sequence_action"
+                for b in (c["blocks"] or [])
+                if b.get("type") == "actions"
+                for el in b.get("elements", [])
+            )
+        ]
+        assert len(halt_cards) == 1
+    finally:
+        spend_governance.clear_all_sessions()
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_deep226_resolution_stage_excludes_own_reservation_on_isolated_branch():
+    """Positive (DEEP-226 / T-2.5): a branch holding its own $0.05 reservation passes
+    ResolutionStage on a $0.04 threshold when session cost is $0.00 — exclude_reservation_id
+    prevents the false self-trip. Negative control: without isolated_branch the same
+    reservation trips the breaker (proving the parameter is what makes the difference)."""
+    from config_store.app_settings import set_daily_budget_usd
+    from orchestration.stages.resolution import ResolutionStage
+    from orchestration.turn_pipeline import TurnContext, TurnPipeline
+    from pipeline.spend_governance.circuit_breaker import spend_governance
+
+    channel_id = "C_DEEP226_EXCL"
+    thread_ts = "1700000600.0001"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    spend_governance.clear_all_sessions()
+    set_circuit_breaker_enabled(True)
+    set_circuit_breaker_threshold(0.04)  # own $0.05 reservation alone would exceed this
+    set_daily_budget_usd(1000.0, save=False)
+
+    session_id = f"{channel_id}:{thread_ts}"
+    reservation_id = f"{session_id}:agent-10003"
+    reserved = spend_governance.reserve_budget(
+        session_id=session_id,
+        reservation_id=reservation_id,
+        estimated_usd=0.05,
+        threshold_usd=0.04,
+        enabled=False,  # reserve without tripping the breaker at reserve time
+    )
+    assert reserved is True
+
+    async def _capture_post(channel_id, thread_ts, text, username, icon_url=None, blocks=None):
+        return {"ok": True, "ts": "941.1"}
+
+    configure_post_agent_response(_capture_post)
+    try:
+        pipeline = TurnPipeline()
+        stage = ResolutionStage(pipeline.deps)
+
+        # Positive: isolated branch excludes its own reservation -> 0.00 < 0.04 -> not tripped
+        ctx = TurnContext(
+            channel_id=channel_id,
+            thread_ts=thread_ts,
+            raw_text="branch turn",
+            is_bot_trigger=True,
+            isolated_branch=True,
+            target_agent_override="agent-10003",
+        )
+        ctx.agent_key = "agent-10003"
+        ctx.agent_cfg = {"model": "test-model", "username": "SpecC"}
+        ctx.my_generation = thread_state_manager.get_generation(channel_id, thread_ts)
+        res = await stage.stage_resolve_agent_and_governance(ctx)
+        assert res is None  # NOT tripped: own reservation excluded
+
+        # Negative control: non-isolated turn counts the same reservation -> 0.05 >= 0.04 -> tripped
+        ctx2 = TurnContext(
+            channel_id=channel_id,
+            thread_ts=thread_ts,
+            raw_text="main turn",
+            is_bot_trigger=True,
+            target_agent_override="agent-10003",
+        )
+        ctx2.agent_key = "agent-10003"
+        ctx2.agent_cfg = {"model": "test-model", "username": "SpecC"}
+        ctx2.my_generation = thread_state_manager.get_generation(channel_id, thread_ts)
+        res2 = await stage.stage_resolve_agent_and_governance(ctx2)
+        assert isinstance(res2, dict)
+        assert res2.get("circuit_breaker_triggered") is True
+        assert res2.get("checkpoint_id")  # CB checkpoint persisted on the non-isolated trip
     finally:
         spend_governance.clear_all_sessions()
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
@@ -805,5 +936,84 @@ async def test_da1_07_cb_resume_sequence_uses_initiator_principal_not_admin_clic
         assert captured.get("checkpoint_id") == "chk_da107_cb"
         assert captured.get("user_id") == "U_USER"  # initiator principal, not U_ADMIN
     finally:
+        thread_state_manager.reset_task_dispatcher()
+        thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_deep225_continue_sequence_after_hitl_expiry_abandons_orphan_checkpoint():
+    """Boundary (DEEP-225 / T-2.4): after a HITL request expires past its TTL, Continue Sequence
+    (_handle_resume_sequence) succeeds instead of rejecting with the active-HITL lockout — the
+    orphaned still-ACTIVE checkpoint (no live hitl_approvals row) is abandoned and a discussion
+    task is dispatched."""
+    import asyncio
+    import time
+    from unittest.mock import MagicMock
+
+    from adapters.slack.actions.governance_actions import _handle_resume_sequence
+    from core.domain import TurnCheckpoint
+    from services.hitl import has_pending_request_for_thread, register_hitl_request
+    from services.turn_checkpoint_store import turn_checkpoint_store
+
+    ch = "C_DEEP225_CB"
+    ts = "1700000500.0001"
+    thread_state_manager.cleanup_thread(ch, ts)
+    set_circuit_breaker_enabled(False)
+    set_circuit_breaker_threshold(1000.0)
+
+    dispatched: list = []
+    thread_state_manager.configure_task_dispatcher(lambda cid, tts, coro: dispatched.append(coro))
+
+    req = register_hitl_request(
+        channel_id=ch, thread_ts=ts, fn_name="tool_x", fn_args={"k": 1},
+        agent_name="agent-10002", skill_name="s", ttl_seconds=0.2,
+    )
+    # Pre-fix-style paired checkpoint: 86400s TTL while the hitl row expires at ~0.2s
+    chk = TurnCheckpoint(
+        checkpoint_id="chk_225_cb",
+        session_id=f"{ch}:{ts}",
+        channel_id=ch,
+        thread_ts=ts,
+        agent_key="agent-10002",
+        pause_reason="hitl",
+        hitl_request_id=req.request_id,
+        messages=[{"role": "user", "content": "x"}],
+        status="ACTIVE",
+        expires_at=time.time() + 86400.0,
+    )
+    turn_checkpoint_store.save_checkpoint(chk)
+    thread_state_manager.set_remaining_agents(ch, ts, ["agent-10002"])
+
+    # Prime the prune throttle so the handler's internal prune is skipped (30s window)
+    assert has_pending_request_for_thread(ch, ts) is True
+    await asyncio.sleep(0.3)  # hitl_approvals row now expired
+
+    background_tasks = MagicMock()
+    payload = {
+        "channel": {"id": ch},
+        "container": {"thread_ts": ts},
+        "message": {"ts": "1700000500.0001"},
+    }
+    try:
+        res = await _handle_resume_sequence(
+            action={"action_id": "resume_sequence_action"},
+            payload=payload,
+            user_id="U_ADMIN",
+            background_tasks=background_tasks,
+            view_state={},
+        )
+        assert res is None
+        # No "pending HITL" lockout ephemeral was queued
+        ephemeral_texts = [
+            str(c.kwargs.get("text", "")) for c in background_tasks.add_task.call_args_list
+        ]
+        assert not any("pending HITL tool approval is active" in t for t in ephemeral_texts)
+        # The orphaned ACTIVE checkpoint was abandoned and Continue Sequence proceeded
+        after = turn_checkpoint_store.get_checkpoint("chk_225_cb")
+        assert after is not None and after.status == "ABANDONED"
+        assert len(dispatched) == 1  # discussion task dispatched to resume the sequence
+    finally:
+        for coro in dispatched:
+            coro.close()
         thread_state_manager.reset_task_dispatcher()
         thread_state_manager.cleanup_thread(ch, ts)

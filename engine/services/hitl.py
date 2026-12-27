@@ -67,17 +67,42 @@ _PRUNE_INTERVAL_SECONDS = 30.0
 _last_prune_ts: float = 0.0
 
 
+def reset_hitl_prune_throttle() -> None:
+    """Resets the prune throttle timestamp so tests can force a prune deterministically."""
+    global _last_prune_ts
+    _last_prune_ts = 0.0
+
+
 def _prune_expired() -> None:
     """Deletes expired PENDING hitl_approvals. DA-206: throttled to at most one DELETE
-    write per _PRUNE_INTERVAL_SECONDS instead of on every read."""
+    write per _PRUNE_INTERVAL_SECONDS instead of on every read.
+
+    DEEP-225 (T-2.4): inside the same transaction, paired PENDING/ACTIVE turn_checkpoints
+    of the expired requests are marked ABANDONED so an expired hitl_approvals row never
+    leaves a checkpoint ACTIVE for ~24h (which would deadlock scatter sibling resumption
+    and lock out Circuit-Breaker Continue Sequence)."""
     global _last_prune_ts
     now = time.time()
     if now - _last_prune_ts < _PRUNE_INTERVAL_SECONDS:
         return
     _last_prune_ts = now
     try:
+        from services.turn_checkpoint_store import turn_checkpoint_store
+
         with get_db_transaction(immediate=True) as conn:
+            rows = conn.execute(
+                "SELECT request_id FROM hitl_approvals WHERE status = 'PENDING' AND expires_at < ?;",
+                (now,),
+            ).fetchall()
+            expired_ids = [str(row["request_id"]) for row in rows]
             conn.execute("DELETE FROM hitl_approvals WHERE status = 'PENDING' AND expires_at < ?;", (now,))
+            if expired_ids:
+                abandoned = turn_checkpoint_store.abandon_checkpoints_for_hitl_requests(expired_ids, conn=conn)
+                if abandoned:
+                    logger.info(
+                        f"[HITL] Pruned {len(expired_ids)} expired request(s) and abandoned "
+                        f"{abandoned} paired turn_checkpoint(s)."
+                    )
     except Exception as e:  # noqa: BLE001
         logger.debug(f"[HITL] Prune expired SQLite failed: {e}")
 

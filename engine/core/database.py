@@ -177,6 +177,7 @@ BASELINE_SCHEMA_STATEMENTS = [
         my_generation INTEGER DEFAULT NULL,
         initiator_user_id TEXT DEFAULT NULL,
         intermediate_msg_ts TEXT DEFAULT NULL,
+        isolated_branch INTEGER NOT NULL DEFAULT 0,
         created_at REAL NOT NULL,
         expires_at REAL NOT NULL
     );
@@ -332,6 +333,7 @@ TURN_CHECKPOINTS_PROMPT_STATEMENTS = [
         status TEXT NOT NULL,
         prompt TEXT NOT NULL DEFAULT '',
         my_generation INTEGER DEFAULT NULL,
+        isolated_branch INTEGER NOT NULL DEFAULT 0,
         created_at REAL NOT NULL,
         expires_at REAL NOT NULL
     );
@@ -424,8 +426,44 @@ SESSION_SKILL_PRIORITY_STATEMENTS = [
 ]
 
 SESSION_STOP_SNAPSHOT_STATEMENTS = [
-    # 18. Resumable /stop snapshot for /continue and /resume
+    # 17. Resumable /stop snapshot for /continue and /resume
     "ALTER TABLE thread_sessions ADD COLUMN stop_snapshot TEXT DEFAULT NULL;",
+]
+
+TURN_CHECKPOINTS_ISOLATED_BRANCH_STATEMENTS = [
+    # 18. DEEP-224 (plan 295 T-2.3): persist isolated_branch on durable mid-turn checkpoints
+    # so scatter branches resume with isolated_branch=True (additive, non-destructive).
+    # CREATE IF NOT EXISTS first so partial legacy schemas (e.g. v4-v6 upgrades without
+    # baseline step 9) don't break the subsequent ALTER; the duplicate-column error from
+    # the ALTER is tolerated by the migration runner.
+    """
+    CREATE TABLE IF NOT EXISTS turn_checkpoints (
+        checkpoint_id TEXT PRIMARY KEY,
+        session_id TEXT NOT NULL,
+        channel_id TEXT NOT NULL,
+        thread_ts TEXT NOT NULL,
+        agent_key TEXT NOT NULL,
+        pause_reason TEXT NOT NULL,
+        hitl_request_id TEXT,
+        messages_json TEXT NOT NULL,
+        pending_tool_call_json TEXT,
+        active_tools_json TEXT,
+        skills_used_json TEXT,
+        token_mapping_json TEXT,
+        accumulated_history_json TEXT,
+        prompt_tokens INTEGER DEFAULT 0,
+        completion_tokens INTEGER DEFAULT 0,
+        status TEXT NOT NULL,
+        prompt TEXT NOT NULL DEFAULT '',
+        my_generation INTEGER DEFAULT NULL,
+        initiator_user_id TEXT DEFAULT NULL,
+        intermediate_msg_ts TEXT DEFAULT NULL,
+        isolated_branch INTEGER NOT NULL DEFAULT 0,
+        created_at REAL NOT NULL,
+        expires_at REAL NOT NULL
+    );
+    """,
+    "ALTER TABLE turn_checkpoints ADD COLUMN isolated_branch INTEGER NOT NULL DEFAULT 0;",
 ]
 
 MIGRATIONS: list[tuple[int, str, list[str]]] = [
@@ -446,6 +484,7 @@ MIGRATIONS: list[tuple[int, str, list[str]]] = [
     (15, "add_principal_event_ts_and_intermediate_msg_columns", PRINCIPAL_EVENT_TS_AND_INTERMEDIATE_MSG_STATEMENTS),
     (16, "thread_sessions_skill_priority_tiers", SESSION_SKILL_PRIORITY_STATEMENTS),
     (17, "thread_sessions_stop_snapshot", SESSION_STOP_SNAPSHOT_STATEMENTS),
+    (18, "turn_checkpoints_isolated_branch_column", TURN_CHECKPOINTS_ISOLATED_BRANCH_STATEMENTS),
 ]
 
 

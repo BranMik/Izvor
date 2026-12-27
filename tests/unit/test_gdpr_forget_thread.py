@@ -740,3 +740,69 @@ async def test_da1_15_drain_timeout_surfaces_partial_failure(tmp_path: Path):
         flat_history_recorder.reset_paths()
         set_downloads_dir_override(None)
 
+
+def test_deep230_delayed_disk_writers_blocked_after_erasure_epoch_bump(tmp_path: Path):
+    """Negative (DEEP-230 / T-2.6): forget_thread bumps the thread erasure epoch; afterwards
+    save_thread_notes_to_disk / record_flat_history called with the STALE captured epoch abort
+    and write zero bytes (no resurrected .md files). Positive control: the current epoch writes."""
+    from core.thread_locks import get_thread_erasure_epoch, reset_thread_io_locks
+
+    flat_dir = tmp_path / "flat"
+    notes_dir = tmp_path / "notes"
+    dl_dir = tmp_path / "downloads"
+    flat_history_recorder.configure_paths(flat_dir)
+    thread_notes_writer.configure_paths(thread_notes_dir=notes_dir)
+    set_downloads_dir_override(dl_dir)
+
+    cid = "C_DEEP230_EPOCH"
+    tts = "1712346600.00777"
+    try:
+        reset_thread_io_locks()
+        # Seed real on-disk artifacts for the thread
+        out = thread_notes_writer.save_thread_notes_to_disk(cid, tts, initial_prompt="Topic", live_notes_text="notes")
+        assert out
+        written = flat_history_recorder.record_flat_history(
+            cid, tts, initial_prompt="Topic", messages=[{"role": "user", "content": "hi"}]
+        )
+        assert written is not None
+        assert list(notes_dir.glob("*.md"))
+        assert list(flat_dir.glob("*.md"))
+
+        epoch_before = get_thread_erasure_epoch(cid, tts)
+        assert epoch_before == 0
+        result = forget_thread(cid, tts)
+        assert result.is_complete is True
+        epoch_after = get_thread_erasure_epoch(cid, tts)
+        assert epoch_after == epoch_before + 1
+        # Erasure deleted the files
+        assert list(notes_dir.glob("*.md")) == []
+        assert list(flat_dir.glob("*.md")) == []
+
+        # Delayed writers holding the STALE epoch abort with zero bytes written
+        out_stale = thread_notes_writer.save_thread_notes_to_disk(
+            cid, tts, initial_prompt="Topic", live_notes_text="resurrected",
+            expected_erasure_epoch=epoch_before,
+        )
+        assert out_stale == {}
+        assert list(notes_dir.glob("*.md")) == []
+        res_stale = flat_history_recorder.record_flat_history(
+            cid, tts, initial_prompt="Topic",
+            messages=[{"role": "user", "content": "resurrected"}],
+            expected_erasure_epoch=epoch_before,
+        )
+        assert res_stale is None
+        assert list(flat_dir.glob("*.md")) == []
+
+        # Positive control: a writer capturing the CURRENT epoch writes normally
+        out_fresh = thread_notes_writer.save_thread_notes_to_disk(
+            cid, tts, initial_prompt="Topic", live_notes_text="fresh",
+            expected_erasure_epoch=epoch_after,
+        )
+        assert out_fresh
+        assert list(notes_dir.glob("*.md"))
+    finally:
+        reset_thread_io_locks()
+        flat_history_recorder.reset_paths()
+        thread_notes_writer.reset_paths()
+        set_downloads_dir_override(None)
+

@@ -1214,3 +1214,107 @@ async def test_continue_while_discussion_active_does_not_interrupt():
         with get_db_transaction(immediate=True) as conn:
             conn.execute("DELETE FROM event_dedup WHERE channel_id = ?;", (ch,))
         thread_state_manager.cleanup_thread(ch, ts)
+
+
+# ==============================================================================
+# Plan 295 Phase 2 — T-2.1 (DEEP-222): final-speaker /continue resume must persist
+# "[]" (not NULL) and force termination instead of re-running the panel.
+# ==============================================================================
+
+
+@pytest.mark.anyio
+async def test_da2_t21_final_speaker_resume_persists_empty_queue_and_forces_termination():
+    """Positive: stop_snapshot with a single remaining agent + /continue persists
+    remaining_agents == "[]" (key present, NOT NULL), get_remaining_agents(default=...) returns
+    [] instead of the default panel, ContextPrepStage sets force_termination=True, and
+    DiscussionLoop.run terminates cleanly without re-running the panel."""
+    from conftest import async_noop_sleep
+    from orchestration.discussion_loop import DiscussionLoop
+    from services.slack import configure_fetch_thread_history
+
+    ch, ts = "C_DEEP222", "1794900200.000001"
+    # Final speaker agent-10007 was in flight when /stop landed; nothing else remains.
+    _seed_pipeline_discussion(ch, ts, in_flight="agent-10007", remaining=[], rounds=1)
+    thread_state_manager.request_stop(ch, ts)
+    snapshot = thread_state_manager.get_stop_snapshot(ch, ts)
+    assert snapshot is not None
+    assert snapshot["remaining_agents"] == ["agent-10007"]
+
+    pipeline, _post_mock = _make_pipeline()
+    ctx, res, _llm = await _run_validation(pipeline, f"{BOT_MENTION} /continue", channel_id=ch, thread_ts=ts)
+    assert res is None
+    assert ctx.resumed_from_stop is True
+    assert ctx.agent_key == "agent-10007"
+
+    # DEEP-222 core invariant: the empty queue is persisted as "[]" with the key present —
+    # SQL NULL would make ContextPrepStage fall back to get_initial_agents() (panel re-run).
+    assert thread_state_manager.has_remaining_agents_key(ch, ts) is True
+    with get_connection() as conn:
+        raw = conn.execute(
+            "SELECT remaining_agents FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?",
+            (ch, ts),
+        ).fetchone()["remaining_agents"]
+    assert raw == "[]"
+    # The default fallback must NOT kick in anymore
+    assert thread_state_manager.get_remaining_agents(ch, ts, default=["agent-10001", "agent-10003"]) == []
+
+    # ContextPrepStage: resumed final speaker with an empty queue forces termination
+    ctx.agent_cfg = {"username": "Scribe", "skills": [], "model": "test-model"}
+    halt = await pipeline.context_prep_stage.stage_prepare_context(ctx)
+    assert halt is None
+    assert ctx.remaining == []
+    assert ctx.force_termination is True
+
+    # DiscussionLoop.run resumes from the final speaker's turn and terminates cleanly —
+    # post_record marks the turn is_completed because force_termination is True, so the
+    # loop never re-runs the panel.
+    executed: list[str] = []
+
+    async def fake_exec(**kwargs):
+        executed.append(str(kwargs.get("target_agent_override")))
+        return {"ok": True, "agent_key": "x", "final_text": "must not run", "is_completed": True}
+
+    configure_fetch_thread_history(AsyncMock(return_value=[]))
+    turn_res = {
+        "ok": True,
+        "final_text": "Final word from agent-10007",
+        "agent_key": "agent-10007",
+        "username": "agent-10007",
+        "resumed_from_stop": True,
+        # post_record sets is_completed from ctx.force_termination (asserted True above)
+        "is_completed": True,
+    }
+    loop = DiscussionLoop(turn_executor=fake_exec, sleep_fn=async_noop_sleep)
+    out = await loop.run(channel_id=ch, thread_ts=ts, initial_turn_res=turn_res, user_id="U_USER")
+    assert out.get("agent_key") == "agent-10007"
+    assert executed == []  # zero additional speakers — the panel is NOT re-run
+    thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_da2_t21_multi_round_final_speaker_does_not_force_termination():
+    """Boundary: with rounds=2 and one remaining agent in Round 1, resuming via /continue keeps
+    ctx.force_termination False (active_rounds > 1) so the loop transitions cleanly into
+    Round 2 instead of terminating early."""
+    ch, ts = "C_DEEP222_MR", "1794900200.000002"
+    _seed_pipeline_discussion(ch, ts, in_flight="agent-10007", remaining=[], rounds=2)
+    thread_state_manager.request_stop(ch, ts)
+    snapshot = thread_state_manager.get_stop_snapshot(ch, ts)
+    assert snapshot is not None
+    assert snapshot["rounds"] == 2
+
+    pipeline, _post_mock = _make_pipeline()
+    ctx, res, _llm = await _run_validation(pipeline, f"{BOT_MENTION} /continue", channel_id=ch, thread_ts=ts)
+    assert res is None
+    assert ctx.agent_key == "agent-10007"
+    assert thread_state_manager.get_rounds(ch, ts) == 2
+    assert thread_state_manager.has_remaining_agents_key(ch, ts) is True
+    assert thread_state_manager.get_remaining_agents(ch, ts) == []
+
+    ctx.agent_cfg = {"username": "Scribe", "skills": [], "model": "test-model"}
+    halt = await pipeline.context_prep_stage.stage_prepare_context(ctx)
+    assert halt is None
+    assert ctx.remaining == []
+    # active_rounds == 2 -> the resumed_from_stop clause is gated by `active_rounds <= 1`
+    assert ctx.force_termination is False
+    thread_state_manager.cleanup_thread(ch, ts)

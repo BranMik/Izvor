@@ -1,5 +1,3 @@
-import asyncio
-from collections import OrderedDict
 import logging
 from typing import Any
 
@@ -8,6 +6,12 @@ from fastapi import BackgroundTasks, Response
 from core.config import is_slack_admin
 from core.registry import active_thread_scope
 from core.security_utils import wrap_untrusted_content
+from core.thread_locks import (
+    _SIBLING_RESUME_LOCKS as _SIBLING_RESUME_LOCKS,
+    _SIBLING_RESUME_LOCKS_MAX as _SIBLING_RESUME_LOCKS_MAX,
+    get_sibling_resume_lock,
+    reset_sibling_resume_locks as reset_sibling_resume_locks,
+)
 from services.audit_logger import log_audit_event_async
 from services.hitl import compute_args_hash
 from services.slack import (
@@ -20,24 +24,9 @@ logger = logging.getLogger("IzvorBackend.SlackInteractivity.HITL")
 
 # DA1-08 (DEEP-212): per-thread locks serialize sibling checkpoint resumptions so clicking
 # Approve on two scatter-gather branch cards simultaneously never cancels a running sibling.
-_SIBLING_RESUME_LOCKS: "OrderedDict[tuple[str, str], asyncio.Lock]" = OrderedDict()
-_SIBLING_RESUME_LOCKS_MAX = 1024
-
-
-def _get_sibling_resume_lock(channel_id: str, thread_ts: str) -> "asyncio.Lock":
-    key = (channel_id, thread_ts)
-    lock = _SIBLING_RESUME_LOCKS.get(key)
-    if lock is not None:
-        _SIBLING_RESUME_LOCKS.move_to_end(key)
-        return lock
-    while len(_SIBLING_RESUME_LOCKS) >= _SIBLING_RESUME_LOCKS_MAX:
-        # Prefer evicting the oldest UNLOCKED entry; fall back to the oldest overall if all held.
-        oldest_unlocked = next((k for k, lk in _SIBLING_RESUME_LOCKS.items() if not lk.locked()), None)
-        evict_key = oldest_unlocked if oldest_unlocked is not None else next(iter(_SIBLING_RESUME_LOCKS))
-        _SIBLING_RESUME_LOCKS.pop(evict_key, None)
-    lock = asyncio.Lock()
-    _SIBLING_RESUME_LOCKS[key] = lock
-    return lock
+# DEEP-230 (T-2.6): the registry now lives in L1 core.thread_locks (single source of truth);
+# the names above are re-exported here for existing callers/tests.
+_get_sibling_resume_lock = get_sibling_resume_lock
 
 
 async def _update_orphaned_hitl_message(chk: Any, text: str) -> None:
@@ -537,6 +526,14 @@ async def _handle_hitl_approve_tool(
                     text="⚠️ *Request Expired or Handled:* This approval request is either invalid, already processed, or has expired.",
                 )
     else:
+        # DEEP-225 (T-2.4): the hitl_approvals row is gone/expired — abandon any still-active
+        # paired checkpoint and update orphaned status messages so nothing stays paused.
+        from services.turn_checkpoint_store import turn_checkpoint_store
+
+        orphan_chk = turn_checkpoint_store.get_checkpoint_by_hitl_request(val, include_expired=True)
+        if orphan_chk is not None:
+            turn_checkpoint_store.mark_abandoned(orphan_chk.checkpoint_id)
+            await _update_orphaned_hitl_message(orphan_chk, "_⏹️ Approval request expired; paused turn abandoned._")
         channel_id = payload.get("channel", {}).get("id") or ""
         if channel_id and user_id:
             background_tasks.add_task(
@@ -620,6 +617,14 @@ async def _handle_hitl_deny_tool(
                     text="⚠️ *Request Expired or Handled:* This denial request is either invalid, already processed, or has expired.",
                 )
     else:
+        # DEEP-225 (T-2.4): the hitl_approvals row is gone/expired — abandon any still-active
+        # paired checkpoint and update orphaned status messages so nothing stays paused.
+        from services.turn_checkpoint_store import turn_checkpoint_store
+
+        orphan_chk = turn_checkpoint_store.get_checkpoint_by_hitl_request(val, include_expired=True)
+        if orphan_chk is not None:
+            turn_checkpoint_store.mark_abandoned(orphan_chk.checkpoint_id)
+            await _update_orphaned_hitl_message(orphan_chk, "_⏹️ Denial request expired; paused turn abandoned._")
         channel_id = payload.get("channel", {}).get("id") or ""
         if channel_id and user_id:
             background_tasks.add_task(

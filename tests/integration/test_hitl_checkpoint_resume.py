@@ -915,3 +915,154 @@ async def test_da1_13_stop_cancels_orphaned_hitl_waiting_message():
     after = turn_checkpoint_store.get_checkpoint("chk_da113_orph")
     assert after is not None and after.status == "ABANDONED"
     assert thread_state_manager.is_stopped(channel_id, thread_ts) is True
+
+
+@pytest.mark.anyio
+async def test_deep225_hitl_checkpoint_expires_at_matches_request_ttl():
+    """Positive (DEEP-225 / T-2.4): the paired pause_reason='hitl' TurnCheckpoint gets
+    expires_at == req.expires_at (~600s), NOT the 86400s default, so the checkpoint cannot
+    stay ACTIVE for ~24h after the hitl_approvals row expires."""
+    from services.hitl import get_pending_request
+
+    channel_id = "C_HITL_TTL225"
+    thread_ts = "99998.0001"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+    ctx = TurnContext(
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        raw_text="Please delete all database tables.",
+        is_bot_trigger=False,
+    )
+    ctx.agent_key = "agent-10001"
+    ctx.agent_cfg = {"model": "test-model", "username": "Visionary", "skills": ["db_admin"]}
+    ctx.messages = [{"role": "user", "content": ctx.input.raw_text}]
+
+    tool_call = MagicMock()
+    tool_call.id = "call_del_225"
+    tool_call.function.name = "execute_db_deletion"
+    tool_call.function.arguments = json.dumps({"table": "all"})
+
+    mock_llm_response = MagicMock()
+    mock_llm_response.choices = [
+        MagicMock(message=MagicMock(content="", tool_calls=[tool_call]))
+    ]
+    mock_llm_response.usage = MagicMock(prompt_tokens=100, completion_tokens=50)
+
+    skill_def = MagicMock()
+    skill_def.name = "db_admin"
+    skill_def.tools = ["execute_db_deletion"]
+    skill_def.requires_human_ITL = True
+
+    mock_skill_registry = MagicMock()
+    mock_skill_registry.find_skill_for_tool.return_value = "db_admin"
+    mock_skill_registry.get.return_value = skill_def
+    mock_skill_registry.get_global_skills.return_value = []
+
+    pipeline = TurnPipeline(
+        llm_executor=AsyncMock(return_value=mock_llm_response),
+        skill_registry=mock_skill_registry,
+    )
+    exec_stage = ExecutionStage(pipeline.deps)
+
+    with patch("services.hitl.post_message_to_slack", AsyncMock(return_value={"ok": True, "ts": "22222"})):
+        await exec_stage.stage_execute_llm(ctx)
+
+    assert ctx.output.waiting_hitl is True
+    chk = turn_checkpoint_store.get_checkpoint(ctx.output.checkpoint_id)
+    assert chk is not None and chk.pause_reason == "hitl"
+    req = get_pending_request(chk.hitl_request_id)
+    assert req is not None
+    # DEEP-225: checkpoint TTL aligned with the HITL approval (~600s), not 86400s
+    assert chk.expires_at == pytest.approx(req.expires_at, abs=1.0)
+    assert chk.expires_at - chk.created_at == pytest.approx(600.0, abs=2.0)
+    assert chk.expires_at - chk.created_at < 3600.0  # definitely not the 86400s default
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_deep225_expired_hitl_sibling_abandons_checkpoint_no_deadlock():
+    """Negative (DEEP-225 / T-2.4): in a 2-branch SCATTER_GATHER HITL pause, advancing past
+    Branch B's expires_at makes _prune_expired() abandon Branch B's paired checkpoint inside the
+    same transaction; approving Branch A then sees zero active siblings and proceeds without
+    waiting_sibling_checkpoints."""
+    from core.config import set_internal_revisor_enabled_override
+    from core.llm_utils import configure_llm_completion_fn, reset_llm_completion_fn
+    from services.hitl import has_pending_request_for_thread, register_hitl_request, reset_hitl_prune_throttle
+    from services.slack.messages import configure_post_agent_response, reset_post_agent_response
+
+    set_internal_revisor_enabled_override(False)
+    channel_id = "C_DEEP225_SIB"
+    thread_ts = "3000.0001"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    gen = thread_state_manager.get_generation(channel_id, thread_ts)
+
+    async def _capture_post(channel_id, thread_ts, text, username, icon_url=None, blocks=None):
+        return {"ok": True, "ts": "930.1"}
+
+    async def _mock_llm(*args, **kwargs):
+        return MagicMock(
+            choices=[MagicMock(message=MagicMock(content="Sibling A output.", tool_calls=None))],
+            usage=MagicMock(prompt_tokens=8, completion_tokens=4),
+        )
+
+    try:
+        req_a = register_hitl_request(
+            channel_id=channel_id, thread_ts=thread_ts, fn_name="tool_a", fn_args={"x": 1},
+            agent_name="agent-10002", skill_name="s", ttl_seconds=3600.0,
+        )
+        req_b = register_hitl_request(
+            channel_id=channel_id, thread_ts=thread_ts, fn_name="tool_b", fn_args={"x": 2},
+            agent_name="agent-10003", skill_name="s", ttl_seconds=0.2,
+        )
+        # Paired checkpoints with expires_at aligned to their requests (T-2.4) — Branch B's is
+        # short-lived, Branch A's long-lived.
+        chk_a = TurnCheckpoint(
+            checkpoint_id="chk_225_a", session_id=f"{channel_id}:{thread_ts}", channel_id=channel_id,
+            thread_ts=thread_ts, agent_key="agent-10002", pause_reason="hitl",
+            hitl_request_id=req_a.request_id, my_generation=gen, isolated_branch=True,
+            expires_at=req_a.expires_at, messages=[{"role": "user", "content": "a"}],
+            accumulated_history=[{"role": "user", "content": "Topic"}],
+        )
+        chk_b = TurnCheckpoint(
+            checkpoint_id="chk_225_b", session_id=f"{channel_id}:{thread_ts}", channel_id=channel_id,
+            thread_ts=thread_ts, agent_key="agent-10003", pause_reason="hitl",
+            hitl_request_id=req_b.request_id, my_generation=gen, isolated_branch=True,
+            expires_at=req_b.expires_at, messages=[{"role": "user", "content": "b"}],
+            accumulated_history=[{"role": "user", "content": "Topic"}],
+        )
+        turn_checkpoint_store.save_checkpoint(chk_a)
+        turn_checkpoint_store.save_checkpoint(chk_b)
+        assert len(turn_checkpoint_store.list_active_checkpoints_for_thread(channel_id, thread_ts)) == 2
+
+        # Advance past Branch B's expires_at (0.2s) and force the prune
+        await asyncio.sleep(0.3)
+        reset_hitl_prune_throttle()
+        assert has_pending_request_for_thread(channel_id, thread_ts) is True  # only req_a left; prune ran
+
+        # Branch B's paired checkpoint ABANDONED + payload redacted by the same-transaction prune
+        chk_b_after = turn_checkpoint_store.get_checkpoint("chk_225_b")
+        assert chk_b_after is not None and chk_b_after.status == "ABANDONED"
+        assert chk_b_after.messages == []
+        # Branch A untouched
+        assert turn_checkpoint_store.get_checkpoint("chk_225_a").status == "ACTIVE"
+        # Approving Branch A: zero active siblings remain (no deadlock, no waiting flag)
+        assert (
+            turn_checkpoint_store.list_active_checkpoints_for_thread(
+                channel_id, thread_ts, exclude_checkpoint_id="chk_225_a"
+            )
+            == []
+        )
+
+        # Real resume of Branch A through TurnPipeline proceeds without waiting_sibling_checkpoints
+        configure_llm_completion_fn(_mock_llm)
+        configure_post_agent_response(_capture_post)
+        pipeline = TurnPipeline(llm_executor=AsyncMock(side_effect=_mock_llm), slack_poster=_capture_post)
+        res_a = await pipeline.resume_from_checkpoint(checkpoint=chk_a, tool_result="A approved", user_id="U_ADMIN")
+        assert isinstance(res_a, dict) and res_a.get("agent_key") == "agent-10002"
+        assert not res_a.get("waiting_sibling_checkpoints")
+        assert turn_checkpoint_store.get_checkpoint("chk_225_a").status == "RESUMED"
+    finally:
+        reset_llm_completion_fn()
+        reset_post_agent_response()
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)

@@ -66,9 +66,11 @@ register_thread_purge_hook("usage_tracker", cleanup_thread_usage)
 register_thread_purge_hook("thread_notes", clear_thread_note)
 register_thread_purge_hook("thread_state", thread_state_manager.cleanup_thread)
 # DA1-15 (DEEP-219): async drain hooks cancel+await live tasks on the event loop before purge.
-register_thread_drain_hook("thread_state", thread_state_manager.drain_thread_task)
-register_thread_drain_hook("thread_notes", drain_thread_note_task)
-register_thread_drain_hook("usage_tracker", usage_tracker.drain_thread_usage_task)
+# DEEP-230 (T-2.6): causal drain order — thread_state (10) drains before thread_notes (20),
+# which drains before usage_tracker (30); hooks run sequentially sharing one deadline.
+register_thread_drain_hook("thread_state", thread_state_manager.drain_thread_task, order=10)
+register_thread_drain_hook("thread_notes", drain_thread_note_task, order=20)
+register_thread_drain_hook("usage_tracker", usage_tracker.drain_thread_usage_task, order=30)
 
 # Configure logging format
 dynamic_log_level = getattr(logging, system_settings_manager.get_log_level(), logging.INFO)

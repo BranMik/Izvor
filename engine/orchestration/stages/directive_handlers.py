@@ -846,6 +846,32 @@ async def handle_slash_directives(
         ctx.agent_key = first_agent
         ctx.prompt = restored_prompt
         ctx.raw_text_cleaned = restored_prompt
+
+        # DEEP-224 (T-2.3): when /continue resumes a Gather (end_chain) speaker in a
+        # SCATTER_GATHER workflow, the resumed turn must run with the synthesis prompt and
+        # defer the round decrement to the unified scatter-gather driver (otherwise
+        # PostRecordStage resets remaining_agents to round_seq prematurely and Round 2's
+        # start_chain[0] opener gets scattered concurrently with the specialists).
+        import dataclasses
+
+        from core.models import OrchestrationMode
+        from config_store.agent_settings import get_orchestration_mode, get_sandwich_config
+        from prompts.builder import render_prompt_template
+
+        resume_wf_snap = thread_state_manager.get_workflow_snapshot(ctx.input.channel_id, ctx.input.thread_ts)
+        resume_mode = resume_wf_snap.get("mode") if resume_wf_snap else get_orchestration_mode()
+        if resume_mode in (OrchestrationMode.SCATTER_GATHER, "scatter_gather"):
+            resume_sandwich = resume_wf_snap.get("sandwich_config") if resume_wf_snap else get_sandwich_config()
+            resume_end_chain = (
+                resume_sandwich.get("end_chain", []) if isinstance(resume_sandwich, dict) else []
+            )
+            if first_agent in resume_end_chain:
+                ctx.input = dataclasses.replace(ctx.input, defer_round_decrement=True)
+                synthesis_prompt = render_prompt_template(
+                    "turn_directives", "scatter_gather_synthesis_prompt"
+                )
+                ctx.prompt = synthesis_prompt
+                ctx.raw_text_cleaned = synthesis_prompt
         ctx.was_explicit_target = False
         ctx.is_custom_flow = bool(snapshot.get("custom_flow"))
         ctx.is_open_debate = bool(snapshot.get("open_debate"))

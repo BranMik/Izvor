@@ -690,6 +690,12 @@ async def update_notes_for_thread(
                 # 5. Persist usable notes to data/thread_notes/ (IZVOR_THREAD_NOTES_DIR)
                 if formatted_text or formatted_conclusion_text:
                     try:
+                        # DEEP-230 (T-2.6): capture the erasure epoch BEFORE the off-loop
+                        # write so save_thread_notes_to_disk aborts if a GDPR erasure
+                        # lands between now and the write.
+                        from core.thread_locks import get_thread_erasure_epoch
+
+                        notes_epoch = get_thread_erasure_epoch(channel_id, thread_ts)
                         await asyncio.to_thread(
                             save_thread_notes_to_disk,
                             channel_id=channel_id,
@@ -697,6 +703,7 @@ async def update_notes_for_thread(
                             initial_prompt=initial_prompt,
                             live_notes_text=formatted_text,
                             conclusion_text=formatted_conclusion_text,
+                            expected_erasure_epoch=notes_epoch,
                         )
                     except Exception as disk_err:  # noqa: BLE001
                         logger.warning(

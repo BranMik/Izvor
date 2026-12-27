@@ -174,6 +174,13 @@ class ResolutionStage:
                 enabled=is_circuit_breaker_enabled(),
                 current_cost_usd=current_cost,
                 daily_budget_usd=daily_budget,
+                # DEEP-226 (T-2.5): exclude the isolated branch's own reservation so the
+                # branch does not double-count its own $0.05 against the threshold.
+                exclude_reservation_id=(
+                    f"{ctx.input.channel_id}:{ctx.input.thread_ts}:{ctx.agent_key}"
+                    if getattr(ctx.input, "isolated_branch", False)
+                    else None
+                ),
             )
         )
         if tripped:
@@ -222,6 +229,7 @@ class ResolutionStage:
                     accumulated_history=ctx.input.in_memory_history or [],
                     prompt_tokens=ctx.output.total_prompt_tokens,
                     completion_tokens=ctx.output.total_completion_tokens,
+                    isolated_branch=bool(getattr(ctx.input, "isolated_branch", False)),
                 )
                 turn_checkpoint_store.save_checkpoint(chk)
                 ctx.output.checkpoint_id = chk_id

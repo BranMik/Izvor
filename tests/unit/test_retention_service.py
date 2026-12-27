@@ -610,3 +610,55 @@ def test_da1_17_retention_prunes_old_invalid_settings_archives(tmp_path):
         assert fresh_file.exists()
     finally:
         startup_diagnostics.reset_paths()
+
+
+@pytest.mark.anyio
+async def test_deep230_causal_drain_hooks_run_sequentially_in_order(tmp_path):
+    """Positive (DEEP-230 / T-2.6): drain hooks run SEQUENTIALLY sorted by
+    (order, registration_index) — thread_state (10) completes before thread_notes (20)
+    starts, and thread_notes completes before usage_tracker (30) starts."""
+    import asyncio
+
+    from services import flat_history_recorder
+    from core.paths import set_downloads_dir_override
+    from services.retention_service import (
+        execute_gdpr_thread_erasure,
+        register_thread_drain_hook,
+        unregister_thread_drain_hook,
+    )
+
+    flat_history_recorder.configure_paths(tmp_path / "flat")
+    set_downloads_dir_override(tmp_path / "downloads")
+    cid, tts = "C_DEEP230_DRAIN", "1712346500.00666"
+    events: list[tuple[str, str]] = []
+
+    def _make_hook(name: str):
+        async def _hook(c: str, t: str, caller_task) -> None:
+            events.append(("start", name))
+            await asyncio.sleep(0.02)
+            events.append(("end", name))
+
+        return _hook
+
+    # Register in scrambled order; the (order, registration_index) sort must fix the sequence
+    register_thread_drain_hook("usage_tracker", _make_hook("usage_tracker"), order=30)
+    register_thread_drain_hook("thread_state", _make_hook("thread_state"), order=10)
+    register_thread_drain_hook("thread_notes", _make_hook("thread_notes"), order=20)
+    try:
+        result = await execute_gdpr_thread_erasure(cid, tts, actor={"type": "admin_user", "id": "U_ADMIN"})
+        assert result.is_complete is True
+        # Strict interleave proves sequential execution (asyncio.gather would interleave all starts first)
+        assert events == [
+            ("start", "thread_state"),
+            ("end", "thread_state"),
+            ("start", "thread_notes"),
+            ("end", "thread_notes"),
+            ("start", "usage_tracker"),
+            ("end", "usage_tracker"),
+        ]
+    finally:
+        unregister_thread_drain_hook("usage_tracker")
+        unregister_thread_drain_hook("thread_state")
+        unregister_thread_drain_hook("thread_notes")
+        flat_history_recorder.reset_paths()
+        set_downloads_dir_override(None)

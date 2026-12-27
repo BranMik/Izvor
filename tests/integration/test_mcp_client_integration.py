@@ -688,3 +688,112 @@ async def test_da1_05_windows_stdio_subprocess_is_in_job_and_terminates(tmp_path
         assert terminated, f"child pid {child_pid} did not terminate within 3s"
     finally:
         await mgr.shutdown()
+
+
+@pytest.mark.anyio
+async def test_deep223_caller_cancelled_mid_initialize_cleans_up_owner_task():
+    """Negative (DEEP-223 / T-2.2): cancelling the caller task while `await ready_fut` is
+    still blocked in session.initialize() must propagate CancelledError, run the transport
+    context manager's __aexit__ on the OWNER task (anyio cancel-scope affinity), finish the
+    owner task, and leave zero 'mcp-session:*' tasks behind."""
+    _da405_server_config()
+    mgr = McpClientManager()
+
+    init_started = asyncio.Event()
+    never_set = asyncio.Event()
+    aexit_task_names: list[str] = []
+    owner_task_ref: list[asyncio.Task] = []
+
+    session = MagicMock()
+
+    async def _blocking_initialize():
+        init_started.set()
+        await never_set.wait()  # blocks until the owner task is cancelled
+        return None
+
+    session.initialize = _blocking_initialize
+
+    @asynccontextmanager
+    async def slow_transport_factory(server_name, server_cfg):
+        # The factory is entered on the dedicated owner task, not the caller's.
+        owner_task_ref.append(asyncio.current_task())
+        try:
+            yield session
+        finally:
+            aexit_task_names.append(asyncio.current_task().get_name())
+
+    mgr.configure_transport_factory(slow_transport_factory)
+    try:
+        caller = asyncio.create_task(
+            mgr.discover_server_tools("github", force_refresh=True), name="caller-deep223"
+        )
+        await asyncio.wait_for(init_started.wait(), timeout=5.0)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+        # The owner task was cancelled and its AsyncExitStack unwound on the owner task itself
+        assert owner_task_ref, "transport factory never entered"
+        owner_task = owner_task_ref[0]
+        assert owner_task.get_name() == "mcp-session:github"
+        assert owner_task.done() is True
+        assert aexit_task_names == ["mcp-session:github"]
+        # Zero leaked mcp-session tasks and zero stale cached sessions
+        remaining_mcp_tasks = [t for t in asyncio.all_tasks() if t.get_name().startswith("mcp-session:")]
+        assert remaining_mcp_tasks == []
+        assert len(mgr._sessions) == 0
+    finally:
+        await mgr.shutdown()
+        mgr.reset_transport_factory()
+
+
+@pytest.mark.anyio
+async def test_deep223_subsequent_connect_after_cancelled_initialize_succeeds():
+    """Positive (DEEP-223 / T-2.2): after a caller-cancelled connect attempt, a follow-up
+    connect on the same server_name succeeds cleanly with no stale _sessions entries."""
+    _da405_server_config()
+    mgr = McpClientManager()
+
+    init_started = asyncio.Event()
+    never_set = asyncio.Event()
+
+    blocked_session = MagicMock()
+
+    async def _blocking_initialize():
+        init_started.set()
+        await never_set.wait()
+        return None
+
+    blocked_session.initialize = _blocking_initialize
+
+    @asynccontextmanager
+    async def slow_transport_factory(server_name, server_cfg):
+        yield blocked_session
+
+    mgr.configure_transport_factory(slow_transport_factory)
+    caller = asyncio.create_task(mgr.discover_server_tools("github", force_refresh=True))
+    await asyncio.wait_for(init_started.wait(), timeout=5.0)
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    assert len(mgr._sessions) == 0
+
+    # Swap in a healthy transport and reconnect on the same server name
+    ok_session = MagicMock()
+    ok_session.initialize = AsyncMock()
+    ok_session.list_tools = AsyncMock(return_value=MagicMock(tools=[]))
+
+    @asynccontextmanager
+    async def ok_transport_factory(server_name, server_cfg):
+        yield ok_session
+
+    try:
+        mgr.configure_transport_factory(ok_transport_factory)
+        tools = await mgr.discover_server_tools("github", force_refresh=True)
+        assert tools == []
+        assert ok_session.initialize.await_count == 1
+        assert "github" in mgr._sessions
+        assert len(mgr._sessions) == 1  # exactly one live entry, no stale duplicates
+    finally:
+        await mgr.shutdown()
+        mgr.reset_transport_factory()

@@ -913,7 +913,10 @@ class ThreadStateManager:
                 status="active",
                 stop_requested=0,
                 stop_snapshot=None,
-                remaining_agents=json.dumps(remaining_after) if remaining_after else None,
+                # DEEP-222 (T-2.1): persist "[]" (not NULL) when the final speaker is resumed so
+                # ContextPrepStage never treats SQL NULL as uninitialized and falls back to
+                # get_initial_agents() (which would re-run the whole panel).
+                remaining_agents=json.dumps(remaining_after),
                 rounds=max(0, int(restored_rounds)),
                 round_sequence=json.dumps(snapshot.get("round_sequence") or []),
                 custom_flow=1 if snapshot.get("custom_flow") else 0,

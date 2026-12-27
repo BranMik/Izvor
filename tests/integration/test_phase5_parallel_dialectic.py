@@ -925,3 +925,139 @@ async def test_scatter_gather_wave1_hitl_halt_prunes_only_wave1_branches():
         if orig_sandwich:
             set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False)
         thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_deep224_multi_wave_hitl_resume_runs_isolated_branch_then_wave1_then_gather():
+    """Positive (DEEP-224 / T-2.3): Wave 0 pauses on HITL; on resume via
+    continue_discussion_from_turn_result the resumed Wave-0 branch runs with
+    isolated_branch=True (nomination tags stripped by PostRecordStage), the remaining Wave 1
+    executes, and the end_chain Gather agent executes with the scatter_gather_synthesis_prompt."""
+    from unittest.mock import MagicMock
+
+    from core.config import set_internal_revisor_enabled_override
+    from core.domain import TurnCheckpoint
+    from core.llm_utils import configure_llm_completion_fn, reset_llm_completion_fn
+    from orchestration.agent_router import continue_discussion_from_turn_result
+    from orchestration.discussion_loop import DiscussionLoop
+    from orchestration.turn_pipeline import TurnPipeline
+    from services.slack.messages import configure_post_agent_response, reset_post_agent_response
+
+    set_internal_revisor_enabled_override(False)
+    ch, ts = "C_DEEP224_WAVE", "1700020001.0001"
+    orig_mode = get_orchestration_mode()
+    orig_sandwich = get_sandwich_config()
+    thread_state_manager.cleanup_thread(ch, ts)
+
+    async def _noop_sleep(_sec: float) -> None:
+        return None
+
+    async def _capture_post(channel_id, thread_ts, text, username, icon_url=None, blocks=None):
+        return {"ok": True, "ts": "920.1"}
+
+    # The LLM always appends a nomination tag — PostRecordStage must strip it on the
+    # isolated branch resume (proving ctx.input.isolated_branch was restored from the checkpoint).
+    async def _mock_llm(*args, **kwargs):
+        return MagicMock(
+            choices=[MagicMock(message=MagicMock(content="Branch output. /[agent-10003]", tool_calls=None))],
+            usage=MagicMock(prompt_tokens=8, completion_tokens=4),
+        )
+
+    try:
+        set_orchestration_mode("scatter_gather", save=False)
+        set_sandwich_config(["agent-10001"], ["agent-10006"], save=False)
+        thread_state_manager.set_remaining_agents(ch, ts, ["agent-10002", "agent-10003", "agent-10006"])
+        # Two ordered waves: wave 0 = [agent-10002], wave 1 = [agent-10003]
+        thread_state_manager.set_skill_priority_tiers(ch, ts, [["agent-10002"], ["agent-10003"]])
+        gen = thread_state_manager.get_generation(ch, ts)
+
+        # Wave-0 checkpoint persisted with isolated_branch=True (schema v18), exactly as the
+        # real ToolLoopRunner.save_execution_checkpoint now does for scatter branches.
+        chk = TurnCheckpoint(
+            checkpoint_id="chk_deep224_w0",
+            session_id=f"{ch}:{ts}",
+            channel_id=ch,
+            thread_ts=ts,
+            agent_key="agent-10002",
+            pause_reason="hitl",
+            messages=[{"role": "user", "content": "approve please"}],
+            accumulated_history=[{"role": "user", "content": "Topic"}],
+            my_generation=gen,
+            initiator_user_id="U_USER",
+            isolated_branch=True,
+            expires_at=time.time() + 3600.0,
+        )
+        turn_checkpoint_store.save_checkpoint(chk)
+
+        loop_calls: list[dict] = []
+
+        async def _exec(**kwargs):
+            target = kwargs.get("target_agent_override") or "agent-10001"
+            loop_calls.append(
+                {
+                    "target": target,
+                    "raw_text": kwargs.get("raw_text"),
+                    "isolated_branch": bool(kwargs.get("isolated_branch", False)),
+                }
+            )
+            if target == "agent-10001":
+                return {"ok": True, "agent_key": "agent-10001", "displayname": "Architect", "final_text": "Frame"}
+            if target == "agent-10002":
+                return {
+                    "ok": True,
+                    "agent_key": "agent-10002",
+                    "displayname": "SpecB",
+                    "waiting_hitl": True,
+                    "halted": True,
+                    "checkpoint_id": chk.checkpoint_id,
+                    "final_text": "SpecB paused",
+                }
+            return {"ok": True, "agent_key": target, "displayname": target, "final_text": f"Done by {target}"}
+
+        loop = DiscussionLoop(turn_executor=_exec, sleep_fn=_noop_sleep)
+        with patch("orchestration.discussion_loop.fetch_thread_history", AsyncMock(return_value=[])):
+            pause_res = await loop.run(channel_id=ch, thread_ts=ts, initial_raw_text="Topic")
+        assert pause_res.get("waiting_hitl") is True
+        # Wave 0 halted on its checkpoint: wave 1 + gather stay queued, thread paused
+        assert thread_state_manager.get_remaining_agents(ch, ts) == ["agent-10003", "agent-10006"]
+        assert thread_state_manager.discussion.is_paused(ch, ts) is True
+        saved = turn_checkpoint_store.get_checkpoint(chk.checkpoint_id)
+        assert saved is not None and saved.isolated_branch is True  # v18 round-trip
+
+        # Resume the Wave-0 branch through the REAL TurnPipeline
+        configure_llm_completion_fn(_mock_llm)
+        configure_post_agent_response(_capture_post)
+        pipeline = TurnPipeline(llm_executor=AsyncMock(side_effect=_mock_llm), slack_poster=_capture_post)
+        turn_res = await pipeline.resume_from_checkpoint(checkpoint=chk, tool_result="approved", user_id="U_ADMIN")
+        assert isinstance(turn_res, dict) and turn_res.get("agent_key") == "agent-10002"
+        # DEEP-224: the resumed branch ran with isolated_branch=True -> nomination tag stripped
+        final_text = turn_res.get("final_text") or ""
+        assert "/[agent-10003]" not in final_text
+        assert "Branch output." in final_text
+
+        # Continue the discussion from the resumed turn result through the REAL resume path of run()
+        loop_calls.clear()
+        with patch("orchestration.agent_router.process_and_respond", _exec):
+            await continue_discussion_from_turn_result(
+                channel_id=ch,
+                thread_ts=ts,
+                turn_res=turn_res,
+                user_id="U_ADMIN",
+                accumulated_history=[{"role": "user", "content": "Topic"}],
+            )
+        targets = [c["target"] for c in loop_calls]
+        assert "agent-10003" in targets  # remaining Wave 1 executed
+        assert targets[-1] == "agent-10006"  # end_chain Gather executed last
+        gather_call = next(c for c in loop_calls if c["target"] == "agent-10006")
+        assert "Synthesize the parallel specialist perspectives" in (gather_call["raw_text"] or "")
+        # Wave-1 branch ran as an isolated scatter branch; the Gather turn is not isolated
+        wave1_call = next(c for c in loop_calls if c["target"] == "agent-10003")
+        assert wave1_call["isolated_branch"] is True
+        assert gather_call["isolated_branch"] is False
+    finally:
+        reset_llm_completion_fn()
+        reset_post_agent_response()
+        set_orchestration_mode(orig_mode, save=False)
+        if orig_sandwich:
+            set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False)
+        thread_state_manager.cleanup_thread(ch, ts)

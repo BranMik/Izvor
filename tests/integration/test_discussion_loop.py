@@ -294,3 +294,121 @@ async def test_da1_09_loop_stop_exit_preserves_stop_generation_override_and_modi
         assert thread_state_manager.get_max_words(ch, ts) == 50
     finally:
         thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_deep224_gather_phase_stop_continue_resumes_synth_then_round2_opener():
+    """Positive (DEEP-224 / T-2.3): interrupting Synth1 in a 2-round SCATTER_GATHER workflow and
+    running /continue resumes Synth1 with the scatter_gather_synthesis_prompt (plus deferred
+    round decrement), runs the remaining Synth2, and starts Round 2 sequentially with
+    start_chain[0] before scattering the middle specialists (start_chain[0] is never scattered)."""
+    from unittest.mock import AsyncMock, patch
+
+    from config_store.agent_settings import (
+        get_orchestration_mode,
+        get_sandwich_config,
+        get_workflow_snapshot,
+        set_orchestration_mode,
+        set_sandwich_config,
+    )
+    from core.models import ExtractedIntent
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+    from orchestration.turn_pipeline import TurnContext, TurnPipeline
+
+    ch = "C_DEEP224_GATHER"
+    ts = "2000.0001"
+    orig_mode = get_orchestration_mode()
+    orig_sandwich = get_sandwich_config()
+    thread_state_manager.cleanup_thread(ch, ts)
+    try:
+        set_orchestration_mode("scatter_gather", save=False)
+        set_sandwich_config(["agent-10001"], ["agent-10006", "agent-10007"], save=False)
+        # Mid-Gather state: scatter waves done, Synth1 (agent-10006) in flight, Synth2 queued
+        thread_state_manager.set_remaining_agents(ch, ts, ["agent-10006", "agent-10007"])
+        thread_state_manager.set_rounds(ch, ts, 2)
+        thread_state_manager.set_round_sequence(
+            ch, ts, ["agent-10001", "agent-10002", "agent-10003", "agent-10006", "agent-10007"]
+        )
+        thread_state_manager.set_initial_prompt(ch, ts, "Topic")
+        thread_state_manager.set_active_prompt(ch, ts, "Topic")
+        thread_state_manager.set_workflow_snapshot(ch, ts, get_workflow_snapshot())
+        thread_state_manager.mark_agent_in_flight(ch, ts, "agent-10006")
+
+        # /stop captures the resumable snapshot with the Gather speakers queued
+        thread_state_manager.request_stop(ch, ts)
+        snapshot = thread_state_manager.get_stop_snapshot(ch, ts)
+        assert snapshot is not None
+        assert snapshot["remaining_agents"] == ["agent-10006", "agent-10007"]
+        assert snapshot["rounds"] == 2
+
+        # /continue through the real ValidationStage
+        pipeline = TurnPipeline(files_fetcher=AsyncMock(return_value=[]), history_fetcher=AsyncMock(return_value=[]))
+        pipeline.post_system_message_fn = AsyncMock()
+        configure_intent_extractor(lambda text, **kwargs: ExtractedIntent())
+        try:
+            ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="<@U_BOT> /continue", user_id="U_USER")
+            ctx.my_generation = thread_state_manager.get_generation(ch, ts)
+            res = await pipeline.validation_stage.stage_validate_and_parse(ctx)
+        finally:
+            reset_intent_extractor()
+        assert res is None
+        assert ctx.resumed_from_stop is True
+        assert ctx.agent_key == "agent-10006"
+        # DEEP-224: a Gather-phase /continue resume gets the synthesis prompt + deferred round decrement
+        assert ctx.input.defer_round_decrement is True
+        assert ctx.prompt.startswith("Synthesize the parallel specialist perspectives")
+        assert thread_state_manager.get_remaining_agents(ch, ts) == ["agent-10007"]
+        assert thread_state_manager.get_rounds(ch, ts) == 2
+
+        # The resumed Synth1 turn completes; continue the loop from its result (resume path of run())
+        turn_res = {
+            "ok": True,
+            "agent_key": "agent-10006",
+            "displayname": "Synth1",
+            "final_text": "Synth1 conclusion",
+            "resumed_from_stop": True,
+        }
+        calls: list[dict] = []
+
+        async def _exec(**kwargs):
+            target = kwargs.get("target_agent_override")
+            if target is None:
+                # Mimic ValidationStage: the queue head speaks on a fresh turn
+                rem = thread_state_manager.get_remaining_agents(ch, ts)
+                target = rem[0] if rem else "agent-10001"
+                thread_state_manager.pop_remaining_agent(ch, ts)
+            calls.append(
+                {
+                    "target": target,
+                    "raw_text": kwargs.get("raw_text"),
+                    "isolated": bool(kwargs.get("isolated_branch", False)),
+                }
+            )
+            return {"ok": True, "agent_key": target, "displayname": target, "final_text": f"Out from {target}"}
+
+        loop = DiscussionLoop(turn_executor=_exec)
+        with patch("orchestration.discussion_loop.fetch_thread_history", AsyncMock(return_value=[])):
+            await loop.run(
+                channel_id=ch,
+                thread_ts=ts,
+                initial_turn_res=turn_res,
+                accumulated_history=[{"role": "user", "content": "Topic"}],
+                max_turns=20,
+            )
+        targets = [c["target"] for c in calls]
+        # Remaining Gather speaker Synth2 ran with the synthesis prompt
+        assert "agent-10007" in targets
+        synth2_call = next(c for c in calls if c["target"] == "agent-10007")
+        assert "Synthesize the parallel specialist perspectives" in (synth2_call["raw_text"] or "")
+        # Round 2 started sequentially with start_chain[0] (agent-10001) right after the Gather ...
+        assert targets[0] == "agent-10007"  # resumed Gather phase first
+        assert targets[1] == "agent-10001"  # Round 2 opener is sequential
+        # ... and start_chain[0] was never scattered as a parallel branch
+        scattered = [c["target"] for c in calls if c["isolated"]]
+        assert "agent-10001" not in scattered
+        assert set(scattered) == {"agent-10002", "agent-10003"}
+    finally:
+        set_orchestration_mode(orig_mode, save=False)
+        if orig_sandwich:
+            set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False)
+        thread_state_manager.cleanup_thread(ch, ts)

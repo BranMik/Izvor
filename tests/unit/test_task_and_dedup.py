@@ -130,3 +130,60 @@ async def test_da1_12_thread_ingress_lock_serializes_concurrent_holders():
         assert order in (["a-in", "a-out", "b-in", "b-out"], ["b-in", "b-out", "a-in", "a-out"])
     finally:
         reset_thread_ingress_locks()
+
+
+@pytest.mark.anyio
+async def test_deep230_erased_event_tombstone_blocks_retry_replay_and_pii(tmp_path):
+    """Negative (DEEP-230 / T-2.6): after forget_thread, the raw PII-bearing event_id is gone
+    from event_dedup, an opaque SHA-256 tombstone row remains (channel/thread NULLed), and a
+    Slack X-Slack-Retry-Num replay of the same event still dedups (claim returns False)."""
+    from adapters.slack.events import PROCESSED_EVENTS
+    from core.database import get_connection
+    from core.paths import set_downloads_dir_override
+    from core.thread_locks import make_erased_event_tombstone_id
+    from services import flat_history_recorder, thread_notes_writer
+    from services.retention_service import forget_thread
+
+    cid, tts = "C1", "1700.001"
+    event_id = "C1:1700.001"
+    tombstone = make_erased_event_tombstone_id(event_id)
+
+    flat_history_recorder.configure_paths(tmp_path / "flat")
+    thread_notes_writer.configure_paths(thread_notes_dir=tmp_path / "notes")
+    set_downloads_dir_override(tmp_path / "downloads")
+    try:
+        claimed = await PROCESSED_EVENTS.claim_event_async(event_id, thread_ts=tts)
+        assert claimed is True
+        # Sanity: an immediate duplicate claim is rejected
+        assert await PROCESSED_EVENTS.claim_event_async(event_id, thread_ts=tts) is False
+
+        result = forget_thread(cid, tts)
+        assert result.is_complete is True
+
+        with get_connection() as conn:
+            scoped = conn.execute(
+                "SELECT COUNT(*) AS n FROM event_dedup WHERE channel_id = ? AND thread_ts = ?",
+                (cid, tts),
+            ).fetchone()
+            assert scoped["n"] == 0  # zero thread-scoped rows remain
+            raw = conn.execute(
+                "SELECT COUNT(*) AS n FROM event_dedup WHERE event_id = ?", (event_id,)
+            ).fetchone()
+            assert raw["n"] == 0  # raw PII-bearing event_id hard-gone
+            tomb = conn.execute(
+                "SELECT event_id, channel_id, thread_ts FROM event_dedup WHERE event_id = ?",
+                (tombstone,),
+            ).fetchone()
+            assert tomb is not None  # opaque tombstone remains for dedup
+            assert tomb["channel_id"] is None and tomb["thread_ts"] is None
+            assert event_id not in tomb["event_id"]  # raw id not recoverable from the hash
+
+        # Slack retry replay of the erased event is still a duplicate (tombstone hit)
+        assert await PROCESSED_EVENTS.claim_event_async(event_id, thread_ts=tts) is False
+        assert event_id in PROCESSED_EVENTS  # __contains__ honors the tombstone too
+    finally:
+        PROCESSED_EVENTS.pop(event_id)
+        PROCESSED_EVENTS.pop(tombstone)
+        flat_history_recorder.reset_paths()
+        thread_notes_writer.reset_paths()
+        set_downloads_dir_override(None)

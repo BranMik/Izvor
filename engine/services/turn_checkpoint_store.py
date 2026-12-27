@@ -69,8 +69,8 @@ class TurnCheckpointStore:
                         active_tools_json, skills_used_json, token_mapping_json,
                         accumulated_history_json, prompt_tokens, completion_tokens,
                         status, prompt, my_generation, created_at, expires_at,
-                        initiator_user_id, intermediate_msg_ts
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        initiator_user_id, intermediate_msg_ts, isolated_branch
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(checkpoint_id) DO UPDATE SET
                         session_id = excluded.session_id,
                         channel_id = excluded.channel_id,
@@ -92,7 +92,8 @@ class TurnCheckpointStore:
                         created_at = excluded.created_at,
                         expires_at = excluded.expires_at,
                         initiator_user_id = excluded.initiator_user_id,
-                        intermediate_msg_ts = excluded.intermediate_msg_ts;
+                        intermediate_msg_ts = excluded.intermediate_msg_ts,
+                        isolated_branch = excluded.isolated_branch;
                     """,
                     (
                         checkpoint.checkpoint_id,
@@ -117,6 +118,7 @@ class TurnCheckpointStore:
                         checkpoint.expires_at,
                         checkpoint.initiator_user_id,
                         checkpoint.intermediate_msg_ts,
+                        1 if checkpoint.isolated_branch else 0,
                     ),
                 )
             logger.info(
@@ -133,6 +135,7 @@ class TurnCheckpointStore:
         raw_gen = row["my_generation"] if "my_generation" in row_keys else None
         raw_init = row["initiator_user_id"] if "initiator_user_id" in row_keys else None
         raw_mid = row["intermediate_msg_ts"] if "intermediate_msg_ts" in row_keys else None
+        raw_iso = row["isolated_branch"] if "isolated_branch" in row_keys else 0
         return TurnCheckpoint(
             checkpoint_id=row["checkpoint_id"],
             session_id=row["session_id"],
@@ -154,6 +157,7 @@ class TurnCheckpointStore:
             my_generation=int(raw_gen) if raw_gen is not None else None,
             initiator_user_id=str(raw_init) if raw_init else None,
             intermediate_msg_ts=str(raw_mid) if raw_mid else None,
+            isolated_branch=bool(raw_iso),
             created_at=float(row["created_at"]),
             expires_at=float(row["expires_at"]),
         )
@@ -172,19 +176,38 @@ class TurnCheckpointStore:
             logger.debug(f"[CHECKPOINT] Failed reading checkpoint {checkpoint_id}: {e}")
         return None
 
-    def get_checkpoint_by_hitl_request(self, hitl_request_id: str) -> TurnCheckpoint | None:
-        """Retrieves an active checkpoint associated with a specific HITL approval request."""
+    def get_checkpoint_by_hitl_request(
+        self,
+        hitl_request_id: str,
+        *,
+        include_expired: bool = False,
+    ) -> TurnCheckpoint | None:
+        """Retrieves an active checkpoint associated with a specific HITL approval request.
+
+        DEEP-225 (T-2.4): with ``include_expired=True`` the expiry filter is dropped so
+        callers can still find (and abandon) a paired checkpoint whose hitl_approvals
+        row already expired."""
         now = time.time()
         try:
             with get_connection() as conn:
-                row = conn.execute(
-                    """
-                    SELECT * FROM turn_checkpoints
-                    WHERE hitl_request_id = ? AND status IN ('PENDING', 'ACTIVE') AND expires_at > ?
-                    ORDER BY created_at DESC LIMIT 1;
-                    """,
-                    (hitl_request_id, now),
-                ).fetchone()
+                if include_expired:
+                    row = conn.execute(
+                        """
+                        SELECT * FROM turn_checkpoints
+                        WHERE hitl_request_id = ? AND status IN ('PENDING', 'ACTIVE')
+                        ORDER BY created_at DESC LIMIT 1;
+                        """,
+                        (hitl_request_id,),
+                    ).fetchone()
+                else:
+                    row = conn.execute(
+                        """
+                        SELECT * FROM turn_checkpoints
+                        WHERE hitl_request_id = ? AND status IN ('PENDING', 'ACTIVE') AND expires_at > ?
+                        ORDER BY created_at DESC LIMIT 1;
+                        """,
+                        (hitl_request_id, now),
+                    ).fetchone()
                 if row:
                     return self._row_to_checkpoint(row)
         except Exception as e:  # noqa: BLE001
@@ -632,6 +655,41 @@ class TurnCheckpointStore:
                 return cur.rowcount
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[CHECKPOINT] Failed abandoning thread checkpoints for {channel_id}:{thread_ts}: {e}")
+            return 0
+
+    def abandon_checkpoints_for_hitl_requests(
+        self,
+        request_ids: list[str],
+        *,
+        conn: Any = None,
+    ) -> int:
+        """DEEP-225 (T-2.4): marks PENDING/ACTIVE checkpoints tied to the given HITL request
+        ids as ABANDONED and redacts their payload columns, so an expired hitl_approvals row
+        never leaves a paired turn_checkpoint ACTIVE (which would deadlock sibling resumption).
+        Runs inside the caller's transaction when ``conn`` is provided."""
+        if not request_ids:
+            return 0
+
+        def _abandon(c: Any) -> int:
+            placeholders = ", ".join("?" for _ in request_ids)
+            cur = c.execute(
+                f"""
+                UPDATE turn_checkpoints
+                SET status = 'ABANDONED', claimed_at = NULL, messages_json = '[]', accumulated_history_json = '[]',
+                    pending_tool_call_json = '{{}}', token_mapping_json = '{{}}', prompt = ''
+                WHERE hitl_request_id IN ({placeholders}) AND status IN ('PENDING', 'ACTIVE');
+                """,
+                tuple(request_ids),
+            )
+            return cur.rowcount
+
+        try:
+            if conn is not None:
+                return _abandon(conn)
+            with get_db_transaction(immediate=True) as own_conn:
+                return _abandon(own_conn)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[CHECKPOINT] Failed abandoning checkpoints for HITL requests {request_ids}: {e}")
             return 0
 
     def prune_expired(self) -> int:

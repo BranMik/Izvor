@@ -48,14 +48,30 @@ def unregister_thread_purge_hook(name: str) -> None:
 
 # DA1-15 (DEEP-219): async drain hooks run on the event loop BEFORE the worker-thread
 # DB/file purge so live satellite/owner tasks are cancelled and awaited before deletion.
+# DEEP-230 (T-2.6): hooks carry a causal ``order`` (lower runs first) plus a registration
+# index as tie-breaker, and run SEQUENTIALLY (not via asyncio.gather) so each drain
+# stage completes before the next starts.
 _drain_hooks_lock = threading.Lock()
-_thread_drain_hooks: dict[str, Callable[[str, str, Any | None], Awaitable[None]]] = {}
+_thread_drain_hooks: dict[str, tuple[int, int, Callable[[str, str, Any | None], Awaitable[None]]]] = {}
+_drain_hook_registration_counter = 0
 
 
-def register_thread_drain_hook(name: str, hook: Callable[[str, str, Any | None], Awaitable[None]]) -> None:
-    """Registers an async drain callback invoked on the event loop inside execute_gdpr_thread_erasure."""
+def register_thread_drain_hook(
+    name: str,
+    hook: Callable[[str, str, Any | None], Awaitable[None]],
+    *,
+    order: int = 50,
+) -> None:
+    """Registers an async drain callback invoked on the event loop inside execute_gdpr_thread_erasure.
+
+    DEEP-230 (T-2.6): drain hooks run sequentially sorted by ``(order, registration_index)``
+    so causal dependencies hold (e.g. thread_state order=10 before thread_notes order=20
+    before usage_tracker order=30).
+    """
+    global _drain_hook_registration_counter
     with _drain_hooks_lock:
-        _thread_drain_hooks[name] = hook
+        _drain_hook_registration_counter += 1
+        _thread_drain_hooks[name] = (int(order), _drain_hook_registration_counter, hook)
 
 
 def unregister_thread_drain_hook(name: str) -> None:
@@ -409,6 +425,13 @@ def forget_thread(channel_id: str, thread_ts: str, *, caller_task: Any | None = 
         "turn_traces",
     ]
 
+    # DEEP-230 (T-2.6): bump the erasure epoch FIRST so any in-flight disk writer that
+    # captured the old epoch aborts (writes zero bytes) instead of re-creating files
+    # after the purge. The epoch lives in L1 core.thread_locks.
+    from core.thread_locks import bump_thread_erasure_epoch, get_thread_io_lock
+
+    bump_thread_erasure_epoch(cid, tts)
+
     try:
         with get_db_transaction(immediate=True) as conn:
             for tbl in tables:
@@ -417,79 +440,107 @@ def forget_thread(channel_id: str, thread_ts: str, *, caller_task: Any | None = 
                     (cid, tts),
                 )
                 purged_counts[tbl] = cur.rowcount
+            # DEEP-230 (T-2.6): replace PII-bearing event_dedup rows with opaque SHA-256
+            # tombstones (channel_id/thread_ts NULLed) instead of hard-deleting them, so
+            # Slack X-Slack-Retry-Num retries still dedup but the raw event_id is gone.
+            from core.thread_locks import make_erased_event_tombstone_id
+
+            event_rows = conn.execute(
+                "SELECT event_id, received_at FROM event_dedup WHERE channel_id = ? AND thread_ts = ?;",
+                (cid, tts),
+            ).fetchall()
+            tombstoned = 0
+            for ev_row in event_rows:
+                ev_id = str(ev_row["event_id"])
+                received_at = float(ev_row["received_at"])
+                conn.execute(
+                    "DELETE FROM event_dedup WHERE event_id = ?;",
+                    (ev_id,),
+                )
+                conn.execute(
+                    "INSERT OR IGNORE INTO event_dedup (event_id, received_at, channel_id, thread_ts) VALUES (?, ?, NULL, NULL);",
+                    (make_erased_event_tombstone_id(ev_id), received_at),
+                )
+                tombstoned += 1
             cur = conn.execute(
-                "DELETE FROM event_dedup WHERE event_id = ? OR (channel_id = ? AND thread_ts = ?);",
-                (thread_identifier, cid, tts),
+                "DELETE FROM event_dedup WHERE event_id = ?;",
+                (thread_identifier,),
             )
-            purged_counts["event_dedup"] = cur.rowcount
+            purged_counts["event_dedup"] = tombstoned + cur.rowcount
     except Exception as e:
         logger.error(f"[RETENTION] Database error during forget_thread for {thread_identifier}: {e}")
         raise
 
-    # Remove flat history file(s) (strictly channel-scoped)
+    # Remove flat history file(s) (strictly channel-scoped) — under the per-thread I/O lock so
+    # a concurrent epoch-guarded writer cannot interleave with the erasure (DEEP-230 / T-2.6).
     flat_history_deleted = 0
     try:
         from services.flat_history_recorder import get_flat_histories_dir
 
-        flat_dir = get_flat_histories_dir()
-        if flat_dir.exists():
-            expected_cid_hdr = f"**Channel ID:** `{cid}`"
-            expected_ts_hdr = f"**Thread TS:** `{tts}`"
-            file_errors: list[str] = []
-            for p in list(flat_dir.glob("*.md")):
-                try:
-                    content = p.read_text(encoding="utf-8", errors="ignore")
-                    if expected_cid_hdr in content and expected_ts_hdr in content:
-                        p.unlink(missing_ok=True)
-                        flat_history_deleted += 1
-                except OSError as fe:
-                    logger.warning(f"[RETENTION] Error processing flat history file {p.name} for {thread_identifier}: {fe}")
-                    file_errors.append(f"{p.name}: {_format_purge_error(fe, max_len=120)}")
-            if file_errors:
-                errors["flat_histories"] = "; ".join(file_errors)[:500]
+        with get_thread_io_lock(cid, tts):
+            flat_dir = get_flat_histories_dir()
+            if flat_dir.exists():
+                expected_cid_hdr = f"**Channel ID:** `{cid}`"
+                expected_ts_hdr = f"**Thread TS:** `{tts}`"
+                file_errors: list[str] = []
+                for p in list(flat_dir.glob("*.md")):
+                    try:
+                        content = p.read_text(encoding="utf-8", errors="ignore")
+                        if expected_cid_hdr in content and expected_ts_hdr in content:
+                            p.unlink(missing_ok=True)
+                            flat_history_deleted += 1
+                    except OSError as fe:
+                        logger.warning(f"[RETENTION] Error processing flat history file {p.name} for {thread_identifier}: {fe}")
+                        file_errors.append(f"{p.name}: {_format_purge_error(fe, max_len=120)}")
+                if file_errors:
+                    errors["flat_histories"] = "; ".join(file_errors)[:500]
     except OSError as fe:
         logger.warning(f"[RETENTION] Error scanning flat histories dir for {thread_identifier}: {fe}")
         errors["flat_histories"] = _format_purge_error(fe)
     purged_counts["flat_histories"] = flat_history_deleted
 
-    # Remove thread notes file(s) (strictly channel-scoped)
+    # Remove thread notes file(s) (strictly channel-scoped) — under the per-thread I/O lock
+    # (DEEP-230 / T-2.6).
     thread_notes_deleted = 0
     try:
         from services.thread_notes_writer import get_thread_notes_dir
 
-        notes_dir = get_thread_notes_dir()
-        if notes_dir.exists():
-            cid_hdrs = (f"**Channel ID**: `{cid}`", f"**Channel ID:** `{cid}`")
-            ts_hdrs = (f"**Thread Timestamp**: `{tts}`", f"**Thread Timestamp:** `{tts}`")
-            file_errors = []
-            for p in list(notes_dir.glob("*.md")):
-                try:
-                    content = p.read_text(encoding="utf-8", errors="ignore")
-                    if any(h in content for h in cid_hdrs) and any(h in content for h in ts_hdrs):
-                        p.unlink(missing_ok=True)
-                        thread_notes_deleted += 1
-                except OSError as ne:
-                    logger.warning(f"[RETENTION] Error processing thread notes file {p.name} for {thread_identifier}: {ne}")
-                    file_errors.append(f"{p.name}: {_format_purge_error(ne, max_len=120)}")
-            if file_errors:
-                errors["thread_notes"] = "; ".join(file_errors)[:500]
+        with get_thread_io_lock(cid, tts):
+            notes_dir = get_thread_notes_dir()
+            if notes_dir.exists():
+                cid_hdrs = (f"**Channel ID**: `{cid}`", f"**Channel ID:** `{cid}`")
+                ts_hdrs = (f"**Thread Timestamp**: `{tts}`", f"**Thread Timestamp:** `{tts}`")
+                file_errors = []
+                for p in list(notes_dir.glob("*.md")):
+                    try:
+                        content = p.read_text(encoding="utf-8", errors="ignore")
+                        if any(h in content for h in cid_hdrs) and any(h in content for h in ts_hdrs):
+                            p.unlink(missing_ok=True)
+                            thread_notes_deleted += 1
+                    except OSError as ne:
+                        logger.warning(f"[RETENTION] Error processing thread notes file {p.name} for {thread_identifier}: {ne}")
+                        file_errors.append(f"{p.name}: {_format_purge_error(ne, max_len=120)}")
+                if file_errors:
+                    errors["thread_notes"] = "; ".join(file_errors)[:500]
     except OSError as ne:
         logger.warning(f"[RETENTION] Error scanning thread notes dir for {thread_identifier}: {ne}")
         errors["thread_notes"] = _format_purge_error(ne)
     purged_counts["thread_notes"] = thread_notes_deleted
 
-    # Remove thread-scoped downloaded attachments subdirectory
+    # Remove thread-scoped downloaded attachments subdirectory — under the per-thread I/O
+    # lock (DEEP-230 / T-2.6).
     downloads_deleted = 0
     try:
         from core.paths import get_downloads_dir
         from services.slack.files import get_thread_downloads_subdir
 
-        downloads_dir = get_downloads_dir().resolve()
-        subdir = get_thread_downloads_subdir(cid, tts, downloads_dir=downloads_dir)
-        if subdir.exists() and subdir.is_dir():
-            candidate_count = sum(1 for f in subdir.rglob("*") if f.is_file())
-            shutil.rmtree(subdir)
-            downloads_deleted = candidate_count
+        with get_thread_io_lock(cid, tts):
+            downloads_dir = get_downloads_dir().resolve()
+            subdir = get_thread_downloads_subdir(cid, tts, downloads_dir=downloads_dir)
+            if subdir.exists() and subdir.is_dir():
+                candidate_count = sum(1 for f in subdir.rglob("*") if f.is_file())
+                shutil.rmtree(subdir)
+                downloads_deleted = candidate_count
     except (OSError, PermissionError, ValueError) as de:
         logger.warning(f"[RETENTION] Error removing downloads subdir for {thread_identifier}: {de}")
         errors["downloads"] = _format_purge_error(de)
@@ -568,11 +619,46 @@ async def execute_gdpr_thread_erasure(
     tts = str(thread_ts).strip()
     target = f"{cid}:{tts}"
 
+    # DEEP-230 (T-2.6): serialize the whole erasure against ingress (new events / /stop)
+    # and sibling-resume locks so a concurrent dispatch or checkpoint resume cannot
+    # interleave with the purge. Locks come from L1 core.thread_locks.
+    from core.thread_locks import get_sibling_resume_lock, get_thread_ingress_lock
+
+    async with get_thread_ingress_lock(cid, tts):
+        async with get_sibling_resume_lock(cid, tts):
+            return await _execute_gdpr_thread_erasure_locked(
+                cid,
+                tts,
+                target=target,
+                actor=actor,
+                caller_task=caller_task,
+                drain_timeout=drain_timeout,
+            )
+
+
+async def _execute_gdpr_thread_erasure_locked(
+    cid: str,
+    tts: str,
+    *,
+    target: str,
+    actor: dict[str, Any],
+    caller_task: Any | None,
+    drain_timeout: float,
+) -> ThreadPurgeResult:
+    """Inner body of execute_gdpr_thread_erasure, run while holding the thread ingress and
+    sibling-resume locks (DEEP-230 / T-2.6)."""
     # 1. Pre-purge event-loop drain of live owner/satellite tasks (continue-on-error).
+    #    DEEP-230 (T-2.6): hooks run SEQUENTIALLY in causal (order, registration_index)
+    #    order, sharing one monotonic deadline, instead of asyncio.gather in parallel.
     drain_errors: dict[str, str] = {}
     with _drain_hooks_lock:
-        hooks_snapshot = list(_thread_drain_hooks.items())
+        hooks_snapshot = sorted(
+            _thread_drain_hooks.items(),
+            key=lambda item: (item[1][0], item[1][1]),
+        )
     if hooks_snapshot:
+        deadline = time.monotonic() + drain_timeout
+
         async def _run_one(hook_name: str, hook_fn: Callable[[str, str, Any | None], Awaitable[None]]) -> None:
             try:
                 await hook_fn(cid, tts, caller_task)
@@ -580,10 +666,15 @@ async def execute_gdpr_thread_erasure(
                 drain_errors[f"drain:{hook_name}"] = _format_purge_error(exc)
 
         try:
-            await asyncio.wait_for(
-                asyncio.gather(*(_run_one(name, fn) for name, fn in hooks_snapshot)),
-                timeout=drain_timeout,
-            )
+            for name, (_order, _index, fn) in hooks_snapshot:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(f"Drain exceeded {drain_timeout}s")
+                # ensure_future: the hook runs as its own Task so awaiting it suspends this
+                # coroutine and lets already-scheduled live tasks start before we drain them
+                # (a bare wait_for(coro) would run the hook inline without ever yielding).
+                hook_task = asyncio.ensure_future(_run_one(name, fn))
+                await asyncio.wait_for(hook_task, timeout=remaining)
         except (asyncio.TimeoutError, TimeoutError):
             drain_errors["drain:timeout"] = f"TimeoutError: Drain exceeded {drain_timeout}s"
         except Exception as exc:  # noqa: BLE001

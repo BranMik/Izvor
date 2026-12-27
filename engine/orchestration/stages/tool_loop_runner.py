@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import sqlite3
+import time
 from typing import TYPE_CHECKING, Any
 
 import litellm
@@ -254,8 +255,14 @@ class ToolLoopRunner:
         pending_tool_call: dict[str, Any] | None = None,
         hitl_request_id: str | None = None,
         raise_on_error: bool = False,
+        expires_at: float | None = None,
     ) -> str:
-        """Persists a TurnCheckpoint when tool execution pauses for HITL or mid-turn budget guard."""
+        """Persists a TurnCheckpoint when tool execution pauses for HITL or mid-turn budget guard.
+
+        DEEP-225 (T-2.4): ``expires_at`` aligns the checkpoint TTL with the paired HITL approval
+        (600s) so an expired hitl_approvals row never leaves the checkpoint ACTIVE for ~24h.
+        DEEP-224 (T-2.3): ``isolated_branch`` is persisted (schema v18) so scatter branches
+        resume as isolated branches."""
         import uuid
 
         from core.domain import TurnCheckpoint
@@ -297,6 +304,8 @@ class ToolLoopRunner:
                 accumulated_history=ctx.input.in_memory_history or [],
                 prompt_tokens=ctx.output.total_prompt_tokens,
                 completion_tokens=ctx.output.total_completion_tokens,
+                isolated_branch=bool(getattr(ctx.input, "isolated_branch", False)),
+                expires_at=expires_at if expires_at is not None else (time.time() + 86400.0),
             )
             turn_checkpoint_store.save_checkpoint(chk)
             ctx.output.checkpoint_id = chk_id
@@ -571,6 +580,9 @@ class ToolLoopRunner:
                                             },
                                             hitl_request_id=req.request_id,
                                             raise_on_error=True,
+                                            # DEEP-225 (T-2.4): align the paired checkpoint TTL
+                                            # with the HITL approval (600s), not the 86400s default.
+                                            expires_at=req.expires_at,
                                         )
 
                                     try:

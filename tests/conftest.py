@@ -100,8 +100,28 @@ def _lazy_cleanup_thread_state(channel_id: str, thread_ts: str, *, skip_task=Non
     return thread_state_manager.cleanup_thread(channel_id, thread_ts, skip_task=skip_task)
 
 
+def _lazy_drain_thread_state(channel_id: str, thread_ts: str, caller_task=None):
+    from orchestration.thread_state import thread_state_manager
+
+    return thread_state_manager.drain_thread_task(channel_id, thread_ts, caller_task)
+
+
+def _lazy_drain_thread_note(channel_id: str, thread_ts: str, caller_task=None):
+    from agents.thread_notes_agent import drain_thread_note_task
+
+    return drain_thread_note_task(channel_id, thread_ts, caller_task)
+
+
+def _lazy_drain_thread_usage(channel_id: str, thread_ts: str, caller_task=None):
+    from agents.usage_agent import usage_tracker
+
+    return usage_tracker.drain_thread_usage_task(channel_id, thread_ts, caller_task)
+
+
 def _wire_default_ioc_hooks() -> None:
     """Wires default IoC hooks for tests without eagerly importing heavy runtime modules."""
+    from services.retention_service import register_thread_drain_hook
+
     set_audit_logger_hook(log_audit_event)
     set_secret_scanner_hook(scan_output_for_secrets)
     set_pii_masker_instance(pii_masker)
@@ -114,6 +134,11 @@ def _wire_default_ioc_hooks() -> None:
     register_thread_purge_hook("usage_tracker", _lazy_cleanup_thread_usage)
     register_thread_purge_hook("thread_notes", _lazy_clear_thread_note)
     register_thread_purge_hook("thread_state", _lazy_cleanup_thread_state)
+    # DEEP-230 (T-2.6): causal drain order mirroring main.py — thread_state (10) before
+    # thread_notes (20) before usage_tracker (30).
+    register_thread_drain_hook("thread_state", _lazy_drain_thread_state, order=10)
+    register_thread_drain_hook("thread_notes", _lazy_drain_thread_note, order=20)
+    register_thread_drain_hook("usage_tracker", _lazy_drain_thread_usage, order=30)
     skill_registry.ensure_loaded()
 
 
