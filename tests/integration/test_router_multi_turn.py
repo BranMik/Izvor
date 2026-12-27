@@ -765,3 +765,73 @@ async def test_process_and_respond_subsequent_prompt_resets_full_history():
     assert captured_messages[4] == {"role": "assistant", "content": "Reply 2"}
     assert captured_messages[5]["role"] == "user"
     assert "Tell me more" in captured_messages[5]["content"]
+
+
+# ---------- DEEP-229 (T-3.3): bot-trigger excluded-agent fallback removed from remaining_agents ----------
+
+
+@pytest.mark.anyio
+async def test_da229_bot_trigger_excluded_fallback_removed_from_remaining_agents():
+    """Positive: a bot-trigger turn nominating an excluded agent falls back to eligible[0]
+    AND removes it (plus aliases) from remaining_agents so it never runs twice consecutively."""
+    from conftest import noop_intent_extractor
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+    from orchestration.turn_pipeline import TurnContext, TurnPipeline
+
+    ch, ts = "C_DA229", "1.1"
+    thread_state_manager.reset_all()
+    thread_state_manager.set_language(ch, ts, "English")
+    thread_state_manager.set_excluded_agents(ch, ts, ["agent-10002"])
+    thread_state_manager.set_remaining_agents(ch, ts, ["agent-10003", "agent-10007"])
+
+    pipeline = TurnPipeline(
+        files_fetcher=AsyncMock(return_value=[]),
+        history_fetcher=AsyncMock(return_value=[]),
+    )
+    pipeline.post_system_message_fn = AsyncMock()
+
+    configure_intent_extractor(noop_intent_extractor)
+    try:
+        ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="/[agent-10002]", user_id="U_BOT", is_bot_trigger=True)
+        ctx.my_generation = thread_state_manager.get_generation(ch, ts)
+        res = await pipeline.validation_stage.stage_validate_and_parse(ctx)
+        assert res is None  # turn proceeds
+        assert ctx.agent_key == "agent-10003"  # eligible[0] fallback (agent-10002 was excluded)
+        # The fallback speaker was removed from remaining_agents before ContextPrepStage,
+        # so agent-10003 runs once and agent-10007 is the next in queue.
+        assert thread_state_manager.get_remaining_agents(ch, ts) == ["agent-10007"]
+    finally:
+        reset_intent_extractor()
+
+
+@pytest.mark.anyio
+async def test_da229_all_remaining_excluded_halts_cleanly():
+    """Boundary: when every remaining agent is excluded, ctx.agent_key becomes None and the
+    turn halts cleanly (no error, no crash)."""
+    from conftest import noop_intent_extractor
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+    from orchestration.turn_pipeline import TurnContext, TurnPipeline
+
+    ch, ts = "C_DA229B", "1.2"
+    thread_state_manager.reset_all()
+    thread_state_manager.set_language(ch, ts, "English")
+    # Exclude the nominated agent AND all remaining agents.
+    thread_state_manager.set_excluded_agents(ch, ts, ["agent-10002", "agent-10003", "agent-10007"])
+    thread_state_manager.set_remaining_agents(ch, ts, ["agent-10003", "agent-10007"])
+
+    pipeline = TurnPipeline(
+        files_fetcher=AsyncMock(return_value=[]),
+        history_fetcher=AsyncMock(return_value=[]),
+    )
+    pipeline.post_system_message_fn = AsyncMock()
+
+    configure_intent_extractor(noop_intent_extractor)
+    try:
+        ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="/[agent-10002]", user_id="U_BOT", is_bot_trigger=True)
+        ctx.my_generation = thread_state_manager.get_generation(ch, ts)
+        res = await pipeline.validation_stage.stage_validate_and_parse(ctx)
+        assert ctx.agent_key is None  # no eligible fallback
+        assert res is not None and res.get("halted") is True  # halts cleanly, no exception
+        assert res.get("reason") == "no_agents_available"
+    finally:
+        reset_intent_extractor()

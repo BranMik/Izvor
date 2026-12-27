@@ -348,3 +348,76 @@ def test_dar03_webhook_503_when_outer_writer_transaction_fails():
     finally:
         db_manager.stop_writer()
     PROCESSED_EVENTS.clear()
+
+
+# ---------- DEEP-326 (T-3.7): fail-closed pinned IP + off-loop URL validation ----------
+
+
+def test_da326_pinned_ip_backend_rejects_empty_blocked_and_invalid_ips():
+    from services.mcp.client_manager import _PinnedIPBackendHttpx2
+
+    for bad in ("", "   ", "127.0.0.1", "169.254.169.254", "10.0.0.1", "::1", "not-an-ip"):
+        with pytest.raises(ValueError):
+            _PinnedIPBackendHttpx2(bad)
+
+
+def test_da326_pinned_ip_backend_accepts_public_ip():
+    from services.mcp.client_manager import _PinnedIPBackendHttpx2
+
+    backend = _PinnedIPBackendHttpx2("93.184.216.34")
+    assert backend._pinned_ip == "93.184.216.34"
+
+
+def test_da326_build_pinned_client_fail_closed_without_pinned_ip():
+    from services.mcp.client_manager import _build_pinned_mcp_http_client
+
+    for bad in (None, "", "   "):
+        with pytest.raises(ValueError, match="pinned_ip"):
+            _build_pinned_mcp_http_client(bad)
+
+
+@pytest.mark.anyio
+async def test_da326_build_pinned_client_pins_transport_and_disables_redirects():
+    import httpx2
+    from services.mcp.client_manager import _PinnedIPTransportHttpx2, _build_pinned_mcp_http_client
+
+    client = _build_pinned_mcp_http_client("93.184.216.34")
+    try:
+        assert isinstance(client, httpx2.AsyncClient)
+        assert client.follow_redirects is False
+        assert isinstance(client._transport, _PinnedIPTransportHttpx2)
+        assert client._transport._pool._network_backend._pinned_ip == "93.184.216.34"
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.anyio
+async def test_da326_create_client_session_runs_url_validation_off_event_loop():
+    """validate_url_security must execute in a worker thread (asyncio.to_thread), not the loop thread."""
+    import threading
+
+    from services.mcp.client_manager import (
+        McpClientManager,
+        configure_url_security_validator,
+        reset_url_security_validator,
+    )
+
+    main_thread = threading.current_thread()
+    seen: dict = {}
+
+    def stub(url):
+        seen["thread"] = threading.current_thread()
+        return (False, "", "blocked-by-stub", None)
+
+    configure_url_security_validator(stub)
+    try:
+        mgr = McpClientManager()
+        for transport in ("sse", "streamable_http"):
+            cfg = McpServerConfig(enabled=True, transport=transport, url="https://mcp.example/sse")
+            with pytest.raises(ValueError, match="SSRF"):
+                async with mgr._create_client_session("srv_offloop", cfg):
+                    pass
+        assert "thread" in seen
+        assert seen["thread"] is not main_thread
+    finally:
+        reset_url_security_validator()

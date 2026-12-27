@@ -1083,3 +1083,52 @@ class TestDA1_17ArchiveRedaction:
         assert archived.read_bytes() == raw
 
 
+
+
+# ---------- DEEP-324 (T-3.5): unclosed headers/env archive redaction ----------
+
+
+class TestDA324UnclosedBlockRedaction:
+    def test_da324_unclosed_headers_block_redacts_literal_secrets_to_eof(self, tmp_path):
+        """A syntax-broken (truncated, unclosed) headers block must still redact literals."""
+        invalid_dir = tmp_path / "invalid_settings"
+        mgr = StartupDiagnosticsManager(
+            invalid_settings_dir=invalid_dir,
+            warnings_file=tmp_path / "warnings.md",
+        )
+        src = tmp_path / "system_settings.json"
+        raw = b'{"mcp_servers": {"s": {"headers": {"X-API-Key": "raw-secret-12345", "Cookie": "sid=abc999"'
+        src.write_bytes(raw)
+
+        archived = mgr.archive_file(src, reason="broken_json")
+        assert archived is not None
+        text = archived.read_text(encoding="utf-8")
+
+        assert "raw-secret-12345" not in text
+        assert "sid=abc999" not in text
+        assert text.count("[REDACTED]") == 2
+        # The unclosed block is redacted up to EOF, not skipped entirely.
+        assert '"X-API-Key": "[REDACTED]"' in text
+        assert '"Cookie": "[REDACTED]"' in text
+
+    def test_da324_balanced_headers_block_preserves_env_ref(self, tmp_path):
+        """Balanced headers block keeps ${VAR} refs and redacts only literal values (positive)."""
+        invalid_dir = tmp_path / "invalid_settings"
+        mgr = StartupDiagnosticsManager(
+            invalid_settings_dir=invalid_dir,
+            warnings_file=tmp_path / "warnings.md",
+        )
+        src = tmp_path / "system_settings.json"
+        raw = (
+            b'{"mcp_servers": {"s": {"headers": {"Authorization": "${MCP_TOKEN}", '
+            b'"X-Key": "literal-abc123"}}}}'
+        )
+        src.write_bytes(raw)
+
+        archived = mgr.archive_file(src, reason="broken_json")
+        assert archived is not None
+        text = archived.read_text(encoding="utf-8")
+
+        assert "${MCP_TOKEN}" in text  # env-ref template preserved
+        assert "literal-abc123" not in text
+        assert '"X-Key": "[REDACTED]"' in text

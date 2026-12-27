@@ -14,6 +14,7 @@ POSIX process-group children.
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import ipaddress
 import json
 import logging
 from typing import Any, AsyncGenerator, Callable
@@ -47,13 +48,43 @@ _TRANSIENT_MCP_ERRORS = (
     anyio.ClosedResourceError,
 )
 
+# DI hook (DEEP-326 / T-3.7): tests may override the SSRF URL validator to observe off-loop
+# execution without monkeypatching the real services.web_tools.validate_url_security.
+_url_security_validator: Callable[[str], tuple[bool, str, str | None, str | None]] | None = None
+
+
+def configure_url_security_validator(
+    fn: Callable[[str], tuple[bool, str, str | None, str | None]] | None,
+) -> None:
+    """Overrides the SSRF URL validator used by _create_client_session (tests only)."""
+    global _url_security_validator
+    _url_security_validator = fn
+
+
+def reset_url_security_validator() -> None:
+    """Resets the SSRF URL validator override back to the real implementation."""
+    global _url_security_validator
+    _url_security_validator = None
+
 
 class _PinnedIPBackendHttpx2(_Httpx2AutoBackend):
     """Routes httpcore2 TCP connections directly to a pre-validated IP (anti-DNS-rebinding)."""
 
     def __init__(self, pinned_ip: str):
         super().__init__()
-        self._pinned_ip = pinned_ip
+        # DEEP-326 (T-3.7): fail closed — the pinned IP must be a parseable, non-blocked address
+        # (mirrors services.web_tools.PinnedIPBackend), never an empty/garbage string.
+        from services.web_tools import is_ip_blocked
+
+        if not isinstance(pinned_ip, str) or not pinned_ip.strip():
+            raise ValueError("_PinnedIPBackendHttpx2 requires a non-empty pinned IP address string.")
+        try:
+            ip_obj = ipaddress.ip_address(pinned_ip.strip())
+        except ValueError:
+            raise ValueError(f"_PinnedIPBackendHttpx2 received invalid IP address: '{pinned_ip}'.") from None
+        if is_ip_blocked(ip_obj):
+            raise ValueError(f"_PinnedIPBackendHttpx2 refuses blocked/non-global IP address: '{ip_obj}'.")
+        self._pinned_ip = str(ip_obj)
 
     async def connect_tcp(self, host: str, port: int, *args: Any, **kwargs: Any) -> Any:
         return await super().connect_tcp(self._pinned_ip, port, *args, **kwargs)
@@ -80,10 +111,11 @@ def _build_pinned_mcp_http_client(
     auth: Any = None,
 ) -> httpx2.AsyncClient:
     """Builds an httpx2.AsyncClient pinned to the validated IP (for mcp sse / streamable_http)."""
-    transport = _PinnedIPTransportHttpx2(pinned_ip) if pinned_ip else None
-    kwargs: dict[str, Any] = {"follow_redirects": False}
-    if transport is not None:
-        kwargs["transport"] = transport
+    # DEEP-326 (T-3.7): fail closed — a pinned IP is mandatory; never fall back to an unpinned client.
+    if not pinned_ip or not str(pinned_ip).strip():
+        raise ValueError("pinned_ip is required for MCP HTTP client")
+    transport = _PinnedIPTransportHttpx2(str(pinned_ip).strip())
+    kwargs: dict[str, Any] = {"follow_redirects": False, "transport": transport}
     if headers is not None:
         kwargs["headers"] = headers
     if timeout is not None:
@@ -236,10 +268,17 @@ class McpClientManager:
         if transport_type in ("sse", "streamable_http"):
             from services.web_tools import validate_url_security
 
-            is_safe, cleaned_url, reason, resolved_ip = validate_url_security(server_cfg.url or "")
-            if not is_safe:
-                logger.error(f"[MCP_CLIENT] Rejecting MCP server '{server_name}' URL: {reason}")
-                raise ValueError(f"MCP server '{server_name}' URL failed SSRF validation: {reason}")
+            validator = _url_security_validator or validate_url_security
+            # DEEP-326 (T-3.7): offload the blocking DNS/socket validation off the event loop.
+            is_safe, cleaned_url, reason, resolved_ip = await asyncio.to_thread(
+                validator, server_cfg.url or ""
+            )
+            # Fail closed when validation passed but no IP could be pinned.
+            if not is_safe or not resolved_ip:
+                logger.error(f"[MCP_CLIENT] Rejecting MCP server '{server_name}' URL: {reason or 'no resolved IP'}")
+                raise ValueError(
+                    f"MCP server '{server_name}' URL failed SSRF validation: {reason or 'no resolved IP'}"
+                )
             target_url = cleaned_url
             pinned_ip = resolved_ip
 

@@ -877,3 +877,36 @@ async def test_t1_2_hitl_read_document_acl_enforced_before_card_and_on_resume():
             skill_registry.remove_skill_definition_for_tests(test_skill)
             thread_state_manager.cleanup_thread(channel_id, thread_ts)
             reset_paths()
+
+
+# ---------- DEEP-323 (T-3.4): non-object JSON tool arguments fail closed ----------
+
+
+@pytest.mark.anyio
+async def test_da323_execute_local_tool_null_args_coerced_to_empty_dict_and_executes():
+    """arguments=None coerces to {} so a 0-arg tool (list_documents) executes successfully."""
+    from services.local_tools import execute_local_tool
+
+    res = await execute_local_tool("list_documents", None, agent_name=SYSTEM_PRINCIPAL)
+    parsed = json.loads(res)
+    # Succeeded: no arguments-error, and a real listing payload is present.
+    assert parsed.get("error") is None or "arguments must be a JSON object" not in str(parsed.get("error"))
+    assert "contents" in parsed
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad", [[], ["x"], "report.pdf", 42, 3.14, True])
+async def test_da323_execute_local_tool_non_object_args_rejected_inline(bad):
+    """Non-object JSON arguments ([], "str", 42, ...) return the inline error, no AttributeError."""
+    from services.local_tools import execute_local_tool
+
+    res = await execute_local_tool("list_documents", bad, agent_name=SYSTEM_PRINCIPAL)
+    assert res == "TOOL EXECUTION ERROR: Tool arguments must be a JSON object."
+
+
+def test_da323_read_document_bad_max_chars_returns_error_instead_of_raising():
+    """read_document with a non-int max_chars returns a clean error string, not ValueError."""
+    res = read_document("doc.txt", principal=SYSTEM_PRINCIPAL, max_chars="not_an_int")
+    parsed = json.loads(res)
+    assert "error" in parsed
+    assert "invalid max_chars" in parsed["error"]

@@ -207,14 +207,11 @@ async def _drain_active_tasks_and_close_db(timeout: float = 5.0) -> None:
             logger.warning("[MAIN] Timed out draining %d active tasks during shutdown", len(active_snapshot))
 
     try:
-        from services.audit_logger import audit_logger
+        # DEEP-231 (T-3.8): drain in-flight background audit alerts (asyncio.Task +
+        # concurrent.futures.Future via asyncio.wrap_future) so shutdown never drops them.
+        from services.audit_logger import drain_background_audit_tasks
 
-        audit_tasks = [t for t in list(getattr(audit_logger, "_background_audit_tasks", ())) if not t.done()]
-        if audit_tasks:
-            await asyncio.wait_for(
-                asyncio.gather(*audit_tasks, return_exceptions=True),
-                timeout=2.0,
-            )
+        await drain_background_audit_tasks(timeout=2.0)
     except (ImportError, TimeoutError, Exception) as audit_drain_err:  # noqa: BLE001
         logger.debug(f"[MAIN] Audit task drain note: {audit_drain_err}")
 

@@ -59,6 +59,8 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any] 
         thread_state_manager.clear_workflow_snapshot(channel_id, thread_ts)
         thread_state_manager.clear_remaining_agents(channel_id, thread_ts)
         thread_state_manager.clear_round_sequence(channel_id, thread_ts)
+        # DEEP-227 (T-3.1): revoking the workflow mutates thread topology -> drop any resumable /stop snapshot
+        thread_state_manager.clear_stop_snapshot(channel_id, thread_ts)
         msg = "🗑️ *Revoked constraint*: Thread workflow override cleared. Reverted to workspace default."
     else:
         # Per-key modifier revocation: if target matches a key in existing format modifiers,

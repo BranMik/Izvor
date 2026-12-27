@@ -1066,3 +1066,97 @@ async def test_deep225_expired_hitl_sibling_abandons_checkpoint_no_deadlock():
         reset_llm_completion_fn()
         reset_post_agent_response()
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+# ---------- DEEP-325 (T-3.6): filter chk.active_tools against live authorized_skills on resume ----------
+
+
+def _da325_schema(name: str) -> dict:
+    return {"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {}}}}
+
+
+def _da325_checkpoint(chk_id: str, channel_id: str, thread_ts: str, active_tools: list) -> TurnCheckpoint:
+    chk = TurnCheckpoint(
+        checkpoint_id=chk_id,
+        session_id=f"{channel_id}:{thread_ts}",
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        agent_key="agent-10001",
+        pause_reason="hitl",
+        messages=[{"role": "user", "content": "hi"}],
+        pending_tool_call=None,
+        active_tools=active_tools,
+    )
+    turn_checkpoint_store.save_checkpoint(chk)
+    return chk
+
+
+def _da325_llm_tools(llm_mock) -> set:
+    names = set()
+    for call in llm_mock.call_args_list:
+        kwargs = call.args[1] if len(call.args) > 1 else call.kwargs
+        for t in (kwargs.get("tools") or []):
+            if isinstance(t, dict):
+                names.add(t.get("function", {}).get("name"))
+    return names
+
+
+@pytest.mark.anyio
+async def test_da325_resume_retains_active_skill_load_skill_and_control_plane_tools():
+    """Positive: on resume, tools for a still-authorized thread skill, load_skill, and a
+    control-plane tool are all retained in the tools= payload sent to the LLM."""
+    import json  # noqa: F401
+
+    from services.thread_skills_store import ThreadSkillsManager
+
+    channel_id = "C_DA325_POS"
+    thread_ts = "777.001"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    ThreadSkillsManager().grant_skills(channel_id, thread_ts, ["web_research"])
+
+    active_tools = [_da325_schema("load_skill"), _da325_schema("web_search"), _da325_schema("nominate_next_speaker")]
+    _da325_checkpoint("chk_da325_pos", channel_id, thread_ts, active_tools)
+
+    final = MagicMock(choices=[MagicMock(message=MagicMock(content="done", tool_calls=None))], usage=None)
+    llm_mock = AsyncMock(return_value=final)
+    pipeline = TurnPipeline(llm_executor=llm_mock, slack_poster=AsyncMock(return_value={"ok": True, "ts": "1"}))
+
+    try:
+        res = await pipeline.resume_from_checkpoint(checkpoint="chk_da325_pos", tool_result=None, user_id="U_USER")
+        assert res.get("ok") is True
+        names = _da325_llm_tools(llm_mock)
+        assert {"load_skill", "web_search", "nominate_next_speaker"} <= names
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_da325_resume_strips_revoked_skill_tool_keeps_load_skill_and_control_plane():
+    """Negative: when the thread skill is revoked between save and resume, its tool schema is
+    stripped from the tools= payload, while load_skill and control-plane tools remain."""
+    from services.thread_skills_store import ThreadSkillsManager
+
+    channel_id = "C_DA325_NEG"
+    thread_ts = "777.002"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    # Grant then revoke web_research so it is NOT live-authorized at resume time.
+    mgr = ThreadSkillsManager()
+    mgr.grant_skills(channel_id, thread_ts, ["web_research"])
+    mgr.revoke_skills(channel_id, thread_ts, ["web_research"])
+
+    active_tools = [_da325_schema("load_skill"), _da325_schema("web_search"), _da325_schema("nominate_next_speaker")]
+    _da325_checkpoint("chk_da325_neg", channel_id, thread_ts, active_tools)
+
+    final = MagicMock(choices=[MagicMock(message=MagicMock(content="done", tool_calls=None))], usage=None)
+    llm_mock = AsyncMock(return_value=final)
+    pipeline = TurnPipeline(llm_executor=llm_mock, slack_poster=AsyncMock(return_value={"ok": True, "ts": "1"}))
+
+    try:
+        res = await pipeline.resume_from_checkpoint(checkpoint="chk_da325_neg", tool_result=None, user_id="U_USER")
+        assert res.get("ok") is True
+        names = _da325_llm_tools(llm_mock)
+        assert "web_search" not in names  # revoked skill tool stripped
+        assert "load_skill" in names
+        assert "nominate_next_speaker" in names
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)

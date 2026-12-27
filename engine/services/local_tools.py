@@ -251,7 +251,6 @@ def read_document(
 
     max_size_bytes = get_max_file_size_bytes()
     max_size_mb = get_max_file_size_mb()
-    effective_max_chars = max(500, min(int(max_chars), 200000))
 
     def _truncate_doc(raw: str) -> tuple[str, bool]:
         if len(raw) > effective_max_chars:
@@ -263,6 +262,12 @@ def read_document(
         return raw, False
 
     try:
+        # DEEP-323 (T-3.4): coerce max_chars inside the try so a non-int value returns a clean
+        # error string instead of raising an uncaught ValueError/TypeError.
+        try:
+            effective_max_chars = max(500, min(int(max_chars), 200000))
+        except (TypeError, ValueError):
+            return json.dumps({"error": "Error: invalid max_chars value"})
         path = _resolve_resource_path(rel_path)
         if not path.exists():
             return json.dumps({"error": f"Document '{rel_path}' does not exist in agents_resources."})
@@ -655,7 +660,12 @@ async def execute_local_tool(
     Enforces principal tool authorization unconditionally (defense-in-depth).
     authorized_agents carries an optional per-file document ACL forwarded to ACL-aware tools.
     """
-    raw_args = arguments or {}
+    # DEEP-323 (T-3.4): fail closed on non-object tool arguments before any .keys() access.
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        return "TOOL EXECUTION ERROR: Tool arguments must be a JSON object."
+    raw_args = arguments
     normalized_authorized_agents = set(authorized_agents) if authorized_agents is not None else None
     args_hash = hashlib.sha256(json.dumps(raw_args, sort_keys=True, default=str).encode("utf-8")).hexdigest()
     actor_id = agent_name.id if hasattr(agent_name, "id") else str(agent_name or "unknown")

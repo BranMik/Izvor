@@ -59,6 +59,14 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
     agent_name = req.agent_name
     fn_name = req.fn_name
     fn_args = req.fn_args
+    # DEEP-323 (T-3.4): fail closed on non-object tool arguments before any .get()/.keys() access.
+    if fn_args is None:
+        fn_args = {}
+    if not isinstance(fn_args, dict):
+        logger.error(
+            f"[HITL] Non-object tool arguments for '{fn_name}' ({type(fn_args).__name__}); aborting approved tool execution."
+        )
+        return
 
     logger.info(
         f"[HITL] Auto-executing approved tool '{fn_name}' for agent '{agent_name}' in {(channel_id, thread_ts)}"

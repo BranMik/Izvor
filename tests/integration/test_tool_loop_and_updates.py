@@ -376,3 +376,134 @@ async def test_da1_13_hitl_checkpoint_persists_intermediate_msg_ts_and_initiator
     assert chk.initiator_user_id == "U_USER"
     assert chk.pause_reason == "hitl"
     thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+# ---------- DEEP-323 (T-3.4): non-object JSON tool arguments in the tool loop ----------
+
+
+def _da323_ctx() -> TurnContext:
+    ctx = TurnContext(channel_id="C_DA323", thread_ts="1.1", raw_text="list files please")
+    ctx.agent_key = "agent-10001"
+    ctx.agent_cfg = {"model": "openrouter/auto", "username": "agent-10001", "skills": ["web_tools", "local_tools"]}
+    return ctx
+
+
+def _da323_resp_with_tool(args_str: str, tool_name: str = "list_documents"):
+    tc = MagicMock()
+    tc.id = "call_bad"
+    tc.function.name = tool_name
+    tc.function.arguments = args_str
+    resp = MagicMock()
+    ch = MagicMock()
+    ch.message.content = ""
+    ch.message.tool_calls = [tc]
+    ch.message.model_dump.return_value = {"role": "assistant"}
+    resp.choices = [ch]
+    return resp
+
+
+def _da323_final_resp(text: str = "Recovered final answer."):
+    resp = MagicMock()
+    ch = MagicMock()
+    ch.message.content = text
+    ch.message.tool_calls = None
+    resp.choices = [ch]
+    return resp
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("args_str", ["[]", '"report.pdf"', "42"])
+async def test_da323_tool_loop_non_object_args_inline_error_and_turn_recovers(args_str):
+    """Valid non-object JSON arguments produce an inline tool error (no AttributeError) and
+    the turn recovers on the next LLM iteration."""
+    mock_llm = AsyncMock(side_effect=[_da323_resp_with_tool(args_str), _da323_final_resp()])
+    executed: list = []
+
+    async def tool_exec(name, args):
+        executed.append((name, args))
+        return "ok"
+
+    pipeline = TurnPipeline(
+        timeout_secs=5.0,
+        intermediate_delay_secs=10.0,
+        llm_executor=mock_llm,
+        tool_executor=tool_exec,
+    )
+    ctx = _da323_ctx()
+    res = await pipeline.execution_stage.stage_execute_llm(ctx)
+
+    assert res is None
+    assert ctx.output.final_text == "Recovered final answer."  # turn recovered
+    assert executed == []  # the bad-args call was never dispatched to the executor
+    tool_msgs = [m for m in ctx.messages if isinstance(m, dict) and m.get("role") == "tool"]
+    assert any(
+        "TOOL EXECUTION ERROR: Tool arguments must be a JSON object." in str(m.get("content", ""))
+        for m in tool_msgs
+    )
+
+
+@pytest.mark.anyio
+async def test_da323_tool_loop_null_args_coerced_not_rejected_and_recovers():
+    """arguments="null" coerces to {} (NOT the non-object error) and the turn recovers."""
+    mock_llm = AsyncMock(side_effect=[_da323_resp_with_tool("null", tool_name="web_search"), _da323_final_resp("done")])
+
+    pipeline = TurnPipeline(
+        timeout_secs=5.0,
+        intermediate_delay_secs=10.0,
+        llm_executor=mock_llm,
+        tool_executor=AsyncMock(return_value="ok"),
+    )
+    ctx = _da323_ctx()
+    res = await pipeline.execution_stage.stage_execute_llm(ctx)
+
+    assert res is None
+    assert ctx.output.final_text == "done"  # turn recovered without AttributeError
+    tool_msgs = [m for m in ctx.messages if isinstance(m, dict) and m.get("role") == "tool"]
+    assert not any("Tool arguments must be a JSON object." in str(m.get("content", "")) for m in tool_msgs)
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad", [[], ["x"], "report.pdf", 42])
+async def test_da323_skill_registry_execute_tool_non_object_args_rejected(bad):
+    """SkillRegistry.execute_tool_async fails closed on non-object arguments."""
+    from core.domain import SYSTEM_PRINCIPAL
+    from core.registry import get_skill_registry
+
+    res = await get_skill_registry().execute_tool_async("list_documents", bad, agent_name=SYSTEM_PRINCIPAL)
+    assert res == "TOOL EXECUTION ERROR: Tool arguments must be a JSON object."
+
+
+@pytest.mark.anyio
+async def test_da323_skill_registry_execute_tool_null_args_coerced_and_executes():
+    """SkillRegistry.execute_tool_async coerces None -> {} and executes the 0-arg tool."""
+    import json as _json
+
+    from core.domain import SYSTEM_PRINCIPAL
+    from core.registry import get_skill_registry
+
+    res = await get_skill_registry().execute_tool_async("list_documents", None, agent_name=SYSTEM_PRINCIPAL)
+    parsed = _json.loads(res)
+    assert "arguments must be a JSON object" not in res
+    assert "contents" in parsed
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad", [[], "report.pdf", 42])
+async def test_da323_mcp_bridge_non_object_args_rejected_async(bad):
+    from services.mcp.security_bridge import execute_external_mcp_tool
+
+    res = await execute_external_mcp_tool("mcp__srv__tool", bad)
+    assert res == "TOOL EXECUTION ERROR: Tool arguments must be a JSON object."
+
+
+def test_da323_control_plane_non_object_args_rejected():
+    """ControlPlaneHandler.apply_tool_effect fails closed on non-object fn_args."""
+    from orchestration.protocols import PipelineDeps
+    from orchestration.stages.control_plane_handler import ControlPlaneHandler
+
+    handler = ControlPlaneHandler(PipelineDeps())
+    ctx = TurnContext(channel_id="C_CP", thread_ts="1.2", raw_text="nominate")
+    ctx.agent_key = "agent-10001"
+    for bad in ([], ["x"], "report.pdf", 42):
+        out = handler.apply_tool_effect(fn_name="nominate_next_speaker", fn_args=bad, ctx=ctx)
+        assert out == "TOOL EXECUTION ERROR: Tool arguments must be a JSON object."

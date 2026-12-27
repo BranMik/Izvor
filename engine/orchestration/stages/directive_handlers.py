@@ -807,7 +807,11 @@ async def handle_slash_directives(
             if ag not in resume_remaining:
                 resume_remaining.append(ag)
 
-        restored_rounds = int(snapshot.get("rounds", 0) or 0)
+        # DEEP-227 (T-3.1): a /rounds N issued after /stop zeroes thread_sessions.rounds at
+        # stop time, so a live rounds value > 0 proves an explicit post-stop /rounds directive
+        # and must win over the pre-stop snapshotted rounds.
+        live_rounds = int(thread_state_manager.get_rounds(ctx.input.channel_id, ctx.input.thread_ts) or 0)
+        restored_rounds = live_rounds if live_rounds > 0 else int(snapshot.get("rounds", 0) or 0)
         if not resume_remaining and restored_rounds > 1:
             # Multi-round wraparound: the stopped round was exhausted, so resume from the
             # snapshotted round sequence with one round left.

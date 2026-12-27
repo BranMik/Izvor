@@ -26,26 +26,78 @@ _SECTION_HEADING_RE = re.compile(r"(?m)^## ")
 
 # DA1-17 (DEEP-317): structure-preserving redaction of credential-bearing archive bytes.
 _ENV_REF_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
-_SECRET_BLOCK_RE = re.compile(r'"(?:headers|env)"\s*:\s*\{(?:[^{}]|\$\{[^}]*\})*\}')
+# DEEP-324 (T-3.5): only the *start* of a "headers"/"env" block is matched by regex; the block
+# extent is determined by a brace-aware scan so unclosed (syntax-broken) blocks are still redacted.
+_BLOCK_START_RE = re.compile(r'"(?:headers|env)"\s*:\s*\{')
 _JSON_PAIR_RE = re.compile(r'("(?:[^"\\]|\\.)*")\s*:\s*("(?:[^"\\]|\\.)*")')
 
 
+def _redact_pair_in_block(block: str) -> str:
+    """Redacts literal string values in a "headers"/"env" block slice, preserving ${VAR} refs."""
+
+    def _repl(pair: re.Match[str]) -> str:
+        key, val = pair.group(1), pair.group(2)
+        inner = val[1:-1]
+        if _ENV_REF_RE.match(inner):
+            return pair.group(0)
+        return f'{key}: "[REDACTED]"'
+
+    return _JSON_PAIR_RE.sub(_repl, block)
+
+
+def _scan_block_end(text: str, i: int, depth: int) -> int:
+    """Scans forward from index `i` with the given opening-brace `depth`, skipping string
+    literals (with escaped quotes) and `${...}` env refs, until the matching `}` (returns
+    the index just past it) or EOF (returns len(text)) for an unclosed, syntax-broken block."""
+    n = len(text)
+    in_string = False
+    while i < n:
+        ch = text[i]
+        if in_string:
+            if ch == "\\":
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            i += 1
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "{":
+            j = text.find("}", i + 2)
+            i = (j + 1) if j != -1 else n
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    return n
+
+
 def _redact_secret_blocks(text: str) -> str:
-    """Redacts literal string values inside "headers"/"env" JSON-text blocks, preserving ${VAR} refs."""
+    """Redacts literal string values inside "headers"/"env" JSON-text blocks, preserving ${VAR} refs.
 
-    def _redact_block(match: re.Match[str]) -> str:
-        block = match.group(0)
-
-        def _repl(pair: re.Match[str]) -> str:
-            key, val = pair.group(1), pair.group(2)
-            inner = val[1:-1]
-            if _ENV_REF_RE.match(inner):
-                return pair.group(0)
-            return f'{key}: "[REDACTED]"'
-
-        return _JSON_PAIR_RE.sub(_repl, block)
-
-    return _SECRET_BLOCK_RE.sub(_redact_block, text)
+    DEEP-324 (T-3.5): a brace-aware scanner determines each block's extent, so a truncated
+    (unclosed) block missing its closing `}` is still redacted up to EOF instead of leaking.
+    """
+    out: list[str] = []
+    last = 0
+    for m in _BLOCK_START_RE.finditer(text):
+        start = m.start()
+        if start < last:
+            # Inside an already-consumed block (e.g. a nested "env" within "headers").
+            continue
+        end = _scan_block_end(text, m.end(), depth=1)
+        out.append(text[last:start])
+        out.append(_redact_pair_in_block(text[start:end]))
+        last = end
+    out.append(text[last:])
+    return "".join(out)
 
 
 def _redact_archive_bytes(raw_bytes: bytes) -> bytes:

@@ -93,6 +93,11 @@ class ControlPlaneHandler:
         Mutates TurnContext control-plane state after a non-errored control-plane tool invocation.
         Returns a structured JSON error string if runtime validation rejects the tool arguments, or None.
         """
+        # DEEP-323 (T-3.4): fail closed on non-object tool arguments before any .get() access.
+        if fn_args is None:
+            fn_args = {}
+        if not isinstance(fn_args, dict):
+            return "TOOL EXECUTION ERROR: Tool arguments must be a JSON object."
         if fn_name == "nominate_next_speaker":
             from pipeline.entity_resolver import entity_resolver
 

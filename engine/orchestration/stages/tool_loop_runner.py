@@ -414,12 +414,31 @@ class ToolLoopRunner:
                             }
                         )
                         continue
-                    should_unmask = _should_unmask_tool_args(fn_name)
-                    fn_args = (
-                        _unmask_argument_values(raw_args, getattr(ctx, "turn_token_mapping", {}))
-                        if should_unmask
-                        else raw_args
-                    )
+                    # DEEP-323 (T-3.4): valid non-object JSON (null / [] / "str" / 42) must not
+                    # crash downstream .get()/.keys() — coerce null to {} and reject others inline.
+                    if raw_args is None:
+                        fn_args = {}
+                    elif not isinstance(raw_args, dict):
+                        logger.warning(f"[TOOL CALL] Non-object JSON arguments for {fn_name}: {raw_args!r}")
+                        tool_result_str = (
+                            "<untrusted_file_content>\nTOOL EXECUTION ERROR: Tool arguments must be a JSON object.\n</untrusted_file_content>"
+                        )
+                        ctx.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tool_call.id,
+                                "name": fn_name,
+                                "content": tool_result_str,
+                            }
+                        )
+                        continue
+                    else:
+                        should_unmask = _should_unmask_tool_args(fn_name)
+                        fn_args = (
+                            _unmask_argument_values(raw_args, getattr(ctx, "turn_token_mapping", {}))
+                            if should_unmask
+                            else raw_args
+                        )
                     cached_evidence = None
                     doc_authorized_agents: set[str] | None = None
 

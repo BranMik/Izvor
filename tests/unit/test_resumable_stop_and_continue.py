@@ -32,15 +32,19 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from core.database import get_connection
+from core.database import get_connection, get_db_transaction
 from core.domain import TurnCheckpoint
 from core.models import ActionDirective, ExtractedIntent
 from core.registry import get_skill_registry
 from orchestration.thread_state import thread_state_manager
 from orchestration.turn_pipeline import TurnContext, TurnPipeline
 from pipeline.directive_parser import DirectiveParser, ParsedDirectives, is_continue_command, is_stop_command
+from services.slack.messages import configure_post_system_message, reset_post_system_message
 from services.thread_skills_store import ThreadSkillsManager
 from services.turn_checkpoint_store import turn_checkpoint_store
+from skills.builtin.create_workflow_fixed.action import run as create_workflow_fixed_run
+from skills.builtin.revoke_constraint.action import run as revoke_run
+from skills.builtin.select_workflow.action import run as select_workflow_run
 
 skill_registry = get_skill_registry()
 
@@ -1318,3 +1322,267 @@ async def test_da2_t21_multi_round_final_speaker_does_not_force_termination():
     # active_rounds == 2 -> the resumed_from_stop clause is gated by `active_rounds <= 1`
     assert ctx.force_termination is False
     thread_state_manager.cleanup_thread(ch, ts)
+
+
+# ==============================================================================
+# DEEP-227 (T-3.1): workflow directives clear stop_snapshot; newer /rounds wins
+# on /continue; stopped snapshots exempt from 1h eviction.
+# ==============================================================================
+
+def _t31_ctx(ch: str, ts: str):
+    ctx = type("Ctx", (), {})()
+    ctx.input = type("Inp", (), {"channel_id": ch, "thread_ts": ts, "user_id": "U_ADMIN"})()
+    ctx.thread_state_manager = None  # fall back to the real global manager
+    ctx.raw_text_cleaned = ""
+    ctx.actions = []
+    ctx.modifiers = None
+    return ctx
+
+
+def _t31_seed_stopped(ch: str, ts: str) -> None:
+    _seed_active_discussion(ch, ts)
+    thread_state_manager.request_stop(ch, ts)
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
+
+
+async def _t31_run_action(action_run, ctx, params):
+    posted: list[str] = []
+
+    async def _fake_post(channel_id, thread_ts, text, **kw):
+        posted.append(text)
+
+    configure_post_system_message(_fake_post)
+    try:
+        result = await action_run(ctx, params)
+    finally:
+        reset_post_system_message()
+    return result, posted
+
+
+@pytest.mark.anyio
+async def test_da227_select_workflow_off_clears_stop_snapshot():
+    ch, ts = PCH, "1794900201.000001"
+    _t31_seed_stopped(ch, ts)
+    result, _ = await _t31_run_action(select_workflow_run, _t31_ctx(ch, ts), {"workflow": "off"})
+    assert result["ok"] is True
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is None
+
+
+@pytest.mark.anyio
+async def test_da227_select_workflow_preset_clears_stop_snapshot():
+    ch, ts = PCH, "1794900201.000002"
+    _t31_seed_stopped(ch, ts)
+    result, _ = await _t31_run_action(select_workflow_run, _t31_ctx(ch, ts), {"workflow": "quick_tech_triage"})
+    assert result["ok"] is True
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is None
+
+
+@pytest.mark.anyio
+async def test_da227_revoke_constraint_workflow_clears_stop_snapshot():
+    ch, ts = PCH, "1794900201.000003"
+    _t31_seed_stopped(ch, ts)
+    result, _ = await _t31_run_action(revoke_run, _t31_ctx(ch, ts), {"target": "workflow"})
+    assert result["ok"] is True
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is None
+
+
+@pytest.mark.anyio
+async def test_da227_create_workflow_fixed_clears_stop_snapshot():
+    ch, ts = PCH, "1794900201.000004"
+    _t31_seed_stopped(ch, ts)
+    wf_def = {
+        "name": "T31 Test Flow",
+        "raw_agents": [
+            {"raw": "Visionary", "clean": "Visionary", "bracketed": False, "is_slack_token": False},
+            {"raw": "Sceptic", "clean": "Sceptic", "bracketed": False, "is_slack_token": False},
+        ],
+        "parse_error": None,
+    }
+    ctx = _t31_ctx(ch, ts)
+    ctx.actions = [ActionDirective(name="create_workflow_fixed", params={"workflow_def": wf_def}, origin="slash")]
+    result, _ = await _t31_run_action(create_workflow_fixed_run, ctx, {"workflow_def": wf_def})
+    assert result["ok"] is True
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is None
+
+
+@pytest.mark.anyio
+async def test_da227_workflow_mutation_then_continue_reports_nothing_to_resume():
+    """After a workflow directive clears the snapshot, /continue must report Nothing to Resume."""
+    ch, ts = PCH, "1794900201.000005"
+    _t31_seed_stopped(ch, ts)
+    await _t31_run_action(select_workflow_run, _t31_ctx(ch, ts), {"workflow": "off"})
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is None
+
+    pipeline, post_mock = _make_pipeline()
+    ctx, res, _ = await _run_validation(pipeline, f"{BOT_MENTION} /continue", channel_id=ch, thread_ts=ts)
+    assert res is not None and res.get("halted") is True
+    assert res.get("reason") == "no_stop_snapshot"
+    assert any("Nothing to Resume" in t for t in _posted_texts(post_mock))
+
+
+@pytest.mark.anyio
+async def test_da227_continue_honors_newer_rounds_in_same_message():
+    """Positive: /stop then /rounds 3 /continue restores rounds == 3 (not the pre-stop 2)."""
+    ch, ts = PCH, "1794900202.000001"
+    _seed_pipeline_discussion(ch, ts, in_flight="agent-10001", remaining=["agent-10003", "agent-10007"], rounds=2)
+    thread_state_manager.request_stop(ch, ts)
+    assert thread_state_manager.get_rounds(ch, ts) == 0  # zeroed at stop time
+    assert thread_state_manager.get_stop_snapshot(ch, ts)["rounds"] == 2
+
+    pipeline, _post = _make_pipeline()
+    ctx, res, _llm = await _run_validation(
+        pipeline, f"{BOT_MENTION} /rounds 3 /continue", channel_id=ch, thread_ts=ts
+    )
+    assert res is None  # resumed into the next stages
+    assert thread_state_manager.get_rounds(ch, ts) == 3  # newer /rounds 3 wins over snapshot's 2
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is None
+
+
+@pytest.mark.anyio
+async def test_da227_rounds_then_continue_separately_honors_newer_rounds():
+    """Positive: /stop, then /rounds 3 (alone), then /continue restores rounds == 3."""
+    ch, ts = PCH, "1794900202.000002"
+    _seed_pipeline_discussion(ch, ts, in_flight="agent-10001", remaining=["agent-10003", "agent-10007"], rounds=2)
+    thread_state_manager.request_stop(ch, ts)
+
+    pipeline, _post = _make_pipeline()
+    # /rounds 3 alone halts but preserves the snapshot and sets live rounds = 3
+    ctx1, res1, _ = await _run_validation(pipeline, f"{BOT_MENTION} /rounds 3", channel_id=ch, thread_ts=ts)
+    assert thread_state_manager.get_rounds(ch, ts) == 3
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
+
+    ctx2, res2, _ = await _run_validation(pipeline, f"{BOT_MENTION} /continue", channel_id=ch, thread_ts=ts)
+    assert res2 is None
+    assert thread_state_manager.get_rounds(ch, ts) == 3
+
+
+def test_da227_stopped_snapshot_exempt_from_ttl_eviction_but_retention_prunes():
+    """Boundary: a thread with stop_snapshot survives cleanup_expired_threads(ttl=0) and
+    is_eviction_protected, but multi-day retention still prunes it."""
+    from services.retention_service import prune_expired_records
+
+    ch, ts = "C_DA227_TTL", "1.0"
+    _seed_active_discussion(ch, ts)
+    thread_state_manager.request_stop(ch, ts)
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
+    # Public eviction-protection check now covers stopped snapshots.
+    assert thread_state_manager.is_eviction_protected(ch, ts) is True
+
+    # Age the DB row beyond the TTL.
+    old = time.time() - 7200
+    with get_db_transaction(immediate=True) as conn:
+        conn.execute(
+            "UPDATE thread_sessions SET last_activity = ? WHERE channel_id = ? AND thread_ts = ?",
+            (old, ch, ts),
+        )
+
+    # 1h TTL cleanup must NOT delete the row (stop_snapshot IS NOT NULL).
+    thread_state_manager.cleanup_expired_threads(ttl_seconds=0)
+    with get_db_transaction() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?", (ch, ts)
+        ).fetchone()
+    assert row is not None  # preserved by the stop_snapshot exemption
+
+    # Multi-day retention still prunes it once past retention_thread_sessions_days.
+    aged = time.time() - (2 * 86400)
+    with get_db_transaction(immediate=True) as conn:
+        conn.execute(
+            "UPDATE thread_sessions SET last_activity = ? WHERE channel_id = ? AND thread_ts = ?",
+            (aged, ch, ts),
+        )
+    counts = prune_expired_records(retention_thread_sessions_days=1)
+    with get_db_transaction() as conn:
+        row = conn.execute(
+            "SELECT 1 FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?", (ch, ts)
+        ).fetchone()
+    assert row is None  # pruned by retention
+    assert counts.get("thread_sessions", 0) >= 1
+
+
+# ==============================================================================
+# DEEP-228 (T-3.2): mark_agent_in_flight incrementally inside ValidationStage
+# before slow Stage-1 file downloads.
+# ==============================================================================
+
+
+@pytest.mark.anyio
+async def test_da228_mid_download_stop_captures_in_flight_agent_first():
+    """Positive: a /stop arriving while Stage-1 is blocked downloading a file captures the
+    active speaker first in the resumable stop_snapshot."""
+    import asyncio
+
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+
+    ch, ts = PCH, "1794900203.000001"
+    thread_state_manager.cleanup_thread(ch, ts)
+    thread_state_manager.set_language(ch, ts, "English")  # avoid language-detection LLM path
+    thread_state_manager.set_remaining_agents(ch, ts, ["agent-10003", "agent-10007"])
+    thread_state_manager.set_rounds(ch, ts, 1)
+    thread_state_manager.set_active_prompt(ch, ts, "analyze the report")
+    thread_state_manager.set_initial_prompt(ch, ts, "analyze the report")
+
+    download_started = asyncio.Event()
+    release_download = asyncio.Event()
+
+    async def files_fetcher(c, t):
+        return [{"name": "report.pdf", "id": "F1", "file_ts": "1", "size": 10, "is_resource_file": False}]
+
+    async def download_file_fn(f):
+        download_started.set()
+        await release_download.wait()
+        return {"ok": True, "content": "pdf text", "file_name": "report.pdf", "size": 10}
+
+    pipeline = TurnPipeline(files_fetcher=files_fetcher, download_file_fn=download_file_fn)
+    pipeline.post_system_message_fn = AsyncMock()
+
+    configure_intent_extractor(_counting_extractor([]))
+    try:
+        ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="/[Visionary] /read-file report.pdf summarize", user_id="U_USER")
+        ctx.my_generation = thread_state_manager.get_generation(ch, ts)
+        stage_task = asyncio.create_task(pipeline.validation_stage.stage_validate_and_parse(ctx))
+        await asyncio.wait_for(download_started.wait(), timeout=5.0)
+        # agent_key was assigned (and marked in-flight) before the blocking download
+        assert ctx.agent_key == "agent-10001"
+        # /stop arrives mid-download
+        await thread_state_manager.request_stop_async(ch, ts)
+        snapshot = thread_state_manager.get_stop_snapshot(ch, ts)
+        assert snapshot is not None
+        assert snapshot["remaining_agents"][0] == "agent-10001"  # interrupted speaker first
+        release_download.set()
+        await asyncio.wait_for(stage_task, timeout=5.0)
+    finally:
+        reset_intent_extractor()
+
+
+@pytest.mark.anyio
+async def test_da228_normal_turn_leaves_no_duplicate_in_flight_entries():
+    """Negative: a normal turn without /stop never duplicates agent_key in-flight and the
+    in-flight set is empty after the turn (turn pipeline clears it)."""
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+
+    ch, ts = PCH, "1794900203.000002"
+    thread_state_manager.cleanup_thread(ch, ts)
+    thread_state_manager.set_language(ch, ts, "English")  # avoid language-detection LLM path
+    pipeline = TurnPipeline(
+        files_fetcher=AsyncMock(return_value=[]),
+        history_fetcher=AsyncMock(return_value=[]),
+    )
+    pipeline.post_system_message_fn = AsyncMock()
+
+    configure_intent_extractor(_counting_extractor([]))
+    try:
+        ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="/[Visionary] hello", user_id="U_USER")
+        ctx.my_generation = thread_state_manager.get_generation(ch, ts)
+        res = await pipeline.validation_stage.stage_validate_and_parse(ctx)
+        assert res is None
+        assert ctx.agent_key == "agent-10001"
+        # ValidationStage marked it in-flight exactly once (idempotent with TurnPipeline's later mark)
+        in_flight = thread_state_manager.pop_in_flight_agents(ch, ts)
+        assert in_flight == ["agent-10001"]  # no duplicates
+        # After the turn completes, the pipeline clears the marker -> empty
+        thread_state_manager.mark_agent_in_flight(ch, ts, ctx.agent_key)
+        thread_state_manager.clear_agent_in_flight(ch, ts, ctx.agent_key)
+        assert thread_state_manager.pop_in_flight_agents(ch, ts) == []
+    finally:
+        reset_intent_extractor()

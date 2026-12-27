@@ -811,6 +811,11 @@ class SkillRegistry:
         agent_name: Any = "",
     ) -> tuple[bool, str | None, list[str]]:
         """Unified tool and skill authorization check with audit event logging."""
+        # DEEP-323 (T-3.4): fail closed on non-object tool arguments before any .get() access.
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            return False, "TOOL EXECUTION ERROR: Tool arguments must be a JSON object.", []
         self.ensure_loaded()
         is_system_principal = isinstance(agent_name, ToolPrincipal) and agent_name.kind == "system"
         is_internal = (
@@ -949,6 +954,33 @@ class SkillRegistry:
             if tool_name not in permitted_tools:
                 allowed_tools_str = ", ".join(f"'{t}'" for t in sorted(permitted_tools)) or "none"
                 s_name = self.find_skill_for_tool(tool_name) or tool_name
+                # DEEP-325 (T-3.6): a direct call to a tool whose thread-global skill expired gets
+                # an actionable renewal hint (WARNING), not a false CRITICAL policy violation.
+                if expired_skills and s_name in expired_skills:
+                    ttl_str = f"{ttl_hours:.1f} hours" if ttl_hours else "the expiration limit"
+                    from services.audit_logger import log_audit_event
+
+                    log_audit_event(
+                        event_type="SKILL_EXPIRED",
+                        actor={"type": actor_kind, "id": actor_id},
+                        action="execute_tool",
+                        target=f"tool:{tool_name}",
+                        details={"reason": "Thread global skill expired", "skill": s_name, "ttl_hours": ttl_hours},
+                        severity="WARNING",
+                        status="BLOCKED",
+                    )
+                    return (
+                        False,
+                        json.dumps(
+                            {
+                                "error": (
+                                    f"Permission denied: Thread global skill '{s_name}' expired after {ttl_str}. "
+                                    f"Run `/grant_skill_for_all {s_name}` to renew access."
+                                )
+                            }
+                        ),
+                        effective_authorized_skills,
+                    )
                 hint_str = self.get_skill_resolution_hint(s_name, exclude_agent_key=actor_id)
                 from services.audit_logger import log_audit_event
 
@@ -994,6 +1026,11 @@ class SkillRegistry:
         authorized_agents: set[str] | list[str] | None = None,
     ) -> str:
         """Asynchronously dispatches tool execution with fail-closed authorization."""
+        # DEEP-323 (T-3.4): fail closed on non-object tool arguments before any .get() access.
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            return "TOOL EXECUTION ERROR: Tool arguments must be a JSON object."
         self.ensure_loaded()
         is_ok, early_resp, effective_authorized_skills = self._verify_tool_authorization(
             tool_name=tool_name,

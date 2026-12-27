@@ -369,6 +369,38 @@ def _dispatch_security_alert(record: AuditRecord | dict[str, Any]) -> None:
         logger.warning(f"[AUDIT] Failed to dispatch background security alert: {e}")
 
 
+async def drain_background_audit_tasks(timeout: float = 2.0) -> int:
+    """Drains in-flight background audit alert tasks on shutdown (DEEP-231 / T-3.8).
+
+    `_background_audit_tasks` holds both `asyncio.Task` (dispatched on the running loop) and
+    `concurrent.futures.Future` (from `asyncio.run_coroutine_threadsafe` on a worker thread).
+    Each `concurrent.futures.Future` is wrapped with `asyncio.wrap_future` so both kinds can
+    be awaited together. Returns the number of awaited tasks; bounded by `timeout`.
+    """
+    import asyncio
+    import concurrent.futures
+
+    pending = [t for t in list(_background_audit_tasks) if not t.done()]
+    if not pending:
+        return 0
+    awaitables: list[Any] = []
+    for t in pending:
+        if isinstance(t, concurrent.futures.Future):
+            awaitables.append(asyncio.wrap_future(t))
+        else:
+            awaitables.append(t)
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*awaitables, return_exceptions=True),
+            timeout=timeout,
+        )
+    except TimeoutError:
+        logger.warning(
+            f"[AUDIT] Timed out draining {len(awaitables)} background audit task(s) after {timeout}s"
+        )
+    return len(awaitables)
+
+
 def compute_entry_hash(prev_hash: str, canonical_json: str, secret_key: bytes | None = None) -> str:
     """Computes SHA-256 (or HMAC-SHA256 if secret_key is provided) entry hash."""
     message = (prev_hash + canonical_json).encode("utf-8")

@@ -203,6 +203,11 @@ async def execute_external_mcp_tool(
     Executes an external MCP tool via McpClientManager, strictly enforcing
     ToolPrincipal authorization, argument sanitization, audit logging, and response safety.
     """
+    # DEEP-323 (T-3.4): fail closed on non-object tool arguments before any .get()/.keys() access.
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        return "TOOL EXECUTION ERROR: Tool arguments must be a JSON object."
     parsed = parse_mcp_tool_name(namespaced_tool_name)
     if not parsed:
         return json.dumps({
@@ -212,7 +217,7 @@ async def execute_external_mcp_tool(
     from services.audit_logger import log_audit_event_async
 
     server_name, raw_tool_name = parsed
-    raw_args = arguments or {}
+    raw_args = arguments
     args_hash = hashlib.sha256(json.dumps(raw_args, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
     actor_id = agent_name.id if hasattr(agent_name, "id") else str(agent_name or "unknown")

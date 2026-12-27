@@ -60,12 +60,20 @@ _CREDENTIAL_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         re.compile(r"\bBasic\s+[A-Za-z0-9+/=]{8,}", re.IGNORECASE),
         "Basic [REDACTED_TOKEN]",
     ),
-    # Common secret assignments: password=..., api_key=..., client_secret=...
+    # URL userinfo credentials: https://user:pass@host/... -> https://user:[REDACTED_CREDENTIAL]@host/...
+    # (DEEP-324 / T-3.5: strip the password while preserving scheme, user, host and path)
+    (
+        re.compile(r"\b(https?)://([^/\s:@]+):([^/\s@]+)@"),
+        r"\1://\2:[REDACTED_CREDENTIAL]@",
+    ),
+    # Common secret assignments: password=..., api_key=..., client_secret=... — including quoted
+    # JSON keys ("api_key": "...") where surrounding quotes are captured and re-emitted so valid
+    # JSON stays parseable and non-secret text remains byte-identical (DEEP-324 / T-3.5).
     (
         re.compile(
-            r"(?i)\b([A-Za-z0-9_]*(?:password|passwd|secret|api_key|access_token|client_secret|auth_token))\s*([:=])\s*['\"]?(?!\[REDACTED_)([^\s'\"]{6,})['\"]?"
+            r"""(?i)(["']?)\b([A-Za-z0-9_]*(?:password|passwd|secret|api_key|access_token|client_secret|auth_token))\1\s*([:=])\s*(["']?)(?!\[REDACTED_)([^\s"']{6,})\4"""
         ),
-        r"\1\2 [REDACTED_SECRET]",
+        r"""\1\2\1\3 \4[REDACTED_CREDENTIAL]\4""",
     ),
 ]
 

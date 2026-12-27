@@ -224,3 +224,106 @@ async def test_lifespan_fails_fast_when_system_settings_missing(tmp_path):
                 pass
     finally:
         system_settings_manager.restore_paths(prev_paths)
+
+
+# ---------- DEEP-231 (T-3.8): drain_background_audit_tasks on shutdown ----------
+
+
+@pytest.mark.anyio
+async def test_t38_shutdown_drains_both_task_and_future_audit_alerts():
+    """DEEP-231 (T-3.8): main shutdown drains both an asyncio.Task and a
+    concurrent.futures.Future security alert (no TypeError swallowed)."""
+    from core.database import db_manager
+    from services.audit_logger import (
+        drain_background_audit_tasks,
+        get_audit_trail,
+        log_audit_event,
+        log_audit_event_async,
+        set_main_event_loop,
+    )
+
+    set_main_event_loop(asyncio.get_running_loop())
+    prev_db_path = db_manager.db_path
+    try:
+        # asyncio.Task path: dispatched on the running loop by a sync CRITICAL log.
+        log_audit_event(
+            event_type="SECURITY_POLICY_VIOLATION",
+            actor={"type": "agent", "id": "agent-10001"},
+            action="execute_tool",
+            target="tool:task",
+            severity="CRITICAL",
+            status="BLOCKED",
+        )
+        # concurrent.futures.Future path: log_audit_event_async offloads to a worker
+        # thread, which dispatches via run_coroutine_threadsafe on the main loop.
+        await log_audit_event_async(
+            event_type="SECURITY_POLICY_VIOLATION",
+            actor={"type": "agent", "id": "agent-10002"},
+            action="execute_tool",
+            target="tool:future",
+            severity="CRITICAL",
+            status="BLOCKED",
+        )
+
+        # main.py shutdown path must drain both alert kinds without raising.
+        await main._drain_active_tasks_and_close_db(timeout=2.0)
+
+        # Both alerts completed during shutdown -> nothing remains pending.
+        remaining = await drain_background_audit_tasks(timeout=0.5)
+        assert remaining == 0
+        # The events were actually recorded (non-hollow positive signal).
+        targets = {e.get("target") for e in get_audit_trail()}
+        assert {"tool:task", "tool:future"} <= targets
+    finally:
+        set_main_event_loop(None)
+        db_manager.close_all_connections()
+        db_manager.configure_paths(db_path=prev_db_path)
+
+
+@pytest.mark.anyio
+async def test_t38_drain_background_audit_tasks_timeout_bounded_on_hung_alert():
+    """A hung background alert respects the drain timeout and never hangs shutdown."""
+    import time as _time
+    from types import SimpleNamespace
+
+    from core.config import configure_token, set_admin_slack_user_ids_override
+    from services.audit_logger import drain_background_audit_tasks, log_audit_event, set_main_event_loop
+    from services.slack.client_core import configure_slack_async_client, reset_slack_async_client
+    from services.slack.messages import configure_post_agent_response, reset_post_agent_response
+
+    class _MockSlack:
+        async def conversations_open(self, users):
+            return SimpleNamespace(data={"channel": {"id": "D_MOCK_1"}})
+
+    release = asyncio.Event()
+
+    async def hung_post(**kwargs):
+        await release.wait()  # stuck Slack post until cleanup releases it
+
+    configure_token("xoxb-real-token-1234567890")
+    set_admin_slack_user_ids_override("U_ADMIN")
+    configure_slack_async_client(_MockSlack())
+    configure_post_agent_response(hung_post)
+    set_main_event_loop(asyncio.get_running_loop())
+    try:
+        log_audit_event(
+            event_type="SECURITY_POLICY_VIOLATION",
+            actor={"type": "agent", "id": "agent-10001"},
+            action="execute_tool",
+            target="tool:hung",
+            severity="CRITICAL",
+            status="BLOCKED",
+        )
+        start = _time.monotonic()
+        drained = await drain_background_audit_tasks(timeout=0.2)
+        elapsed = _time.monotonic() - start
+        assert drained == 1  # the one hung alert was awaited
+        assert elapsed < 1.0  # bounded by timeout; shutdown did not hang
+    finally:
+        release.set()
+        await drain_background_audit_tasks(timeout=2.0)
+        set_main_event_loop(None)
+        reset_post_agent_response()
+        reset_slack_async_client()
+        set_admin_slack_user_ids_override(None)
+        configure_token(None)

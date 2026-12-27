@@ -112,6 +112,23 @@ class ValidationStage:
         """Stage 1: Directives, file inspection, tag validation, and candidate exclusions."""
         post_sys_msg = self._get_dep("post_system_message_fn", post_system_message)
 
+        # DEEP-228 (T-3.2): track the active speaker in-flight as soon as agent_key is known —
+        # before slow Stage-1 file downloads — so a mid-download /stop captures it first in
+        # pop_in_flight_agents. mark_agent_in_flight is idempotent, so the later
+        # TurnPipeline._run_in_scope marking never duplicates the entry.
+        tracked_in_flight: str | None = None
+
+        def _track_in_flight(new_key: str | None) -> None:
+            nonlocal tracked_in_flight
+            new_key = str(new_key) if new_key else None
+            if tracked_in_flight and tracked_in_flight != new_key:
+                thread_state_manager.clear_agent_in_flight(
+                    ctx.input.channel_id, ctx.input.thread_ts, tracked_in_flight
+                )
+            if new_key and new_key != tracked_in_flight:
+                thread_state_manager.mark_agent_in_flight(ctx.input.channel_id, ctx.input.thread_ts, new_key)
+            tracked_in_flight = new_key
+
         if not ctx.input.is_bot_trigger:
             fetch_files_fn = self._get_dep("files_fetcher", fetch_thread_files)
             ctx.thread_files = await fetch_files_fn(ctx.input.channel_id, ctx.input.thread_ts)
@@ -142,12 +159,17 @@ class ValidationStage:
                 ctx.thread_language = (
                     thread_state_manager.get_language(ctx.input.channel_id, ctx.input.thread_ts) or "English"
                 )
+                # DEEP-228 (T-3.2): the resumed speaker is already assigned by the /continue
+                # directive handler — mark it in-flight immediately on this bypass path.
+                _track_in_flight(ctx.agent_key)
                 return None
-            # Plan 293 pivot guard: any normal non-resume human prompt discards a stale
-            # stop_snapshot so old queues/rounds/file contexts never leak into a new topic.
-            # Command-only directives halt inside handle_slash_directives above and never reach
-            # this point, so intervening commands between /stop and /continue preserve it.
-            thread_state_manager.clear_stop_snapshot(ctx.input.channel_id, ctx.input.thread_ts)
+            # Plan 293 pivot guard: any normal non-resume human prompt with a substantive new
+            # topic discards a stale stop_snapshot so old queues/rounds/file contexts never leak
+            # into the new topic. Command-only directive messages (no substantive prompt) keep
+            # the snapshot so an intervening /rounds N between /stop and /continue still applies
+            # on resume (DEEP-227 / T-3.1).
+            if has_substantive_prompt(ctx.raw_text_cleaned):
+                thread_state_manager.clear_stop_snapshot(ctx.input.channel_id, ctx.input.thread_ts)
 
             # Snapshot active workflow at Turn 1 for mid-thread concurrency isolation
             # (after slash directives so read-only commands like /list_workflows, /list_agents, /list_skills, /usage do not lock the snapshot)
@@ -233,6 +255,7 @@ class ValidationStage:
                     thread_ts=ctx.input.thread_ts,
                     text=warning_msg,
                 )
+                _track_in_flight(None)
                 return {
                     "ok": False,
                     "halted": True,
@@ -258,6 +281,7 @@ class ValidationStage:
                     thread_ts=ctx.input.thread_ts,
                     text=warning_msg,
                 )
+                _track_in_flight(None)
                 return {
                     "ok": False,
                     "halted": True,
@@ -295,6 +319,7 @@ class ValidationStage:
             ctx.agent_key = agent_key
             ctx.prompt = prompt
             ctx.was_explicit_target = was_explicit_target
+            _track_in_flight(ctx.agent_key)
 
             effective_excluded = {
                 entity_resolver.resolve_internal_key(str(a)) or str(a)
@@ -316,6 +341,7 @@ class ValidationStage:
                 if not target_name:
                     msg = "⚠️ *Missing Agent*: Please specify an agent to start the debate.\n_Example: `/first [AgentName]` or `/first AgentName`_"
                     await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
+                    _track_in_flight(None)
                     return {"ok": True, "halted": True, "action": "first"}
 
                 resolved_first = (
@@ -326,17 +352,20 @@ class ValidationStage:
                 if not resolved_first:
                     msg = f"⚠️ *Unrecognized Agent*: Agent '{target_name}' could not be matched to any active agent.\n_Please check the agent name or use a valid agent._"
                     await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
+                    _track_in_flight(None)
                     return {"ok": False, "halted": True, "reason": "unrecognized_agent", "action": "first"}
 
                 if resolved_first in effective_excluded:
                     excluded_display = entity_resolver.get_username(resolved_first)
                     msg = f"⚠️ *Agent Excluded*: Agent '{excluded_display}' is excluded from this thread and cannot start the debate."
                     await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
+                    _track_in_flight(None)
                     return {"ok": True, "halted": True, "reason": "agent_excluded", "action": "first"}
 
                 ctx.agent_key = resolved_first
                 ctx.prompt = ctx.raw_text_cleaned
                 ctx.was_explicit_target = True
+                _track_in_flight(ctx.agent_key)
                 thread_state_manager.clear_custom_flow(ctx.input.channel_id, ctx.input.thread_ts)
                 thread_state_manager.set_open_debate(ctx.input.channel_id, ctx.input.thread_ts, False)
                 ctx.is_open_debate = False
@@ -353,6 +382,7 @@ class ValidationStage:
                 if not target_name:
                     msg = "⚠️ *Missing Agent*: Please specify an agent to start the open debate.\n_Example: `/open_debate [AgentName]` or `/open_debate AgentName`_"
                     await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
+                    _track_in_flight(None)
                     return {"ok": True, "halted": True, "action": "open_debate"}
 
                 resolved_open = (
@@ -363,17 +393,20 @@ class ValidationStage:
                 if not resolved_open:
                     msg = f"⚠️ *Unrecognized Agent*: Agent '{target_name}' could not be matched to any active agent.\n_Please check the agent name or use a valid agent._"
                     await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
+                    _track_in_flight(None)
                     return {"ok": False, "halted": True, "reason": "unrecognized_agent", "action": "open_debate"}
 
                 if resolved_open in effective_excluded:
                     excluded_display = entity_resolver.get_username(resolved_open)
                     msg = f"⚠️ *Agent Excluded*: Agent '{excluded_display}' is excluded from this thread and cannot start the debate."
                     await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
+                    _track_in_flight(None)
                     return {"ok": True, "halted": True, "reason": "agent_excluded", "action": "open_debate"}
 
                 ctx.agent_key = resolved_open
                 ctx.prompt = ctx.raw_text_cleaned
                 ctx.was_explicit_target = True
+                _track_in_flight(ctx.agent_key)
                 thread_state_manager.clear_custom_flow(ctx.input.channel_id, ctx.input.thread_ts)
                 thread_state_manager.set_open_debate(ctx.input.channel_id, ctx.input.thread_ts, True)
                 ctx.is_open_debate = True
@@ -394,6 +427,7 @@ class ValidationStage:
 
                 if tagged:
                     ctx.agent_key = tagged[0]
+                    _track_in_flight(ctx.agent_key)
                     remaining_tagged = [a for a in tagged if a != ctx.agent_key]
                     thread_state_manager.set_remaining_agents(ctx.input.channel_id, ctx.input.thread_ts, remaining_tagged)
                     thread_state_manager.set_custom_flow(ctx.input.channel_id, ctx.input.thread_ts, True)
@@ -412,6 +446,7 @@ class ValidationStage:
                         thread_ts=ctx.input.thread_ts,
                         text=warning_msg,
                     )
+                    _track_in_flight(None)
                     return {
                         "ok": True,
                         "halted": True,
@@ -445,6 +480,7 @@ class ValidationStage:
                 if ctx.agent_key in effective_excluded:
                     if curr_remaining:
                         ctx.agent_key = curr_remaining.pop(0)
+                        _track_in_flight(ctx.agent_key)
                         if ctx.input.isolated_branch:
                             ctx.remaining = curr_remaining
                         else:
@@ -460,6 +496,7 @@ class ValidationStage:
                             thread_ts=ctx.input.thread_ts,
                             text=warning_msg,
                         )
+                        _track_in_flight(None)
                         return {
                             "ok": True,
                             "halted": True,
@@ -594,6 +631,7 @@ class ValidationStage:
                             )
                             thread_state_manager.clear_remaining_agents(ctx.input.channel_id, ctx.input.thread_ts)
                             thread_state_manager.clear_skill_priority_tiers(ctx.input.channel_id, ctx.input.thread_ts)
+                            _track_in_flight(None)
                             return {
                                 "ok": True,
                                 "halted": True,
@@ -637,6 +675,7 @@ class ValidationStage:
                                 skill_priority_tiers=persisted_pure_tiers,
                             )
                             ctx.agent_key = first_speaker or filtered_pool[0]
+                            _track_in_flight(ctx.agent_key)
                             curr_remaining = [a for a in filtered_pool if a != ctx.agent_key]
                             thread_state_manager.set_remaining_agents(
                                 ctx.input.channel_id, ctx.input.thread_ts, curr_remaining
@@ -663,6 +702,7 @@ class ValidationStage:
                         )
                         if first_speaker:
                             ctx.agent_key = first_speaker
+                            _track_in_flight(ctx.agent_key)
                             curr_remaining = [a for a in full_chain if a != first_speaker]
                             if first_speaker not in (full_chain[0],):
                                 logger.info(
@@ -702,6 +742,7 @@ class ValidationStage:
                 if not ctx.agent_key and current_seq:
                     ctx.agent_key = current_seq[0]
                     ctx.was_explicit_target = False
+                    _track_in_flight(ctx.agent_key)
                     thread_state_manager.set_remaining_agents(ctx.input.channel_id, ctx.input.thread_ts, current_seq[1:])
 
             if current_seq:
@@ -861,6 +902,7 @@ class ValidationStage:
                 ctx.agent_key = resolved_override
                 ctx.prompt = ctx.input.raw_text
                 ctx.was_explicit_target = True
+                _track_in_flight(ctx.agent_key)
                 if not getattr(ctx.input, "isolated_branch", False):
                     for rem_item in list(thread_state_manager.get_remaining_agents(ctx.input.channel_id, ctx.input.thread_ts)):
                         if rem_item == ctx.agent_key or (entity_resolver.resolve_internal_key(rem_item) or rem_item) == ctx.agent_key:
@@ -874,17 +916,35 @@ class ValidationStage:
                 ctx.agent_key = resolved_fallback
                 ctx.prompt = ctx.input.raw_text
                 ctx.was_explicit_target = bool(resolved_fallback)
+                _track_in_flight(ctx.agent_key)
             else:
                 agent_key, prompt, was_explicit_target = parse_agent_and_prompt(
                     ctx.raw_text_cleaned, ctx.input.channel_id, ctx.input.thread_ts
                 )
-                if agent_key in excluded:
+                # DEEP-229 (T-3.3): compare against the canonical form of excluded agents so
+                # alias spellings of an excluded nomination are still detected.
+                excluded_canon = {
+                    entity_resolver.resolve_internal_key(str(a)) or str(a) for a in excluded
+                }
+                if agent_key and (entity_resolver.resolve_internal_key(str(agent_key)) or str(agent_key)) in excluded_canon:
                     remaining = thread_state_manager.get_remaining_agents(ctx.input.channel_id, ctx.input.thread_ts)
                     eligible = [a for a in remaining if a not in excluded]
                     agent_key = eligible[0] if eligible else None
+                    # DEEP-229 (T-3.3): remove the fallback speaker (plus canonical aliases)
+                    # from remaining_agents so it is never executed twice consecutively.
+                    if agent_key:
+                        canon_selected = entity_resolver.resolve_internal_key(str(agent_key)) or str(agent_key)
+                        for rem_item in list(remaining):
+                            if rem_item == agent_key or (
+                                entity_resolver.resolve_internal_key(str(rem_item)) or str(rem_item)
+                            ) == canon_selected:
+                                thread_state_manager.remove_remaining_agent(
+                                    ctx.input.channel_id, ctx.input.thread_ts, rem_item
+                                )
                 ctx.agent_key = agent_key
                 ctx.prompt = prompt
                 ctx.was_explicit_target = was_explicit_target
+                _track_in_flight(ctx.agent_key)
 
             ctx.thread_language = thread_state_manager.get_language(ctx.input.channel_id, ctx.input.thread_ts) or "English"
             ctx.is_open_debate = thread_state_manager.is_open_debate(ctx.input.channel_id, ctx.input.thread_ts)
@@ -907,6 +967,7 @@ class ValidationStage:
                     thread_ts=ctx.input.thread_ts,
                     text="⚠️ *No Agent Available*: No eligible agent is currently available to respond in this thread.",
                 )
+            _track_in_flight(None)
             return {
                 "ok": True,
                 "halted": True,

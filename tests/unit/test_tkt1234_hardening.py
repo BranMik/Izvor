@@ -281,3 +281,44 @@ def test_uvicorn_access_record_preserves_5_tuple_and_redacts_query_secrets():
     assert "sk-proj-" not in formatted
 
 
+
+
+# ---------- DEEP-324 (T-3.5): quoted JSON keys + URL userinfo redaction ----------
+
+
+def test_da324_redact_text_quoted_json_key_preserves_parseable_structure():
+    """Quoted JSON credential keys are redacted while keeping the JSON parseable (quotes preserved)."""
+    out = redact_text('{"api_key": "live_secret_987654"}')
+    assert "live_secret_987654" not in out
+    assert "[REDACTED_CREDENTIAL]" in out
+    parsed = json.loads(out)  # valid JSON stays parseable
+    assert parsed == {"api_key": "[REDACTED_CREDENTIAL]"}
+
+
+def test_da324_redact_text_quoted_client_secret_redacted():
+    out = redact_text('"client_secret": "abc123xyz789"')
+    assert "abc123xyz789" not in out
+    assert '"client_secret": "[REDACTED_CREDENTIAL]"' in out
+
+
+def test_da324_redact_text_url_userinfo_password_stripped():
+    """URL userinfo (https://user:pass@host) loses the password but keeps user/host/path."""
+    out = redact_text('"url": "https://admin:hunter2@mcp.example/sse"')
+    assert "hunter2" not in out
+    assert "[REDACTED_CREDENTIAL]" in out
+    assert "admin" in out
+    assert "mcp.example/sse" in out
+
+
+def test_da324_redact_text_unquoted_credential_still_redacted():
+    out = redact_text("password=hunter2secret")
+    assert "hunter2secret" not in out
+    assert "[REDACTED_CREDENTIAL]" in out
+
+
+def test_da324_redact_text_non_secret_text_stays_byte_identical():
+    """Non-secret payloads are untouched byte-for-byte (no over-redaction)."""
+    raw_json = '{"agents": {"agent-10001": {}, "agent-10001": {}}}'
+    assert redact_text(raw_json) == raw_json
+    plain = "plain log line with no secrets at all"
+    assert redact_text(plain) == plain

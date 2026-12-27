@@ -245,3 +245,36 @@ def test_da1_18_revoke_skills_db_failure_reraises_and_audits_failed():
 
     revoked = [c for c in captured if c.get("event_type") == "THREAD_SKILL_REVOKED"]
     assert any(c.get("status") == "FAILED" and c.get("severity") == "ERROR" for c in revoked)
+
+
+# ---------- DEEP-325 (T-3.6): direct call to an expired thread-skill tool ----------
+
+
+@pytest.mark.anyio
+async def test_da325_direct_call_to_expired_skill_tool_returns_renewal_hint_not_critical():
+    """Boundary: calling a tool whose thread-global skill expired returns the actionable
+    /grant_skill_for_all renewal hint (WARNING SKILL_EXPIRED), NOT a CRITICAL
+    SECURITY_POLICY_VIOLATION."""
+    from services.audit_logger import get_audit_trail
+
+    res = await skill_registry.execute_tool_async(
+        "web_search",  # owned by the web_research skill
+        {"query": "x"},
+        authorized_skills=[],
+        expired_skills=["web_research"],
+        ttl_hours=12.0,
+    )
+    data = json.loads(res)
+    assert "error" in data
+    assert "expired after 12.0 hours" in data["error"]
+    assert "/grant_skill_for_all web_research" in data["error"]
+
+    events = [
+        e
+        for e in get_audit_trail()
+        if e.get("action") == "execute_tool" and "web_search" in str(e.get("target"))
+    ]
+    assert any(e.get("event_type") == "SKILL_EXPIRED" and e.get("severity") == "WARNING" for e in events)
+    assert not any(
+        e.get("event_type") == "SECURITY_POLICY_VIOLATION" and e.get("severity") == "CRITICAL" for e in events
+    )

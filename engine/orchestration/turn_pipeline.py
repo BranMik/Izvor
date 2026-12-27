@@ -961,7 +961,25 @@ class TurnPipeline:
             )
             ctx.authorized_skills = filtered if isinstance(filtered, list) else all_candidate_skills
 
-            active_tools = list(chk.active_tools or [])
+            # DEEP-325 (T-3.6): filter the checkpoint's persisted active_tools against the live
+            # authorized skill set so revoked/expired thread-skill tools are not re-advertised
+            # to the LLM on resume. get_permitted_tools_for_principal already includes global
+            # control-plane tools; load_skill stays available whenever the agent has skills.
+            from core.domain import ToolPrincipal
+            from skills.policy import get_permitted_tools_for_principal
+
+            permitted_names = get_permitted_tools_for_principal(
+                ToolPrincipal(kind="agent", id=ctx.agent_key),
+                ctx.authorized_skills,
+                skill_registry=skill_registry,
+            )
+            if ctx.authorized_skills:
+                permitted_names = set(permitted_names) | {"load_skill"}
+            active_tools = [
+                t
+                for t in (chk.active_tools or [])
+                if (t.get("function", {}) if isinstance(t, dict) else {}).get("name") in permitted_names
+            ]
 
             pending_tool = chk.pending_tool_call
             if tool_result is not None and pending_tool:

@@ -591,6 +591,10 @@ class ThreadStateManager:
             return True
         if self.discussion.is_paused(channel_id, thread_ts):
             return True
+        # DEEP-227 (T-3.1): a thread holding a resumable /stop snapshot is protected from
+        # 1h TTL/LRU eviction so /continue can still resume it.
+        if self.discussion.get_stop_snapshot(channel_id, thread_ts) is not None:
+            return True
         try:
             from services.hitl import has_pending_request_for_thread
             from services.turn_checkpoint_store import turn_checkpoint_store
@@ -1218,6 +1222,9 @@ class ThreadStateManager:
                     FROM thread_sessions ts
                     WHERE ts.last_activity < ?
                       AND ts.status != 'paused'
+                      -- DEEP-227 (T-3.1): exempt stopped threads with a resumable snapshot
+                      -- from the 1h TTL purge (longer retention still prunes them).
+                      AND ts.stop_snapshot IS NULL
                       AND NOT EXISTS (
                           SELECT 1 FROM turn_checkpoints tc
                           WHERE tc.channel_id = ts.channel_id AND tc.thread_ts = ts.thread_ts

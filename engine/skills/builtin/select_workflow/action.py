@@ -108,6 +108,8 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
         # Also clear stale remaining_agents and round_sequence so the next round picks up the workspace default
         tsm.clear_remaining_agents(channel_id, thread_ts)
         tsm.clear_round_sequence(channel_id, thread_ts)
+        # DEEP-227 (T-3.1): mutating thread workflow topology invalidates any resumable /stop snapshot
+        tsm.clear_stop_snapshot(channel_id, thread_ts)
         default_wid = str(settings_manager.get_active_workflow_id() or "default")
         default_name = default_wid
         dp = wm.get_workflow(default_wid)
@@ -145,6 +147,8 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
     # Clear stale remaining_agents and round_sequence so the new workflow chain takes effect
     tsm.clear_remaining_agents(channel_id, thread_ts)
     tsm.clear_round_sequence(channel_id, thread_ts)
+    # DEEP-227 (T-3.1): switching the thread workflow invalidates any resumable /stop snapshot
+    tsm.clear_stop_snapshot(channel_id, thread_ts)
 
     enabled = set(settings_manager.get_enabled_agents())
     mode = str(snapshot.get("mode") or "sandwich").lower()

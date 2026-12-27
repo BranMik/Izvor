@@ -323,6 +323,7 @@ async def test_run_reset_token_clears_snapshot():
             self.cleared = False
             self.remaining_cleared = False
             self.round_sequence_cleared = False
+            self.stop_snapshot_cleared = False
 
         def clear_workflow_snapshot(self, ch, ts):
             self.cleared = True
@@ -336,6 +337,9 @@ async def test_run_reset_token_clears_snapshot():
 
         def clear_round_sequence(self, ch, ts):
             self.round_sequence_cleared = True
+
+        def clear_stop_snapshot(self, ch, ts):
+            self.stop_snapshot_cleared = True
 
     tsm = FakeTSM()
     ctx = type("Ctx", (), {})()
@@ -353,6 +357,7 @@ async def test_run_reset_token_clears_snapshot():
     assert tsm.cleared is True
     assert tsm.remaining_cleared is True
     assert tsm.round_sequence_cleared is True
+    assert tsm.stop_snapshot_cleared is True  # DEEP-227 (T-3.1): /select_workflow off also clears any resumable /stop snapshot
 
 
 # ---------------------------------------------------------------------------
