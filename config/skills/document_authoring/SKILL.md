@@ -9,7 +9,12 @@ triggers:
     - /document_authoring
     - /authoring
     - /write_document
+    - /write_doc
     - /document_writer
+    - /document-authoring
+    - /document-writer
+    - /write-document
+    - /write-doc
   auto_detect: true
   param_name: target_file
   handles_files: false

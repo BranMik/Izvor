@@ -8,6 +8,7 @@ triggers:
   slash:
     - /rag
     - /search_docs
+    - /search-docs
     - /knowledge
 extraction_rule: "If user asks to search or query internal documentation, knowledge base, specs, runbooks, playbooks, or reference guides, include action 'knowledge_base_rag'."
 tools:

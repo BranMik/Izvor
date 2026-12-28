@@ -35,6 +35,28 @@ _BYPASS_POST_AGENT_OVERRIDE: ContextVar[bool] = ContextVar("_BYPASS_POST_AGENT_O
 _BYPASS_POST_SYSTEM_OVERRIDE: ContextVar[bool] = ContextVar("_BYPASS_POST_SYSTEM_OVERRIDE", default=False)
 _BYPASS_FETCH_HISTORY_OVERRIDE: ContextVar[bool] = ContextVar("_BYPASS_FETCH_HISTORY_OVERRIDE", default=False)
 
+# Canonical prefixes for transient in-flight / cancelled status placeholders.
+# Covers both Unicode emoji and Slack shortcode conversions (live Slack converts
+# some Unicode emoji like ⏹️ to :black_square_for_stop: in returned history).
+EPHEMERAL_STATUS_PREFIXES: tuple[str, ...] = (
+    "_🔍",
+    "_🌐",
+    "_⚡",
+    "_⏳",
+    "_⏹️",
+    "_:mag:",
+    "_:globe_with_meridians:",
+    "_:zap:",
+    "_:hourglass_flowing_sand:",
+    "_:stop_button:",
+    "_:black_square_for_stop:",
+)
+
+
+def is_ephemeral_status_message(text: str) -> bool:
+    """Returns True for transient in-flight or cancelled status placeholders (Unicode or Slack shortcodes)."""
+    return (text or "").strip().startswith(EPHEMERAL_STATUS_PREFIXES)
+
 
 @contextmanager
 def bypass_post_agent_override() -> Iterator[None]:
@@ -384,20 +406,7 @@ async def fetch_thread_history(
             is_bot_msg = bool(subtype == "bot_message" or username or (bot_user_id and user_id == bot_user_id))
 
             # Ignore ephemeral status messages from thread conversation history (Unicode and Slack shortcodes)
-            if msg_text.strip().startswith(
-                (
-                    "_🔍",
-                    "_🌐",
-                    "_⚡",
-                    "_⏳",
-                    "_⏹️",
-                    "_:mag:",
-                    "_:globe_with_meridians:",
-                    "_:zap:",
-                    "_:hourglass_flowing_sand:",
-                    "_:stop_button:",
-                )
-            ):
+            if is_ephemeral_status_message(msg_text):
                 continue
 
             # Ignore internal system warnings, test runner cards, and scribe summaries from LLM history

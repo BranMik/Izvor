@@ -240,13 +240,17 @@ async def test_tool_loop_pause_skips_followup_llm_call():
 
 @pytest.mark.anyio
 async def test_tool_loop_exhaustion_runs_final_synthesis_call():
-    """Plan 193: Exhausting max_tool_iterations with empty text triggers a tool-free synthesis turn."""
+    """Plan 193/302: Exhausting max_tool_iterations with a substantive tool call triggers a tool-free synthesis turn.
+
+    Note: Plan 302 (T-2) exempts pure load_skill turns from max_tool_iterations, so this test
+    uses a substantive tool call (not load_skill) to verify budget exhaustion behavior."""
     from orchestration.turn_pipeline import TurnPipeline
 
     mock_reg = MagicMock()
     mock_reg.get.return_value = None
+    mock_reg.find_skill_for_tool.return_value = "rag_knowledge"
     mock_reg.get_global_skills.return_value = []
-    mock_reg.execute_tool_async = AsyncMock(return_value='{"status": "loaded"}')
+    mock_reg.execute_tool_async = AsyncMock(return_value='{"status": "ok"}')
 
     ctx = TurnContext(
         channel_id="C_SYNTH",
@@ -258,8 +262,8 @@ async def test_tool_loop_exhaustion_runs_final_synthesis_call():
 
     tool_call_1 = MagicMock()
     tool_call_1.id = "call_1"
-    tool_call_1.function.name = "load_skill"
-    tool_call_1.function.arguments = json.dumps({"skill_name": "rag_knowledge"})
+    tool_call_1.function.name = "search_knowledge_rag"
+    tool_call_1.function.arguments = json.dumps({"query": "security threats"})
 
     tool_resp = MagicMock()
     tool_resp.choices = [MagicMock(message=MagicMock(content="", tool_calls=[tool_call_1]))]
@@ -289,13 +293,14 @@ async def test_tool_loop_exhaustion_runs_final_synthesis_call():
         skill_registry=mock_reg,
         max_tool_iterations=1,
     )
-    await pipeline.execution_stage.stage_execute_llm(ctx)
+    with patch("services.local_tools.is_agent_authorized_for_tool", return_value=True):
+        await pipeline.execution_stage.stage_execute_llm(ctx)
 
     # Call 1 (initial tool request) + Call 2 (direct tool-free synthesis once max_tool_iterations=1 is reached)
     assert len(captured_kwargs) == 2
     assert "tools" not in captured_kwargs[1]
     assert "Core Threat Verdict:" in ctx.output.final_text
-    # Verify load_skill received ToolPrincipal with ctx.agent_key (not unknown_agent)
+    # Verify tool execution received ToolPrincipal with ctx.agent_key (not unknown_agent)
     assert mock_reg.execute_tool_async.await_count == 1
     principal_arg = mock_reg.execute_tool_async.await_args.kwargs["agent_name"]
     assert getattr(principal_arg, "id", None) == "agent-10008"

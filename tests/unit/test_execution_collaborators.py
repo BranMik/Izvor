@@ -389,3 +389,173 @@ def test_handle_signal_consensus_convergence_direct_invocation_rejected_when_dis
     assert parsed_ok["status"] == "consensus_signaled"
     assert parsed_ok["summary_of_agreement"] == "agreed"
 
+
+# ==============================================================================
+# Plan 302 — T-2: Pure load_skill turns exempt from max_tool_iterations
+# ==============================================================================
+
+
+@pytest.mark.anyio
+async def test_plan302_load_skill_turns_do_not_consume_substantive_budget():
+    """Pure load_skill turn followed by read_document then write_document completes within max_tool_iterations=2."""
+    from orchestration.stages.tool_loop_runner import MAX_SKILL_LOAD_ONLY_ITERATIONS
+
+    assert MAX_SKILL_LOAD_ONLY_ITERATIONS == 3
+
+    call_sequence: list[str] = []
+    captured_kwargs: list[dict] = []
+
+    async def mock_exec(func, kwargs, **rest):
+        captured_kwargs.append(dict(kwargs))
+        # Turn 1 response already provided via initial_response_message.
+        # Follow-up 1 (after load_skill): request read_document
+        if len(captured_kwargs) == 1:
+            tc = SimpleNamespace(
+                id="call_2",
+                function=SimpleNamespace(name="read_document", arguments='{"rel_path": "agents_resources/spec.md"}'),
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[tc]))],
+                usage=None,
+            )
+        # Follow-up 2 (after read_document): request write_document
+        if len(captured_kwargs) == 2:
+            tc = SimpleNamespace(
+                id="call_3",
+                function=SimpleNamespace(name="write_document", arguments='{"rel_path": "agents_resources/out.md", "content": "done"}'),
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[tc]))],
+                usage=None,
+            )
+        # Follow-up 3 (after write_document): final text, no more tool calls
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="All done.", tool_calls=None))],
+            usage=None,
+        )
+
+    async def mock_tool(fn_name: str, fn_args: dict) -> str:
+        call_sequence.append(fn_name)
+        return '{"ok": true}'
+
+    mock_reg = SimpleNamespace(
+        find_skill_for_tool=lambda fn: "document_authoring" if fn in ("read_document", "write_document") else "document_reader",
+        get=lambda name: SimpleNamespace(
+            name=name, is_global=False, requires_admin=False, mcp_server="", triggers={},
+            get_tool_schemas=lambda: [], requires_human_ITL=False,
+        ),
+        execute_tool_async=AsyncMock(side_effect=lambda fn, args, **kw: call_sequence.append(fn) or '{"ok": true}'),
+    )
+
+    # Initial message: pure load_skill turn
+    load_tc = SimpleNamespace(
+        id="call_1",
+        function=SimpleNamespace(name="load_skill", arguments='{"skill_name": "document_authoring"}'),
+    )
+    initial_msg = SimpleNamespace(
+        content=None,
+        tool_calls=[load_tc],
+        model_dump=lambda: {"role": "assistant", "content": ""},
+    )
+
+    ctx = TurnContext(channel_id="C_T2", thread_ts="300.1", raw_text="Write a doc")
+    ctx.agent_key = "agent-10006"
+    ctx.agent_cfg = {"model": "mistral/mistral-large-latest", "skills": ["document_authoring", "document_reader"]}
+    ctx.messages = [{"role": "user", "content": "Write a doc"}]
+    ctx.turn_token_mapping = {}
+
+    runner = ToolLoopRunner(
+        PipelineDeps(
+            llm_executor=mock_exec,
+            tool_executor=mock_tool,
+            skill_registry=mock_reg,
+            max_tool_iterations=2,
+        )
+    )
+
+    from unittest.mock import patch
+
+    with patch("services.local_tools.is_agent_authorized_for_tool", return_value=True):
+        await runner.run(
+            ctx,
+            active_tools=[{"type": "function", "function": {"name": "load_skill"}}],
+            agent_skills=["document_authoring", "document_reader"],
+            expired_thread_skills=[],
+            thread_ttl_hours=1.0,
+            initial_response_message=initial_msg,
+        )
+
+    # load_skill (exempt) + read_document + write_document all executed within budget of 2 substantive iterations
+    assert "load_skill" in call_sequence
+    assert "read_document" in call_sequence
+    assert "write_document" in call_sequence
+    assert ctx.output.final_text == "All done."
+
+
+@pytest.mark.anyio
+async def test_plan302_repeated_load_skill_only_turns_stop_at_cap():
+    """Repeated load_skill-only turns stop at MAX_SKILL_LOAD_ONLY_ITERATIONS=3 and invoke tool-free synthesis."""
+    from orchestration.stages.tool_loop_runner import MAX_SKILL_LOAD_ONLY_ITERATIONS
+
+    captured_kwargs: list[dict] = []
+
+    async def mock_exec(func, kwargs, **rest):
+        captured_kwargs.append(dict(kwargs))
+        # Always request another load_skill — infinite loop attempt
+        tc = SimpleNamespace(
+            id=f"call_{len(captured_kwargs)}",
+            function=SimpleNamespace(name="load_skill", arguments='{"skill_name": "document_reader"}'),
+        )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[tc]))],
+            usage=None,
+        )
+
+    mock_reg = SimpleNamespace(
+        find_skill_for_tool=lambda fn: "document_reader",
+        get=lambda name: SimpleNamespace(
+            name=name, is_global=False, requires_admin=False, mcp_server="", triggers={},
+            get_tool_schemas=lambda: [], requires_human_ITL=False,
+        ),
+        execute_tool_async=AsyncMock(return_value='{"ok": true}'),
+    )
+
+    load_tc = SimpleNamespace(
+        id="call_0",
+        function=SimpleNamespace(name="load_skill", arguments='{"skill_name": "document_reader"}'),
+    )
+    initial_msg = SimpleNamespace(
+        content=None,
+        tool_calls=[load_tc],
+        model_dump=lambda: {"role": "assistant", "content": ""},
+    )
+
+    ctx = TurnContext(channel_id="C_T2B", thread_ts="300.2", raw_text="Loop forever")
+    ctx.agent_key = "agent-10006"
+    ctx.agent_cfg = {"model": "mistral/mistral-large-latest", "skills": ["document_reader"]}
+    ctx.messages = [{"role": "user", "content": "Loop forever"}]
+    ctx.turn_token_mapping = {}
+
+    runner = ToolLoopRunner(
+        PipelineDeps(
+            llm_executor=mock_exec,
+            skill_registry=mock_reg,
+            max_tool_iterations=10,  # high substantive budget — should NOT be the binding constraint
+        )
+    )
+
+    await runner.run(
+        ctx,
+        active_tools=[{"type": "function", "function": {"name": "load_skill"}}],
+        agent_skills=["document_reader"],
+        expired_thread_skills=[],
+        thread_ttl_hours=1.0,
+        initial_response_message=initial_msg,
+    )
+
+    # The loop must have terminated due to MAX_SKILL_LOAD_ONLY_ITERATIONS, not max_tool_iterations.
+    # Initial message + MAX_SKILL_LOAD_ONLY_ITERATIONS follow-up LLM calls, then tool-free synthesis.
+    # The last LLM call must be tool-free (synthesis).
+    assert len(captured_kwargs) >= MAX_SKILL_LOAD_ONLY_ITERATIONS
+    assert "tools" not in captured_kwargs[-1]
+

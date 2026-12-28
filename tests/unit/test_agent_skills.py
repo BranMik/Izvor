@@ -79,7 +79,8 @@ def test_document_authoring_skill_definition():
     slash_triggers = skill.triggers.get("slash", [])
     assert "/write_document" in slash_triggers
     assert "/document_writer" in slash_triggers
-    assert "/write_doc" not in slash_triggers
+    assert "/write_doc" in slash_triggers
+    assert "/document-authoring" in slash_triggers
 
     schemas = skill.get_tool_schemas()
     assert len(schemas) == 1

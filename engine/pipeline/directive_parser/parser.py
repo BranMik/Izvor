@@ -32,6 +32,23 @@ _STANDALONE_EXCLUSIVE_ACTIONS = frozenset({
     "create_workflow_fixed",
 })
 
+_FILE_READ_ACTION_NAMES: frozenset[str] = frozenset({"document_reader", "read_file", "file"})
+
+
+def _is_file_read_action(action: ActionDirective, skill_registry: Any | None = None) -> bool:
+    """Returns True only for actions that read attached/local files (excludes document_authoring)."""
+    if action.name in _FILE_READ_ACTION_NAMES:
+        return True
+    if action.name in ("document_authoring", "knowledge_base_rag"):
+        return False
+    if skill_registry is None:
+        from core.registry import get_skill_registry
+
+        skill_registry = get_skill_registry()
+    skill_def = skill_registry.get(action.name) if skill_registry is not None else None
+    return bool(skill_def and getattr(skill_def, "handles_files", False))
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -196,19 +213,25 @@ class ParsedDirectives:
 
     @property
     def is_file_req(self) -> bool:
-        return any(
-            a.name in ("document_reader", "read_file", "file") or "target_file" in a.params for a in self.actions
-        ) or bool(self.modifiers.get("file_use"))
+        return any(_is_file_read_action(a) for a in self.actions) or bool(self.modifiers.get("file_use"))
 
     @property
     def target_filename(self) -> str | None:
+        # File-reading actions always take priority over non-reading actions
+        # (prevents document_authoring(out.md) from shadowing document_reader(spec.pdf)).
+        for a in self.actions:
+            if _is_file_read_action(a):
+                tf = a.params.get("target_file")
+                if tf is not None and str(tf).strip().lower() not in ("", "none", "null"):
+                    return str(tf).strip()
+        tf = self.modifiers.get("target_file")
+        if tf is not None and str(tf).strip().lower() not in ("", "none", "null"):
+            return str(tf).strip()
+        # Final fallback: any remaining action with a valid target_file.
         for a in self.actions:
             tf = a.params.get("target_file")
             if tf is not None and str(tf).strip().lower() not in ("", "none", "null"):
                 return str(tf).strip()
-        tf = self.modifiers.get("target_file")
-        if tf is not None and str(tf).strip().lower() not in ("", "none", "null"):
-            return str(tf).strip()
         return None
 
     @property
@@ -562,12 +585,31 @@ class DirectiveParser:
                 modifiers["history"] = intent_history
 
             intent_file_target = intent.modifiers.get("target_file")
-            has_file_action = any("target_file" in a.params for a in actions)
-            if not has_file_action and (intent.modifiers.get("file_use") or intent_file_target):
-                from core.registry import get_skill_registry
+            from core.registry import get_skill_registry
 
-                skill_registry = get_skill_registry()
+            skill_registry = get_skill_registry()
 
+            _all_action_names: set[str] = {a.name for a in actions}
+            for _ia in intent.actions or []:
+                _ia_name = (
+                    _ia.get("name") if isinstance(_ia, dict) else getattr(_ia, "name", None)
+                )
+                if _ia_name:
+                    _all_action_names.add(str(_ia_name))
+            has_file_read_action = any(_is_file_read_action(a, skill_registry) for a in actions)
+            has_target_file_param = any("target_file" in a.params for a in actions)
+            has_non_read_file_owner = any(
+                name in ("document_authoring", "knowledge_base_rag") for name in _all_action_names
+            )
+            should_synthesize_file_skill = (
+                bool(intent.modifiers.get("file_use")) and not has_file_read_action
+            ) or (
+                bool(intent_file_target)
+                and not has_target_file_param
+                and not has_file_read_action
+                and not has_non_read_file_owner
+            )
+            if should_synthesize_file_skill:
                 file_skill = skill_registry.get_file_handler_skill()
                 if (
                     file_skill

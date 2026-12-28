@@ -756,13 +756,18 @@ class ValidationStage:
 
                     skill_registry = get_skill_registry()
 
+                from pipeline.directive_parser.parser import _is_file_read_action
+
                 file_skill = skill_registry.get_file_handler_skill()
                 file_skill_name = file_skill.name if file_skill else None
+                # Select file_action exclusively from file-read actions — never document_authoring.
+                # This closes the RBAC leak where an agent holding document_authoring without
+                # document_reader could receive pre-loaded contents of an existing file.
                 file_action = next(
                     (
                         a.name
                         for a in getattr(ctx, "actions", [])
-                        if a.params.get("target_file") is not None or (file_skill_name and a.name == file_skill_name)
+                        if _is_file_read_action(a, skill_registry)
                     ),
                     file_skill_name,
                 )
@@ -880,10 +885,16 @@ class ValidationStage:
                         logger.warning(
                             f"[ROUTER] User requested file reading but no files were found in thread {ctx.thread_key}"
                         )
-                    # If this was a knowledge base / RAG request, do NOT set a phantom Slack file context!
-                    if any(a.name == "knowledge_base_rag" for a in getattr(ctx, "actions", [])):
+                    # If this was a knowledge base / RAG request or a document-authoring
+                    # request with no file-read action, do NOT set a phantom Slack file context!
+                    _ctx_actions = getattr(ctx, "actions", [])
+                    _has_kb_rag = any(a.name == "knowledge_base_rag" for a in _ctx_actions)
+                    _has_doc_authoring = any(a.name == "document_authoring" for a in _ctx_actions)
+                    _has_file_read = any(_is_file_read_action(a, skill_registry) for a in _ctx_actions)
+                    if _has_kb_rag or (_has_doc_authoring and not _has_file_read):
                         logger.info(
-                            f"[ROUTER] Action 'knowledge_base_rag' is active; skipping phantom Slack file context for '{ctx.target_filename}'."
+                            f"[ROUTER] Non-file-read action(s) active (knowledge_base_rag={_has_kb_rag}, "
+                            f"document_authoring={_has_doc_authoring}); skipping phantom Slack file context for '{ctx.target_filename}'."
                         )
                         ctx.is_file_req = False
                         thread_state_manager.clear_file_context(ctx.input.channel_id, ctx.input.thread_ts)

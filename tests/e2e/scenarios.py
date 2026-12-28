@@ -2252,6 +2252,11 @@ async def tc_45_resumable_stop_and_continue(client: SlackProtocolClient) -> Scen
     interceptor = getattr(client, "interceptor", None)
 
     def _panel_speakers(ch: str, th: str) -> list[str]:
+        # client.bus.get_messages_for_thread filters out cancelled/stopped status
+        # placeholders (e.g. "_⏹️ Stopped._", "_:black_square_for_stop: Stopped._")
+        # so stopped placeholders are never double-counted as speaker turns.
+        # In-flight placeholders (e.g. "_⏳ *Agent* is analyzing..._") remain visible
+        # so /stop can be timed to land mid-turn.
         return [
             m.get("username")
             for m in client.bus.get_messages_for_thread(ch, th)

@@ -1038,3 +1038,83 @@ async def test_t24_erasure_mid_download_aborts_cache_write(tmp_path):
         reset_token()
         set_downloads_dir_override(None)
         reset_thread_io_locks()
+
+
+# ==============================================================================
+# Plan 302 — T-1: ValidationStage file-read vs file-authoring isolation
+# ==============================================================================
+
+
+@pytest.mark.anyio
+async def test_plan302_validation_document_authoring_nonexistent_file_no_phantom_context():
+    """document_authoring targeting a non-existent file: no phantom file_context, is_file_req=False."""
+    from conftest import noop_intent_extractor
+    from nlp.intent_extractor import configure_intent_extractor
+    from orchestration.turn_pipeline import TurnContext, TurnPipeline
+
+    configure_intent_extractor(noop_intent_extractor)
+
+    channel_id = "C_P302_NOENT"
+    thread_ts = "1700003000.0001"
+
+    pipeline = TurnPipeline(
+        files_fetcher=AsyncMock(return_value=[]),
+        post_system_message_fn=AsyncMock(return_value={"ok": True}),
+    )
+    ctx = TurnContext(
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        raw_text="/document_authoring agents_resources/brand_new_doc.md Write a fresh plan",
+        is_bot_trigger=False,
+    )
+
+    try:
+        with patch("orchestration.stages.validation.detect_language_llm", new_callable=AsyncMock, return_value="English"):
+            await pipeline.validation_stage.stage_validate_and_parse(ctx)
+
+        assert ctx.is_file_req is False
+        fc = thread_state_manager.get_file_context(channel_id, thread_ts)
+        assert fc is None
+    finally:
+        thread_state_manager.clear_file_context(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_plan302_validation_document_authoring_existing_file_no_preloaded_context():
+    """document_authoring targeting an existing agents_resources file: no file_context pre-loaded."""
+    from conftest import noop_intent_extractor
+    from nlp.intent_extractor import configure_intent_extractor
+    from orchestration.turn_pipeline import TurnContext, TurnPipeline
+    from services.local_tools import get_agents_resources_dir
+
+    configure_intent_extractor(noop_intent_extractor)
+
+    channel_id = "C_P302_EXIST"
+    thread_ts = "1700003000.0002"
+
+    doc_filename = "p302_existing_doc.txt"
+    res_file = get_agents_resources_dir() / doc_filename
+    res_file.write_text("Existing document content that must NOT be pre-loaded", encoding="utf-8")
+
+    pipeline = TurnPipeline(
+        files_fetcher=AsyncMock(return_value=[]),
+        post_system_message_fn=AsyncMock(return_value={"ok": True}),
+    )
+    ctx = TurnContext(
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        raw_text=f"/document_authoring {doc_filename} Append to this doc",
+        is_bot_trigger=False,
+    )
+
+    try:
+        with patch("orchestration.stages.validation.detect_language_llm", new_callable=AsyncMock, return_value="English"):
+            await pipeline.validation_stage.stage_validate_and_parse(ctx)
+
+        assert ctx.is_file_req is False
+        fc = thread_state_manager.get_file_context(channel_id, thread_ts)
+        assert fc is None, "document_authoring must not pre-load file_context (RBAC bypass prevention)"
+    finally:
+        if res_file.exists():
+            res_file.unlink()
+        thread_state_manager.clear_file_context(channel_id, thread_ts)

@@ -37,6 +37,15 @@ logger = logging.getLogger("tests.e2e.protocol_client")
 TEST_ADMIN_USER_ID = "U_ADMIN_TESTER"
 TEST_USER_ID = "U_USER_TESTER"
 
+# Cancelled/stopped status placeholder prefixes — filtered from get_messages_for_thread
+# to prevent double-counting stopped speakers. In-flight placeholders (e.g. "_⏳ ...")
+# are NOT filtered so E2E scenarios can time /stop mid-turn.
+_CANCELLED_STATUS_PREFIXES: tuple[str, ...] = (
+    "_⏹️",
+    "_:stop_button:",
+    "_:black_square_for_stop:",
+)
+
 _SUPPRESS_SPY_POST_RECORD: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_SUPPRESS_SPY_POST_RECORD", default=False
 )
@@ -110,7 +119,7 @@ class OutboundEventBus:
         return self.system_messages[-1] if self.system_messages else None
 
     def get_messages_for_thread(
-        self, channel_id: str, thread_ts: str
+        self, channel_id: str, thread_ts: str, *, include_ephemeral: bool = False
     ) -> list[dict[str, Any]]:
         return [
             m
@@ -129,6 +138,10 @@ class OutboundEventBus:
                 "Test Runner",
                 "Panel System",
                 "Orchestrator",
+            )
+            and (
+                include_ephemeral
+                or not str(m.get("text", "")).startswith(_CANCELLED_STATUS_PREFIXES)
             )
         ]
 

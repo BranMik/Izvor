@@ -37,6 +37,10 @@ logger = logging.getLogger(__name__)
 
 OUTBOUND_NO_UNMASK_TOOLS: frozenset[str] = frozenset({"web_search", "fetch_web_page"})
 
+# Pure load_skill turns (skill discovery/unlocking) do not consume max_tool_iterations;
+# they are capped separately to prevent infinite load_skill-only loops.
+MAX_SKILL_LOAD_ONLY_ITERATIONS: int = 3
+
 
 def _should_unmask_tool_args(fn_name: str) -> bool:
     """Returns False when outbound web or MCP PII policy forbids sending raw PII in arguments."""
@@ -374,15 +378,28 @@ class ToolLoopRunner:
             self.turn_finalizer.finalize_message(ctx, response_message)
             return None
 
-        iteration = 0
+        substantive_iteration = 0
+        skill_load_only_turns = 0
         substantive_tool_outputs_count = 0
         hit_max_iterations_needs_synthesis = False
         paused_hitl_fn_name: str | None = None
 
         async def _execute_loop() -> dict[str, Any] | None:
-            nonlocal iteration, response_message, tool_calls, substantive_tool_outputs_count, hit_max_iterations_needs_synthesis, paused_hitl_fn_name
-            while tool_calls and isinstance(tool_calls, (list, tuple)) and iteration < max_tool_iterations:
-                iteration += 1
+            nonlocal substantive_iteration, skill_load_only_turns, response_message, tool_calls, substantive_tool_outputs_count, hit_max_iterations_needs_synthesis, paused_hitl_fn_name
+            while (
+                tool_calls
+                and isinstance(tool_calls, (list, tuple))
+                and substantive_iteration < max_tool_iterations
+                and skill_load_only_turns < MAX_SKILL_LOAD_ONLY_ITERATIONS
+            ):
+                is_skill_load_only = all(
+                    getattr(getattr(tc, "function", None), "name", "") == "load_skill"
+                    for tc in tool_calls
+                )
+                if is_skill_load_only:
+                    skill_load_only_turns += 1
+                else:
+                    substantive_iteration += 1
                 if on_status_update is not None:
                     await on_status_update(list(tool_calls))
                 dumped_msg = (
@@ -775,7 +792,7 @@ class ToolLoopRunner:
                         ctx.output.final_text = f"_⏳ Waiting for human approval on `{fn_label}`..._"
                     tool_calls = None
                     break
-                if iteration >= max_tool_iterations:
+                if substantive_iteration >= max_tool_iterations or skill_load_only_turns >= MAX_SKILL_LOAD_ONLY_ITERATIONS:
                     hit_max_iterations_needs_synthesis = True
                     break
 
@@ -814,7 +831,7 @@ class ToolLoopRunner:
 
                 if tool_calls and self.is_mid_turn_budget_exceeded(ctx):
                     logger.warning(
-                        f"[CIRCUIT BREAKER] Mid-turn tool calling budget exceeded for thread {ctx.thread_key} during iteration {iteration}. Halting tool loop."
+                        f"[CIRCUIT BREAKER] Mid-turn tool calling budget exceeded for thread {ctx.thread_key} during iteration {substantive_iteration}. Halting tool loop."
                     )
                     try:
                         from services.audit_logger import log_audit_event_async
@@ -828,7 +845,7 @@ class ToolLoopRunner:
                                 "channel_id": ctx.input.channel_id,
                                 "thread_ts": ctx.input.thread_ts,
                                 "agent_key": ctx.agent_key,
-                                "iteration": iteration,
+                                "iteration": substantive_iteration,
                             },
                             severity="CRITICAL",
                             status="SUCCESS",
@@ -877,7 +894,7 @@ class ToolLoopRunner:
             response_message=response_message,
             tool_calls=tool_calls,
             timed_out_with_evidence=timed_out_with_evidence,
-            iteration=iteration,
+            iteration=substantive_iteration,
             max_tool_iterations=max_tool_iterations,
             allow_503_immediate=allow_503_immediate,
             on_status_update=on_status_update,
