@@ -648,3 +648,150 @@ async def test_r3_3_hitl_non_dict_fn_args_abandons_paired_active_checkpoint():
     after = turn_checkpoint_store.get_checkpoint("chk_r3_3_bad")
     assert after is not None
     assert after.status == "ABANDONED"
+
+
+# ---------- Plan 299 (T-3.2): non-string skill_name guards + HITL fn_args full cleanup ----------
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "args_str",
+    ['{"skill_name": null}', '{"skill_name": 42}', '{"skill_name": ["web_research"]}'],
+)
+async def test_t32_tool_loop_load_skill_non_string_skill_name_inline_error_and_recovers(args_str):
+    """Plan 299 (T-3.2) negative: load_skill with a non-string skill_name (null / 42 / list)
+    returns a clean inline TOOL EXECUTION ERROR instead of crashing .strip() with
+    AttributeError, and the turn recovers on the next LLM iteration."""
+    mock_llm = AsyncMock(
+        side_effect=[_da323_resp_with_tool(args_str, tool_name="load_skill"), _da323_final_resp()]
+    )
+    pipeline = TurnPipeline(
+        timeout_secs=5.0,
+        intermediate_delay_secs=10.0,
+        llm_executor=mock_llm,
+        tool_executor=AsyncMock(return_value="ok"),
+    )
+    ctx = _da323_ctx()
+    res = await pipeline.execution_stage.stage_execute_llm(ctx)
+
+    assert res is None
+    assert ctx.output.final_text == "Recovered final answer."  # turn recovered, no AttributeError
+    tool_msgs = [m for m in ctx.messages if isinstance(m, dict) and m.get("role") == "tool"]
+    assert any(
+        "TOOL EXECUTION ERROR: 'skill_name' must be a non-empty string." in str(m.get("content", ""))
+        for m in tool_msgs
+    )
+
+
+@pytest.mark.anyio
+async def test_t32_hitl_non_dict_fn_args_full_cleanup():
+    """Plan 299 (T-3.2) negative: non-dict HITL fn_args performs FULL cleanup — the paired
+    checkpoint is ABANDONED, the APPROVED hitl_approvals row is closed to DENIED with
+    expires_at <= now (Schema v18: no EXPIRED status value), and the orphaned Slack
+    intermediate message is updated. Pre-fix the row stayed APPROVED (locking out Continue
+    Sequence) and the paused HITL card was left stranded."""
+    import time
+    from unittest.mock import patch
+
+    from adapters.slack.actions.hitl_actions import _execute_and_resume_hitl_approval_in_scope
+    from core.database import get_connection, get_db_transaction
+    from core.domain import TurnCheckpoint
+    from orchestration.thread_state import thread_state_manager
+    from services.hitl import PendingHITLRequest, approve_hitl_request, register_hitl_request
+    from services.turn_checkpoint_store import turn_checkpoint_store
+
+    ch, ts = "C_T32_HITL", "1.1"
+    thread_state_manager.cleanup_thread(ch, ts)
+    with get_db_transaction(immediate=True) as conn:
+        conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch,))
+        conn.execute("DELETE FROM hitl_approvals WHERE channel_id = ?;", (ch,))
+
+    req = register_hitl_request(
+        channel_id=ch,
+        thread_ts=ts,
+        fn_name="read_document",
+        fn_args={"rel_path": "a.txt"},
+        agent_name="agent-10001",
+        skill_name="local_tools",
+        initiator_user_id="U_ADMIN",
+        ttl_seconds=600.0,
+    )
+    approved = approve_hitl_request(req.request_id)
+    assert approved is not None and approved.status == "APPROVED"
+
+    turn_checkpoint_store.save_checkpoint(
+        TurnCheckpoint(
+            checkpoint_id="chk_t32_bad_args",
+            session_id=f"{ch}:{ts}",
+            channel_id=ch,
+            thread_ts=ts,
+            agent_key="agent-10001",
+            pause_reason="hitl",
+            hitl_request_id=req.request_id,
+            messages=[],
+            status="ACTIVE",
+            intermediate_msg_ts="1700000000.777",
+            expires_at=time.time() + 86400.0,
+        )
+    )
+
+    # The stored request payload is corrupted/tampered to a non-dict value.
+    bad_req = PendingHITLRequest(
+        request_id=req.request_id,
+        channel_id=ch,
+        thread_ts=ts,
+        agent_name="agent-10001",
+        skill_name="local_tools",
+        fn_name="read_document",
+        fn_args=["bad"],  # non-dict
+        args_hash=req.args_hash,
+        initiator_user_id="U_ADMIN",
+        status="APPROVED",
+    )
+
+    try:
+        with patch(
+            "adapters.slack.actions.hitl_actions.update_slack_message", new=AsyncMock()
+        ) as upd_mock:
+            # Must not raise AttributeError.
+            await _execute_and_resume_hitl_approval_in_scope(bad_req, "U_ADMIN")
+
+        # 1. Paired checkpoint abandoned (not stranded until the 600s TTL).
+        after = turn_checkpoint_store.get_checkpoint("chk_t32_bad_args")
+        assert after is not None
+        assert after.status == "ABANDONED"
+
+        # 2. APPROVED row closed to DENIED with expires_at <= now (Schema v18 compatible).
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT status, expires_at FROM hitl_approvals WHERE request_id = ?;",
+                (req.request_id,),
+            ).fetchone()
+        assert row is not None
+        assert row["status"] == "DENIED"
+        assert row["expires_at"] <= time.time()
+
+        # 3. Orphaned Slack intermediate message updated with the abort notice.
+        assert upd_mock.await_count == 1
+        upd_call = upd_mock.await_args
+        assert upd_call.kwargs.get("ts") == "1700000000.777"
+        assert "invalid arguments" in str(upd_call.kwargs.get("text", ""))
+    finally:
+        thread_state_manager.cleanup_thread(ch, ts)
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch,))
+            conn.execute("DELETE FROM hitl_approvals WHERE channel_id = ?;", (ch,))
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad", [[], "report.pdf", 42])
+async def test_t32_mcp_bridge_sanitize_non_dict_arguments_fail_closed(bad):
+    """Plan 299 (T-3.2) boundary: sanitize_outbound_mcp_arguments and its async variant fail
+    closed on non-dict arguments (return {}) instead of crashing on .items() downstream."""
+    from services.mcp.security_bridge import (
+        async_sanitize_outbound_mcp_arguments,
+        sanitize_outbound_mcp_arguments,
+    )
+
+    assert sanitize_outbound_mcp_arguments(bad) == {}
+    assert await async_sanitize_outbound_mcp_arguments(bad) == {}

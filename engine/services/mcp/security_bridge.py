@@ -48,6 +48,10 @@ def sanitize_outbound_mcp_arguments(
     <EMAIL_0>/<PERSON_0> placeholders. In strict mode, propagates newly minted
     mappings back into existing_mapping in-place to prevent token-index collisions.
     """
+    # Plan 299 (T-3.2): fail closed on non-dict arguments from direct callers
+    # instead of crashing on .items() downstream.
+    if not isinstance(arguments, dict):
+        return {}
     if not mask_enabled or not arguments:
         return copy.deepcopy(arguments) if arguments else {}
 
@@ -133,6 +137,10 @@ async def async_sanitize_outbound_mcp_arguments(
     existing_mapping in-place to prevent token-index collisions across inbound
     responses; in non-strict mode the secret mapping stays call-local (Plan 299 T-1.2).
     """
+    # Plan 299 (T-3.2): fail closed on non-dict arguments from direct callers
+    # instead of crashing on .items() downstream.
+    if not isinstance(arguments, dict):
+        return {}
     if not mask_enabled or not arguments:
         return copy.deepcopy(arguments) if arguments else {}
 

@@ -860,6 +860,13 @@ async def handle_slash_directives(
             restored_rounds=restored_rounds,
         )
 
+        # Plan 299 (T-3.1): mark the resumed speaker in-flight BEFORE any Slack I/O so a
+        # /stop landing during the resume notice still captures first_agent first in
+        # pop_in_flight_agents (validation.py re-marks idempotently on the bypass path).
+        thread_state_manager.mark_agent_in_flight(
+            ctx.input.channel_id, ctx.input.thread_ts, first_agent
+        )
+
         ctx.resumed_from_stop = True
         ctx.agent_key = first_agent
         ctx.prompt = restored_prompt

@@ -875,3 +875,144 @@ async def test_r3_2_excluded_alias_skipped_in_bot_trigger_fallback():
         assert thread_state_manager.get_remaining_agents(ch, ts) == ["agent-10003"]
     finally:
         reset_intent_extractor()
+
+
+@pytest.mark.anyio
+async def test_t31_excluded_alias_override_blocked_on_normal_bot_trigger():
+    """Plan 299 (T-3.1) negative: excluded={'Sceptic'} (display-name alias of agent-10003)
+    with target_agent_override='agent-10003' must NOT select agent-10003 — the override check
+    compares against the canonicalized excluded set, not raw alias spellings. Pre-fix the raw
+    membership test missed the alias and executed the excluded agent."""
+    from conftest import noop_intent_extractor
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+    from orchestration.turn_pipeline import TurnContext, TurnPipeline
+
+    ch, ts = "C_T31_OVR", "1.1"
+    thread_state_manager.reset_all()
+    thread_state_manager.set_language(ch, ts, "English")
+    thread_state_manager.set_excluded_agents(ch, ts, ["Sceptic"])  # alias of agent-10003
+    thread_state_manager.set_remaining_agents(ch, ts, ["agent-10003", "agent-10007"])
+
+    pipeline = TurnPipeline(
+        files_fetcher=AsyncMock(return_value=[]),
+        history_fetcher=AsyncMock(return_value=[]),
+    )
+    pipeline.post_system_message_fn = AsyncMock()
+
+    configure_intent_extractor(noop_intent_extractor)
+    try:
+        ctx = TurnContext(
+            channel_id=ch,
+            thread_ts=ts,
+            raw_text="/[Visionary] status?",
+            user_id="U_BOT",
+            is_bot_trigger=True,
+            target_agent_override="agent-10003",
+        )
+        ctx.my_generation = thread_state_manager.get_generation(ch, ts)
+        res = await pipeline.validation_stage.stage_validate_and_parse(ctx)
+        assert res is None  # turn proceeds via the raw-text nomination
+        # The excluded override was blocked; the parsed nomination (Visionary) wins instead.
+        assert ctx.agent_key == "agent-10001"
+        assert ctx.agent_key != "agent-10003"
+    finally:
+        reset_intent_extractor()
+
+
+@pytest.mark.anyio
+async def test_t31_excluded_alias_override_blocked_on_isolated_branch():
+    """Plan 299 (T-3.1) negative + positive control: on an isolated branch an excluded
+    override (agent-10003 via the 'Sceptic' alias) must halt cleanly with no agent instead of
+    executing (pre-fix it ran), while a non-excluded override still runs normally."""
+    from conftest import noop_intent_extractor
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+    from orchestration.turn_pipeline import TurnContext, TurnPipeline
+
+    ch, ts = "C_T31_ISO", "1.1"
+    thread_state_manager.reset_all()
+    thread_state_manager.set_language(ch, ts, "English")
+    thread_state_manager.set_excluded_agents(ch, ts, ["Sceptic"])  # alias of agent-10003
+    thread_state_manager.set_remaining_agents(ch, ts, ["agent-10003", "agent-10007"])
+
+    pipeline = TurnPipeline(
+        files_fetcher=AsyncMock(return_value=[]),
+        history_fetcher=AsyncMock(return_value=[]),
+    )
+    pipeline.post_system_message_fn = AsyncMock()
+
+    configure_intent_extractor(noop_intent_extractor)
+    try:
+        # Negative: excluded override on an isolated branch -> clean no-agent halt.
+        ctx = TurnContext(
+            channel_id=ch,
+            thread_ts=ts,
+            raw_text="scatter branch prompt",
+            user_id="U_BOT",
+            is_bot_trigger=True,
+            target_agent_override="agent-10003",
+            isolated_branch=True,
+        )
+        ctx.my_generation = thread_state_manager.get_generation(ch, ts)
+        res = await pipeline.validation_stage.stage_validate_and_parse(ctx)
+        assert ctx.agent_key is None  # excluded override NOT executed
+        assert res is not None and res.get("halted") is True
+        assert res.get("reason") == "no_agents_available"
+
+        # Positive control: a non-excluded override still runs on an isolated branch.
+        ctx2 = TurnContext(
+            channel_id=ch,
+            thread_ts=ts,
+            raw_text="scatter branch prompt",
+            user_id="U_BOT",
+            is_bot_trigger=True,
+            target_agent_override="agent-10007",
+            isolated_branch=True,
+        )
+        ctx2.my_generation = thread_state_manager.get_generation(ch, ts)
+        res2 = await pipeline.validation_stage.stage_validate_and_parse(ctx2)
+        assert res2 is None
+        assert ctx2.agent_key == "agent-10007"
+    finally:
+        reset_intent_extractor()
+
+
+@pytest.mark.anyio
+async def test_t31_bot_trigger_fallback_assigns_canonical_key_for_alias():
+    """Plan 299 (T-3.1) positive: with remaining_agents=['Sceptic', 'agent-10007'] (raw
+    display-name alias first), the excluded-nomination fallback must assign the CANONICAL key
+    agent-10003 to ctx.agent_key — not the raw 'Sceptic' spelling — so in-flight tracking,
+    HITL, and audits never observe an alias as the active speaker. Pre-fix ctx.agent_key was
+    the raw alias."""
+    from conftest import noop_intent_extractor
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+    from orchestration.turn_pipeline import TurnContext, TurnPipeline
+
+    ch, ts = "C_T31_CANON", "1.1"
+    thread_state_manager.reset_all()
+    thread_state_manager.set_language(ch, ts, "English")
+    thread_state_manager.set_excluded_agents(ch, ts, ["Innovator"])  # alias of agent-10002
+    thread_state_manager.set_remaining_agents(ch, ts, ["Sceptic", "agent-10007"])
+
+    pipeline = TurnPipeline(
+        files_fetcher=AsyncMock(return_value=[]),
+        history_fetcher=AsyncMock(return_value=[]),
+    )
+    pipeline.post_system_message_fn = AsyncMock()
+
+    configure_intent_extractor(noop_intent_extractor)
+    try:
+        # Nominate the excluded Innovator (agent-10002) -> triggers the eligible[0] fallback.
+        ctx = TurnContext(
+            channel_id=ch, thread_ts=ts, raw_text="/[Innovator] go", user_id="U_BOT", is_bot_trigger=True
+        )
+        ctx.my_generation = thread_state_manager.get_generation(ch, ts)
+        res = await pipeline.validation_stage.stage_validate_and_parse(ctx)
+        assert res is None  # turn proceeds with the fallback speaker
+        # eligible[0] was the raw alias 'Sceptic'; the assigned key must be canonical.
+        assert ctx.agent_key == "agent-10003"
+        # The fallback speaker (plus its alias spellings) was removed from remaining_agents.
+        assert thread_state_manager.get_remaining_agents(ch, ts) == ["agent-10007"]
+        # In-flight tracking observed the canonical key, never the raw alias.
+        assert thread_state_manager.pop_in_flight_agents(ch, ts) == ["agent-10003"]
+    finally:
+        reset_intent_extractor()

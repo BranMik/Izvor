@@ -1158,3 +1158,122 @@ async def test_da325_resume_strips_revoked_skill_tool_keeps_load_skill_and_contr
         assert "nominate_next_speaker" in names
     finally:
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+# ---------- Plan 299 (T-3.3): retain authorized MCP tools on cold-cache checkpoint resume ----------
+
+
+def _t33_register_mcp_skill(skill_name: str, server: str):
+    """Registers a test MCP skill definition via the registry's DI helper and returns the
+    snapshot needed to restore the registry afterwards."""
+    from core.registry import get_skill_registry
+    from skills.parser import SkillDefinition
+
+    registry = get_skill_registry()
+    snapshot = registry.snapshot_skills_for_tests()
+    registry.register_skill_definition_for_tests(
+        SkillDefinition(
+            name=skill_name,
+            display_name=skill_name,
+            description="Plan 299 T-3.3 test MCP skill",
+            tools=[],
+            mcp_server=server,
+            mcp_tools=["*"],
+        )
+    )
+    return registry, snapshot
+
+
+@pytest.mark.anyio
+async def test_t33_resume_retains_authorized_mcp_tool_on_cold_discovery_cache():
+    """Plan 299 (T-3.3) positive: with the MCP discovery cache COLD (no cached tools for the
+    server), a checkpoint whose active_tools include mcp__<srv>__<tool> still resumes with
+    that tool retained when ctx.authorized_skills includes the server's skill. Pre-fix,
+    get_permitted_tools_for_principal only collected CACHED MCP tool names, so the cold cache
+    stripped the legitimately authorized tool from the resumed tools= payload."""
+    from config_store.system_settings import set_mcp_servers
+    from services.thread_skills_store import ThreadSkillsManager
+
+    server = "t33coldsrv"
+    skill_name = "t33_mcp_skill_pos"
+    mcp_tool_name = f"mcp__{server}__search_repos"
+    set_mcp_servers(
+        {server: {"enabled": True, "transport": "stdio", "command": "npx", "args": []}},
+        save=False,
+    )
+    registry, snapshot = _t33_register_mcp_skill(skill_name, server)
+
+    channel_id = "C_T33_POS"
+    thread_ts = "778.001"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    ThreadSkillsManager().grant_skills(channel_id, thread_ts, [skill_name])
+
+    active_tools = [
+        _da325_schema("load_skill"),
+        _da325_schema(mcp_tool_name),
+        _da325_schema("nominate_next_speaker"),
+    ]
+    _da325_checkpoint("chk_t33_pos", channel_id, thread_ts, active_tools)
+
+    final = MagicMock(choices=[MagicMock(message=MagicMock(content="done", tool_calls=None))], usage=None)
+    llm_mock = AsyncMock(return_value=final)
+    pipeline = TurnPipeline(llm_executor=llm_mock, slack_poster=AsyncMock(return_value={"ok": True, "ts": "1"}))
+
+    try:
+        res = await pipeline.resume_from_checkpoint(checkpoint="chk_t33_pos", tool_result=None, user_id="U_USER")
+        assert res.get("ok") is True
+        names = _da325_llm_tools(llm_mock)
+        # The authorized MCP tool survives the cold discovery cache.
+        assert mcp_tool_name in names
+        assert "load_skill" in names
+        assert "nominate_next_speaker" in names
+    finally:
+        registry.restore_skills_for_tests(snapshot)
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_t33_resume_strips_mcp_tool_when_skill_revoked():
+    """Plan 299 (T-3.3) negative: when the MCP skill is revoked between checkpoint save and
+    resume, mcp__<srv>__<tool> IS stripped from the resumed tools= payload — the cold-cache
+    retention must not over-retain tools for revoked/expired MCP skills."""
+    from config_store.system_settings import set_mcp_servers
+    from services.thread_skills_store import ThreadSkillsManager
+
+    server = "t33coldsrv"
+    skill_name = "t33_mcp_skill_neg"
+    mcp_tool_name = f"mcp__{server}__search_repos"
+    set_mcp_servers(
+        {server: {"enabled": True, "transport": "stdio", "command": "npx", "args": []}},
+        save=False,
+    )
+    registry, snapshot = _t33_register_mcp_skill(skill_name, server)
+
+    channel_id = "C_T33_NEG"
+    thread_ts = "778.002"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    mgr = ThreadSkillsManager()
+    mgr.grant_skills(channel_id, thread_ts, [skill_name])
+    mgr.revoke_skills(channel_id, thread_ts, [skill_name])  # revoked before resume
+
+    active_tools = [
+        _da325_schema("load_skill"),
+        _da325_schema(mcp_tool_name),
+        _da325_schema("nominate_next_speaker"),
+    ]
+    _da325_checkpoint("chk_t33_neg", channel_id, thread_ts, active_tools)
+
+    final = MagicMock(choices=[MagicMock(message=MagicMock(content="done", tool_calls=None))], usage=None)
+    llm_mock = AsyncMock(return_value=final)
+    pipeline = TurnPipeline(llm_executor=llm_mock, slack_poster=AsyncMock(return_value={"ok": True, "ts": "1"}))
+
+    try:
+        res = await pipeline.resume_from_checkpoint(checkpoint="chk_t33_neg", tool_result=None, user_id="U_USER")
+        assert res.get("ok") is True
+        names = _da325_llm_tools(llm_mock)
+        assert mcp_tool_name not in names  # revoked MCP skill tool stripped
+        assert "load_skill" in names
+        assert "nominate_next_speaker" in names
+    finally:
+        registry.restore_skills_for_tests(snapshot)
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)

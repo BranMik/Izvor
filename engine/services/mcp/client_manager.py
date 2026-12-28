@@ -401,6 +401,11 @@ class McpClientManager:
                     f"[MCP_CLIENT] Owner task teardown after caller cancellation for '{server_name}' "
                     "completed with a suppressed error."
                 )
+            if not owner_task.done():
+                # Plan 299 (T-3.4): the shielded teardown outlived the 5s cancel timeout —
+                # attach a done-callback that consumes any late exception so asyncio never
+                # logs "Task exception was never retrieved" for the orphaned owner task.
+                owner_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
             raise
         return _ManagedServerSession(
             server_name=server_name,

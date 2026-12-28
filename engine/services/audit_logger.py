@@ -22,6 +22,7 @@ import logging
 import os
 import sys
 import threading
+import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -271,6 +272,15 @@ def get_hmac_key_for_id(key_id: str | None) -> bytes:
 
 _main_event_loop: Any = None
 _background_audit_tasks: set[Any] = set()
+# Plan 299 (T-3.4): _background_audit_tasks is mutated from event-loop and worker
+# threads concurrently — every add/discard/snapshot must hold this lock.
+_background_audit_tasks_lock = threading.Lock()
+
+
+def _discard_background_audit_task(task_or_fut: Any) -> None:
+    """Thread-safe done-callback removing a completed background audit task/future."""
+    with _background_audit_tasks_lock:
+        _background_audit_tasks.discard(task_or_fut)
 
 
 def set_main_event_loop(loop: Any) -> None:
@@ -357,12 +367,14 @@ def _dispatch_security_alert(record: AuditRecord | dict[str, Any]) -> None:
 
         if current_loop and current_loop.is_running():
             task = current_loop.create_task(_make_coro())
-            _background_audit_tasks.add(task)
-            task.add_done_callback(_background_audit_tasks.discard)
+            with _background_audit_tasks_lock:
+                _background_audit_tasks.add(task)
+            task.add_done_callback(_discard_background_audit_task)
         elif _main_event_loop and _main_event_loop.is_running():
             fut = asyncio.run_coroutine_threadsafe(_make_coro(), _main_event_loop)
-            _background_audit_tasks.add(fut)
-            fut.add_done_callback(_background_audit_tasks.discard)
+            with _background_audit_tasks_lock:
+                _background_audit_tasks.add(fut)
+            fut.add_done_callback(_discard_background_audit_task)
         else:
             logger.debug("[AUDIT] No running event loop available to dispatch security alert.")
     except Exception as e:  # noqa: BLE001
@@ -376,29 +388,54 @@ async def drain_background_audit_tasks(timeout: float = 2.0) -> int:
     `concurrent.futures.Future` (from `asyncio.run_coroutine_threadsafe` on a worker thread).
     Each `concurrent.futures.Future` is wrapped with `asyncio.wrap_future` so both kinds can
     be awaited together. Returns the number of awaited tasks; bounded by `timeout`.
+
+    Plan 299 (T-3.4): snapshots are taken under `_background_audit_tasks_lock` (worker
+    threads add tasks concurrently), the drain loops against a shared monotonic deadline
+    until no pending tasks remain, and `asyncio.Task`s bound to a foreign event loop are
+    skipped with a debug log instead of raising `RuntimeError: attached to a different loop`.
     """
     import asyncio
     import concurrent.futures
 
-    pending = [t for t in list(_background_audit_tasks) if not t.done()]
-    if not pending:
-        return 0
-    awaitables: list[Any] = []
-    for t in pending:
-        if isinstance(t, concurrent.futures.Future):
-            awaitables.append(asyncio.wrap_future(t))
-        else:
-            awaitables.append(t)
-    try:
-        await asyncio.wait_for(
-            asyncio.gather(*awaitables, return_exceptions=True),
-            timeout=timeout,
-        )
-    except TimeoutError:
-        logger.warning(
-            f"[AUDIT] Timed out draining {len(awaitables)} background audit task(s) after {timeout}s"
-        )
-    return len(awaitables)
+    running_loop = asyncio.get_running_loop()
+    deadline = time.monotonic() + timeout
+    drained = 0
+    while True:
+        with _background_audit_tasks_lock:
+            pending = [t for t in list(_background_audit_tasks) if not t.done()]
+        if not pending:
+            return drained
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.warning(
+                f"[AUDIT] Timed out draining {len(pending)} background audit task(s) after {timeout}s"
+            )
+            return drained
+        awaitables: list[Any] = []
+        for t in pending:
+            if isinstance(t, concurrent.futures.Future):
+                awaitables.append(asyncio.wrap_future(t))
+            elif isinstance(t, asyncio.Task) and t.get_loop() is not running_loop:
+                logger.debug(
+                    "[AUDIT] Skipping background audit task attached to a different event loop during drain."
+                )
+                continue
+            else:
+                awaitables.append(t)
+        if not awaitables:
+            # Only foreign-loop tasks remain pending — nothing safe to await on this loop.
+            return drained
+        drained += len(awaitables)
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*awaitables, return_exceptions=True),
+                timeout=remaining,
+            )
+        except TimeoutError:
+            logger.warning(
+                f"[AUDIT] Timed out draining {len(awaitables)} background audit task(s) after {timeout}s"
+            )
+            return drained
 
 
 def compute_entry_hash(prev_hash: str, canonical_json: str, secret_key: bytes | None = None) -> str:

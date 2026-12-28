@@ -833,7 +833,16 @@ class SkillRegistry:
         )
 
         if tool_name == "load_skill":
-            skill_name = arguments.get("skill_name", "").strip()
+            # Plan 299 (T-3.2): a non-string or blank skill_name (null / 42 / [...]) must
+            # return a clean tool error instead of crashing .strip() with AttributeError.
+            raw_skill = arguments.get("skill_name")
+            if not isinstance(raw_skill, str) or not raw_skill.strip():
+                return (
+                    False,
+                    "TOOL EXECUTION ERROR: 'skill_name' must be a non-empty string.",
+                    effective_authorized_skills,
+                )
+            skill_name = raw_skill.strip()
             target_skill = skills_snapshot.get(skill_name)
             is_globally_allowed = bool(
                 target_skill and target_skill.is_global and not getattr(target_skill, "requires_admin", False)

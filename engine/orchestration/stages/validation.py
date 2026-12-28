@@ -251,12 +251,12 @@ class ValidationStage:
                     lines.append(f"\nPlease specify the exact agent name (e.g. '{first_suggestion}') to proceed.")
                 warning_msg = "\n".join(lines)
 
+                _track_in_flight(None)
                 await post_sys_msg(
                     channel_id=ctx.input.channel_id,
                     thread_ts=ctx.input.thread_ts,
                     text=warning_msg,
                 )
-                _track_in_flight(None)
                 return {
                     "ok": False,
                     "halted": True,
@@ -277,12 +277,12 @@ class ValidationStage:
                 lines.append(f"\nPlease check the agent name or tag a valid agent (e.g. {example_usernames}) to proceed.")
                 warning_msg = "\n".join(lines)
 
+                _track_in_flight(None)
                 await post_sys_msg(
                     channel_id=ctx.input.channel_id,
                     thread_ts=ctx.input.thread_ts,
                     text=warning_msg,
                 )
-                _track_in_flight(None)
                 return {
                     "ok": False,
                     "halted": True,
@@ -341,8 +341,8 @@ class ValidationStage:
                 target_name = directives.first_agent or first_act.params.get("first_agent")
                 if not target_name:
                     msg = "⚠️ *Missing Agent*: Please specify an agent to start the debate.\n_Example: `/first [AgentName]` or `/first AgentName`_"
-                    await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
                     _track_in_flight(None)
+                    await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
                     return {"ok": True, "halted": True, "action": "first"}
 
                 resolved_first = (
@@ -352,15 +352,15 @@ class ValidationStage:
                 )
                 if not resolved_first:
                     msg = f"⚠️ *Unrecognized Agent*: Agent '{target_name}' could not be matched to any active agent.\n_Please check the agent name or use a valid agent._"
-                    await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
                     _track_in_flight(None)
+                    await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
                     return {"ok": False, "halted": True, "reason": "unrecognized_agent", "action": "first"}
 
                 if resolved_first in effective_excluded:
                     excluded_display = entity_resolver.get_username(resolved_first)
                     msg = f"⚠️ *Agent Excluded*: Agent '{excluded_display}' is excluded from this thread and cannot start the debate."
-                    await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
                     _track_in_flight(None)
+                    await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
                     return {"ok": True, "halted": True, "reason": "agent_excluded", "action": "first"}
 
                 ctx.agent_key = resolved_first
@@ -382,8 +382,8 @@ class ValidationStage:
                 target_name = directives.open_debate_agent or open_debate_act.params.get("first_agent")
                 if not target_name:
                     msg = "⚠️ *Missing Agent*: Please specify an agent to start the open debate.\n_Example: `/open_debate [AgentName]` or `/open_debate AgentName`_"
-                    await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
                     _track_in_flight(None)
+                    await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
                     return {"ok": True, "halted": True, "action": "open_debate"}
 
                 resolved_open = (
@@ -393,15 +393,15 @@ class ValidationStage:
                 )
                 if not resolved_open:
                     msg = f"⚠️ *Unrecognized Agent*: Agent '{target_name}' could not be matched to any active agent.\n_Please check the agent name or use a valid agent._"
-                    await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
                     _track_in_flight(None)
+                    await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
                     return {"ok": False, "halted": True, "reason": "unrecognized_agent", "action": "open_debate"}
 
                 if resolved_open in effective_excluded:
                     excluded_display = entity_resolver.get_username(resolved_open)
                     msg = f"⚠️ *Agent Excluded*: Agent '{excluded_display}' is excluded from this thread and cannot start the debate."
-                    await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
                     _track_in_flight(None)
+                    await post_sys_msg(channel_id=ctx.input.channel_id, thread_ts=ctx.input.thread_ts, text=msg)
                     return {"ok": True, "halted": True, "reason": "agent_excluded", "action": "open_debate"}
 
                 ctx.agent_key = resolved_open
@@ -442,12 +442,12 @@ class ValidationStage:
                     warning_msg = (
                         "⚠️ *All tagged agents were excluded*: None of the specified agents can respond to this request."
                     )
+                    _track_in_flight(None)
                     await post_sys_msg(
                         channel_id=ctx.input.channel_id,
                         thread_ts=ctx.input.thread_ts,
                         text=warning_msg,
                     )
-                    _track_in_flight(None)
                     return {
                         "ok": True,
                         "halted": True,
@@ -492,12 +492,12 @@ class ValidationStage:
                         )
                         excluded_display = entity_resolver.get_username(ctx.agent_key)
                         warning_msg = f"⚠️ *Agent Excluded*: Agent '{excluded_display}' was excluded and no other agents are available to continue."
+                        _track_in_flight(None)
                         await post_sys_msg(
                             channel_id=ctx.input.channel_id,
                             thread_ts=ctx.input.thread_ts,
                             text=warning_msg,
                         )
-                        _track_in_flight(None)
                         return {
                             "ok": True,
                             "halted": True,
@@ -625,6 +625,7 @@ class ValidationStage:
                                 f"ℹ️ *Skill Routing Filter*: Filtered out unauthorized agent(s) (*{unauth_names}*) lacking required skill(s): {skills_fmt}. "
                                 f"No agents in the active workflow are authorized for this skill.\n{hint}"
                             )
+                            _track_in_flight(None)
                             await post_sys_msg(
                                 channel_id=ctx.input.channel_id,
                                 thread_ts=ctx.input.thread_ts,
@@ -632,7 +633,6 @@ class ValidationStage:
                             )
                             thread_state_manager.clear_remaining_agents(ctx.input.channel_id, ctx.input.thread_ts)
                             thread_state_manager.clear_skill_priority_tiers(ctx.input.channel_id, ctx.input.thread_ts)
-                            _track_in_flight(None)
                             return {
                                 "ok": True,
                                 "halted": True,
@@ -907,9 +907,15 @@ class ValidationStage:
             ctx.raw_text_cleaned = ctx.input.raw_text
             target_override = getattr(ctx, "target_agent_override", None)
             excluded = thread_state_manager.get_excluded_agents(ctx.input.channel_id, ctx.input.thread_ts)
+            # Plan 299 (T-3.1): canonicalize the excluded set ONCE so the override and
+            # fallback comparisons below are like-for-like internal keys (display-name
+            # aliases of an excluded agent are still detected).
+            excluded_canon = {
+                entity_resolver.resolve_internal_key(str(a)) or str(a) for a in excluded
+            }
             resolved_override = entity_resolver.resolve_internal_key(target_override) if target_override else None
 
-            if resolved_override and resolved_override not in excluded:
+            if resolved_override and resolved_override not in excluded_canon:
                 ctx.agent_key = resolved_override
                 ctx.prompt = ctx.input.raw_text
                 ctx.was_explicit_target = True
@@ -919,24 +925,29 @@ class ValidationStage:
                         if rem_item == ctx.agent_key or (entity_resolver.resolve_internal_key(rem_item) or rem_item) == ctx.agent_key:
                             thread_state_manager.remove_remaining_agent(ctx.input.channel_id, ctx.input.thread_ts, rem_item)
             elif getattr(ctx.input, "isolated_branch", False):
-                resolved_fallback = (
-                    resolved_override or target_override
-                    if target_override
-                    else None
-                )
-                ctx.agent_key = resolved_fallback
-                ctx.prompt = ctx.input.raw_text
-                ctx.was_explicit_target = bool(resolved_fallback)
-                _track_in_flight(ctx.agent_key)
+                # Plan 299 (T-3.1): an excluded override must NOT run on an isolated
+                # branch either — halt cleanly with no agent instead of executing it.
+                if resolved_override and resolved_override in excluded_canon:
+                    ctx.agent_key = None
+                    ctx.prompt = ctx.input.raw_text
+                    ctx.was_explicit_target = False
+                    _track_in_flight(None)
+                else:
+                    resolved_fallback = (
+                        resolved_override or target_override
+                        if target_override
+                        else None
+                    )
+                    ctx.agent_key = resolved_fallback
+                    ctx.prompt = ctx.input.raw_text
+                    ctx.was_explicit_target = bool(resolved_fallback)
+                    _track_in_flight(ctx.agent_key)
             else:
                 agent_key, prompt, was_explicit_target = parse_agent_and_prompt(
                     ctx.raw_text_cleaned, ctx.input.channel_id, ctx.input.thread_ts
                 )
                 # DEEP-229 (T-3.3): compare against the canonical form of excluded agents so
                 # alias spellings of an excluded nomination are still detected.
-                excluded_canon = {
-                    entity_resolver.resolve_internal_key(str(a)) or str(a) for a in excluded
-                }
                 if agent_key and (entity_resolver.resolve_internal_key(str(agent_key)) or str(agent_key)) in excluded_canon:
                     remaining = thread_state_manager.get_remaining_agents(ctx.input.channel_id, ctx.input.thread_ts)
                     # R3-2 / DEEP-229: filter the fallback pool against the canonical excluded set,
@@ -959,6 +970,10 @@ class ValidationStage:
                                 thread_state_manager.remove_remaining_agent(
                                     ctx.input.channel_id, ctx.input.thread_ts, rem_item
                                 )
+                        # Plan 299 (T-3.1): assign the CANONICAL key (not the raw alias)
+                        # so downstream consumers — in-flight tracking, HITL, audits —
+                        # never observe a display-name spelling as the active speaker.
+                        agent_key = canon_selected
                 ctx.agent_key = agent_key
                 ctx.prompt = prompt
                 ctx.was_explicit_target = was_explicit_target
@@ -972,6 +987,7 @@ class ValidationStage:
 
         if not ctx.agent_key:
             logger.info(f"[ROUTER] No agent available to speak in thread {ctx.thread_key}. Halting turn.")
+            _track_in_flight(None)
             enabled = settings_manager.get_enabled_agents()
             if not enabled:
                 await post_sys_msg(
@@ -985,7 +1001,6 @@ class ValidationStage:
                     thread_ts=ctx.input.thread_ts,
                     text="⚠️ *No Agent Available*: No eligible agent is currently available to respond in this thread.",
                 )
-            _track_in_flight(None)
             return {
                 "ok": True,
                 "halted": True,

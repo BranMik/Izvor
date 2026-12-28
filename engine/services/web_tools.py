@@ -101,11 +101,21 @@ async def _web_search_inner(query: str, max_results: int = 5) -> str:
     Performs a live web search for the given query via ddgs (dual-layout Yahoo first,
     then non-blocked auto fallback) and returns JSON results.
     """
-    if not query or not query.strip():
+    # Plan 299 (T-3.2): direct callers may pass non-string queries / non-int
+    # max_results — return clean JSON errors instead of raising AttributeError,
+    # TypeError, ValueError, or OverflowError.
+    if not isinstance(query, str):
+        return json.dumps({"error": "Invalid query: must be a non-empty string."})
+    if not query.strip():
         return json.dumps({"error": "Search query cannot be empty."})
 
     cleaned_query = query.strip()
-    max_results = max(1, min(int(max_results), 10))
+    if isinstance(max_results, bool):
+        return json.dumps({"error": "Invalid max_results: must be an integer."})
+    try:
+        max_results = max(1, min(int(max_results), 10))
+    except (TypeError, ValueError, OverflowError):
+        return json.dumps({"error": "Invalid max_results: must be an integer."})
 
     try:
         check_and_increment_web_budget()
@@ -511,6 +521,16 @@ async def _fetch_web_page_inner(url: str, max_chars: int = 4000) -> str:
     Guarded with SSRF protection, IP pinning against DNS rebinding, redirect security validation,
     a 2 MB streaming body cap, and Content-Type filtering.
     """
+    # Plan 299 (T-3.2): validate max_chars BEFORE any budget consumption or network I/O —
+    # direct callers passing bool / non-int must get a clean JSON error, not a TypeError,
+    # and must never consume the web budget.
+    if isinstance(max_chars, bool):
+        return json.dumps({"error": "Invalid max_chars: must be an integer."})
+    try:
+        max_chars = max(500, min(int(max_chars), 15000))
+    except (TypeError, ValueError, OverflowError):
+        return json.dumps({"error": "Invalid max_chars: must be an integer."})
+
     if not url or not isinstance(url, str) or not url.strip():
         return json.dumps({"error": "URL cannot be empty."})
 
@@ -539,7 +559,6 @@ async def _fetch_web_page_inner(url: str, max_chars: int = 4000) -> str:
         return json.dumps({"error": str(pe), "url": str(url)})
 
     cleaned_url = sanitize_outbound_url(cleaned_url)
-    max_chars = max(500, min(int(max_chars), 15000))
     sec_limits = get_web_security_limits()
     max_redirects = sec_limits.get("max_redirects", MAX_REDIRECTS)
     max_body_bytes = sec_limits.get("max_body_bytes", MAX_BODY_BYTES)

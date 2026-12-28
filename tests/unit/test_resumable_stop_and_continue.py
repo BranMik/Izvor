@@ -1830,3 +1830,70 @@ async def test_t25_combined_rounds_and_max_words_on_stopped_thread():
     finally:
         set_admin_slack_user_ids_override(None)
         thread_state_manager.cleanup_thread(ch, ts)
+
+
+# ==============================================================================
+# Plan 299 (T-3.1): /continue marks the resumed speaker in-flight BEFORE the
+# resume-notice Slack I/O, so a /stop landing mid-notice still captures it first.
+# ==============================================================================
+
+
+@pytest.mark.anyio
+async def test_t31_stop_during_continue_notice_preserves_resumed_speaker_first():
+    """Plan 299 (T-3.1) positive: a /stop arriving while the /continue resume notice is
+    blocked in Slack I/O must capture the resumed first_agent as in-flight, landing it
+    FIRST in the new stop_snapshot's remaining_agents. Pre-fix, restore_stop_snapshot had
+    already popped the speaker from the queue but validation had not yet marked it
+    in-flight, so the mid-notice /stop dropped it from the resumable queue entirely."""
+    import asyncio
+
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+
+    ch, ts = PCH, "1794900203.000010"
+    thread_state_manager.cleanup_thread(ch, ts)
+    _seed_pipeline_discussion(
+        ch, ts, in_flight="agent-10001", remaining=["agent-10003", "agent-10007"], rounds=2
+    )
+    thread_state_manager.request_stop(ch, ts)
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
+
+    notice_started = asyncio.Event()
+    release_notice = asyncio.Event()
+
+    async def blocking_post(**kwargs):
+        notice_started.set()
+        await release_notice.wait()
+
+    pipeline = TurnPipeline(
+        files_fetcher=AsyncMock(return_value=[]),
+        history_fetcher=AsyncMock(return_value=[]),
+    )
+    pipeline.post_system_message_fn = blocking_post
+
+    configure_intent_extractor(_counting_extractor([]))
+    try:
+        ctx = TurnContext(
+            channel_id=ch, thread_ts=ts, raw_text=f"{BOT_MENTION} /continue", user_id="U_USER"
+        )
+        ctx.my_generation = thread_state_manager.get_generation(ch, ts)
+        stage_task = asyncio.create_task(pipeline.validation_stage.stage_validate_and_parse(ctx))
+        await asyncio.wait_for(notice_started.wait(), timeout=5.0)
+        # Non-hollow guard: the resume notice is posted only AFTER restore_stop_snapshot,
+        # which clears the previous snapshot — so the /stop below lands inside the window.
+        assert thread_state_manager.get_stop_snapshot(ch, ts) is None
+        assert ctx.agent_key == "agent-10001"  # resumed speaker already assigned
+        # /stop lands while the resume notice is blocked in Slack I/O.
+        await thread_state_manager.request_stop_async(ch, ts)
+        snapshot = thread_state_manager.get_stop_snapshot(ch, ts)
+        assert snapshot is not None
+        # Pre-fix this list started at "agent-10003" (agent-10001 was lost); post-fix the
+        # resumed speaker was marked in-flight before the I/O and is captured first.
+        assert snapshot["remaining_agents"] == ["agent-10001", "agent-10003", "agent-10007"]
+        release_notice.set()
+        res = await asyncio.wait_for(stage_task, timeout=5.0)
+        assert res is None
+        assert ctx.resumed_from_stop is True
+    finally:
+        reset_intent_extractor()
+        release_notice.set()
+        thread_state_manager.cleanup_thread(ch, ts)

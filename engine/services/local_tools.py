@@ -386,6 +386,11 @@ def write_document(
     if norm_mode not in {"overwrite", "append"}:
         return json.dumps({"error": f"Invalid write mode '{mode}'. Must be 'overwrite' or 'append'."})
 
+    # Plan 299 (T-3.2): reject non-string content cleanly instead of crashing on
+    # .encode()/.write() downstream (direct tool callers may pass null / objects).
+    if not isinstance(content, str):
+        return json.dumps({"error": "Invalid argument: 'content' must be a string."})
+
     actor_id = principal.id if hasattr(principal, "id") else str(principal)
     actor_kind = getattr(principal, "kind", "agent")
 

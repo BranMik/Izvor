@@ -1135,3 +1135,47 @@ def test_t1_3_display_name_alias_canonicalized_in_file_context(tmp_path):
     finally:
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
         reset_paths()
+
+
+# ---------- Plan 299 (T-3.2): direct-call tool parameter guards ----------
+
+
+def test_t32_write_document_rejects_non_string_content_cleanly():
+    """Plan 299 (T-3.2) boundary: write_document with non-str content (None) returns a clean
+    JSON error instead of crashing downstream on .encode()/.write()."""
+    res = json.loads(write_document("a.txt", content=None, principal=SYSTEM_PRINCIPAL))
+    assert "error" in res
+    assert "content" in res["error"]
+
+
+@pytest.mark.anyio
+async def test_t32_web_search_inner_rejects_non_string_query_cleanly():
+    """Plan 299 (T-3.2) boundary: _web_search_inner(123) returns a clean JSON error instead
+    of raising AttributeError on .strip()."""
+    from services.web_tools import _web_search_inner
+
+    res = json.loads(await _web_search_inner(123))
+    assert "error" in res
+    assert "query" in res["error"].lower()
+
+
+@pytest.mark.anyio
+async def test_t32_fetch_web_page_inner_rejects_bool_max_chars_without_consuming_budget():
+    """Plan 299 (T-3.2) boundary: _fetch_web_page_inner with max_chars=True (bool) returns a
+    clean JSON error BEFORE check_and_increment_web_budget() — the web budget is not consumed
+    (pre-fix int(True) silently passed and the budget was incremented)."""
+    from services.web_tools import (
+        _fetch_web_page_inner,
+        get_turn_web_fetch_count,
+        reset_turn_web_budget,
+    )
+
+    reset_turn_web_budget()
+    try:
+        res = json.loads(await _fetch_web_page_inner("https://example.com", max_chars=True))
+        assert "error" in res
+        assert "max_chars" in res["error"]
+        # The invalid call never reached the budget check.
+        assert get_turn_web_fetch_count() == 0
+    finally:
+        reset_turn_web_budget()

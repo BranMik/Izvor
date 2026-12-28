@@ -458,8 +458,12 @@ class ToolLoopRunner:
                             ttl_hours=thread_ttl_hours,
                             agent_name=principal,
                         )
-                        skill_name = fn_args.get("skill_name", "").strip()
-                        skill_def = skill_registry.get(skill_name)
+                        # Plan 299 (T-3.2): guard non-string skill_name — never crash .strip() on
+                        # null / int / list payloads; a clean tool error was already returned
+                        # by _verify_tool_authorization, so unlock_tools is safely skipped.
+                        raw_skill_name = fn_args.get("skill_name")
+                        skill_name = raw_skill_name.strip() if isinstance(raw_skill_name, str) else ""
+                        skill_def = skill_registry.get(skill_name) if skill_name else None
                         is_globally_allowed = bool(
                             skill_def and skill_def.is_global and not getattr(skill_def, "requires_admin", False)
                         )
@@ -691,7 +695,9 @@ class ToolLoopRunner:
                                     )
 
                     if fn_name == "load_skill":
-                        s_name = fn_args.get("skill_name", "").strip()
+                        # Plan 299 (T-3.2): guard non-string skill_name — never crash .strip().
+                        raw_s_name = fn_args.get("skill_name")
+                        s_name = raw_s_name.strip() if isinstance(raw_s_name, str) else ""
                     else:
                         s_name = skill_registry.find_skill_for_tool(fn_name) or fn_name
 

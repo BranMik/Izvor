@@ -981,13 +981,30 @@ class TurnPipeline:
             )
             if ctx.authorized_skills:
                 permitted_names = set(permitted_names) | {"load_skill"}
-            active_tools = [
-                t
-                for t in (chk.active_tools or [])
+            # Plan 299 (T-3.3): get_permitted_tools_for_principal only collects CACHED MCP
+            # tool names, so a cold discovery cache (post-restart / skill_registry.reload)
+            # would strip legitimately authorized mcp__<server>__<tool> schemas on resume.
+            # Retain any tool whose server is still authorized via ctx.authorized_skills;
+            # revoked/expired MCP skills are still stripped (server not in the set).
+            authorized_mcp_servers = {
+                s_def.mcp_server
+                for s_name in (ctx.authorized_skills or [])
+                if (s_def := skill_registry.get(s_name)) and getattr(s_def, "mcp_server", "")
+            }
+            from services.mcp.schema_translator import parse_mcp_tool_name
+
+            def _is_retained_checkpoint_tool(t: Any) -> bool:
                 # R3-5 / T-3.6: a malformed entry with {"function": None} must not raise
                 # AttributeError on .get("name"); require both t and t["function"] to be dicts.
-                if isinstance(t, dict) and isinstance(t.get("function"), dict) and t["function"].get("name") in permitted_names
-            ]
+                if not (isinstance(t, dict) and isinstance(t.get("function"), dict)):
+                    return False
+                fn_name = t["function"].get("name")
+                if fn_name in permitted_names:
+                    return True
+                parsed = parse_mcp_tool_name(fn_name) if isinstance(fn_name, str) else None
+                return bool(parsed and parsed[0] in authorized_mcp_servers)
+
+            active_tools = [t for t in (chk.active_tools or []) if _is_retained_checkpoint_tool(t)]
 
             pending_tool = chk.pending_tool_call
             if tool_result is not None and pending_tool:

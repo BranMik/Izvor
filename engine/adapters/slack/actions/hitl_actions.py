@@ -76,6 +76,11 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
             )
             if bad_chk is not None:
                 turn_checkpoint_store.mark_abandoned(bad_chk.checkpoint_id)
+                # Plan 299 (T-3.2): update the orphaned Slack intermediate message so the
+                # paused HITL card is not left stranded after the invalid-arguments abort.
+                await _update_orphaned_hitl_message(
+                    bad_chk, "_⚠️ Tool execution aborted (invalid arguments)._"
+                )
         except Exception as chk_err:  # noqa: BLE001
             logger.error(f"[HITL] Failed abandoning paired checkpoint for non-object fn_args: {chk_err}")
         # Plan 299 (T-2.2): close the APPROVED row so it never locks out Continue Sequence.
@@ -102,7 +107,14 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
     global_skills = skill_registry.get_global_skills()
     thread_skills = thread_skills_manager.get_active_skills(channel_id, thread_ts)
     active_agent_skills = thread_skills_manager.get_active_agent_skills(channel_id, thread_ts, agent_name)
-    expired_skills = thread_skills_manager.get_expired_skills(channel_id, thread_ts)
+    # Plan 299 (T-3.3): include per-agent expired skills so an expired /grant_skill
+    # emits WARNING SKILL_EXPIRED instead of CRITICAL SECURITY_POLICY_VIOLATION.
+    expired_skills = list(
+        dict.fromkeys(
+            list(thread_skills_manager.get_expired_skills(channel_id, thread_ts))
+            + list(thread_skills_manager.get_expired_agent_skills(channel_id, thread_ts, agent_name))
+        )
+    )
     ttl_hours = thread_skills_manager.get_ttl_seconds() / 3600.0
     candidate_skills = list(dict.fromkeys(agent_skills + global_skills + thread_skills + active_agent_skills))
     effective_skills = skill_registry.filter_skills_for_caller(

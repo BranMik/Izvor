@@ -1034,3 +1034,116 @@ async def test_t22_losing_claim_for_resume_preserves_live_winner():
         with get_db_transaction(immediate=True) as conn:
             conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch_c,))
             conn.execute("DELETE FROM hitl_approvals WHERE channel_id = ?;", (ch_c,))
+
+
+@pytest.mark.anyio
+async def test_t33_hitl_expired_per_agent_skill_emits_warning_skill_expired():
+    """Plan 299 (T-3.3) boundary: when a per-agent /grant_skill expires before HITL Approve,
+    the approved tool execution emits WARNING SKILL_EXPIRED (actionable renewal hint) instead
+    of CRITICAL SECURITY_POLICY_VIOLATION. Pre-fix, hitl_actions only collected thread-global
+    expired skills, so the expired per-agent skill fell through to the false CRITICAL
+    policy-violation branch."""
+    from conftest import make_mock_acompletion
+    from core.config import configure_token, reset_token
+    from core.domain import TurnCheckpoint
+    from core.llm_utils import configure_llm_completion_fn, reset_llm_completion_fn
+    from core.registry import get_skill_registry
+    from orchestration.thread_state import thread_state_manager
+    from services.slack import configure_slack_async_client, reset_slack_async_client
+    from services.thread_skills_store import ThreadSkillsManager
+    from services.turn_checkpoint_store import turn_checkpoint_store
+    from skills.parser import SkillDefinition
+    from adapters.slack.actions.hitl_actions import _execute_and_resume_hitl_approval_in_scope
+
+    ch, ts = "C_T33_EXPIRED", "1700000900.0001"
+    skill_name = "t33_expired_skill"
+    tool_name = "t33_tool"
+    thread_state_manager.cleanup_thread(ch, ts)
+
+    registry = get_skill_registry()
+    snapshot = registry.snapshot_skills_for_tests()
+    registry.register_skill_definition_for_tests(
+        SkillDefinition(
+            name=skill_name,
+            display_name=skill_name,
+            description="Plan 299 T-3.3 expired per-agent skill",
+            tools=[tool_name],
+        )
+    )
+
+    # Per-agent grant that has already EXPIRED (expires_at in the past).
+    mgr = ThreadSkillsManager()
+    mgr.grant_agent_skills(ch, ts, skill_name, ["agent-10001"], actor_user_id="U_ADMIN")
+    with get_db_transaction(immediate=True) as conn:
+        conn.execute(
+            "UPDATE thread_skills SET expires_at = ? WHERE channel_id = ? AND thread_ts = ? AND skill_name = ?;",
+            (time.time() - 10.0, ch, ts, skill_name),
+        )
+    assert mgr.get_active_agent_skills(ch, ts, "agent-10001") == []  # expired -> not active
+    assert skill_name in mgr.get_expired_agent_skills(ch, ts, "agent-10001")  # but IS expired
+
+    req = register_hitl_request(
+        channel_id=ch,
+        thread_ts=ts,
+        fn_name=tool_name,
+        fn_args={"q": 1},
+        agent_name="agent-10001",
+        skill_name=skill_name,
+        initiator_user_id="U_ADMIN",
+        ttl_seconds=600.0,
+    )
+    approved = approve_hitl_request(req.request_id)
+    assert approved is not None and approved.status == "APPROVED"
+
+    gen = thread_state_manager.get_generation(ch, ts)
+    turn_checkpoint_store.save_checkpoint(
+        TurnCheckpoint(
+            checkpoint_id="chk_t33_expired",
+            session_id=f"{ch}:{ts}",
+            channel_id=ch,
+            thread_ts=ts,
+            agent_key="agent-10001",
+            pause_reason="hitl",
+            hitl_request_id=req.request_id,
+            messages=[{"role": "user", "content": "run the tool"}],
+            status="ACTIVE",
+            my_generation=gen,
+            expires_at=time.time() + 86400.0,
+        )
+    )
+
+    configure_llm_completion_fn(make_mock_acompletion())
+    configure_token("xoxb-valid-test-token")
+    mock_client = AsyncMock()
+    mock_client.chat_postMessage = AsyncMock(return_value={"ok": True, "ts": "1"})
+    mock_client.chat_postEphemeral = AsyncMock(return_value={"ok": True})
+    mock_client.chat_update = AsyncMock(return_value={"ok": True})
+    configure_slack_async_client(mock_client)
+    try:
+        await _execute_and_resume_hitl_approval_in_scope(approved, "U_ADMIN")
+
+        trail = get_audit_trail(limit=50)
+        expired_events = [
+            e
+            for e in trail
+            if e.get("event_type") == "SKILL_EXPIRED" and e.get("target") == f"tool:{tool_name}"
+        ]
+        assert len(expired_events) == 1  # exactly one WARNING SKILL_EXPIRED for the tool
+        assert expired_events[0].get("severity") == "WARNING"
+        assert expired_events[0].get("status") == "BLOCKED"
+        # NO false CRITICAL SECURITY_POLICY_VIOLATION for the expired per-agent skill.
+        violations = [
+            e
+            for e in trail
+            if e.get("event_type") == "SECURITY_POLICY_VIOLATION" and e.get("target") == f"tool:{tool_name}"
+        ]
+        assert violations == []
+    finally:
+        reset_llm_completion_fn()
+        reset_slack_async_client()
+        reset_token()
+        registry.restore_skills_for_tests(snapshot)
+        thread_state_manager.cleanup_thread(ch, ts)
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch,))
+            conn.execute("DELETE FROM thread_skills WHERE channel_id = ?;", (ch,))
