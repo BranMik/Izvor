@@ -1048,8 +1048,14 @@ def reset_router_and_llm_di_for_tests(_session_skill_registry_baseline):
         sys.modules["services.turn_checkpoint_store"].turn_checkpoint_store.reset_live_claims()
     if "api.dependencies" in sys.modules:
         sys.modules["api.dependencies"].reset_csrf_audit_tracker()
+    if "services.hitl" in sys.modules:
+        # Plan 299 (T-4.3): reset the HITL prune throttle so one test's prune timestamp never
+        # suppresses another test's deterministic prune.
+        sys.modules["services.hitl"].reset_hitl_prune_throttle()
     if "services.audit_logger" in sys.modules:
         sys.modules["services.audit_logger"].set_main_event_loop(None)
+        # Plan 299 (T-4.3): cancel/clear stray background audit alert tasks between tests.
+        sys.modules["services.audit_logger"].reset_background_audit_tasks()
     skill_registry.restore_skills_for_tests(_session_skill_registry_baseline)
     if "orchestration.agent_router" in sys.modules:
         router_mod = sys.modules["orchestration.agent_router"]

@@ -359,6 +359,13 @@ def _get_forbidden_patch_targets() -> frozenset[str]:
         "spend_governance",
         "audit_logger",
         "slack_async_client",
+        # Plan 299 (T-4.3): remaining cross-test module singletons/constants that must never
+        # be patch()/monkeypatch targets — tests use their public reset/configure DI APIs.
+        "startup_diagnostics",
+        "ip_rate_limiter",
+        "readiness_registry",
+        "entity_resolver",
+        "PROCESSED_EVENTS",
     }
     return frozenset(path_constants | path_aliases | secrets | singletons)
 
@@ -368,7 +375,9 @@ def test_forbidden_patch_targets_cover_core_paths_all_and_singletons():
     constant from core.paths.__all__ (incl. DB_PATH, LANCEDB_DIR, INVALID_SETTINGS_DIR,
     STARTUP_WARNINGS_FILE, PRESIDIO_SKILL_EXCLUSIONS_FILE) and the previously omitted
     singletons (settings_manager, thread_state_manager, turn_checkpoint_store,
-    guardrail_service, pii_masker, skill_registry, vector_store, rag_sync_engine)."""
+    guardrail_service, pii_masker, skill_registry, vector_store, rag_sync_engine), plus the
+    Plan 299 (T-4.3) additions (startup_diagnostics, ip_rate_limiter, readiness_registry,
+    entity_resolver, PROCESSED_EVENTS)."""
     import core.paths as core_paths
 
     targets = _get_forbidden_patch_targets()
@@ -393,6 +402,12 @@ def test_forbidden_patch_targets_cover_core_paths_all_and_singletons():
         "INVALID_SETTINGS_DIR",
         "STARTUP_WARNINGS_FILE",
         "PRESIDIO_SKILL_EXCLUSIONS_FILE",
+        # Plan 299 (T-4.3): the previously omitted cross-test singletons/constants.
+        "startup_diagnostics",
+        "ip_rate_limiter",
+        "readiness_registry",
+        "entity_resolver",
+        "PROCESSED_EVENTS",
     ):
         assert singleton in targets, f"{singleton} missing from forbidden targets"
 

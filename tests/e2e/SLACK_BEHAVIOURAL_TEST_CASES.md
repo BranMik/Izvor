@@ -72,7 +72,7 @@ cmd /c .venv\Scripts\python.exe -u -m tests.e2e.runner --live-slack --channel C0
 | **TC-42** | Topology & Skills | Scatter-Gather (>5 Agents) Two-Wave Parallel Skill Priority + Gather | 7-agent `scatter_gather`: authorized Wave 1 parallel, unauthorized Wave 2 parallel, anchored Gather closer |
 | **TC-43** | Topology & Skills | Pure-Skill Routing Filter Preserving Authorized Sandwich Order | 6-agent `sandwich` pure-skill task: `Skill Routing Filter` notice + authorized-only start -> middle -> end order |
 | **TC-44** | Topology & Skills | Sandwich (>5 Agents) Unique End-Chain Skill Fallback | 6-agent `sandwich` with sole `document_reader` in `end_chain`: closer promoted to Turn 1, never repeated |
-| **TC-45** | Concurrency & Lifecycle | Resumable `/stop` -> `/continue` Without Duplicating Finished Speakers | Mid-discussion `/stop` (slowed turn via `simulated_turn_delay_seconds`) persists a resumable stop snapshot; `/continue` posts the `Resuming Discussion` notice, resumes the interrupted speaker, and finishes the remaining speakers with zero duplicate speakers |
+| **TC-45** | Concurrency & Lifecycle | Resumable `/stop` -> `/continue` Without Duplicating Finished Speakers | Mid-discussion `/stop` (polled at 0.02s until one speaker has posted and at least one is still queued, while the next turn is slowed via `simulated_turn_delay_seconds` so the stop deterministically interrupts the active discussion) persists a resumable stop snapshot; `/continue` posts the `Resuming Discussion` notice, resumes the snapshot's first speaker, and finishes the remaining speakers with zero duplicate speakers |
 
 ---
 

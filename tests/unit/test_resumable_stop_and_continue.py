@@ -332,7 +332,9 @@ def test_parsed_directives_is_continue_requires_slash_origin():
 @pytest.fixture(autouse=True)
 def _silence_stop_notifications_via_di():
     """DI-only no-op for the stop notification triggers so request_stop stays synchronous
-    and never spawns background notes/usage workers (no monkeypatch)."""
+    and never spawns background notes/usage workers (no monkeypatch). The lambdas accept
+    positional args too because production call sites invoke the triggers both ways
+    (e.g. usage_agent calls trigger_usage_update(channel_id, thread_ts, is_completed=...))."""
     from agents import (
         configure_trigger_thread_notes_update,
         configure_trigger_usage_update,
@@ -340,8 +342,8 @@ def _silence_stop_notifications_via_di():
         reset_trigger_usage_update,
     )
 
-    configure_trigger_thread_notes_update(lambda **_kwargs: None)
-    configure_trigger_usage_update(lambda **_kwargs: None)
+    configure_trigger_thread_notes_update(lambda *_args, **_kwargs: None)
+    configure_trigger_usage_update(lambda *_args, **_kwargs: None)
     try:
         yield
     finally:
@@ -1637,37 +1639,138 @@ async def test_da228_mid_download_stop_captures_in_flight_agent_first():
         reset_intent_extractor()
 
 
+def _wire_real_pipeline_run(ch: str, ts: str, posted: list, inflight_during_llm: list | None = None) -> None:
+    """Plan 299 (T-4.3): DI-wires everything needed to drive a REAL TurnPipeline.run from
+    this unit file — deterministic LLM completion, agent/system post capture, empty thread
+    history, disabled InternalRevisor, no-op guardrail checker and token recorder. When
+    `inflight_during_llm` is provided, the in-flight set is sampled inside the LLM call so
+    mid-turn duplicate markers are observable. Reset via _reset_real_pipeline_run()."""
+    from agents.usage_agent import configure_record_thread_tokens
+    from conftest import make_mock_acompletion
+    from core.config import set_internal_revisor_enabled_override
+    from core.llm_utils import configure_llm_completion_fn
+    from orchestration.agent_router import configure_guardrail_checker
+    from services.slack.messages import configure_fetch_thread_history, configure_post_agent_response
+
+    async def _post_agent(channel_id, thread_ts, text, username, icon_url=None, blocks=None):
+        posted.append({"username": username, "text": text})
+        return {"ok": True, "ts": f"9000.{len(posted)}"}
+
+    def _llm_handler(*args, **kwargs):
+        if inflight_during_llm is not None:
+            inflight_during_llm.append(list(thread_state_manager.get_in_flight_agents(ch, ts)))
+        m = MagicMock()
+        m.message.content = "Analysis complete."
+        m.message.tool_calls = None
+        return MagicMock(choices=[m], usage=MagicMock(prompt_tokens=10, completion_tokens=5))
+
+    configure_post_agent_response(_post_agent)
+    configure_post_system_message(AsyncMock(return_value={"ok": True}))
+    configure_fetch_thread_history(AsyncMock(return_value=[]))
+    configure_guardrail_checker(AsyncMock(return_value=False))
+    configure_record_thread_tokens(MagicMock())
+    set_internal_revisor_enabled_override(False)
+    configure_llm_completion_fn(make_mock_acompletion(_llm_handler))
+
+
+def _reset_real_pipeline_run() -> None:
+    """Resets every DI hook installed by _wire_real_pipeline_run (conftest teardown also
+    resets these, but explicit reset keeps the test self-contained)."""
+    from agents.usage_agent import reset_record_thread_tokens
+    from core.config import set_internal_revisor_enabled_override
+    from core.llm_utils import reset_llm_completion_fn
+    from orchestration.agent_router import reset_guardrail_checker
+    from services.slack.messages import reset_fetch_thread_history, reset_post_agent_response
+
+    reset_llm_completion_fn()
+    reset_post_agent_response()
+    reset_fetch_thread_history()
+    reset_post_system_message()
+    reset_guardrail_checker()
+    reset_record_thread_tokens()
+    set_internal_revisor_enabled_override(None)
+
+
 @pytest.mark.anyio
 async def test_da228_normal_turn_leaves_no_duplicate_in_flight_entries():
-    """Negative: a normal turn without /stop never duplicates agent_key in-flight and the
-    in-flight set is empty after the turn (turn pipeline clears it)."""
+    """Plan 299 (T-4.3): drive the REAL TurnPipeline.run for a normal completion and verify
+    the in-flight set holds the agent exactly once mid-turn (no duplicate markers) and is
+    EMPTY afterward via _run_in_scope's post-record clear + finally: safety net. Previously
+    this only drove the isolated ValidationStage, never the pipeline's own cleanup paths."""
     from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
 
     ch, ts = PCH, "1794900203.000002"
     thread_state_manager.cleanup_thread(ch, ts)
     thread_state_manager.set_language(ch, ts, "English")  # avoid language-detection LLM path
-    pipeline = TurnPipeline(
-        files_fetcher=AsyncMock(return_value=[]),
-        history_fetcher=AsyncMock(return_value=[]),
-    )
-    pipeline.post_system_message_fn = AsyncMock()
 
+    posted: list = []
+    inflight_during_llm: list = []
+    _wire_real_pipeline_run(ch, ts, posted, inflight_during_llm)
     configure_intent_extractor(_counting_extractor([]))
     try:
+        pipeline = TurnPipeline(
+            files_fetcher=AsyncMock(return_value=[]),
+            history_fetcher=AsyncMock(return_value=[]),
+        )
         ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="/[Visionary] hello", user_id="U_USER")
         ctx.my_generation = thread_state_manager.get_generation(ch, ts)
-        res = await pipeline.validation_stage.stage_validate_and_parse(ctx)
-        assert res is None
-        assert ctx.agent_key == "agent-10001"
-        # ValidationStage marked it in-flight exactly once (idempotent with TurnPipeline's later mark)
-        in_flight = thread_state_manager.pop_in_flight_agents(ch, ts)
-        assert in_flight == ["agent-10001"]  # no duplicates
-        # After the turn completes, the pipeline clears the marker -> empty
-        thread_state_manager.mark_agent_in_flight(ch, ts, ctx.agent_key)
-        thread_state_manager.clear_agent_in_flight(ch, ts, ctx.agent_key)
-        assert thread_state_manager.pop_in_flight_agents(ch, ts) == []
+        res = await pipeline.run(ctx)
+
+        # The turn really ran end-to-end (reached the LLM and posted), so the cleanup
+        # assertions below exercise the real post-record + finally paths, not a no-op.
+        assert isinstance(res, dict) and res.get("ok") is True
+        assert posted, "the agent turn never posted — pipeline run did not reach post_record"
+        assert inflight_during_llm, "the LLM never ran — mid-turn probe never fired"
+        # Mid-turn: the agent is marked in-flight EXACTLY ONCE (no duplicate markers).
+        for snapshot in inflight_during_llm:
+            assert snapshot == ["agent-10001"], f"duplicate/missing in-flight marker mid-turn: {snapshot}"
+        # After the turn completes, _run_in_scope cleared the marker -> empty.
+        assert thread_state_manager.get_in_flight_agents(ch, ts) == []
     finally:
         reset_intent_extractor()
+        _reset_real_pipeline_run()
+        thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_t43_stage1_download_exception_clears_in_flight_via_pipeline_finally():
+    """Plan 299 (T-4.3) negative: when Stage-1 file download raises inside a REAL
+    TurnPipeline.run, the exception is delegated to handle_error and _run_in_scope's finally:
+    block still clears the in-flight marker — no leaked in-flight entry after the failed
+    turn (previously untested; only the isolated ValidationStage was exercised)."""
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+
+    ch, ts = PCH, "1794900203.000003"
+    thread_state_manager.cleanup_thread(ch, ts)
+    thread_state_manager.set_language(ch, ts, "English")  # avoid language-detection LLM path
+
+    async def files_fetcher(c, t):
+        return [{"name": "report.pdf", "id": "F1", "file_ts": "1", "size": 10, "is_resource_file": False}]
+
+    async def failing_download(f):
+        raise RuntimeError("simulated Stage-1 download failure")
+
+    posted: list = []
+    _wire_real_pipeline_run(ch, ts, posted)
+    configure_intent_extractor(_counting_extractor([]))
+    try:
+        pipeline = TurnPipeline(files_fetcher=files_fetcher, download_file_fn=failing_download)
+        ctx = TurnContext(
+            channel_id=ch,
+            thread_ts=ts,
+            raw_text="/[Visionary] /read-file report.pdf summarize",
+            user_id="U_USER",
+        )
+        ctx.my_generation = thread_state_manager.get_generation(ch, ts)
+        # Must not propagate: _run_in_scope delegates stage exceptions to handle_error.
+        res = await pipeline.run(ctx)
+        assert isinstance(res, dict)
+        # The finally: block cleared the in-flight marker despite the Stage-1 exception.
+        assert thread_state_manager.get_in_flight_agents(ch, ts) == []
+    finally:
+        reset_intent_extractor()
+        _reset_real_pipeline_run()
+        thread_state_manager.cleanup_thread(ch, ts)
 
 
 @pytest.mark.anyio

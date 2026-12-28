@@ -1277,3 +1277,49 @@ async def test_t33_resume_strips_mcp_tool_when_skill_revoked():
     finally:
         registry.restore_skills_for_tests(snapshot)
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+# ---------- Plan 299 (T-4.3 / R3-5): malformed checkpoint active_tools must not crash resume ----------
+
+
+@pytest.mark.anyio
+async def test_r35_resume_tolerates_malformed_active_tools_and_retains_valid_tool():
+    """Plan 299 (T-4.3 / R3-5) boundary: resume_from_checkpoint must not raise AttributeError
+    on malformed checkpoint active_tools entries ({"function": None} and a non-dict "bad")
+    — the R3-5 guard requires both the entry and its "function" member to be dicts before
+    reading ["function"]["name"] — and must retain a legitimately permitted tool while
+    dropping every malformed entry from the tools= payload sent to the LLM."""
+    channel_id = "C_R35_MALFORMED"
+    thread_ts = "777.003"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+    valid_tool = _da325_schema("load_skill")  # control-plane tool, permitted for agent-10001
+    active_tools = [{"function": None}, "bad", valid_tool]
+    _da325_checkpoint("chk_r35_malformed", channel_id, thread_ts, active_tools)
+
+    final = MagicMock(choices=[MagicMock(message=MagicMock(content="done", tool_calls=None))], usage=None)
+    llm_mock = AsyncMock(return_value=final)
+    pipeline = TurnPipeline(llm_executor=llm_mock, slack_poster=AsyncMock(return_value={"ok": True, "ts": "1"}))
+
+    try:
+        # Zero AttributeError: the malformed entries must not crash the resume path.
+        res = await pipeline.resume_from_checkpoint(checkpoint="chk_r35_malformed", tool_result=None, user_id="U_USER")
+        assert res.get("ok") is True
+
+        # Inspect the RAW tools= payloads: every entry that reached the LLM is a well-formed
+        # function schema with a non-empty name (no malformed entry leaked through).
+        sent_tools: list = []
+        for call in llm_mock.call_args_list:
+            kwargs = call.args[1] if len(call.args) > 1 else call.kwargs
+            sent_tools.extend(kwargs.get("tools") or [])
+        assert sent_tools, "expected at least one tool schema to reach the LLM call"
+        for t in sent_tools:
+            assert isinstance(t, dict) and isinstance(t.get("function"), dict), (
+                f"malformed tool entry leaked into the LLM payload: {t!r}"
+            )
+            assert t["function"].get("name"), f"tool entry with empty name leaked: {t!r}"
+        names = {t["function"]["name"] for t in sent_tools}
+        # The valid permitted tool is retained.
+        assert "load_skill" in names
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)

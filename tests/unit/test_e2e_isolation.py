@@ -6,6 +6,8 @@ from __future__ import annotations
 import os
 from unittest.mock import patch
 
+import pytest
+
 
 def test_da1_21_standalone_cli_isolation_live_mode_uses_real_embeddings_and_stops_writer_first(
     isolate_database_for_tests,
@@ -30,7 +32,7 @@ def test_da1_21_standalone_cli_isolation_live_mode_uses_real_embeddings_and_stop
     try:
         # Live mode (mock=False): deterministic embeddings override must NOT be installed.
         with _standalone_cli_isolation(mock=False):
-            assert EmbeddingService._get_embeddings_override is None
+            assert EmbeddingService.get_embeddings_fn() is None
             assert db_manager.db_path.resolve() != DB_PATH.resolve()  # isolated temp db inside
         # Teardown: writer stopped and db path restored (reset to canonical) without error.
         assert db_manager._writer_thread is None or not db_manager._writer_thread.is_alive()
@@ -38,7 +40,7 @@ def test_da1_21_standalone_cli_isolation_live_mode_uses_real_embeddings_and_stop
 
         # Mock mode (mock=True): deterministic embeddings ARE installed inside the context.
         with _standalone_cli_isolation(mock=True):
-            assert EmbeddingService._get_embeddings_override is not None
+            assert EmbeddingService.get_embeddings_fn() is not None
     finally:
         if prev_env is not None:
             os.environ["PYTEST_CURRENT_TEST"] = prev_env
@@ -225,3 +227,85 @@ def test_t4_1_eval_isolation_standalone_mode_wires_production_ioc_hooks(
         local_tools.restore_paths(prev_lt)
         thread_notes_writer.restore_paths(prev_notes)
         flat_history_recorder.restore_paths(prev_flat)
+
+
+def test_t41_eval_isolation_restores_env_provider_and_embeddings_fn_under_pytest() -> None:
+    """Plan 299 (T-4.1) Positive: eval_isolation() resets the env_provider and
+    EmbeddingService override on entry and restores the exact pre-entry objects (identity)
+    on pytest exit via the public get_env_provider()/get_embeddings_fn() DI getters."""
+    from core.model_catalog import configure_env_provider, get_env_provider
+    from services.rag.embeddings import EmbeddingService
+    from tests.evals.isolation import eval_isolation
+
+    assert os.environ.get("PYTEST_CURRENT_TEST"), "this test must run under pytest"
+
+    prev_env_provider = get_env_provider()
+    prev_embeddings_fn = EmbeddingService.get_embeddings_fn()
+
+    def _sentinel_env_provider():
+        return {"SENTINEL_KEY": "sentinel"}
+
+    def _sentinel_embeddings_fn(texts):
+        return [[0.0] for _ in texts]
+
+    # Install distinct sentinels via the public DI APIs so the restore assertions below are
+    # non-hollow (identity against a known pre-entry object, not a coincidental None == None).
+    configure_env_provider(_sentinel_env_provider)
+    EmbeddingService.configure_embeddings_fn(_sentinel_embeddings_fn)
+    try:
+        with eval_isolation(record_test_spend=False):
+            # Entry resets both overrides inside the isolated context.
+            assert get_env_provider() is None
+            assert EmbeddingService.get_embeddings_fn() is None
+        # Exit restores the exact pre-entry objects.
+        assert get_env_provider() is _sentinel_env_provider
+        assert EmbeddingService.get_embeddings_fn() is _sentinel_embeddings_fn
+    finally:
+        configure_env_provider(prev_env_provider)
+        EmbeddingService.configure_embeddings_fn(prev_embeddings_fn)
+
+
+def test_t41_eval_isolation_mid_setup_failure_restores_everything(tmp_path) -> None:
+    """Plan 299 (T-4.1) Negative: a setup exception inside eval_isolation() (a directory
+    passed as custom_settings_source makes shutil.copy2 raise before yield) must still run
+    the outer finally, restoring the default LLM guard, env_provider, EmbeddingService
+    override, llm settings file override (existing file), and db_manager.db_path back to
+    the exact pre-entry conftest-isolated state — no leaked resets or deleted temp paths."""
+    from core.database import db_manager
+    from core.llm_utils import get_default_llm_guard, get_llm_settings_file_override
+    from core.model_catalog import get_env_provider
+    from services.rag.embeddings import EmbeddingService
+    from tests.evals.isolation import eval_isolation
+
+    assert os.environ.get("PYTEST_CURRENT_TEST"), "this test must run under pytest"
+
+    prev_guard = get_default_llm_guard()
+    prev_env_provider = get_env_provider()
+    prev_embeddings_fn = EmbeddingService.get_embeddings_fn()
+    prev_llm_settings_file = get_llm_settings_file_override()
+    prev_db_path = db_manager.db_path
+    # Pre-entry conftest isolation must be live for the restore assertions to be meaningful.
+    assert prev_guard is not None, "conftest must wire the default LLM guard under pytest"
+    assert prev_llm_settings_file is not None and prev_llm_settings_file.exists()
+
+    # A DIRECTORY as custom_settings_source: shutil.copy2(dir, file) raises OSError mid-setup
+    # (after the entry resets, before any yield), exercising the failure exit path.
+    bad_source = tmp_path / "unreadable_custom_settings"
+    bad_source.mkdir()
+
+    with pytest.raises(OSError):
+        with eval_isolation(
+            record_test_spend=False,
+            include_custom_settings=True,
+            custom_settings_source=bad_source,
+        ):
+            pass  # never reached — setup fails before yield
+
+    # The outer finally restored the exact pre-entry state despite the mid-setup failure.
+    assert get_default_llm_guard() is prev_guard
+    assert get_env_provider() is prev_env_provider
+    assert EmbeddingService.get_embeddings_fn() is prev_embeddings_fn
+    assert get_llm_settings_file_override() == prev_llm_settings_file
+    restored_llm_file = get_llm_settings_file_override()
+    assert restored_llm_file is not None and restored_llm_file.exists()
+    assert db_manager.db_path == prev_db_path

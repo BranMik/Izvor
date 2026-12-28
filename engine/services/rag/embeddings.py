@@ -23,6 +23,11 @@ class EmbeddingService:
     def reset_embeddings_fn(cls) -> None:
         cls._get_embeddings_override = None
 
+    @classmethod
+    def get_embeddings_fn(cls) -> Any:
+        """Returns the currently configured embeddings override callable (or None)."""
+        return cls._get_embeddings_override
+
     def __init__(self, model: str | None = None, embed_func: Any = None) -> None:
         self._custom_model = model
         self._embed_func = embed_func

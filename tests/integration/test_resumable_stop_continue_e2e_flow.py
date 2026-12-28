@@ -277,7 +277,11 @@ async def test_t43_scatter_gather_gather_phase_stop_continue_across_two_rounds()
         assert spoken[-1] == "agent-10006"  # Gather speaker re-runs last
         assert thread_state_manager.get_rounds(ch, ts) == 0  # single-authority decrement 2 -> 1 -> 0
         assert cap.agent_ids()[-1] == "agent-10006"
-        assert "Synthesize the parallel specialist perspectives" in cap.all_message_text()
+        # Plan 299 (T-4.3): assert against the LAST LLM call (the Round-2 Gather turn), not
+        # the cumulative capture — a cumulative check could false-pass on the Round-1 call
+        # even if the Round-2 Gather prompt were wrong.
+        last_call_text = "\n".join(str(m.get("content", "")) for m in cap.llm_calls[-1])
+        assert "Synthesize the parallel specialist perspectives" in last_call_text
     finally:
         set_orchestration_mode(orig_mode, save=False)
         if orig_sandwich:
@@ -411,11 +415,15 @@ async def test_t21_gather_continue_preserves_user_guidance() -> None:
 async def test_t43_mid_download_stop_continue_preserves_interrupted_speaker() -> None:
     """DEEP-228 positive: a /stop arriving while Stage 1 is blocked downloading an attached file
     captures the active speaker first in the stop snapshot; /continue then resumes that speaker
-    first and finishes the remaining queue in order through the real pipeline + loop."""
+    first and finishes the remaining queue IN ORDER through the real pipeline + loop.
+
+    Plan 299 (T-4.3): the mention is multi-agent (/[Visionary] /[Sceptic]) so the remaining
+    speaker is genuinely queued — a single-agent mention overwrites remaining_agents to empty
+    and made the previous 'spoken == []' assertion vacuous."""
     ch, ts = "C_T43_DL", "4300.0001"
     thread_state_manager.set_language(ch, ts, "English")  # skip language-detection LLM path
     _seed_thread(
-        ch, ts, remaining=["agent-10003", "agent-10007"], rounds=2, with_workflow_snapshot=False
+        ch, ts, remaining=["agent-10001", "agent-10003"], rounds=1, with_workflow_snapshot=False
     )
 
     download_started = asyncio.Event()
@@ -430,11 +438,11 @@ async def test_t43_mid_download_stop_continue_preserves_interrupted_speaker() ->
         return {"ok": True, "content": "pdf text", "file_name": "report.pdf", "size": 10}
 
     cap = _FlowCapture()
-    cap.install({"agent-10001": "Analyzed the report.", "agent-10003": "Third speaker.", "agent-10007": "Last speaker."})
+    cap.install({"agent-10001": "Analyzed the report.", "agent-10003": "Third speaker."})
 
     pipeline = TurnPipeline(files_fetcher=files_fetcher, download_file_fn=blocking_download)
     ctx = TurnContext(
-        channel_id=ch, thread_ts=ts, raw_text="/[Visionary] /read-file report.pdf summarize", user_id="U_USER"
+        channel_id=ch, thread_ts=ts, raw_text="/[Visionary] /[Sceptic] /read-file report.pdf summarize", user_id="U_USER"
     )
     ctx.my_generation = thread_state_manager.get_generation(ch, ts)
     stage_task = asyncio.create_task(pipeline.run(ctx))
@@ -442,7 +450,8 @@ async def test_t43_mid_download_stop_continue_preserves_interrupted_speaker() ->
     await thread_state_manager.request_stop_async(ch, ts)  # /stop arrives mid-download
     snap = thread_state_manager.get_stop_snapshot(ch, ts)
     assert snap is not None
-    assert snap["remaining_agents"][0] == "agent-10001"  # interrupted speaker captured FIRST
+    # Interrupted speaker captured FIRST, then the genuinely queued remaining speaker.
+    assert snap["remaining_agents"] == ["agent-10001", "agent-10003"]
     release_download.set()
     # The /stop cancels the in-flight turn task (by design); gather with return_exceptions
     # captures that CancelledError instead of failing the test coroutine.
@@ -459,12 +468,13 @@ async def test_t43_mid_download_stop_continue_preserves_interrupted_speaker() ->
 
     spoken: list = []
     loop_out = await _run_loop_after(ch, ts, turn_res, spoken)
-    # The snapshot queue held exactly the interrupted speaker; after resuming him the queue
-    # is empty, so the real loop terminates cleanly with zero additional speakers.
-    assert spoken == []
+    # After resuming the interrupted speaker, the real loop executes the remaining queued
+    # speaker IN ORDER — non-vacuous because the multi-agent mention genuinely queued him.
+    assert spoken == ["agent-10003"]
     assert loop_out.get("is_completed") is True
     assert thread_state_manager.get_remaining_agents(ch, ts) == []
-    assert cap.agent_ids() == ["agent-10001"]  # exactly one agent turn: the resumed speaker
+    # Exactly two agent turns: the resumed interrupted speaker, then the remaining speaker.
+    assert cap.agent_ids() == ["agent-10001", "agent-10003"]
     thread_state_manager.cleanup_thread(ch, ts)
 
 

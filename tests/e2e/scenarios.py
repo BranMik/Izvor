@@ -2239,10 +2239,13 @@ async def tc_44_sandwich_end_chain_skill_fallback(client: SlackProtocolClient) -
 
 
 async def tc_45_resumable_stop_and_continue(client: SlackProtocolClient) -> ScenarioResult:
-    """TC-45 (DEEP-417): /stop mid-discussion persists a resumable stop snapshot; /continue
-    resumes the interrupted speaker and completes the remaining speakers without duplicating
-    any already-finished speaker. Mode-agnostic (mock AND Live-LLM): never inspects
-    interceptor.call_history, which is only populated in mock mode."""
+    """TC-45 (DEEP-417 / Plan 299 T-4.2): /stop mid-discussion — landed while the next
+    speaker's turn is slowed in flight via simulated_turn_delay_seconds — persists a
+    resumable stop snapshot; /continue posts the Resuming Discussion notice, resumes the
+    stop snapshot's first speaker (the interrupted in-flight speaker when /stop lands
+    mid-turn), and completes the remaining speakers without duplicating any already-finished
+    speaker. Mode-agnostic (mock AND Live-LLM): never inspects interceptor.call_history,
+    which is only populated in mock mode."""
     channel = client.get_channel("C_TEST_45")
     thread_ts = client.get_thread_ts()
 
@@ -2268,29 +2271,24 @@ async def tc_45_resumable_stop_and_continue(client: SlackProtocolClient) -> Scen
         )
         actual_thread = _resolve_thread_ts(client, thread_ts)
 
-        # Poll mode-agnostically until the discussion sits in a between-turns gap: at least
-        # one panel speaker has posted, at least one agent is still queued, no turn is
-        # in flight, and posted+queued accounts for the whole 3-speaker panel. Stopping
-        # here lands mid-discussion with a non-empty remaining queue and guarantees the
-        # resume cannot re-run an already-posted speaker (never vacuous, never racy).
-        panel_size = 3
+        # Poll mode-agnostically at 0.02s until Turn 1 has posted and at least one speaker is
+        # still queued. Every turn is slowed via simulated_turn_delay_seconds (0.5s above),
+        # so this posted+queued state is stable across the whole Turn-2 delay window and /stop
+        # deterministically interrupts the ACTIVE discussion — no dependence on the
+        # InternalRevisor barrier width or poll-interval races (Plan 299 T-4.2), under both
+        # --mock and Live-LLM, with the Revisor enabled or disabled. Stopping here lands
+        # mid-discussion with a non-empty remaining queue and guarantees the resume cannot
+        # re-run an already-posted speaker (never vacuous, never racy).
         live_mode = bool(getattr(client, "live_mode", False)) or interceptor is None
-        max_iters = 900 if live_mode else 200  # 45s live / 10s mock at 0.05s per iteration
+        max_iters = 2250 if live_mode else 500  # 45s live / 10s mock at 0.02s per iteration
         mid_discussion_ready = False
         for _ in range(max_iters):
             speakers_now = _panel_speakers(channel, actual_thread)
             remaining_now = thread_state_manager.get_remaining_agents(channel, actual_thread)
-            in_flight_now = thread_state_manager.get_in_flight_agents(channel, actual_thread)
-            if (
-                len(speakers_now) >= 1
-                and len(remaining_now) >= 1
-                and not in_flight_now
-                and len(speakers_now) + len(remaining_now) == panel_size
-                and thread_state_manager.is_discussion_active(channel, actual_thread)
-            ):
+            if len(speakers_now) >= 1 and len(remaining_now) >= 1:
                 mid_discussion_ready = True
                 break
-            await asyncio.sleep(0.05)
+            await asyncio.sleep(0.02)
 
         await client.send_mention("/stop", channel_id=channel, thread_ts=actual_thread)
         # Poll until the stop is persisted (snapshot + stopped flag), then let cancellation settle.
@@ -2668,6 +2666,6 @@ ALL_SCENARIOS: list[Scenario] = [
         "Resumable /stop -> /continue Without Duplicating Finished Speakers",
         "Concurrency & Lifecycle",
         tc_45_resumable_stop_and_continue,
-        capability="Mid-discussion /stop persists a resumable stop snapshot; /continue posts the Resuming Discussion notice, resumes the interrupted speaker, and finishes remaining speakers without re-running finished ones",
+        capability="Mid-discussion /stop (landed while the next speaker's delayed turn is in flight or queued, polled at 0.02s for posted-speaker + queued-remaining) persists a resumable stop snapshot; /continue posts the Resuming Discussion notice, resumes the snapshot's first speaker, and finishes remaining speakers without re-running finished ones",
     ),
 ]

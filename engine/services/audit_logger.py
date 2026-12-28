@@ -438,6 +438,28 @@ async def drain_background_audit_tasks(timeout: float = 2.0) -> int:
             return drained
 
 
+def reset_background_audit_tasks() -> None:
+    """Cancels and clears any stray background audit alert tasks (test-teardown helper).
+
+    Plan 299 (T-4.3): called from tests/conftest.py teardown so an alert task leaked by one
+    test never drains into the next. The set is snapshotted and cleared under
+    `_background_audit_tasks_lock` first (done-callback discards become no-ops), then each
+    stray task/future is cancelled best-effort outside the lock — cancellation from a foreign
+    or closed loop raises, which is swallowed at debug level.
+    """
+    with _background_audit_tasks_lock:
+        stray = list(_background_audit_tasks)
+        _background_audit_tasks.clear()
+    for task_or_fut in stray:
+        try:
+            task_or_fut.cancel()
+        except Exception:  # noqa: BLE001
+            logger.debug(
+                "[AUDIT] Failed to cancel stray background audit task during reset.",
+                exc_info=True,
+            )
+
+
 def compute_entry_hash(prev_hash: str, canonical_json: str, secret_key: bytes | None = None) -> str:
     """Computes SHA-256 (or HMAC-SHA256 if secret_key is provided) entry hash."""
     message = (prev_hash + canonical_json).encode("utf-8")
