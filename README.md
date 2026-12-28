@@ -190,6 +190,7 @@ Expose local port `8000` over HTTPS using `cloudflared` (full instructions in [P
   cloudflared tunnel --url http://localhost:8000
   ```
   (Or simply leave both `CLOUDFLARE_TUNNEL_TOKEN` and `CLOUDFLARE_TUNNEL_NAME` unset — the startup scripts launch an ephemeral Quick Tunnel automatically.)
+
 Copy your public HTTPS tunnel hostname (e.g., `https://izvor.yourdomain.com` or `https://<random>.trycloudflare.com`).
 
 ### Step 3: Configure `.env` & Start the Izvor Server
@@ -212,7 +213,7 @@ Copy your public HTTPS tunnel hostname (e.g., `https://izvor.yourdomain.com` or 
    # Linux / macOS
    ./scripts/start_server.sh
    ```
-   Both wrappers auto-detect the repo root, use the `.venv` Python, and read `PORT` plus optional `CLOUDFLARE_TUNNEL_TOKEN` / `CLOUDFLARE_TUNNEL_NAME` from `.env` (see [`.env.example`](.env.example)). They start `cloudflared` + Uvicorn together, disable `--reload` automatically when `ENVIRONMENT=production`, and on exit cleanly stop only the `cloudflared` process they spawned. Useful flags: `--no-tunnel` (Uvicorn only), `--no-reload` / `--reload`, `--port`, `--host`. **Manual start (custom setups)**:
+   Both wrappers auto-detect the repo root, use the `.venv` Python, and read `PORT` plus either `CLOUDFLARE_TUNNEL_TOKEN` or `CLOUDFLARE_TUNNEL_NAME` from `.env` (see [`.env.example`](.env.example)). They start `cloudflared` + Uvicorn together, disable `--reload` automatically when `ENVIRONMENT=production`, and on exit cleanly stop only the `cloudflared` process they spawned. Useful flags: `--no-tunnel` (Uvicorn only), `--no-reload` / `--reload`, `--port`, `--host`. **Manual start (custom setups)**:
    ```bash
    uvicorn main:app --host 0.0.0.0 --port 8000 --reload
    ```
@@ -259,6 +260,9 @@ In `v0.11.0`, `workflow_config` and `enabled_agents` moved out of tracked [`conf
 ---
 
 ## 6. Usage Guide
+
+> [!NOTE]
+> **Start the server first:** Before interacting with `@Izvor` in Slack, make sure the Izvor server (and your public tunnel, if not already running) is started — either via the one-command startup script ([`scripts/start_server.bat`](scripts/start_server.bat) on Windows or [`scripts/start_server.sh`](scripts/start_server.sh) on Linux/macOS) or manually from a command prompt (`uvicorn main:app --host 0.0.0.0 --port 8000 --reload`; see [Step 3](#step-3-configure-env--start-the-izvor-server)).
 
 Once the server is running and `@Izvor` is invited to a channel (`/invite @Izvor`), you interact with the platform directly inside Slack channels, threads, and direct messages.
 
