@@ -555,7 +555,8 @@ async def test_plan302_repeated_load_skill_only_turns_stop_at_cap():
 
     # The loop must have terminated due to MAX_SKILL_LOAD_ONLY_ITERATIONS, not max_tool_iterations.
     # Initial message + MAX_SKILL_LOAD_ONLY_ITERATIONS follow-up LLM calls, then tool-free synthesis.
-    # The last LLM call must be tool-free (synthesis).
-    assert len(captured_kwargs) >= MAX_SKILL_LOAD_ONLY_ITERATIONS
+    # The last LLM call must be tool-free (synthesis). Exact equality: the loop stops strictly
+    # at MAX_SKILL_LOAD_ONLY_ITERATIONS = 3, never approaching max_tool_iterations = 10.
+    assert len(captured_kwargs) == MAX_SKILL_LOAD_ONLY_ITERATIONS
     assert "tools" not in captured_kwargs[-1]
 

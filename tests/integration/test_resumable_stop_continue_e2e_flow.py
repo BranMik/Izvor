@@ -536,3 +536,102 @@ async def test_t43_intervening_directives_between_stop_and_continue() -> None:
     assert turn_c.get("agent_key") == "agent-10001"
     assert thread_state_manager.get_rounds(ch_c, ts_c) == 3  # newer /rounds wins over snapshot's 2
     thread_state_manager.cleanup_thread(ch_c, ts_c)
+
+
+@pytest.mark.anyio
+async def test_plan303_stop_during_post_send_pause_does_not_requeue_or_clobber_posted_speaker() -> None:
+    """Plan 303 (R-1) regression: /stop landing inside post_record's post-send pause
+    (slack_post_pause_seconds) AFTER Turn 1's final reply was delivered in place must
+    (a) NOT re-queue the already-posted speaker in the stop snapshot (in_flight cleared
+    immediately after final delivery) and (b) NOT overwrite the finalized Slack message
+    with "_⏹️ Stopped._" / "_⏹️ Superseded by a newer message._" (intermediate_msg_ts
+    cleared). /continue then runs each of the 3 panel speakers exactly once."""
+    ch, ts = "C_P303_PAUSE", "4700.0001"
+    thread_state_manager.set_language(ch, ts, "English")  # skip language-detection LLM path
+    _seed_thread(
+        ch,
+        ts,
+        remaining=["agent-10001", "agent-10002", "agent-10008"],
+        rounds=1,
+        with_workflow_snapshot=False,
+    )
+
+    cap = _FlowCapture()
+    cap.install(
+        {
+            "agent-10001": "Visionary final word.",
+            "agent-10002": "Innovator reply.",
+            "agent-10008": "Security Architect reply.",
+        }
+    )
+
+    update_calls: list[dict] = []
+    final_delivered = asyncio.Event()
+
+    async def _update_msg(channel_id, ts, text, blocks=None):
+        # Signature matches the workspace adapter call: fn(channel_id=..., ts=..., text=...).
+        # (Local `ts` shadows the outer thread_ts inside this closure only.)
+        update_calls.append({"ts": ts, "text": text})
+        final_delivered.set()
+        return {"ok": True, "ts": ts}
+
+    # DI overrides (no monkeypatch): real post-send pause + captured in-place updates.
+    pipeline = TurnPipeline(
+        files_fetcher=AsyncMock(return_value=[]),
+        history_fetcher=AsyncMock(return_value=[]),
+        debate_turn_pacing_seconds=0.0,
+        slack_post_pause_seconds=0.3,
+        update_message_fn=_update_msg,
+    )
+    ctx = TurnContext(
+        channel_id=ch,
+        thread_ts=ts,
+        raw_text="/[Visionary] /[Innovator] /[Security Architect] Debate whether to adopt event sourcing.",
+        user_id="U_USER",
+        intermediate_msg_ts="5555.0001",  # Turn 1 finalizes an in-flight placeholder in place
+    )
+    ctx.my_generation = thread_state_manager.get_generation(ch, ts)
+
+    stage_task = asyncio.create_task(pipeline.run(ctx))
+    # Wait until Turn 1's final text has been delivered in place; post_record then enters
+    # await self._sleep(0.3) — the /stop below lands inside that post-send pause window.
+    await asyncio.wait_for(final_delivered.wait(), timeout=10.0)
+    await thread_state_manager.request_stop_async(ch, ts)
+
+    snap = thread_state_manager.get_stop_snapshot(ch, ts)
+    assert snap is not None
+    # (a) The already-posted speaker is NOT re-queued: in_flight was cleared the moment
+    # the final reply was delivered, before the post-send pause began.
+    assert snap["remaining_agents"] == ["agent-10002", "agent-10008"]
+
+    results = await asyncio.wait_for(asyncio.gather(stage_task, return_exceptions=True), timeout=10.0)
+    assert stage_task.done()
+    turn_outcome = results[0]
+    assert isinstance(turn_outcome, asyncio.CancelledError) or (
+        isinstance(turn_outcome, dict) and turn_outcome.get("halted")
+    )
+
+    # (b) The finalized message was NOT clobbered with a stopped/superseded placeholder.
+    clobber_texts = [u["text"] for u in update_calls if "⏹️" in str(u["text"])]
+    assert clobber_texts == []
+    final_updates = [u for u in update_calls if "Visionary final word." in str(u["text"])]
+    assert len(final_updates) == 1
+    assert final_updates[0]["ts"] == "5555.0001"
+
+    # /continue resumes the snapshot's first speaker, then the loop finishes the panel.
+    turn_res = await _run_continue_turn(ch, ts)
+    assert turn_res.get("agent_key") == "agent-10002"
+
+    spoken: list = []
+    await _run_loop_after(ch, ts, turn_res, spoken)
+    assert spoken == ["agent-10008"]
+
+    # All 3 speakers posted exactly once: Visionary via the single in-place update,
+    # Innovator + SecurityArchitect via exactly one post each, zero duplicates.
+    # (Turn 1's LLM call is captured too — each agent appears exactly once overall.)
+    assert cap.agent_ids() == ["agent-10001", "agent-10002", "agent-10008"]
+    post_usernames = [p["username"] for p in cap.agent_posts]
+    assert post_usernames.count("Innovator") == 1
+    assert post_usernames.count("SecurityArchitect") == 1
+    assert "Visionary" not in post_usernames
+    thread_state_manager.cleanup_thread(ch, ts)

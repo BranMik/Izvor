@@ -28,7 +28,7 @@ from slack_sdk.errors import SlackApiError
 
 import services.slack as _sc
 from services.slack.client_core import get_slack_async_client
-from services.slack.messages import _prepare_outbound_payload
+from services.slack.messages import _prepare_outbound_payload, is_ephemeral_status_message
 from core.config import SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET, resolve_avatar_url
 from main import app
 
@@ -37,14 +37,9 @@ logger = logging.getLogger("tests.e2e.protocol_client")
 TEST_ADMIN_USER_ID = "U_ADMIN_TESTER"
 TEST_USER_ID = "U_USER_TESTER"
 
-# Cancelled/stopped status placeholder prefixes — filtered from get_messages_for_thread
-# to prevent double-counting stopped speakers. In-flight placeholders (e.g. "_⏳ ...")
-# are NOT filtered so E2E scenarios can time /stop mid-turn.
-_CANCELLED_STATUS_PREFIXES: tuple[str, ...] = (
-    "_⏹️",
-    "_:stop_button:",
-    "_:black_square_for_stop:",
-)
+# HITL wait messages start with the ephemeral "_⏳" prefix but must stay visible so
+# scenarios can detect a turn parked on human approval.
+_HITL_WAITING_PREFIX = "_⏳ Waiting for human approval"
 
 _SUPPRESS_SPY_POST_RECORD: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_SUPPRESS_SPY_POST_RECORD", default=False
@@ -141,7 +136,10 @@ class OutboundEventBus:
             )
             and (
                 include_ephemeral
-                or not str(m.get("text", "")).startswith(_CANCELLED_STATUS_PREFIXES)
+                or not (
+                    is_ephemeral_status_message(str(m.get("text", "")))
+                    and not str(m.get("text", "")).strip().startswith(_HITL_WAITING_PREFIX)
+                )
             )
         ]
 

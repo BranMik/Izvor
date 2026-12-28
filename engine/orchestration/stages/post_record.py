@@ -506,6 +506,21 @@ class PostRecordStage:
         if posted_ts is not None or not waiting_hitl:
             logger.info(f"[WORKSPACE] Successfully posted message! Received ts: {posted_ts}")
 
+        if not waiting_hitl and not cb_tripped and posted_ts is not None:
+            # Plan 303: the final reply is already delivered to Slack. Clear intermediate_msg_ts
+            # so a /stop or supersession during slack_post_pause_seconds / InternalRevisor cannot
+            # overwrite the finalized reply, and clear in_flight (plus mark scatter completion) so
+            # /stop never re-queues a speaker that already posted. The later calls in
+            # turn_pipeline.py remain harmless defense-in-depth no-ops (both methods are idempotent).
+            ctx.intermediate_msg_ts = None
+            thread_state_manager.clear_agent_in_flight(
+                ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key
+            )
+            if ctx.input.isolated_branch:
+                thread_state_manager.mark_scatter_agent_completed(
+                    ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key
+                )
+
         if not waiting_hitl:
             pause_secs = getattr(self.deps, "slack_post_pause_seconds", None)
             if pause_secs is None:

@@ -633,7 +633,8 @@ def test_panel_footer_checks_strict_skills_used_footer():
 
 
 # ==============================================================================
-# Plan 302 — T-3: Cancelled status placeholder filtering in get_messages_for_thread
+# Plan 302 T-3 / Plan 303 R-2 — Ephemeral status placeholder filtering in
+# get_messages_for_thread
 # ==============================================================================
 
 
@@ -656,25 +657,21 @@ def _make_bus_with_messages(texts: list[str]):
     return bus
 
 
-def test_plan302_get_messages_for_thread_excludes_cancelled_placeholders():
-    """Cancelled/stopped placeholders are excluded; in-flight placeholders remain visible."""
+def test_plan303_get_messages_for_thread_excludes_ephemeral_and_cancelled_placeholders():
+    """In-flight AND cancelled placeholders are filtered; only finalized text remains."""
     bus = _make_bus_with_messages(
         [
-            "_⏳ *Visionary* is analyzing data..._",  # in-flight — KEPT for test timing
+            "_⏳ *Visionary* is analyzing data..._",  # in-flight — filtered
             "_⏹️ Stopped._",  # cancelled — filtered
             "_:black_square_for_stop: Stopped._",  # cancelled — filtered
             "_:stop_button: Stopped._",  # cancelled — filtered
-            "_🔍 Searching online resources..._",  # in-flight — KEPT
+            "_🔍 Searching online resources..._",  # in-flight — filtered
             "Final answer: use event sourcing.",
         ]
     )
     msgs = bus.get_messages_for_thread("C_FILT", "1700.000")
     texts = [m["text"] for m in msgs]
-    assert texts == [
-        "_⏳ *Visionary* is analyzing data..._",
-        "_🔍 Searching online resources..._",
-        "Final answer: use event sourcing.",
-    ]
+    assert texts == ["Final answer: use event sourcing."]
 
 
 def test_plan302_get_messages_for_thread_retains_hitl_waiting_message():

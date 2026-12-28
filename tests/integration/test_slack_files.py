@@ -1073,6 +1073,9 @@ async def test_plan302_validation_document_authoring_nonexistent_file_no_phantom
             await pipeline.validation_stage.stage_validate_and_parse(ctx)
 
         assert ctx.is_file_req is False
+        # Plan 303 (R-3): the document_authoring action itself must still be parsed and
+        # retained — only the file-read side effect is suppressed.
+        assert any(a.name == "document_authoring" for a in ctx.actions)
         fc = thread_state_manager.get_file_context(channel_id, thread_ts)
         assert fc is None
     finally:
@@ -1112,6 +1115,9 @@ async def test_plan302_validation_document_authoring_existing_file_no_preloaded_
             await pipeline.validation_stage.stage_validate_and_parse(ctx)
 
         assert ctx.is_file_req is False
+        # Plan 303 (R-3): the document_authoring action itself must still be parsed and
+        # retained — only the file-context pre-load is suppressed.
+        assert any(a.name == "document_authoring" for a in ctx.actions)
         fc = thread_state_manager.get_file_context(channel_id, thread_ts)
         assert fc is None, "document_authoring must not pre-load file_context (RBAC bypass prevention)"
     finally:
