@@ -46,7 +46,7 @@ This document provides complete technical specifications for the HTTP endpoints 
 | `POST` | `/slack/events` | Slack HMAC | Inbound Slack Events API webhook (app mentions, thread replies, file-only DM uploads, URL verification challenge). |
 | `POST` | `/slack/actions` | Slack HMAC | Inbound Slack interactive shortcuts and action handlers. |
 | `POST` | `/slack/interactivity` | Slack HMAC | Inbound Slack Block Kit actions, App Home configuration modals, and HITL approvals. |
-| `GET` | `/api/health` | Admin | Authenticated health check exposing active registered persona keys (`16` OOB personas). |
+| `GET` | `/api/health` | Admin | Authenticated health check exposing active registered persona keys (`17` OOB personas). |
 | `GET` | `/api/health/ready` | Admin | Detailed subsystem readiness breakdown (`database`, `audit_integrity`, `pricing_cache`, `rag_sync`, `retention_prune`, `pii_masker`, `mcp_discovery`). |
 | `GET` | `/api/traces` | Admin | Query recorded `TurnPipeline` stage execution spans (`session_id`, `channel_id`, `thread_ts`, `agent_key`, `status`, `limit`). |
 | `GET` | `/api/metrics` | Admin | Prometheus `text/plain; version=0.0.4` metrics exposition (readiness, active tasks, telemetry, sessions, spend, checkpoints). |
@@ -111,7 +111,8 @@ This document provides complete technical specifications for the HTTP endpoints 
     "agent-10013",
     "agent-10014",
     "agent-10015",
-    "agent-10016"
+    "agent-10016",
+    "agent-10017"
   ]
 }
 ```
@@ -217,7 +218,7 @@ This document provides complete technical specifications for the HTTP endpoints 
 - **Endpoint**: `DELETE /api/threads/{channel_id}/{thread_ts}`
 - **Authentication**: Admin Basic Auth
 - **Audit Event**: Emits a single canonical `GDPR_THREAD_FORGOTTEN` event (`admin_user`, `WARNING`/`SUCCESS` on complete purge, `CRITICAL`/`PARTIAL_FAILURE` on partial erasure, `CRITICAL`/`FAILED` on exception). The append-only audit log intentionally retains the opaque non-content `channel_id:thread_ts` target as GDPR Art. 17(3)(b) compliance proof.
-- **Behavior**: Invokes `execute_gdpr_thread_erasure(channel_id, thread_ts)` which runs `forget_thread(channel_id, thread_ts)` in a worker thread to permanently purge SQLite thread rows, channel-scoped flat histories (`data/flat-histories/`), Scribe thread notes (`data/thread_notes/`), thread-scoped attachment folders (`data/downloads/<cid>_<tts>/`), guardrail embedding LRU cache, spend session state, and registered in-memory thread purge hooks.
+- **Behavior**: Invokes `execute_gdpr_thread_erasure(channel_id, thread_ts)` which runs `forget_thread(channel_id, thread_ts)` in a worker thread to permanently purge SQLite thread rows, channel-scoped flat histories (`data/flat-histories/`), Scribe thread notes (`data/thread_notes/`), thread-scoped attachment folders (`data/downloads/<cid>_<tts>/`), guardrail embedding LRU cache, spend session state, and registered in-memory thread purge hooks. The `event_dedup` count in the response represents rows replaced with opaque SHA-256 tombstones (`erased:<sha256>`, `channel_id`/`thread_ts` NULLed) rather than hard-deleted rows, so Slack retries still deduplicate while raw event IDs are non-recoverable. Erasure-epoch bumping plus per-thread disk I/O locks ([`engine/core/thread_locks.py`](file:///engine/core/thread_locks.py)) coordinate to prevent concurrent file re-creation after erasure.
 - **Response** (`200 OK` on complete purge):
 ```json
 {

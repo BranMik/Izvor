@@ -105,7 +105,7 @@ Izvor uses the modern async context manager lifespan pattern in [`main.py`](file
 
 ### 1. Database Schema Initialization & Numbered Migrations
 - **File**: [`core/database.py`](file:///engine/core/database.py)
-- **Behavior**: Initializes `data/izvor.db` (configurable via `IZVOR_DB_PATH`) with WAL journal mode, 5,000ms (5.0s) busy timeout (managed via `db_busy_timeout_seconds` in system settings), dead-thread connection eviction, nested-transaction guards (`RuntimeError` on nested `transaction()` calls), and `PRAGMA user_version` numbered `MIGRATIONS` (14 migrations) across **14 schema tables**:
+- **Behavior**: Initializes `data/izvor.db` (configurable via `IZVOR_DB_PATH`) with WAL journal mode, 5,000ms (5.0s) busy timeout (managed via `db_busy_timeout_seconds` in system settings), dead-thread connection eviction, nested-transaction guards (`RuntimeError` on nested `transaction()` calls), and `PRAGMA user_version` numbered `MIGRATIONS` (18 migrations) across **14 schema tables**:
   1. `thread_sessions` (thread state & generation counters)
   2. `thread_context` (key-value dynamic session context)
   3. `spend_ledger` (production token and USD cost ledger)
@@ -169,7 +169,7 @@ Izvor enforces a strict 3-tier architectural separation to isolate **implementer
      - `config/avatars/` — Custom persona avatar images served at `/static/*` and `/avatars/*`.
      - `config/rag_knowledge/` — Per-agent and shared knowledge base documents indexed by the RAG engine.
 2. **`engine/` (Immutable Core Engine & Built-ins Tier)**:
-   - Contains core application packages (**155 `.py` files** across **11 packages** enforced by a 5-tier unidirectional DAG) and built-in engine definitions:
+   - Contains core application packages (**167 `.py` files** across **11 packages** enforced by a 5-tier unidirectional DAG) and built-in engine definitions:
      - `engine/settings/system_agent_settings.json` — Engine-level configuration for the `orchestrator` and internal `system_agents` (`InternalRevisor`, `Challenger`, `Arbitrator`, `DiscussionScribe`).
      - `engine/workflows/` — Immutable seed workflow templates (`default_review_flow.json`, `default_sandwich.json`, `parallel_dialectic_flow.json`) used for integrity validation and factory resets.
      - `engine/skills/builtin/` — **24 built-in** orchestration modifier, directive, and control-plane skills (`control_plane`, `continue_discussion`, `first`, `forget_thread`, `rounds`, `max_words`, `min_words`, `open_debate`, `grant_skill`, `revoke_constraint`, `stop_discussion`, `usage_summary`, etc.).
@@ -196,14 +196,14 @@ Izvor/
 │   ├── settings/                   # agent_settings.json, agent_settings_custom.json (gitignored) & system_settings.json
 │   ├── skills/                     # Configurable agent tool skills (web_research, knowledge_base_rag, etc.)
 │   └── workflows/                  # Custom workflow topology presets
-├── engine/                         # PILLAR 2: Immutable Core Engine (155 .py files, 11 packages, 5 DAG Tiers)
+├── engine/                         # PILLAR 2: Immutable Core Engine (167 .py files, 11 packages, 5 DAG Tiers)
 │   ├── adapters/slack/             # Tier 4: Slack Webhook listeners, event routing, WorkspaceAdapter port
 │   │   └── actions/                # agent_actions, governance_actions, hitl_actions, scribe_actions, workflow_presets
 │   ├── agents/                     # Tier 3: System support agents (ThreadNotesAgent, UsageAgent)
 │   ├── api/                        # Tier 4: First-party HTTP/REST API, OpenAPI docs gating, Pydantic DTOs & Basic Auth
 │   ├── avatars/                    # Built-in fallback avatar assets
 │   ├── config_store/               # Tier 1.5: Agent/App/System settings SSOT, JsonSettingsStore, WorkflowManager, Integrity
-│   ├── core/                       # Tier 1: Paths SSOT, config, domain models, SQLite manager, security, logging_filters
+│   ├── core/                       # Tier 1: Paths SSOT, config, domain models, SQLite manager, security, logging_filters, thread_locks.py (per-thread ingress/sibling/IO locks & erasure epochs)
 │   ├── nlp/                        # Tier 2: Pre-flight intent & language extractor, message builder
 │   ├── orchestration/              # Tier 3: Agent router, DiscussionLoop, TurnPipeline, ThreadStateManager, RevisorService
 │   │   ├── stages/                 # 5 pipeline stages + control_plane_handler, directive_handlers, tool_loop_runner, tool_status, turn_finalizer
@@ -229,8 +229,8 @@ Izvor/
 │   ├── thread_notes/               # Channel-scoped Scribe live & conclusion note exports
 │   └── izvor.db                    # SQLite WAL state engine (14 tables)
 └── tests/                          # Test suites (unit/, integration/, e2e/, evals/)
-    ├── unit/                       # Isolated component tests, parsers, and static checkers (74 files)
-    ├── integration/                # Multi-component, pipeline, SQLite, and Slack API tests (45 files)
+    ├── unit/                       # Isolated component tests, parsers, and static checkers (83 files)
+    ├── integration/                # Multi-component, pipeline, SQLite, and Slack API tests (46 files)
     ├── e2e/                        # Synthetic Slack event and multi-turn behavioral simulation harness (8 files)
     └── evals/                      # Live AI evaluation & rating suite (8 top-level modules + 4 suite runners)
 ```

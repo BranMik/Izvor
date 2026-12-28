@@ -24,7 +24,7 @@
   - [Diagram 4: Topologies & Challenger → Arbitrator Convergence State Machine](#diagram-4-topologies--challenger--arbitrator-convergence-state-machine)
 - [7. Hybrid State Persistence & 3-Tier Context Memory](#7-hybrid-state-persistence--3-tier-context-memory)
   - [7.1 `ThreadStateManager` Facade (engine/orchestration/thread_state.py)](#71-threadstatemanager-facade-engineorchestrationthread_statepy)
-  - [Diagram 5: 3-Tier Memory Architecture & 11-Table SQLite Schema (`data/izvor.db`)](#diagram-5-3-tier-memory-architecture--11-table-sqlite-schema-dataizvordb)
+  - [Diagram 5: 3-Tier Memory Architecture & 14-Table SQLite Schema (`data/izvor.db`)](#diagram-5-3-tier-memory-architecture--14-table-sqlite-schema-dataizvordb)
 - [8. Declarative Skills Engine, Hybrid RAG & External MCP Integration](#8-declarative-skills-engine-hybrid-rag--external-mcp-integration)
   - [8.1 Declarative `SKILL.md` Architecture (engine/skills/registry.py)](#81-declarative-skillmd-architecture-engineskillsregistrypy)
   - [8.2 Hybrid Local RAG Engine (engine/services/rag/)](#82-hybrid-local-rag-engine-engineservicesrag)
@@ -70,7 +70,7 @@ flowchart TD
     subgraph Pillars["3-Pillar Physical Filesystem Layout (engine/core/paths.py)"]
         direction LR
         P1["Pillar 1: config/\nImplementer Configuration\n• settings/ (agent & system JSON)\n• personas/ (17 Markdown prompts)\n• skills/ (4 tool skill bundles)\n• workflows/ (custom JSON presets)\n• rag_knowledge/ & avatars/"]
-        P2["Pillar 2: engine/\nImmutable Core Engine (155 .py files, 11 pkgs)\n• core/, config_store/, orchestration/, pipeline/\n• services/, skills/, nlp/, prompts/\n• api/, adapters/, agents/\n• settings/system_agent_settings.json\n• workflows/ (3 golden seed presets)"]
+        P2["Pillar 2: engine/\nImmutable Core Engine (167 .py files, 11 pkgs)\n• core/, config_store/, orchestration/, pipeline/\n• services/, skills/, nlp/, prompts/\n• api/, adapters/, agents/\n• settings/system_agent_settings.json\n• workflows/ (3 golden seed presets)"]
         P3["Pillar 3: data/\nRuntime & Slack UI State\n• izvor.db (SQLite WAL - 14 tables)\n• state/ (app_settings.json, exclusions)\n• audit/ (HMAC-SHA256 JSONL logs)\n• .rag_cache/lancedb/\n• backups/, pricing/, flat-histories/, thread_notes/, downloads/"]
     end
 
@@ -79,7 +79,7 @@ flowchart TD
         L3["Tier 3: Orchestration & Support Agents (engine/orchestration/, engine/agents/)\nAgentRouter, DiscussionLoop, 5-Stage TurnPipeline (+ ToolLoopRunner/ControlPlaneHandler/TurnFinalizer), ThreadStateManager, RevisorService, ThreadNotesAgent, UsageAgent"]
         L2["Tier 2: Pipeline, Services, Skills, NLP & Prompts (engine/pipeline/, engine/services/, engine/skills/, engine/nlp/, engine/prompts/)\nDirectiveParser, SandwichOrchestrator, SpendGovernance, DiscussionScribe, ThreadSkillsManager, RAGService, McpClientManager, GuardrailService, PIIMasker, AuditLogger, ReadinessRegistry, Metrics, Telemetry Flusher, HITL, SkillRegistry, PromptBuilder"]
         L15["Tier 1.5: Config Store (engine/config_store/)\nAgentSettingsManager, AppSettingsManager, SystemSettingsManager, WorkflowManager, JsonSettingsStore, ConfigIntegrityValidator, StartupDiagnosticsManager"]
-        L1["Tier 1: Core Domain & Infrastructure (engine/core/)\nZero Upward Imports — paths.py, config.py, database.py, domain.py, models.py, model_catalog.py, llm_utils.py, registry.py, slack_security.py, security_utils.py, logging_filters.py, task_utils.py"]
+        L1["Tier 1: Core Domain & Infrastructure (engine/core/)\nZero Upward Imports — paths.py, config.py, database.py, domain.py, models.py, model_catalog.py, llm_utils.py, registry.py, slack_security.py, security_utils.py, logging_filters.py, task_utils.py, thread_locks.py"]
 
         L4 --> L3 --> L2 --> L15 --> L1
         L4 -.-> L2 & L15 & L1
@@ -96,7 +96,7 @@ All filesystem paths are centrally anchored in [engine/core/paths.py](../../engi
 | Pillar | Canonical Path Constant | Contents & Responsibility |
 | :--- | :--- | :--- |
 | **`config/`** *(Implementer Tier)* | `CONFIG_DIR` | Declarative domain customization: [agent_settings.json](../../config/settings/agent_settings.json), [system_settings.json](../../config/settings/system_settings.json), 17 persona prompts in [config/personas/](../../config/personas), 4 configurable agent skills in [config/skills/](../../config/skills), custom workflow presets in [config/workflows/](../../config/workflows), RAG documents in [config/rag_knowledge/](../../config/rag_knowledge), and custom avatars in [config/avatars/](../../config/avatars). |
-| **`engine/`** *(Core Engine Tier)* | `ENGINE_DIR` | Immutable application logic (**155 Python modules** across 11 packages), built-in system agent definitions in [engine/settings/system_agent_settings.json](../../engine/settings/system_agent_settings.json), 3 protected seed workflows in [engine/workflows/](../../engine/workflows), **24 built-in** directive/control-plane skills in [engine/skills/builtin/](../../engine/skills/builtin), system agent prompts in [engine/prompts/system_agents/](../../engine/prompts/system_agents), and fallback avatars in [engine/avatars/](../../engine/avatars). |
+| **`engine/`** *(Core Engine Tier)* | `ENGINE_DIR` | Immutable application logic (**167 Python modules** across 11 packages), built-in system agent definitions in [engine/settings/system_agent_settings.json](../../engine/settings/system_agent_settings.json), 3 protected seed workflows in [engine/workflows/](../../engine/workflows), **24 built-in** directive/control-plane skills in [engine/skills/builtin/](../../engine/skills/builtin), system agent prompts in [engine/prompts/system_agents/](../../engine/prompts/system_agents), and fallback avatars in [engine/avatars/](../../engine/avatars). |
 | **`data/`** *(Runtime & UI Tier)* | `DATA_DIR` | Mutable operational state: SQLite WAL database (`data/izvor.db`), Slack App Home settings ([data/state/app_settings.json](../../data/state/app_settings.json)), Presidio skill vocabulary exclusions (`data/state/presidio_skill_exclusions.json`), monthly HMAC audit logs (`data/audit/`), rolling backups (`data/backups/`), startup warnings (`data/startup_warnings.md`), credential-redacted (`0o600`) archived invalid settings (`data/invalid_settings/`), pricing cache (`data/pricing/`), exported Markdown transcripts (`data/flat-histories/`), Scribe thread notes (`data/thread_notes/`), thread-scoped attachment downloads (`data/downloads/`), and LanceDB vector indices (`data/.rag_cache/lancedb/`). |
 | **`agents_resources/`** *(Sandbox)* | `AGENTS_RESOURCES_DIR` | Strictly sandboxed read/write workspace for agent document tools (`read_document`, `write_document`, `list_documents`). |
 
@@ -136,7 +136,7 @@ sequenceDiagram
 
     Note over Lifespan,DB: Server Startup & Shutdown Phase (main.py lifespan)
     Lifespan->>Lifespan: Fail-fast if WEB_CONCURRENCY > 1
-    Lifespan->>DB: init_db() — WAL mode + 14 numbered migrations (14 tables); mark 'database' ready/failed
+    Lifespan->>DB: init_db() — WAL mode + 18 numbered migrations (14 tables); mark 'database' ready/failed
     Lifespan->>Lifespan: validate_audit_configuration() + skill_registry.reload()
     Lifespan->>Lifespan: Check audit log integrity (HMAC keyring continuity) & mark 'audit_integrity'
     Lifespan->>Lifespan: asyncio.gather(pricing warm-up, RAG reconcile, retention prune, Presidio warm-up, MCP discovery) + ReadinessRegistry
@@ -164,9 +164,9 @@ sequenceDiagram
 ### 3.1 Startup Initialization & Lifespan Daemons ([main.py](../../main.py#L213-L386))
 During FastAPI `lifespan` startup and shutdown, Izvor executes fail-fast checks, concurrent warm-ups, readiness tracking, and clean draining:
 1. **Single-Worker Enforcement & Explicit Skill Reload**: Rejects `WEB_CONCURRENCY > 1` with `RuntimeError` before DB initialization; explicitly invokes `skill_registry.reload()` (preserving lazy `auto_load=False` module imports).
-2. **SQLite Schema & Migrations (`init_db()`)**: Initializes `data/izvor.db` in `WAL` mode, runs 14 numbered `PRAGMA user_version` migrations across 14 tables ([engine/core/database.py](../../engine/core/database.py#L405-L420)), and marks `database` as `critical=True` in `readiness_registry` ([readiness.py](../../engine/services/readiness.py)).
+2. **SQLite Schema & Migrations (`init_db()`)**: Initializes `data/izvor.db` in `WAL` mode, runs 18 numbered `PRAGMA user_version` migrations across 14 tables ([engine/core/database.py](../../engine/core/database.py#L405-L420)), and marks `database` as `critical=True` in `readiness_registry` ([readiness.py](../../engine/services/readiness.py)).
 3. **Audit Configuration & Startup Integrity Verification**: Calls `validate_audit_configuration()` (requiring `AUDIT_HMAC_SECRET` or `AUDIT_HMAC_KEYS_JSON` in production), `AppIntegrityValidator.validate_skills_and_cross_references()`, and `AppIntegrityValidator.check_audit_log_integrity()` ([integrity_checks.py](../../engine/orchestration/integrity_checks.py)), archives credential-redacted (`0o600`, secrets and literal `mcp_servers.*.{headers,env}` values replaced with `[REDACTED]`) duplicate/invalid config files to `data/invalid_settings/`, flushes startup warnings to `data/startup_warnings.md` via `StartupDiagnosticsManager`, and records `config_integrity` and `audit_integrity` (`critical=False`) in `readiness_registry`. If hash chain corruption or key discrepancies are detected, dispatches an immediate DM alert to `SLACK_ADMIN_USER_IDS`.
-4. **Concurrent Warm-Up Gather, Readiness, Telemetry Flusher & Shutdown Drain**: Concurrently awaits `pricing_service.warm_up_cache()`, `rag_sync_engine.reconcile()`, `prune_expired_records()`, `pii_masker.warm_up()`, and `mcp_client_manager.discover_all_enabled_servers()`, marking each non-critical component in `readiness_registry` (`"ready"` or `"degraded"`), then starts the loop-aware single-flight telemetry batch flusher (`start_telemetry_flusher()` in [telemetry.py](../../engine/services/telemetry.py)) and marks startup complete. On shutdown, `readiness_registry.mark_startup_complete(False)` runs first and `_drain_active_tasks_and_close_db(timeout=5.0)` cancels active tasks, awaits completion, drains buffered traces via `drain_turn_traces(timeout=2.0)`, closes SQLite connections, and shuts down MCP sessions.
+4. **Concurrent Warm-Up Gather, Readiness, Telemetry Flusher & Shutdown Drain**: Concurrently awaits `pricing_service.warm_up_cache()`, `rag_sync_engine.reconcile()`, `prune_expired_records()`, `pii_masker.warm_up()`, and `mcp_client_manager.discover_all_enabled_servers()`, marking each non-critical component in `readiness_registry` (`"ready"` or `"degraded"`), then starts the loop-aware single-flight telemetry batch flusher (`start_telemetry_flusher()` in [telemetry.py](../../engine/services/telemetry.py)) and marks startup complete. On shutdown, `readiness_registry.mark_startup_complete(False)` runs first and `_drain_active_tasks_and_close_db(timeout=5.0)` cancels active tasks, awaits completion, drains buffered traces via `drain_turn_traces(timeout=2.0)`, drains background audit tasks via `drain_background_audit_tasks(timeout=2.0)`, closes SQLite connections, and shuts down MCP sessions.
 5. **Five Continuous Background Daemons**:
    - `keep_loop_alive()` (Windows `win32` only): Wakes `ProactorEventLoop` every `0.5s` so idle sockets never freeze.
    - `periodic_thread_state_cleanup()`: Runs every `600s` (`thread_cleanup_interval_seconds`) to evict expired in-memory thread states (`ttl_seconds=3600s`, `max_tracked_threads=500`) and purge cached Slack downloads older than `retention_downloads_hours` (default `24h`).
@@ -390,7 +390,7 @@ stateDiagram-v2
 3. **`ThreadContextStore` ([context_store.py](../../engine/orchestration/state/context_store.py))**: Persists `/history` window cutoffs (`HistoryLimitConfig`), `max_words`, `min_words`, `scribe_max_words`, `scribe_min_words`, locked thread `language`, `excluded_agents`, `included_agents`, `format_modifiers`, and attached `file_context` (`FileContext`).
 4. **`RoundEvidenceStore` ([evidence_store.py](../../engine/orchestration/state/evidence_store.py))**: Caches read-only tool outputs (`web_search`, `fetch_web_page`, `read_document`, `list_documents`, `search_knowledge_rag`) per round so downstream agents and `InternalRevisor` share verified evidence without redundant tool calls.
 
-### Diagram 5: 3-Tier Memory Architecture & 11-Table SQLite Schema (`data/izvor.db`)
+### Diagram 5: 3-Tier Memory Architecture & 14-Table SQLite Schema (`data/izvor.db`)
 
 ```mermaid
 flowchart LR
@@ -404,12 +404,12 @@ flowchart LR
 
     subgraph SQLite["SQLite WAL State Engine: data/izvor.db (engine/core/database.py — 14 Tables, Schema v18)"]
         direction TB
-        TB1[("1. thread_sessions\n(status, remaining_agents, rounds,\nworkflow_snapshot, active_prompt,\nconvergence_speakers, is_pure_skill_task)")]
+        TB1[("1. thread_sessions\n(status, remaining_agents, rounds,\nworkflow_snapshot, active_prompt,\nconvergence_speakers, is_pure_skill_task,\nskill_priority_tiers (v16), stop_snapshot (v17))")]
         TB2[("2. thread_context\n(history_limit_config, max/min_words,\nlanguage, excluded/included_agents,\nformat_modifiers, file_context)")]
         TB3[("3. spend_ledger\n(channel_id, thread_ts, model_name,\nprompt/completion_tokens, cost_usd)")]
         TB4[("4. hitl_approvals\n(request_id, agent_name, skill_name,\nfn_name, args_hash, status, expires_at)")]
         TB5[("5. thread_skills\n(channel_id, thread_ts, agent_id,\nskill_name, granted_at, expires_at)")]
-        TB6[("6. event_dedup\n(event_id, received_at)\n+ in-memory LRU fallback")]
+        TB6[("6. event_dedup\n(event_id, received_at)\n+ in-memory LRU fallback\nGDPR: erased:<sha256> tombstones")]
         TB7[("7. thread_usage_meta\n(channel_name, usage_msg_ts,\nis_completed, last_updated)")]
         TB8[("8. thread_notes_state\n(live_note_ts/content,\nconclusion_note_ts/content, is_live_pinned)")]
         TB9[("9. turn_checkpoints\n(checkpoint_id, pause_reason, messages_json,\npending_tool_call_json, token_mapping_json, status,\nisolated_branch (schema v18), expires_at — HITL-paired rows align to the 600s hitl_approvals TTL)")]
@@ -577,8 +577,8 @@ Workspace administrators (`SLACK_ADMIN_USER_IDS`) manage the platform live insid
 
 ## 11. Test Suite Architecture & Verification Harness
 
-Izvor maintains a 4-tier automated test hierarchy in [tests/](../../tests) (**119** default unit + integration modules, plus **8** opt-in E2E modules and the live `tests/evals/` suite) enforced in GitHub Actions CI ([.github/workflows/ci.yml](../../.github/workflows/ci.yml)) via `ruff check .`, strict `mypy` on `engine/core` and `engine/orchestration/protocols.py`, `pip-audit`, `uv lock --check`, and parallel `pytest -n auto --dist loadscope`:
-1. **Unit Tests (`tests/unit/` — 74 modules)**: Fast, isolated tests verifying parsers, domain models, prompt construction, 5-tier AST layer invariants ([test_architecture_layers.py](../../tests/unit/test_architecture_layers.py)), documentation link and source hygiene ([test_code_hygiene.py](../../tests/unit/test_code_hygiene.py)), PII masking, nominate repair, and word-limit truncation.
-2. **Integration Tests (`tests/integration/` — 45 modules)**: Multi-component tests validating the 5-stage `TurnPipeline`, `DiscussionLoop`, SQLite WAL migrations, HITL checkpoint resumption, RAG indexing/search, MCP client sessions, and FastAPI endpoints using dependency injection (`PipelineDeps`, `configure_paths()`, `IZVOR_*` overrides), fail-closed LLM/Slack guards, scoped `@pytest.mark.presidio` markers, and automatic `Discussion_Scribe_*` prompt interception in `make_mock_acompletion()`.
-3. **End-to-End Behavioral Harness (`tests/e2e/` — 8 modules)**: Synthetic Slack webhook and multi-turn deliberation simulation harness ([docs/development-and-testing/e2e-testing-harness.md](../../docs/development-and-testing/e2e-testing-harness.md)) capable of exercising both mocked and live multi-provider LLM topologies.
+Izvor maintains a 4-tier automated test hierarchy in [tests/](../../tests) (**129** default unit + integration modules, plus **10** opt-in E2E modules and the live `tests/evals/` suite) enforced in GitHub Actions CI ([.github/workflows/ci.yml](../../.github/workflows/ci.yml)) via `ruff check .`, strict `mypy` on `engine/core` and `engine/orchestration/protocols.py`, `pip-audit`, `uv lock --check`, and parallel `pytest -n auto --dist loadscope`:
+1. **Unit Tests (`tests/unit/` — 83 modules)**: Fast, isolated tests verifying parsers, domain models, prompt construction, 5-tier AST layer invariants ([test_architecture_layers.py](../../tests/unit/test_architecture_layers.py)), documentation link and source hygiene ([test_code_hygiene.py](../../tests/unit/test_code_hygiene.py)), PII masking, nominate repair, and word-limit truncation.
+2. **Integration Tests (`tests/integration/` — 46 modules)**: Multi-component tests validating the 5-stage `TurnPipeline`, `DiscussionLoop`, SQLite WAL migrations, HITL checkpoint resumption, RAG indexing/search, MCP client sessions, and FastAPI endpoints using dependency injection (`PipelineDeps`, `configure_paths()`, `IZVOR_*` overrides), fail-closed LLM/Slack guards, scoped `@pytest.mark.presidio` markers, and automatic `Discussion_Scribe_*` prompt interception in `make_mock_acompletion()`.
+3. **End-to-End Behavioral Harness (`tests/e2e/` — 10 modules)**: Synthetic Slack webhook and multi-turn deliberation simulation harness ([docs/development-and-testing/e2e-testing-harness.md](../../docs/development-and-testing/e2e-testing-harness.md)) capable of exercising both mocked and live multi-provider LLM topologies.
 
