@@ -1031,14 +1031,18 @@ def reset_router_and_llm_di_for_tests(_session_skill_registry_baseline):
     clear_feed_cache()
     ip_rate_limiter.reset()
 
-    if "adapters.slack.events" in sys.modules:
-        sys.modules["adapters.slack.events"].reset_thread_ingress_locks()
     # DEEP-420 (T-4.6): clear the remaining cross-test singletons via public reset helpers —
-    # sibling-resume + thread-IO locks (core.thread_locks, T-2.6), live checkpoint claims,
-    # and the CSRF burst tracker (api.dependencies, T-1.3).
-    from core.thread_locks import reset_sibling_resume_locks, reset_thread_io_locks
+    # ingress + sibling-resume + thread-IO locks (core.thread_locks, T-2.6; ingress locks moved
+    # out of adapters.slack.events, so reset unconditionally rather than gating on the module
+    # being imported), live checkpoint claims, and the CSRF burst tracker (api.dependencies, T-1.3).
+    from core.thread_locks import (
+        reset_sibling_resume_locks,
+        reset_thread_ingress_locks,
+        reset_thread_io_locks,
+    )
 
     reset_sibling_resume_locks()
+    reset_thread_ingress_locks()
     reset_thread_io_locks()
     if "services.turn_checkpoint_store" in sys.modules:
         sys.modules["services.turn_checkpoint_store"].turn_checkpoint_store.reset_live_claims()

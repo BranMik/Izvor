@@ -103,7 +103,7 @@ def test_t4_1_eval_isolation_teardown_restores_conftest_snapshot_paths_under_pyt
     at an EXISTING temp file, never a deleted one), security settings file, local_tools
     workspace/agents_resources, thread notes, and flat histories — back to the per-test
     _conftest_iso paths, NOT live repo dirs and NOT the deleted eval temp dir."""
-    from core.llm_utils import get_llm_settings_file_override
+    from core.llm_utils import get_default_llm_guard, get_llm_settings_file_override
     from core.paths import (
         AGENTS_RESOURCES_DIR as CANONICAL_RES,
         FLAT_HISTORIES_DIR as CANONICAL_FLAT,
@@ -121,6 +121,10 @@ def test_t4_1_eval_isolation_teardown_restores_conftest_snapshot_paths_under_pyt
     prev_lt = local_tools.snapshot_paths()
     prev_notes = thread_notes_writer.snapshot_paths()
     prev_flat = flat_history_recorder.snapshot_paths()
+    # The conftest fail-closed LLM guard is wired under pytest; eval_isolation must reset it
+    # on entry and restore this exact guard object on exit.
+    prev_guard = get_default_llm_guard()
+    assert prev_guard is not None, "conftest must wire the default LLM guard under pytest"
 
     # Pre-entry: conftest autouse isolation points every override at an existing per-test temp dir.
     assert prev_llm is not None and prev_llm.exists()
@@ -142,12 +146,14 @@ def test_t4_1_eval_isolation_teardown_restores_conftest_snapshot_paths_under_pyt
         assert local_tools.get_agents_resources_dir() == iso.agents_resources_dir
         assert thread_notes_writer.get_thread_notes_dir() == iso.root / "thread_notes"
         assert flat_history_recorder.get_flat_histories_dir() == iso.root / "flat-histories"
+        assert get_default_llm_guard() is None  # reset on entry
 
     # After exit: exact pre-entry restoration via snapshot APIs (no reset to live repo dirs,
     # no leftover deleted eval temp path).
     assert get_llm_settings_file_override() == prev_llm
     assert get_llm_settings_file_override() is not None and get_llm_settings_file_override().exists()
     assert get_security_settings_file_override() == prev_sec
+    assert get_default_llm_guard() is prev_guard  # exact pre-entry guard restored on exit
     assert local_tools.snapshot_paths() == prev_lt
     assert local_tools.get_agents_resources_dir() == prev_lt[1]
     assert local_tools.get_agents_resources_dir().resolve() != CANONICAL_RES.resolve()

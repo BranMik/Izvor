@@ -72,7 +72,9 @@ def eval_isolation(
     )
     from core.database import db_manager
     from core.llm_utils import (
+        configure_default_llm_guard,
         configure_llm_settings_file,
+        get_default_llm_guard,
         get_llm_settings_file_override,
         get_pii_masker_instance,
         reset_default_llm_guard,
@@ -117,6 +119,9 @@ def eval_isolation(
     )
     from skills.registry import skill_registry
 
+    # Snapshot the default LLM guard BEFORE resetting so the pytest finally-block can restore
+    # the exact pre-entry guard (the conftest fail-closed guard) instead of leaking None.
+    prev_default_llm_guard = get_default_llm_guard()
     reset_default_llm_guard()
     reset_llm_completion_fn()
     reset_env_provider()
@@ -344,6 +349,16 @@ def eval_isolation(
                     settings_file=prev_sys_settings,
                     backup_file=prev_sys_backup,
                 )
+                # Restore the pre-entry default LLM guard and reload each settings manager's
+                # in-memory config from its restored (per-test isolated) settings file, so no
+                # config loaded from the deleted eval temp dir leaks into the next test.
+                configure_default_llm_guard(prev_default_llm_guard)
+                if prev_settings_file.exists():
+                    settings_manager.load()
+                if prev_app_settings.exists():
+                    app_settings_manager.load()
+                if prev_sys_settings.exists():
+                    system_settings_manager.load()
                 pii_masker.configure_paths(exclusions_file=prev_exclusions_file)
                 guardrail_service.configure_paths(db_dir=prev_guardrail_dir)
                 restore_local_tools_paths(prev_local_tools_paths)

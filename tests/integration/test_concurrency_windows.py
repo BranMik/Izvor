@@ -152,7 +152,7 @@ async def test_background_thread_notes_task_runs_with_real_trigger(_slow_real_ti
             res = await process_and_respond(
                 channel_id=channel_id,
                 thread_ts=thread_ts,
-                raw_text="hello team",
+                raw_text="discuss caching options",
                 is_bot_trigger=False,
                 run_internal_loop=True,
             )
@@ -165,13 +165,17 @@ async def test_background_thread_notes_task_runs_with_real_trigger(_slow_real_ti
                 await asyncio.sleep(0.05)
             assert note, "real background thread-notes task never persisted a note"
         # DEEP-419 (T-4.5): the production-schema fetch_thread_history mock must deliver the
-        # history entries into the rendered LLM payload (not empty strings).
+        # history entries into the rendered LLM payload (not empty strings). Assert against
+        # TURN 1's captured payload specifically: the raw prompt ("discuss caching options") is
+        # distinct from the history entries ("hello team" / "[Visionary]: ok"), so a
+        # fetch_thread_history that drops "content" cannot satisfy these assertions via the
+        # prompt text alone (falsifiable, not vacuous).
         assert _slow_real_timing_env, "LLM mock captured zero message payloads"
-        all_text = "\n".join(
-            str(m.get("content", "")) for payload in _slow_real_timing_env for m in payload
+        first_turn_text = "\n".join(
+            str(m.get("content", "")) for m in _slow_real_timing_env[0]
         )
-        assert "hello team" in all_text
-        assert "[Visionary]: ok" in all_text
+        assert "hello team" in first_turn_text
+        assert "[Visionary]: ok" in first_turn_text
     finally:
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
 

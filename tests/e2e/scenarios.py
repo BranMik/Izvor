@@ -2239,93 +2239,119 @@ async def tc_44_sandwich_end_chain_skill_fallback(client: SlackProtocolClient) -
 
 
 async def tc_45_resumable_stop_and_continue(client: SlackProtocolClient) -> ScenarioResult:
-    """TC-45 (DEEP-417): /stop mid-discussion captures a resumable stop snapshot; /continue
+    """TC-45 (DEEP-417): /stop mid-discussion persists a resumable stop snapshot; /continue
     resumes the interrupted speaker and completes the remaining speakers without duplicating
-    any already-finished speaker."""
+    any already-finished speaker. Mode-agnostic (mock AND Live-LLM): never inspects
+    interceptor.call_history, which is only populated in mock mode."""
     channel = client.get_channel("C_TEST_45")
     thread_ts = client.get_thread_ts()
 
     interceptor = getattr(client, "interceptor", None)
-    if interceptor is not None:
-        # Slow the in-flight turn down so the /stop reliably lands mid-discussion.
-        interceptor.simulated_turn_delay_seconds = 0.5
 
-    await client.send_mention(
-        "/max_words 15 Debate whether to adopt event sourcing for the inventory service.",
-        channel_id=channel,
-        thread_ts=thread_ts,
-        wait_for_task=False,
-    )
-    actual_thread = _resolve_thread_ts(client, thread_ts)
+    def _panel_speakers(ch: str, th: str) -> list[str]:
+        return [
+            m.get("username")
+            for m in client.bus.get_messages_for_thread(ch, th)
+            if m.get("username") and m.get("username") not in ("Internal Revisor", "InternalRevisor")
+        ]
 
-    # Wait until the first AGENT turn is inside its (simulated) LLM call — not the intent
-    # extractor — so the /stop captures the in-flight speaker and the set remaining queue
-    # in the resumable stop snapshot.
-    def _agent_turn_in_flight() -> bool:
-        if interceptor is None:
-            return False
-        for call in interceptor.call_history:
-            for m in call.get("messages") or []:
-                if isinstance(m, dict) and m.get("role") == "system" and 'id="agent-' in str(
-                    m.get("content", "")
-                ):
-                    return True
-        return False
+    try:
+        if interceptor is not None:
+            # Slow the in-flight turn down so the /stop reliably lands mid-discussion.
+            interceptor.simulated_turn_delay_seconds = 0.5
 
-    turn_in_flight = False
-    for _ in range(60):  # up to ~3s
-        if _agent_turn_in_flight():
-            turn_in_flight = True
-            break
-        await asyncio.sleep(0.05)
+        await client.send_mention(
+            "/[Visionary] /[Innovator] /[Security Architect] /max_words 15 Debate whether to adopt event sourcing for the inventory service.",
+            channel_id=channel,
+            thread_ts=thread_ts,
+            wait_for_task=False,
+        )
+        actual_thread = _resolve_thread_ts(client, thread_ts)
 
-    await client.send_mention("/stop", channel_id=channel, thread_ts=actual_thread)
-    await asyncio.sleep(0.2)
+        # Poll mode-agnostically until the discussion sits in a between-turns gap: at least
+        # one panel speaker has posted, at least one agent is still queued, no turn is
+        # in flight, and posted+queued accounts for the whole 3-speaker panel. Stopping
+        # here lands mid-discussion with a non-empty remaining queue and guarantees the
+        # resume cannot re-run an already-posted speaker (never vacuous, never racy).
+        panel_size = 3
+        live_mode = bool(getattr(client, "live_mode", False)) or interceptor is None
+        max_iters = 900 if live_mode else 200  # 45s live / 10s mock at 0.05s per iteration
+        mid_discussion_ready = False
+        for _ in range(max_iters):
+            speakers_now = _panel_speakers(channel, actual_thread)
+            remaining_now = thread_state_manager.get_remaining_agents(channel, actual_thread)
+            in_flight_now = thread_state_manager.get_in_flight_agents(channel, actual_thread)
+            if (
+                len(speakers_now) >= 1
+                and len(remaining_now) >= 1
+                and not in_flight_now
+                and len(speakers_now) + len(remaining_now) == panel_size
+                and thread_state_manager.is_discussion_active(channel, actual_thread)
+            ):
+                mid_discussion_ready = True
+                break
+            await asyncio.sleep(0.05)
 
-    snapshot = thread_state_manager.get_stop_snapshot(channel, actual_thread)
-    stopped_ok = (
-        snapshot is not None
-        and bool(snapshot.get("remaining_agents"))
-        and thread_state_manager.is_stopped(channel, actual_thread)
-    )
+        await client.send_mention("/stop", channel_id=channel, thread_ts=actual_thread)
+        # Poll until the stop is persisted (snapshot + stopped flag), then let cancellation settle.
+        for _ in range(40):  # up to 2.0s
+            if (
+                thread_state_manager.is_stopped(channel, actual_thread)
+                and thread_state_manager.get_stop_snapshot(channel, actual_thread) is not None
+            ):
+                break
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.1)
 
-    speakers_before = [
-        m.get("username") for m in client.bus.get_messages_for_thread(channel, actual_thread)
-    ]
+        if interceptor is not None:
+            interceptor.simulated_turn_delay_seconds = 0.0
 
-    await client.send_mention("/continue", channel_id=channel, thread_ts=actual_thread)
-    await client.drain_background_tasks()
+        was_stopped = thread_state_manager.is_stopped(channel, actual_thread)
+        snapshot = thread_state_manager.get_stop_snapshot(channel, actual_thread)
+        speakers_before = _panel_speakers(channel, actual_thread)
 
-    sys_msgs_after = [
-        s["text"] for s in client.bus.system_messages if s.get("channel_id") == channel
-    ]
-    has_resume_notice = any("Resuming Discussion" in m for m in sys_msgs_after)
+        await client.send_mention("/continue", channel_id=channel, thread_ts=actual_thread)
+        await client.drain_background_tasks()
 
-    speakers_after = [
-        m.get("username") for m in client.bus.get_messages_for_thread(channel, actual_thread)
-    ]
-    # No speaker may appear twice: finished speakers are not re-run after /continue.
-    unique_speakers_ok = len(speakers_after) == len(set(speakers_after))
-    finished_preserved = set(speakers_before).issubset(set(speakers_after))
-    resumed_progressed = len(speakers_after) > len(speakers_before)
+        sys_msgs_after = [
+            s["text"] for s in client.bus.system_messages if s.get("channel_id") == channel
+        ]
+        has_resume_notice = any("▶️ *Resuming Discussion*" in m for m in sys_msgs_after)
 
-    passed = bool(
-        turn_in_flight
-        and stopped_ok
-        and has_resume_notice
-        and unique_speakers_ok
-        and finished_preserved
-        and resumed_progressed
-    )
-    return ScenarioResult(
-        "TC-45",
-        "Resumable /stop -> /continue Without Duplicating Finished Speakers",
-        passed,
-        f"turn_in_flight={turn_in_flight}, snapshot={bool(snapshot)}, "
-        f"remaining={snapshot.get('remaining_agents') if snapshot else None}, stopped={stopped_ok}, "
-        f"resume_notice={has_resume_notice}, "
-        f"speakers_before={speakers_before}, speakers_after={speakers_after}",
-    )
+        speakers_after = _panel_speakers(channel, actual_thread)
+        first_speaker_posted = len(speakers_before) >= 1
+        expected_remaining = list((snapshot or {}).get("remaining_agents") or [])
+        stopped_ok = snapshot is not None and len(expected_remaining) >= 1 and was_stopped
+        # No speaker may appear twice: finished speakers are not re-run after /continue.
+        unique_speakers_ok = len(speakers_after) == len(set(speakers_after))
+        finished_preserved = first_speaker_posted and set(speakers_before).issubset(
+            set(speakers_after)
+        )
+        all_remaining_completed = len(speakers_after) >= len(speakers_before) + len(
+            expected_remaining
+        )
+
+        passed = bool(
+            mid_discussion_ready
+            and first_speaker_posted
+            and stopped_ok
+            and has_resume_notice
+            and unique_speakers_ok
+            and finished_preserved
+            and all_remaining_completed
+        )
+        return ScenarioResult(
+            "TC-45",
+            "Resumable /stop -> /continue Without Duplicating Finished Speakers",
+            passed,
+            f"mid_discussion_ready={mid_discussion_ready}, first_speaker_posted={first_speaker_posted}, "
+            f"snapshot={bool(snapshot)}, remaining={expected_remaining}, stopped={stopped_ok}, "
+            f"resume_notice={has_resume_notice}, unique={unique_speakers_ok}, "
+            f"speakers_before={speakers_before}, speakers_after={speakers_after}",
+        )
+    finally:
+        if interceptor is not None:
+            interceptor.simulated_turn_delay_seconds = 0.0
 
 
 ALL_SCENARIOS: list[Scenario] = [
@@ -2642,6 +2668,6 @@ ALL_SCENARIOS: list[Scenario] = [
         "Resumable /stop -> /continue Without Duplicating Finished Speakers",
         "Concurrency & Lifecycle",
         tc_45_resumable_stop_and_continue,
-        capability="Mid-discussion /stop captures a resumable stop snapshot (stop notice posted); /continue posts the Resuming Discussion notice, resumes the interrupted speaker, and finishes remaining speakers without re-running finished ones",
+        capability="Mid-discussion /stop persists a resumable stop snapshot; /continue posts the Resuming Discussion notice, resumes the interrupted speaker, and finishes remaining speakers without re-running finished ones",
     ),
 ]

@@ -1095,6 +1095,9 @@ class ThreadStateManager:
     def pop_in_flight_agents(self, channel_id: str, thread_ts: str) -> list[str]:
         return self.discussion.pop_in_flight_agents(channel_id, thread_ts)
 
+    def get_in_flight_agents(self, channel_id: str, thread_ts: str) -> list[str]:
+        return self.discussion.get_in_flight_agents(channel_id, thread_ts)
+
     def mark_scatter_agent_completed(self, channel_id: str, thread_ts: str, agent_key: str) -> None:
         self.discussion.mark_scatter_agent_completed(channel_id, thread_ts, agent_key)
 

@@ -311,11 +311,23 @@ def _get_forbidden_patch_targets() -> frozenset[str]:
     """
     DEEP-420 (T-4.6): single source of truth for forbidden patch/monkeypatch targets —
     every uppercase path constant exported in core.paths.__all__ (derived dynamically so new
-    constants are covered automatically) plus the complete manager/service singleton set.
+    constants are covered automatically), the non-core.paths module-level path aliases
+    (SETTINGS_FILE, BACKUP_FILE, WORKSPACE_DIR, TOOLS_WORKSPACE_DIR, USAGE_STORE_FILE), plus
+    the complete manager/service singleton set.
     """
     import core.paths as core_paths
 
     path_constants = {name for name in core_paths.__all__ if name.isupper()}
+    # Non-core.paths module-level path aliases (config_store.agent_settings, core.config,
+    # services.local_tools) that must stay forbidden patch targets even though the dynamic
+    # core.paths.__all__ derivation cannot see them.
+    path_aliases = {
+        "SETTINGS_FILE",
+        "BACKUP_FILE",
+        "WORKSPACE_DIR",
+        "TOOLS_WORKSPACE_DIR",
+        "USAGE_STORE_FILE",
+    }
     secrets = {
         "SLACK_BOT_TOKEN",
         "SLACK_SIGNING_SECRET",
@@ -348,7 +360,7 @@ def _get_forbidden_patch_targets() -> frozenset[str]:
         "audit_logger",
         "slack_async_client",
     }
-    return frozenset(path_constants | secrets | singletons)
+    return frozenset(path_constants | path_aliases | secrets | singletons)
 
 
 def test_forbidden_patch_targets_cover_core_paths_all_and_singletons():
@@ -363,6 +375,10 @@ def test_forbidden_patch_targets_cover_core_paths_all_and_singletons():
     for name in core_paths.__all__:
         if name.isupper():
             assert name in targets, f"core.paths.__all__ constant {name} missing from forbidden targets"
+    # Non-core.paths path aliases must be present explicitly (the __all__ derivation above
+    # cannot cover module-level aliases in other modules).
+    for alias in ("SETTINGS_FILE", "BACKUP_FILE", "WORKSPACE_DIR", "TOOLS_WORKSPACE_DIR", "USAGE_STORE_FILE"):
+        assert alias in targets, f"path alias {alias} missing from forbidden targets"
     for singleton in (
         "settings_manager",
         "thread_state_manager",

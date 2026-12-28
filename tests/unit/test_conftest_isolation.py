@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
+
 from config_store.app_settings import app_settings_manager
 from core import slack_security
 from services.readiness import readiness_registry
@@ -9,6 +12,11 @@ from services.telemetry import get_telemetry_stats, record_turn_trace
 
 
 _OBSERVED_ORIG_FLAGS: dict[str, bool] = {}
+
+# Seeded by test_t4_6_conftest_isolation_seed_locks_claims_and_csrf_tracker; the verify test
+# asserts the conftest teardown replaced both registry entries (read-only comparison, no mutation).
+_T46_SEEDED_IO_LOCK: threading.RLock | None = None
+_T46_SEEDED_INGRESS_LOCK: asyncio.Lock | None = None
 
 
 def test_conftest_isolation_seed_mutations() -> None:
@@ -379,19 +387,33 @@ def test_pii_masker_exclusions_isolated_and_synced_from_oob_skills() -> None:
 
 
 def test_t4_6_conftest_isolation_seed_locks_claims_and_csrf_tracker() -> None:
-    """DEEP-420 (T-4.6) seed: holds a sibling-resume lock and a thread-IO lock, marks a live
-    checkpoint claim, and records a CSRF burst-tracker entry — all state the conftest teardown
-    (reset_router_and_llm_di_for_tests) must clear before the next test."""
-    import asyncio
-
-    from core.thread_locks import get_sibling_resume_lock, get_thread_io_lock
+    """DEEP-420 (T-4.6) seed: holds a sibling-resume lock, seeds a thread-IO lock + ingress lock
+    entry plus a bumped erasure epoch, marks a live checkpoint claim, and records a CSRF
+    burst-tracker entry — all state the conftest teardown (reset_router_and_llm_di_for_tests)
+    must clear before the next test."""
+    from core.thread_locks import (
+        bump_thread_erasure_epoch,
+        get_sibling_resume_lock,
+        get_thread_erasure_epoch,
+        get_thread_ingress_lock,
+        get_thread_io_lock,
+    )
     from services.turn_checkpoint_store import turn_checkpoint_store
+
+    global _T46_SEEDED_IO_LOCK, _T46_SEEDED_INGRESS_LOCK
 
     sib_lock = get_sibling_resume_lock("C_T46", "1")
     asyncio.run(sib_lock.acquire())  # leave held; reset must drop the whole entry
+    # asyncio.Lock.locked() is stdlib since Python 3.4 — safe on 3.11+ (threading.RLock.locked()
+    # is 3.14-only and must never be called here).
+    assert sib_lock.locked() is True
     io_lock = get_thread_io_lock("C_T46", "1")
+    _T46_SEEDED_IO_LOCK = io_lock
     io_lock.acquire()
-    assert sib_lock.locked() and io_lock.locked()
+    io_lock.release()  # acquired and released cleanly — no leaked RLock ownership
+    _T46_SEEDED_INGRESS_LOCK = get_thread_ingress_lock("C_T46", "1")
+    assert bump_thread_erasure_epoch("C_T46", "1") == 1
+    assert get_thread_erasure_epoch("C_T46", "1") == 1
 
     turn_checkpoint_store.mark_claim_live("chk_t46_leak")
     assert turn_checkpoint_store.has_live_claim("chk_t46_leak") is True
@@ -420,15 +442,24 @@ def test_t4_6_conftest_isolation_seed_locks_claims_and_csrf_tracker() -> None:
 
 
 def test_t4_6_conftest_isolation_verifies_locks_claims_and_csrf_tracker_cleared() -> None:
-    """DEEP-420 (T-4.6) verify: reset_sibling_resume_locks(), reset_thread_io_locks(),
-    turn_checkpoint_store.reset_live_claims(), and reset_csrf_audit_tracker() (all invoked from
-    tests/conftest.py teardown) cleared the seeded cross-test state."""
-    from core.thread_locks import get_sibling_resume_lock, get_thread_io_lock
+    """DEEP-420 (T-4.6) verify: reset_sibling_resume_locks(), reset_thread_ingress_locks(),
+    reset_thread_io_locks(), turn_checkpoint_store.reset_live_claims(), and
+    reset_csrf_audit_tracker() (all invoked from tests/conftest.py teardown) cleared the seeded
+    cross-test state."""
+    from core.thread_locks import (
+        get_sibling_resume_lock,
+        get_thread_erasure_epoch,
+        get_thread_ingress_lock,
+        get_thread_io_lock,
+    )
     from services.turn_checkpoint_store import turn_checkpoint_store
 
-    # After reset, the getters return fresh unlocked lock objects (seeded held locks are gone).
-    assert get_sibling_resume_lock("C_T46", "1").locked() is False
-    assert get_thread_io_lock("C_T46", "1").locked() is False
+    # After reset, the getters return fresh lock objects (seeded entries are gone). Identity
+    # comparison replaces the Python-3.14-only threading.RLock.locked() call.
+    assert get_sibling_resume_lock("C_T46", "1").locked() is False  # asyncio.Lock: stdlib since 3.4
+    assert get_thread_io_lock("C_T46", "1") is not _T46_SEEDED_IO_LOCK
+    assert get_thread_erasure_epoch("C_T46", "1") == 0
+    assert get_thread_ingress_lock("C_T46", "1") is not _T46_SEEDED_INGRESS_LOCK
     assert turn_checkpoint_store.has_live_claim("chk_t46_leak") is False
 
     import api.dependencies as api_deps

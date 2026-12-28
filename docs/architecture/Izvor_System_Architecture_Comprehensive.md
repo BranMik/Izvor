@@ -402,7 +402,7 @@ flowchart LR
         T1 --> T2 --> T3
     end
 
-    subgraph SQLite["SQLite WAL State Engine: data/izvor.db (engine/core/database.py — 14 Tables, Schema v14)"]
+    subgraph SQLite["SQLite WAL State Engine: data/izvor.db (engine/core/database.py — 14 Tables, Schema v18)"]
         direction TB
         TB1[("1. thread_sessions\n(status, remaining_agents, rounds,\nworkflow_snapshot, active_prompt,\nconvergence_speakers, is_pure_skill_task)")]
         TB2[("2. thread_context\n(history_limit_config, max/min_words,\nlanguage, excluded/included_agents,\nformat_modifiers, file_context)")]

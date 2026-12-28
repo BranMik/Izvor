@@ -702,6 +702,11 @@ class DiscussionStateStore:
         with self._in_flight_lock:
             return self._in_flight_agents.pop((channel_id, thread_ts), [])
 
+    def get_in_flight_agents(self, channel_id: str, thread_ts: str) -> list[str]:
+        """Read-only snapshot of the currently in-flight agent keys (never pops)."""
+        with self._in_flight_lock:
+            return list(self._in_flight_agents.get((channel_id, thread_ts), []))
+
     def mark_scatter_agent_completed(self, channel_id: str, thread_ts: str, agent_key: str) -> None:
         """Records a completed isolated-branch (scatter) agent so /stop never re-queues it."""
         if not agent_key:
