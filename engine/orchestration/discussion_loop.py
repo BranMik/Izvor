@@ -105,7 +105,7 @@ class DiscussionLoop:
             # flat-history sync + single-authority decrement_rounds + next-round recursion
             # below instead of bailing into the sequential main loop.
             gather_phase_resume = thread_state_manager.get_rounds(channel_id, thread_ts) > 0 and (
-                last_res.get("agent_key") in end_chain or bool(last_res.get("resumed_gather_turn"))
+                last_res.get("agent_key") in end_chain
             )
             if not gather_phase_resume:
                 # Nothing queued at all (neither scatter nor Gather speakers): preserve the
@@ -322,9 +322,10 @@ class DiscussionLoop:
                         )
 
                         denied_agent = reservation_denied_agents[0]
-                        current_prompt = (
-                            last_res.get("final_text", "") if isinstance(last_res, dict) else ""
-                        ) or effective_prompt
+                        # Plan 299 (T-2.3): persist the ORIGINAL user prompt (effective_prompt),
+                        # never a completed sibling's final_text — that output is already in
+                        # accumulated_history and must not be re-fed as the resumed raw_text.
+                        current_prompt = effective_prompt
                         chk = _TurnCheckpoint(
                             checkpoint_id=str(_uuid.uuid4()),
                             session_id=f"{channel_id}:{thread_ts}",
@@ -565,11 +566,16 @@ class DiscussionLoop:
         target_agent_override: str | None = None,
         is_bot_trigger: bool = False,
         guardrail_checked: bool = False,
+        isolated_branch: bool = False,
     ) -> dict[str, Any]:
         """
         Runs or continues a multi-agent discussion.
         If initial_turn_res is None, executes Turn 1 using initial_raw_text and checks scatter-gather topology.
         If initial_turn_res is provided, resumes discussion from that completed turn result.
+
+        Plan 299 (T-2.3): ``isolated_branch=True`` runs Turn 1 as an isolated scatter branch
+        (Continue Sequence resume of a reserve_budget-denied Stage-2 checkpoint); normal
+        non-isolated turns and Gather turns keep isolated_branch=False.
         """
         turn_ceiling = get_max_discussion_turns()
         if max_turns is None:
@@ -643,6 +649,18 @@ class DiscussionLoop:
                     except (TypeError, ValueError):
                         pass
 
+                if isolated_branch:
+                    # Plan 299 (T-2.3): mirror the scatter-branch injection so a Stage-2
+                    # circuit-breaker resume re-enters Turn 1 as an isolated branch.
+                    try:
+                        sig = inspect.signature(self.turn_executor)
+                        if "isolated_branch" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        ):
+                            turn_kwargs["isolated_branch"] = True
+                    except (TypeError, ValueError):
+                        pass
+
                 turn_res = await self.turn_executor(**turn_kwargs)
 
                 last_res = turn_res
@@ -709,6 +727,28 @@ class DiscussionLoop:
                     channel_id, thread_ts
                 ):
                     thread_state_manager.set_workflow_snapshot(channel_id, thread_ts, pre_turn_snapshot)
+
+                if isolated_branch and target_agent_override:
+                    # Plan 299 (T-2.3): a standalone isolated Turn 1 (Continue Sequence resume of
+                    # a reserve_budget-denied scatter branch) has no scatter-wave commit to drain
+                    # it from the shared queue — ValidationStage deliberately skips the pop for
+                    # isolated turns — so pop the resumed speaker here; otherwise the driver
+                    # below would re-run the denied agent as a scatter branch (duplicate turn).
+                    from pipeline.entity_resolver import entity_resolver
+
+                    canon_target = (
+                        entity_resolver.resolve_internal_key(target_agent_override)
+                        or target_agent_override
+                    )
+                    for rem_item in list(
+                        thread_state_manager.get_remaining_agents(channel_id, thread_ts)
+                    ):
+                        if rem_item == target_agent_override or (
+                            entity_resolver.resolve_internal_key(rem_item) or rem_item
+                        ) == canon_target:
+                            thread_state_manager.remove_remaining_agent(
+                                channel_id, thread_ts, rem_item
+                            )
 
                 # Scatter-Gather Topology Check — unified driver shared by the fresh and the
                 # resume paths below (DEEP-224 / T-2.3).

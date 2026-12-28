@@ -28,7 +28,7 @@ and the autouse per-test isolated SQLite DB from conftest.
 
 import concurrent.futures
 import time
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
@@ -1668,3 +1668,165 @@ async def test_da228_normal_turn_leaves_no_duplicate_in_flight_entries():
         assert thread_state_manager.pop_in_flight_agents(ch, ts) == []
     finally:
         reset_intent_extractor()
+
+
+@pytest.mark.anyio
+async def test_t25_stopped_rounds_directive_keeps_completed_status_and_retention_prunable():
+    """Plan 299 (T-2.5) positive: /stop then /rounds 3 must leave thread_sessions.status ==
+    'completed' (pre-fix it flipped back to 'active', making the abandoned thread permanently
+    immune to retention pruning). The 1h TTL cleanup still preserves the resumable snapshot,
+    while multi-day retention pruning past retention_thread_sessions_days deletes it cleanly."""
+    from core.config import set_admin_slack_user_ids_override
+    from services.retention_service import prune_expired_records
+
+    ch, ts = "C_T25_ROUNDS_STATUS", "1794900200.000001"
+    set_admin_slack_user_ids_override({"U_ADMIN"})
+    try:
+        _seed_pipeline_discussion(ch, ts, in_flight="agent-10001", remaining=["agent-10003"], rounds=2)
+        thread_state_manager.request_stop(ch, ts)
+        assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
+
+        pipeline, _post_mock = _make_pipeline()
+        _ctx, res, _llm_calls = await _run_validation(
+            pipeline, f"{BOT_MENTION} /rounds 3", channel_id=ch, thread_ts=ts, user_id="U_ADMIN"
+        )
+        assert res is not None and res.get("halted") is True
+        assert thread_state_manager.get_rounds(ch, ts) == 3
+        assert thread_state_manager.get_stop_snapshot(ch, ts) is not None  # snapshot survives
+
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT status, rounds, stop_snapshot FROM thread_sessions "
+                "WHERE channel_id = ? AND thread_ts = ?",
+                (ch, ts),
+            ).fetchone()
+        assert row is not None
+        assert row["status"] == "completed", "post-stop /rounds must not flip status back to 'active'"
+        assert row["rounds"] == 3
+        assert row["stop_snapshot"] is not None
+
+        # 1h TTL cleanup still preserves the stopped thread (stop_snapshot IS NOT NULL exempt).
+        thread_state_manager.cleanup_expired_threads(ttl_seconds=0)
+        assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT status FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?",
+                (ch, ts),
+            ).fetchone()
+        assert row is not None
+
+        # Multi-day retention pruning past retention_thread_sessions_days deletes it cleanly.
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute(
+                "UPDATE thread_sessions SET last_activity = ? WHERE channel_id = ? AND thread_ts = ?",
+                (time.time() - 10 * 86400.0, ch, ts),
+            )
+        pruned = prune_expired_records(retention_thread_sessions_days=1)
+        assert pruned.get("thread_sessions", 0) >= 1
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT status FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?",
+                (ch, ts),
+            ).fetchone()
+        assert row is None, "aged stopped thread must be pruned by multi-day retention"
+    finally:
+        set_admin_slack_user_ids_override(None)
+        thread_state_manager.cleanup_thread(ch, ts)
+
+
+def test_t25_check_capacity_bounded_with_stopped_threads():
+    """Plan 299 (T-2.5) boundary: with max_tracked_threads=5, eight stopped threads holding
+    resumable stop_snapshots plus a 9th touch must keep len(thread_last_activity) <= 5 while
+    all eight SQLite rows + stop_snapshots remain fully intact and resumable via /continue
+    (pre-fix the protected stopped threads pinned the in-memory registry unboundedly)."""
+    keys = [(f"C_T25_CAP_{i}", f"1794900300.{i:04d}") for i in range(8)]
+    extra = ("C_T25_CAP_9", "1794900300.0009")
+    thread_state_manager.configure_capacity(max_tracked_threads=5)
+    try:
+        for ch, ts in keys:
+            _seed_active_discussion(ch, ts, in_flight="agent-10001", remaining=["agent-10003"], rounds=2)
+            thread_state_manager.request_stop(ch, ts)
+            assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
+
+        # 9th distinct thread touch pushes the registry over capacity.
+        thread_state_manager.set_remaining_agents(extra[0], extra[1], ["agent-10001"])
+
+        assert len(thread_state_manager.thread_last_activity) <= 5
+
+        # Every stopped thread keeps its SQLite row + resumable snapshot fully intact.
+        for ch, ts in keys:
+            snap = thread_state_manager.get_stop_snapshot(ch, ts)
+            assert snap is not None, f"stop_snapshot lost for {ch}:{ts}"
+            with get_connection() as conn:
+                row = conn.execute(
+                    "SELECT status, stop_snapshot FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?",
+                    (ch, ts),
+                ).fetchone()
+            assert row is not None and row["stop_snapshot"] is not None
+
+        # A thread evicted from the in-memory registry is still resumable via /continue.
+        ch0, ts0 = keys[0]
+        snap0 = thread_state_manager.get_stop_snapshot(ch0, ts0)
+        assert snap0 is not None
+        first_agent, remaining_after = thread_state_manager.restore_stop_snapshot(
+            ch0,
+            ts0,
+            snapshot=snap0,
+            resume_remaining=list(snap0["remaining_agents"]),
+            restored_prompt=snap0.get("active_prompt") or "Discuss the AI maturity assessment",
+            restored_rounds=int(snap0.get("rounds", 0) or 0),
+        )
+        assert first_agent == "agent-10001"
+        assert thread_state_manager.get_stop_snapshot(ch0, ts0) is None
+    finally:
+        thread_state_manager.reset_capacity()
+        for ch, ts in keys + [extra]:
+            thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_t25_combined_rounds_and_max_words_on_stopped_thread():
+    """Plan 299 (T-2.5) positive: '/rounds 3 /max_words 50' on a stopped thread must persist
+    BOTH rounds == 3 AND max_words == 50 (pre-fix the rounds action halted immediately and
+    silently dropped the sibling /max_words modifier), keep the stop_snapshot intact, and
+    halt cleanly with the rounds confirmation notice."""
+    from core.config import set_admin_slack_user_ids_override
+
+    ch, ts = "C_T25_COMBINED", "1794900400.000001"
+    set_admin_slack_user_ids_override({"U_ADMIN"})
+    try:
+        _seed_pipeline_discussion(ch, ts, in_flight="agent-10001", remaining=["agent-10003"], rounds=2)
+        thread_state_manager.request_stop(ch, ts)
+        assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
+
+        pipeline, post_mock = _make_pipeline()
+        # The rounds action posts its confirmation via services.slack.messages directly.
+        with patch(
+            "services.slack.messages.post_system_message", new_callable=AsyncMock
+        ) as rounds_notice_mock:
+            _ctx, res, _llm_calls = await _run_validation(
+                pipeline,
+                f"{BOT_MENTION} /rounds 3 /max_words 50",
+                channel_id=ch,
+                thread_ts=ts,
+                user_id="U_ADMIN",
+            )
+        assert res is not None and res.get("halted") is True
+        assert res.get("action") == "rounds"
+        # BOTH directives persisted before the halt.
+        assert thread_state_manager.get_rounds(ch, ts) == 3
+        assert thread_state_manager.get_max_words(ch, ts) == 50
+        # Snapshot survives for a later /continue, and status stays 'completed'.
+        assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT status FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?",
+                (ch, ts),
+            ).fetchone()
+        assert row is not None and row["status"] == "completed"
+        # The rounds confirmation notice was posted.
+        notice_texts = [str(c.kwargs.get("text", "")) for c in rounds_notice_mock.call_args_list]
+        assert any("Rounds Updated" in t for t in notice_texts)
+    finally:
+        set_admin_slack_user_ids_override(None)
+        thread_state_manager.cleanup_thread(ch, ts)

@@ -982,3 +982,59 @@ async def test_t1_1_spoofed_error_prefix_resource_file_screened_in_validation_st
         if res_file.exists():
             res_file.unlink()
         thread_state_manager.clear_file_context(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_t24_erasure_mid_download_aborts_cache_write(tmp_path):
+    """Plan 299 (T-2.4) negative: a GDPR erasure landing while the HTTP stream is in flight
+    (epoch bumped inside the mocked stream) must abort the cache write — zero cached
+    attachment files under the thread downloads subdir — even though the download itself
+    still returns content to the caller."""
+    from core.paths import set_downloads_dir_override
+    from core.thread_locks import bump_thread_erasure_epoch, reset_thread_io_locks
+
+    dl_dir = tmp_path / "downloads"
+    set_downloads_dir_override(dl_dir)
+    cid, tts = "C_T24_DL_ERASE", "1712346600.00999"
+    reset_thread_io_locks()
+
+    class ErasingStreamResponse:
+        status_code = 200
+
+        def __init__(self):
+            self._served = False
+
+        async def aiter_bytes(self, chunk_size=65536):
+            if not self._served:
+                self._served = True
+                yield b"first chunk of attachment content"
+                # GDPR erasure lands mid-download, before the cache write below
+                bump_thread_erasure_epoch(cid, tts)
+                yield b"second chunk"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            pass
+
+    file_info = {
+        "name": "secret.txt",
+        "url_private_download": "https://files.slack.com/files-pri/T1/secret.txt",
+        "size": 64,
+    }
+    configure_token("xoxb-real-mock-token")
+    try:
+        with patch("httpx.AsyncClient.stream", return_value=ErasingStreamResponse()):
+            res = await download_slack_file(file_info, channel_id=cid, thread_ts=tts)
+        # The caller still receives the downloaded content...
+        assert res["ok"] is True
+        assert "first chunk" in res["content"]
+        # ...but no cache file may be written for the erased thread.
+        assert not dl_dir.exists() or list(dl_dir.rglob("*")) == [], (
+            "erasure mid-download must abort the cache write (zero files on disk)"
+        )
+    finally:
+        reset_token()
+        set_downloads_dir_override(None)
+        reset_thread_io_locks()

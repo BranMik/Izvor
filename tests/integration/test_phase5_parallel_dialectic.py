@@ -1323,6 +1323,116 @@ async def test_r1_final_gather_hitl_resume_defers_round_decrement_across_two_rou
 
 
 @pytest.mark.anyio
+async def test_t21_one_round_final_gather_hitl_resume_cleans_up():
+    """Plan 299 (T-2.1) positive: approving a HITL checkpoint on the FINAL end_chain Gather
+    speaker of a 1-round SCATTER_GATHER workflow (remaining=[], rounds=1) must NOT set
+    defer_round_decrement — PostRecordStage runs its terminal cleanup so the thread ends with
+    status == 'completed', rounds == 0, remaining_agents == [], and ephemeral round state
+    (custom_flow, open_debate, file_context, stop_snapshot) cleared — while round_sequence and
+    active_prompt are PRESERVED for /next_round (Plan 299 T-2.1 Option 1). Pre-fix the
+    unconditional defer left status='active' and rounds=1 forever."""
+    from unittest.mock import AsyncMock, MagicMock
+
+    from config_store.agent_settings import get_workflow_snapshot
+    from core.database import get_connection
+    from core.domain import TurnCheckpoint
+    from orchestration.turn_pipeline import TurnPipeline
+
+    ch = "C_T21_1R_HITL"
+    ts = "1700040001.0001"
+    orig_mode = get_orchestration_mode()
+    orig_sandwich = get_sandwich_config()
+    thread_state_manager.cleanup_thread(ch, ts)
+
+    async def _capture_post(channel_id, thread_ts, text, username, icon_url=None, blocks=None):
+        return {"ok": True, "ts": "930.1"}
+
+    async def _mock_llm(*args, **kwargs):
+        return MagicMock(
+            choices=[MagicMock(message=MagicMock(content="Gather synthesis complete.", tool_calls=None))],
+            usage=MagicMock(prompt_tokens=8, completion_tokens=4),
+        )
+
+    try:
+        set_orchestration_mode("scatter_gather", save=False)
+        set_sandwich_config(["agent-10001"], ["agent-10006"], save=False)
+        round_seq = ["agent-10001", "agent-10002", "agent-10003", "agent-10006"]
+        thread_state_manager.set_rounds(ch, ts, 1)
+        thread_state_manager.set_round_sequence(ch, ts, round_seq)
+        # The final (only) Gather speaker paused on HITL and was already popped from the queue
+        thread_state_manager.set_remaining_agents(ch, ts, [])
+        thread_state_manager.set_initial_prompt(ch, ts, "Topic")
+        thread_state_manager.set_active_prompt(ch, ts, "Topic")
+        thread_state_manager.set_workflow_snapshot(ch, ts, get_workflow_snapshot())
+        # Seed live ephemeral file context so the terminal-cleanup assertions below are
+        # regression-sensitive: pre-fix the unconditional defer skipped clear_round_execution_state
+        # and this context persisted forever.
+        thread_state_manager.set_file_context(
+            ch,
+            ts,
+            {"file_name": "seeded.txt", "content": "seeded ephemeral context", "authorized_agents": None},
+        )
+        gen = thread_state_manager.get_generation(ch, ts)
+
+        chk = TurnCheckpoint(
+            checkpoint_id="chk_t21_1r_gather_hitl",
+            session_id=f"{ch}:{ts}",
+            channel_id=ch,
+            thread_ts=ts,
+            agent_key="agent-10006",
+            pause_reason="hitl",
+            hitl_request_id="req_t21_1r_gather",
+            messages=[{"role": "user", "content": "approve please"}],
+            pending_tool_call={"id": "call_t21", "name": "dangerous_tool", "args": {}},
+            accumulated_history=[{"role": "user", "content": "Topic"}],
+            my_generation=gen,
+            initiator_user_id="U_USER",
+            isolated_branch=False,
+            expires_at=time.time() + 3600.0,
+        )
+        turn_checkpoint_store.save_checkpoint(chk)
+
+        pipeline = TurnPipeline(
+            llm_executor=AsyncMock(side_effect=_mock_llm),
+            slack_poster=_capture_post,
+            files_fetcher=AsyncMock(return_value=[]),
+            history_fetcher=AsyncMock(return_value=[]),
+        )
+        turn_res = await pipeline.resume_from_checkpoint(
+            checkpoint=chk, tool_result="approved", user_id="U_ADMIN"
+        )
+        assert isinstance(turn_res, dict) and turn_res.get("agent_key") == "agent-10006"
+        assert turn_res.get("is_completed") is True
+        assert "Gather synthesis complete." in (turn_res.get("final_text") or "")
+
+        # T-2.1: with no turns remaining and rounds == 1 the defer is NOT applied, so the
+        # terminal cleanup ran and the thread is fully drained.
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT status, rounds FROM thread_sessions "
+                "WHERE channel_id = ? AND thread_ts = ?",
+                (ch, ts),
+            ).fetchone()
+        assert row is not None
+        assert row["status"] == "completed"
+        assert row["rounds"] == 0
+        assert thread_state_manager.get_remaining_agents(ch, ts) == []
+        # Ephemeral round state is cleared by clear_round_execution_state ...
+        assert thread_state_manager.is_custom_flow(ch, ts) is False
+        assert thread_state_manager.is_open_debate(ch, ts) is False
+        assert thread_state_manager.get_stop_snapshot(ch, ts) is None
+        assert thread_state_manager.get_file_context(ch, ts) is None
+        # ... while round_sequence and active_prompt are PRESERVED for /next_round (Option 1).
+        assert thread_state_manager.get_round_sequence(ch, ts) == round_seq
+        assert thread_state_manager.get_active_prompt(ch, ts) == "Topic"
+    finally:
+        set_orchestration_mode(orig_mode, save=False)
+        if orig_sandwich:
+            set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False)
+        thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
 async def test_t44_real_tool_loop_runner_hitl_pause_approve_synth_and_600s_expiry():
     """DEEP-418 (T-4.4): full real-pipeline SCATTER_GATHER HITL integration with a real
     ToolLoopRunner and real register_hitl_request (600s TTL) + real spend_governance

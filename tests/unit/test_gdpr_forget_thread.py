@@ -936,3 +936,66 @@ def test_r4_io_lock_never_evicts_cross_thread_held_lock():
         release.set()
         worker.join(10.0)
         reset_thread_io_locks()
+
+
+@pytest.mark.anyio
+async def test_t24_erasure_mid_llm_aborts_thread_notes_update(tmp_path: Path):
+    """Plan 299 (T-2.4) negative: a GDPR erasure landing while generate_thread_notes is in
+    flight (epoch bumped inside the mocked LLM call) must abort update_notes_for_thread
+    before any Slack note post, DB note-state update, or disk persist — zero Slack posts
+    and zero .md files after the erasure."""
+    from agents.thread_notes_agent import (
+        get_thread_note_content,
+        reset_thread_notes,
+        update_notes_for_thread,
+    )
+    from core.thread_locks import bump_thread_erasure_epoch, reset_thread_io_locks
+
+    notes_dir = tmp_path / "notes"
+    thread_notes_writer.configure_paths(thread_notes_dir=notes_dir)
+    cid, tts = "C_T24_NOTES_ERASE", "1712346600.00888"
+    reset_thread_notes()
+    reset_thread_io_locks()
+    posts: list[dict] = []
+
+    async def _fake_post_thread_note(**kwargs):
+        posts.append(kwargs)
+        return {"ok": True, "ts": "1.1"}
+
+    async def _erasing_generate_thread_notes(*args, **kwargs):
+        # GDPR erasure lands while the scribe LLM call is in flight
+        bump_thread_erasure_epoch(cid, tts)
+        return (
+            "Synthesis notes that must never be posted",
+            {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        )
+
+    try:
+        with (
+            patch(
+                "agents.thread_notes_agent.fetch_thread_history",
+                new_callable=AsyncMock,
+                return_value=[{"role": "user", "content": "hi"}],
+            ),
+            patch(
+                "agents.thread_notes_agent.generate_thread_notes",
+                new=AsyncMock(side_effect=_erasing_generate_thread_notes),
+            ),
+            patch(
+                "agents.thread_notes_agent.post_thread_note",
+                new=AsyncMock(side_effect=_fake_post_thread_note),
+            ),
+            patch("agents.thread_notes_agent.update_thread_note", new_callable=AsyncMock) as mock_update,
+        ):
+            res = await update_notes_for_thread(cid, tts, is_completed=False)
+
+        assert res.get("ok") is False
+        assert res.get("reason") == "thread_erased_mid_update"
+        assert posts == [], "no Slack note post may follow an erasure"
+        mock_update.assert_not_awaited()
+        assert get_thread_note_content(cid, tts) is None, "DB note state must stay untouched"
+        assert list(notes_dir.glob("*.md")) == [], "no .md file may be persisted after erasure"
+    finally:
+        reset_thread_notes()
+        reset_thread_io_locks()
+        thread_notes_writer.reset_paths()

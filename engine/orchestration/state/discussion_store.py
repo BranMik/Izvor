@@ -135,7 +135,15 @@ class DiscussionStateStore:
                         )
                 else:
                     rounds_count = data["rounds"]
-                    is_active = (rounds_count > 0) or (rem_agents_val is not None and rem_agents_val != "[]")
+                    # Plan 299 (T-2.5): a thread holding a resumable stop_snapshot stays
+                    # 'completed' even when /rounds N (or remaining_agents) is updated after
+                    # /stop — otherwise abandoned stopped threads flip back to 'active' and
+                    # become permanently immune to multi-day retention pruning. The snapshot
+                    # still protects the row from the 1h TTL cleanup (stop_snapshot IS NOT NULL).
+                    has_stop_snapshot = data.get("stop_snapshot") is not None
+                    is_active = (not has_stop_snapshot) and (
+                        (rounds_count > 0) or (rem_agents_val is not None and rem_agents_val != "[]")
+                    )
                     status = "paused" if data.get("status") == "paused" else ("active" if is_active else "completed")
                     conn.execute(
                         """

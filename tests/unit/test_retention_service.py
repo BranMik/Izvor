@@ -662,3 +662,109 @@ async def test_deep230_causal_drain_hooks_run_sequentially_in_order(tmp_path):
         unregister_thread_drain_hook("thread_notes")
         flat_history_recorder.reset_paths()
         set_downloads_dir_override(None)
+
+
+@pytest.mark.anyio
+async def test_t24_gdpr_erasure_not_blocked_by_hitl_continuation():
+    """Plan 299 (T-2.4) positive: while a HITL-resumed multi-turn continuation is running
+    (continue_discussion_from_turn_result in flight), execute_gdpr_thread_erasure must
+    acquire the ingress + sibling-resume locks promptly and complete without hanging —
+    the continuation holds the sibling-resume lock only across resume_from_checkpoint
+    (pre-fix it held the lock across the whole multi-turn discussion and blocked erasure)."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    from adapters.slack.actions.hitl_actions import _execute_and_resume_hitl_approval
+    from core.thread_locks import (
+        reset_sibling_resume_locks,
+        reset_thread_ingress_locks,
+        reset_thread_io_locks,
+    )
+    from services.retention_service import execute_gdpr_thread_erasure
+    from services.turn_checkpoint_store import turn_checkpoint_store
+
+    ch, ts = "C_T24_ERASE_BLOCK", "1712346600.01010"
+    thread_state_manager.reset_all()
+    reset_thread_io_locks()
+    reset_sibling_resume_locks()
+    reset_thread_ingress_locks()
+
+    req = SimpleNamespace(
+        request_id="req_t24_erasure",
+        channel_id=ch,
+        thread_ts=ts,
+        agent_name="Arbitrator",
+        fn_name="safe_lookup",
+        fn_args={"q": "x"},
+    )
+    turn_checkpoint_store.save_checkpoint(
+        TurnCheckpoint(
+            checkpoint_id="chk_t24_erasure",
+            session_id=f"{ch}:{ts}",
+            channel_id=ch,
+            thread_ts=ts,
+            agent_key="Arbitrator",
+            pause_reason="hitl",
+            hitl_request_id="req_t24_erasure",
+            status="ACTIVE",
+            my_generation=0,
+        )
+    )
+
+    continuation_started = asyncio.Event()
+    release_continuation = asyncio.Event()
+
+    async def _slow_continuation(**kwargs):
+        """Simulates the multi-turn discussion that continue_discussion_from_turn_result runs."""
+        continuation_started.set()
+        try:
+            await asyncio.wait_for(release_continuation.wait(), timeout=30.0)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            pass
+
+    resume_mock = AsyncMock(
+        return_value={"ok": True, "agent_key": "Arbitrator", "final_text": "Resumed turn done."}
+    )
+    try:
+        with (
+            patch("adapters.slack.actions.hitl_actions.is_slack_admin", return_value=True),
+            patch("services.hitl.consume_tool_approval", return_value=True),
+            patch("services.hitl.consume_tool_approval_async", new=AsyncMock(return_value=True)),
+            patch("skills.registry.skill_registry.execute_tool_async", AsyncMock(return_value="tool_ok")),
+            patch(
+                "adapters.slack.actions.hitl_actions.post_message_to_slack",
+                AsyncMock(return_value={"ok": True}),
+            ),
+            patch("orchestration.turn_pipeline.TurnPipeline.resume_from_checkpoint", resume_mock),
+            patch(
+                "orchestration.agent_router.continue_discussion_from_turn_result",
+                new=AsyncMock(side_effect=_slow_continuation),
+            ),
+        ):
+            await _execute_and_resume_hitl_approval(req, user_id="U_ADMIN")
+            # The resumed turn dispatched its continuation; wait until it is in flight.
+            await asyncio.wait_for(continuation_started.wait(), timeout=10.0)
+
+            # GDPR erasure must acquire both locks and complete promptly despite the
+            # running multi-turn continuation (pre-fix this blocked unboundedly).
+            result = await asyncio.wait_for(
+                execute_gdpr_thread_erasure(ch, ts, actor={"type": "slack_user", "id": "U_ADMIN"}),
+                timeout=15.0,
+            )
+            assert result.is_complete is True
+    finally:
+        release_continuation.set()
+        # Let the dispatched continuation task finish cleanly before resetting state.
+        active = thread_state_manager.get_active_task(ch, ts)
+        if active is not None and not active.done():
+            try:
+                await asyncio.wait_for(active, timeout=5.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                pass
+        thread_state_manager.reset_all()
+        reset_thread_io_locks()
+        reset_sibling_resume_locks()
+        reset_thread_ingress_locks()
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch,))

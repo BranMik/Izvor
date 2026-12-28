@@ -822,3 +822,215 @@ async def test_r2_expired_button_click_updates_orphaned_message_after_prune():
     finally:
         with get_db_transaction(immediate=True) as conn:
             conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch,))
+
+
+@pytest.mark.anyio
+async def test_t22_aborted_early_exit_closes_approved_row():
+    """Plan 299 (T-2.2) negative: when the approved-tool handler aborts early (thread stopped
+    or checkpoint generation superseded) AFTER the row was flipped to APPROVED, the row must
+    be closed to status='DENIED' with expires_at <= now (Schema v18 — no 'EXPIRED' status) and
+    the paired checkpoint marked ABANDONED, so the aborted approval never locks out
+    Continue Sequence (has_live_or_in_flight_hitl_request_for_thread == False)."""
+    from adapters.slack.actions.hitl_actions import _execute_and_resume_hitl_approval_in_scope
+    from core.database import get_connection
+    from core.domain import TurnCheckpoint
+    from orchestration.thread_state import thread_state_manager
+    from services.hitl import (
+        approve_hitl_request,
+        has_live_or_in_flight_hitl_request_for_thread,
+        register_hitl_request,
+    )
+    from services.turn_checkpoint_store import turn_checkpoint_store
+
+    async def _run_abort_scenario(ch: str, ts: str, chk_id: str, *, stop: bool) -> str:
+        thread_state_manager.cleanup_thread(ch, ts)
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch,))
+            conn.execute("DELETE FROM hitl_approvals WHERE channel_id = ?;", (ch,))
+        req = register_hitl_request(
+            channel_id=ch, thread_ts=ts, fn_name="dangerous_tool", fn_args={"k": 1},
+            agent_name="agent-10002", skill_name="s", initiator_user_id="U_INIT",
+            ttl_seconds=600.0,
+        )
+        approved = approve_hitl_request(req.request_id)
+        assert approved is not None and approved.status == "APPROVED"
+        gen = thread_state_manager.get_generation(ch, ts)
+        turn_checkpoint_store.save_checkpoint(
+            TurnCheckpoint(
+                checkpoint_id=chk_id,
+                session_id=f"{ch}:{ts}",
+                channel_id=ch,
+                thread_ts=ts,
+                agent_key="agent-10002",
+                pause_reason="hitl",
+                hitl_request_id=req.request_id,
+                messages=[{"role": "user", "content": "x"}],
+                status="ACTIVE",
+                my_generation=(gen + 1) if not stop else gen,
+                expires_at=time.time() + 86400.0,
+            )
+        )
+        if stop:
+            thread_state_manager.request_stop(ch, ts)
+            assert thread_state_manager.is_stopped(ch, ts) is True
+        try:
+            await _execute_and_resume_hitl_approval_in_scope(approved, user_id="U_ADMIN")
+            with get_connection() as conn:
+                row = conn.execute(
+                    "SELECT status, expires_at FROM hitl_approvals WHERE request_id = ?;",
+                    (req.request_id,),
+                ).fetchone()
+            assert row is not None
+            assert row["status"] == "DENIED"
+            assert row["expires_at"] <= time.time()
+            after = turn_checkpoint_store.get_checkpoint(chk_id)
+            assert after is not None and after.status == "ABANDONED"
+            # The closed row + abandoned checkpoint no longer count as live/in-flight.
+            assert has_live_or_in_flight_hitl_request_for_thread(ch, ts) is False
+            return req.request_id
+        finally:
+            thread_state_manager.cleanup_thread(ch, ts)
+            with get_db_transaction(immediate=True) as conn:
+                conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch,))
+                conn.execute("DELETE FROM hitl_approvals WHERE channel_id = ?;", (ch,))
+
+    # (a) thread stopped between approval and background execution
+    await _run_abort_scenario("C_T22_ABORT_STOP", "1700000810.0001", "chk_t22_abort_stop", stop=True)
+    # (b) checkpoint generation superseded by a newer thread generation
+    await _run_abort_scenario("C_T22_ABORT_SUPER", "1700000810.0002", "chk_t22_abort_super", stop=False)
+
+
+@pytest.mark.anyio
+async def test_t22_losing_claim_for_resume_preserves_live_winner():
+    """Plan 299 (T-2.2) negative: when claim_for_resume fails because a concurrent winner
+    already holds a live RESUMING checkpoint, the losing duplicate-click handler must NOT
+    expire the APPROVED row; when the checkpoint is missing or non-RESUMING at re-read, the
+    row IS expired to 'DENIED' with expires_at <= now."""
+    from adapters.slack.actions.hitl_actions import _execute_and_resume_hitl_approval_in_scope
+    from core.database import get_connection
+    from core.domain import TurnCheckpoint
+    from orchestration.thread_state import thread_state_manager
+    from services.hitl import (
+        approve_hitl_request,
+        get_hitl_request_status,
+        has_live_or_in_flight_hitl_request_for_thread,
+        register_hitl_request,
+    )
+    from services.turn_checkpoint_store import turn_checkpoint_store
+
+    def _seed(ch: str, ts: str, chk_id: str | None):
+        thread_state_manager.cleanup_thread(ch, ts)
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch,))
+            conn.execute("DELETE FROM hitl_approvals WHERE channel_id = ?;", (ch,))
+        req = register_hitl_request(
+            channel_id=ch, thread_ts=ts, fn_name="dangerous_tool", fn_args={"k": 1},
+            agent_name="agent-10002", skill_name="s", initiator_user_id="U_INIT",
+            ttl_seconds=600.0,
+        )
+        approved = approve_hitl_request(req.request_id)
+        assert approved is not None and approved.status == "APPROVED"
+        if chk_id is not None:
+            turn_checkpoint_store.save_checkpoint(
+                TurnCheckpoint(
+                    checkpoint_id=chk_id,
+                    session_id=f"{ch}:{ts}",
+                    channel_id=ch,
+                    thread_ts=ts,
+                    agent_key="agent-10002",
+                    pause_reason="hitl",
+                    hitl_request_id=req.request_id,
+                    messages=[{"role": "user", "content": "x"}],
+                    status="ACTIVE",
+                    expires_at=time.time() + 86400.0,
+                )
+            )
+        return approved
+
+    def _teardown(ch: str) -> None:
+        thread_state_manager.cleanup_thread(ch, "1700000820.0001")
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch,))
+            conn.execute("DELETE FROM hitl_approvals WHERE channel_id = ?;", (ch,))
+
+    # (a) Live winner holds RESUMING at re-read => the APPROVED row is NOT expired.
+    ch_a, ts_a = "C_T22_CLAIM_WIN", "1700000820.0001"
+    approved_a = _seed(ch_a, ts_a, "chk_t22_claim_win")
+    real_claim = turn_checkpoint_store.claim_for_resume
+
+    def _winner_claims_first(checkpoint_id: str) -> bool:
+        # The concurrent winner claims the checkpoint in the race window between our
+        # read and our claim attempt, so our claim then fails.
+        assert real_claim(checkpoint_id) is True
+        return False
+
+    try:
+        with patch(
+            "services.turn_checkpoint_store.turn_checkpoint_store.claim_for_resume",
+            side_effect=_winner_claims_first,
+        ):
+            await _execute_and_resume_hitl_approval_in_scope(approved_a, user_id="U_ADMIN")
+        assert get_hitl_request_status(approved_a.request_id) == "APPROVED"
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT expires_at FROM hitl_approvals WHERE request_id = ?;",
+                (approved_a.request_id,),
+            ).fetchone()
+        assert row is not None and row["expires_at"] > time.time()
+        # The winner's live RESUMING checkpoint keeps the request counted as in-flight.
+        assert has_live_or_in_flight_hitl_request_for_thread(ch_a, ts_a) is True
+    finally:
+        _teardown(ch_a)
+
+    # (b) Claim fails but the checkpoint is still ACTIVE (non-RESUMING) => row IS expired.
+    ch_b, ts_b = "C_T22_CLAIM_ACTIVE", "1700000820.0002"
+    approved_b = _seed(ch_b, ts_b, "chk_t22_claim_active")
+    try:
+        with patch(
+            "services.turn_checkpoint_store.turn_checkpoint_store.claim_for_resume",
+            return_value=False,
+        ):
+            await _execute_and_resume_hitl_approval_in_scope(approved_b, user_id="U_ADMIN")
+        assert get_hitl_request_status(approved_b.request_id) == "DENIED"
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT expires_at FROM hitl_approvals WHERE request_id = ?;",
+                (approved_b.request_id,),
+            ).fetchone()
+        assert row is not None and row["expires_at"] <= time.time()
+        assert has_live_or_in_flight_hitl_request_for_thread(ch_b, ts_b) is False
+    finally:
+        thread_state_manager.cleanup_thread(ch_b, ts_b)
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch_b,))
+            conn.execute("DELETE FROM hitl_approvals WHERE channel_id = ?;", (ch_b,))
+
+    # (c) Claim fails and the checkpoint is missing at re-read => row IS expired.
+    ch_c, ts_c = "C_T22_CLAIM_MISSING", "1700000820.0003"
+    approved_c = _seed(ch_c, ts_c, "chk_t22_claim_missing")
+    seen_chk = turn_checkpoint_store.get_checkpoint("chk_t22_claim_missing")
+    assert seen_chk is not None
+    try:
+        with (
+            patch(
+                "services.turn_checkpoint_store.turn_checkpoint_store.claim_for_resume",
+                return_value=False,
+            ),
+            patch(
+                "services.turn_checkpoint_store.turn_checkpoint_store.get_checkpoint_by_hitl_request",
+                side_effect=[seen_chk, None],
+            ),
+        ):
+            await _execute_and_resume_hitl_approval_in_scope(approved_c, user_id="U_ADMIN")
+        assert get_hitl_request_status(approved_c.request_id) == "DENIED"
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT expires_at FROM hitl_approvals WHERE request_id = ?;",
+                (approved_c.request_id,),
+            ).fetchone()
+        assert row is not None and row["expires_at"] <= time.time()
+    finally:
+        thread_state_manager.cleanup_thread(ch_c, ts_c)
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch_c,))
+            conn.execute("DELETE FROM hitl_approvals WHERE channel_id = ?;", (ch_c,))

@@ -125,6 +125,14 @@ class ThreadStateManager:
             # DA1-09 (DEEP-213): never evict a thread protected by a live task, paused status,
             # active checkpoint, or pending HITL request.
             if self.is_eviction_protected(c_id, t_ts):
+                # Plan 299 (T-2.5): a thread protected ONLY by its resumable stop_snapshot keeps
+                # its SQLite row + snapshot fully intact (cleanup_expired_threads and retention
+                # pruning still see them, and /continue can still resume) but must not pin the
+                # in-memory activity entry — pop just the dict entry so the bounded registry
+                # stays bounded when many threads are stopped.
+                if not self._has_active_runtime_protection(c_id, t_ts):
+                    with self._activity_lock:
+                        self.thread_last_activity.pop((c_id, t_ts), None)
                 continue
             self.cleanup_thread(c_id, t_ts)
 
@@ -585,15 +593,24 @@ class ThreadStateManager:
         """DA1-09 (DEEP-213): True only when a live task, paused status, active checkpoint, or
         pending HITL request makes the thread ineligible for TTL/LRU eviction. A stale non-paused
         thread with leftover remaining_agents but none of those is NOT protected, mirroring the
-        SQLite cleanup query (status != 'paused' AND no active checkpoint AND no pending HITL)."""
+        SQLite cleanup query (status != 'paused' AND no active checkpoint AND no pending HITL).
+        DEEP-227 (T-3.1): a thread holding a resumable /stop snapshot is also protected so
+        /continue can still resume it."""
+        if self._has_active_runtime_protection(channel_id, thread_ts):
+            return True
+        if self.discussion.get_stop_snapshot(channel_id, thread_ts) is not None:
+            return True
+        return False
+
+    def _has_active_runtime_protection(self, channel_id: str, thread_ts: str) -> bool:
+        """Plan 299 (T-2.5): the runtime-protection subset of is_eviction_protected — live task,
+        paused status, active checkpoint, or pending HITL request — EXCLUDING the resumable
+        stop_snapshot. The snapshot protects the SQLite row (TTL cleanup / retention) but must
+        not pin the in-memory thread_last_activity entry (bounded-registry eviction)."""
         task = self.get_active_task(channel_id, thread_ts)
         if task and not task.done():
             return True
         if self.discussion.is_paused(channel_id, thread_ts):
-            return True
-        # DEEP-227 (T-3.1): a thread holding a resumable /stop snapshot is protected from
-        # 1h TTL/LRU eviction so /continue can still resume it.
-        if self.discussion.get_stop_snapshot(channel_id, thread_ts) is not None:
             return True
         try:
             from services.hitl import has_pending_request_for_thread

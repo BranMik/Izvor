@@ -256,10 +256,10 @@ PROCESSED_EVENTS: EventDeduplicationCache = EventDeduplicationCache(ttl_seconds=
 
 # DA1-12 (DEEP-218): bounded per-thread ingress locks serialize stop/normal dispatch per
 # (channel_id, thread_ts) so a concurrent message can never erase a /stop or interleave
-# interrupt -> dispatch ordering. DEEP-230 (T-2.6): the registry now lives in L1
+# interrupt -> dispatch ordering. DEEP-230 (T-2.6): the registry lives in L1
 # core.thread_locks (single source of truth); the names above are re-exported here for
-# existing callers/tests, and the private alias below keeps older import sites working.
-_get_thread_ingress_lock = get_thread_ingress_lock
+# existing callers/tests. Plan 299 (T-2.4): the legacy private alias for the ingress lock
+# getter is removed — all call sites use get_thread_ingress_lock directly.
 
 def is_explicit_app_mention(raw_text: str, bot_user_id: str | None = None) -> bool:
     """
@@ -405,7 +405,7 @@ async def handle_slack_events(request: Request, background_tasks: BackgroundTask
 
                 # DA1-12 (DEEP-218): serialize the whole stop/normal dispatch block per thread so a
                 # concurrent M1 + /stop race can never erase the stop or reorder interrupt/dispatch.
-                async with _get_thread_ingress_lock(channel_id, thread_ts):
+                async with get_thread_ingress_lock(channel_id, thread_ts):
                     # Check if the user message is a stop command (highest-precedence immediate stop)
                     if is_stop_command(raw_text):
                         claimed = await PROCESSED_EVENTS.claim_event_async(event_key, thread_ts=thread_ts)

@@ -140,23 +140,22 @@ async def _handle_resume_sequence(
             channel_id, thread_ts, pause_reason="hitl"
         )
         if active_hitl is not None:
-            # DEEP-225 (T-2.4) + R-2: has_live_or_in_flight_hitl_request_for_thread triggers
-            # _prune_expired() (abandoning checkpoints whose 600s hitl_approvals row expired)
-            # and also reports APPROVED in-flight requests, so a just-approved unclaimed
-            # checkpoint is never abandoned. Only when NO live/in-flight request exists are
-            # ALL orphaned hitl checkpoints on the thread abandoned (not just the latest).
-            from services.hitl import (
-                get_hitl_request_status,
-                has_live_or_in_flight_hitl_request_for_thread,
-            )
+            # DEEP-225 (T-2.4) + R-2 + Plan 299 (T-2.2): has_live_or_in_flight_hitl_request_for_thread
+            # triggers _prune_expired() (abandoning checkpoints whose 600s hitl_approvals row expired)
+            # and now requires an unexpired row AND (for APPROVED/DENIED) a live unexpired paired
+            # checkpoint, so a just-approved unclaimed checkpoint is never abandoned while an
+            # expired/aborted APPROVED row can no longer lock the thread out. When it returns
+            # False, ANY remaining active hitl checkpoint on the thread is genuinely orphaned
+            # (its request is expired/missing or has no live paired state) and is abandoned so
+            # no stranded DENIED/APPROVED row keeps a checkpoint ACTIVE; when True, Continue
+            # Sequence waits cleanly for the live PENDING/APPROVED/DENIED handler to finish.
+            from services.hitl import has_live_or_in_flight_hitl_request_for_thread
 
             if not has_live_or_in_flight_hitl_request_for_thread(channel_id, thread_ts):
                 for orphan_chk in turn_checkpoint_store.list_active_checkpoints_for_thread(
                     channel_id, thread_ts
                 ):
                     if orphan_chk.pause_reason != "hitl":
-                        continue
-                    if get_hitl_request_status(orphan_chk.hitl_request_id or "") in ("APPROVED", "DENIED"):
                         continue
                     turn_checkpoint_store.mark_abandoned(orphan_chk.checkpoint_id)
                     logger.info(
@@ -273,6 +272,11 @@ async def _handle_resume_sequence(
         }
         if resumed_history is not None:
             orch_kwargs["accumulated_history"] = resumed_history
+        if chk is not None and chk.pause_reason == "circuit_breaker" and not chk.messages:
+            # Plan 299 (T-2.3): a Stage-2 reserve_budget-denied scatter checkpoint resumes as
+            # an isolated branch — the denied agent must not append [NextAgent] nominations,
+            # run the InternalRevisor, or decrement rounds.
+            orch_kwargs["isolated_branch"] = bool(getattr(chk, "isolated_branch", False))
         task_coro = orchestrate_discussion(**orch_kwargs)
         thread_state_manager.dispatch_discussion_task(channel_id, thread_ts, task_coro)
     return None

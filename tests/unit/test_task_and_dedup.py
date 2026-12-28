@@ -87,22 +87,22 @@ async def test_safe_create_task_exception_logged():
 def test_da1_12_thread_ingress_locks_bounded_and_resettable():
     """DA1-12 (DEEP-218): the per-thread ingress lock registry is bounded (evicts oldest entries at
     the cap) and reset_thread_ingress_locks() clears it for test isolation."""
-    from adapters.slack.events import (
+    from core.thread_locks import (
         _THREAD_INGRESS_LOCKS,
         _THREAD_INGRESS_LOCKS_MAX,
-        _get_thread_ingress_lock,
+        get_thread_ingress_lock,
         reset_thread_ingress_locks,
     )
 
     reset_thread_ingress_locks()
     try:
-        first = _get_thread_ingress_lock("C_A", "1.1")
-        assert _get_thread_ingress_lock("C_A", "1.1") is first  # same lock returned
+        first = get_thread_ingress_lock("C_A", "1.1")
+        assert get_thread_ingress_lock("C_A", "1.1") is first  # same lock returned
         for i in range(_THREAD_INGRESS_LOCKS_MAX + 10):
-            _get_thread_ingress_lock("C_X", f"{i}.0")
+            get_thread_ingress_lock("C_X", f"{i}.0")
         assert len(_THREAD_INGRESS_LOCKS) <= _THREAD_INGRESS_LOCKS_MAX
         # The original entry may have been evicted under pressure, but the registry stays bounded
-        _get_thread_ingress_lock("C_B", "2.2")
+        get_thread_ingress_lock("C_B", "2.2")
         assert len(_THREAD_INGRESS_LOCKS) <= _THREAD_INGRESS_LOCKS_MAX
     finally:
         reset_thread_ingress_locks()
@@ -112,10 +112,10 @@ def test_da1_12_thread_ingress_locks_bounded_and_resettable():
 @pytest.mark.anyio
 async def test_da1_12_thread_ingress_lock_serializes_concurrent_holders():
     """DA1-12: two coroutines acquiring the same thread's ingress lock never overlap."""
-    from adapters.slack.events import _get_thread_ingress_lock, reset_thread_ingress_locks
+    from core.thread_locks import get_thread_ingress_lock, reset_thread_ingress_locks
 
     reset_thread_ingress_locks()
-    lock = _get_thread_ingress_lock("C_SER", "3.3")
+    lock = get_thread_ingress_lock("C_SER", "3.3")
     order: list[str] = []
 
     async def holder(name: str, delay: float) -> None:
@@ -246,3 +246,29 @@ async def test_r4_event_dedup_fallback_row_tombstoned_with_received_at(tmp_path)
         flat_history_recorder.reset_paths()
         thread_notes_writer.reset_paths()
         set_downloads_dir_override(None)
+
+
+def test_t24_no_legacy_ingress_lock_alias_anywhere():
+    """Plan 299 (T-2.4) hygiene: the removed private ingress-lock alias must not survive
+    anywhere in the repo's Python sources (engine/, tests/, scripts/) — all call sites use
+    get_thread_ingress_lock from core.thread_locks directly."""
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[2]
+    # Built dynamically so this guard does not flag its own source file.
+    token = "_" + "get_thread_ingress" + "_lock"
+    offenders = []
+    for sub in ("engine", "tests", "scripts"):
+        base = root / sub
+        if not base.exists():
+            continue
+        for py_file in base.rglob("*.py"):
+            if "__pycache__" in py_file.parts:
+                continue
+            try:
+                text = py_file.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if token in text:
+                offenders.append(str(py_file.relative_to(root)))
+    assert not offenders, f"legacy ingress-lock alias still present in: {offenders}"

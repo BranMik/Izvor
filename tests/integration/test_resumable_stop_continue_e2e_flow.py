@@ -144,10 +144,15 @@ class _FlowCapture:
         return "\n".join(str(m.get("content", "")) for msgs in self.llm_calls for m in msgs)
 
 
-async def _run_continue_turn(ch: str, ts: str, *, user_id: str = "U_USER") -> dict:
+async def _run_continue_turn(ch: str, ts: str, *, user_id: str = "U_USER", raw_text: str | None = None) -> dict:
     """Runs a REAL TurnPipeline.run for a /continue turn (validation restores the stop snapshot)."""
     pipeline = TurnPipeline(files_fetcher=AsyncMock(return_value=[]), history_fetcher=AsyncMock(return_value=[]))
-    ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text=f"{BOT_MENTION} /continue", user_id=user_id)
+    ctx = TurnContext(
+        channel_id=ch,
+        thread_ts=ts,
+        raw_text=raw_text if raw_text is not None else f"{BOT_MENTION} /continue",
+        user_id=user_id,
+    )
     ctx.my_generation = thread_state_manager.get_generation(ch, ts)
     return await pipeline.run(ctx)
 
@@ -273,6 +278,126 @@ async def test_t43_scatter_gather_gather_phase_stop_continue_across_two_rounds()
         assert thread_state_manager.get_rounds(ch, ts) == 0  # single-authority decrement 2 -> 1 -> 0
         assert cap.agent_ids()[-1] == "agent-10006"
         assert "Synthesize the parallel specialist perspectives" in cap.all_message_text()
+    finally:
+        set_orchestration_mode(orig_mode, save=False)
+        if orig_sandwich:
+            set_sandwich_config(
+                orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False
+            )
+        thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_t21_one_round_final_gather_stop_continue_cleans_up() -> None:
+    """Plan 299 (T-2.1) positive: /stop at the FINAL end_chain Gather speaker of a 1-round
+    SCATTER_GATHER workflow, then /continue through the real pipeline must NOT defer the round
+    decrement (no turns remain: remaining_after == [] and restored_rounds == 1). PostRecordStage
+    therefore runs its terminal cleanup and the thread ends fully drained:
+    status == 'completed', rounds == 0, remaining_agents == [], and ephemeral round state
+    (custom_flow, open_debate, file_context, stop_snapshot) cleared — while round_sequence and
+    active_prompt are PRESERVED for /next_round (Plan 299 T-2.1 Option 1)."""
+    ch, ts = "C_T21_1R", "4500.0001"
+    orig_mode = get_orchestration_mode()
+    orig_sandwich = get_sandwich_config()
+    try:
+        set_orchestration_mode("scatter_gather", save=False)
+        set_sandwich_config(["agent-10001"], ["agent-10006"], save=False)
+        _seed_thread(ch, ts, remaining=["agent-10006"], rounds=1, in_flight="agent-10006")
+        thread_state_manager.set_round_sequence(
+            ch, ts, ["agent-10001", "agent-10002", "agent-10003", "agent-10006"]
+        )
+        # Seed live ephemeral file context so the terminal-cleanup assertions below are
+        # regression-sensitive: pre-fix the unconditional defer skipped clear_round_execution_state
+        # and this context (restored from the stop snapshot on /continue) persisted forever.
+        thread_state_manager.set_file_context(
+            ch,
+            ts,
+            {"file_name": "seeded.txt", "content": "seeded ephemeral context", "authorized_agents": None},
+        )
+        round_seq_before = thread_state_manager.get_round_sequence(ch, ts)
+        active_prompt_before = thread_state_manager.get_active_prompt(ch, ts)
+
+        thread_state_manager.request_stop(ch, ts)
+        snap = thread_state_manager.get_stop_snapshot(ch, ts)
+        assert snap is not None
+        assert snap["remaining_agents"] == ["agent-10006"]
+        assert snap["rounds"] == 1
+        assert snap.get("file_context") is not None  # captured for restore on /continue
+
+        cap = _FlowCapture()
+        cap.install({"agent-10006": "Final synthesis of the single round."})
+
+        turn_res = await _run_continue_turn(ch, ts)
+        assert turn_res.get("agent_key") == "agent-10006"
+        assert turn_res.get("is_completed") is True
+        # The resumed Gather turn still runs with the synthesis prompt.
+        assert "Synthesize the parallel specialist perspectives" in cap.all_message_text()
+        assert cap.agent_ids() == ["agent-10006"]
+
+        spoken: list = []
+        await _run_loop_after(ch, ts, turn_res, spoken)
+        assert spoken == []  # zero additional speakers — the 1-round discussion is complete
+
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT status, rounds FROM thread_sessions "
+                "WHERE channel_id = ? AND thread_ts = ?",
+                (ch, ts),
+            ).fetchone()
+        assert row is not None
+        # T-2.1: with no turns remaining and rounds == 1 the defer is NOT applied, so the
+        # terminal cleanup ran and the thread is fully drained.
+        assert row["status"] == "completed"
+        assert row["rounds"] == 0
+        assert thread_state_manager.get_remaining_agents(ch, ts) == []
+        # Ephemeral round state is cleared by clear_round_execution_state ...
+        assert thread_state_manager.is_custom_flow(ch, ts) is False
+        assert thread_state_manager.is_open_debate(ch, ts) is False
+        assert thread_state_manager.get_stop_snapshot(ch, ts) is None
+        assert thread_state_manager.get_file_context(ch, ts) is None
+        # ... while round_sequence and active_prompt are PRESERVED for /next_round (Option 1).
+        assert thread_state_manager.get_round_sequence(ch, ts) == round_seq_before
+        assert thread_state_manager.get_active_prompt(ch, ts) == active_prompt_before
+    finally:
+        set_orchestration_mode(orig_mode, save=False)
+        if orig_sandwich:
+            set_sandwich_config(
+                orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False
+            )
+        thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_t21_gather_continue_preserves_user_guidance() -> None:
+    """Plan 299 (T-2.1) positive: `/continue focus on latency` on a stopped Gather (end_chain)
+    speaker delivers BOTH the scatter_gather_synthesis_prompt AND the
+    [User Continuation Guidance]: focus on latency block in the resumed turn's LLM payload —
+    the synthesis prompt must not overwrite the user's appended guidance."""
+    ch, ts = "C_T21_GUIDE", "4600.0001"
+    orig_mode = get_orchestration_mode()
+    orig_sandwich = get_sandwich_config()
+    try:
+        set_orchestration_mode("scatter_gather", save=False)
+        set_sandwich_config(["agent-10001"], ["agent-10006"], save=False)
+        _seed_thread(ch, ts, remaining=["agent-10006"], rounds=2, in_flight="agent-10006")
+        thread_state_manager.set_round_sequence(
+            ch, ts, ["agent-10001", "agent-10002", "agent-10003", "agent-10006"]
+        )
+
+        thread_state_manager.request_stop(ch, ts)
+        snap = thread_state_manager.get_stop_snapshot(ch, ts)
+        assert snap is not None and snap["remaining_agents"] == ["agent-10006"]
+
+        cap = _FlowCapture()
+        cap.install({"agent-10006": "Synthesis focused on latency."})
+
+        turn_res = await _run_continue_turn(
+            ch, ts, raw_text=f"{BOT_MENTION} /continue focus on latency"
+        )
+        assert turn_res.get("agent_key") == "agent-10006"
+        payload = cap.all_message_text()
+        assert "Synthesize the parallel specialist perspectives" in payload
+        assert "[User Continuation Guidance]: focus on latency" in payload
     finally:
         set_orchestration_mode(orig_mode, save=False)
         if orig_sandwich:

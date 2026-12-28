@@ -551,11 +551,19 @@ async def handle_slash_directives(
     from core.registry import get_skill_registry
 
     skill_registry = get_skill_registry()
+    # Plan 299 (T-2.5): a standalone /rounds N on a stopped thread returns a halt to preserve
+    # the stop_snapshot — defer that halt until the persistent-modifier blocks below
+    # (/max_words, /min_words, /exclude, /include, format modifiers) have been applied, so a
+    # combined "/rounds 3 /max_words 50" persists BOTH values before halting cleanly.
+    deferred_halt_res: dict[str, Any] | None = None
     for act in ctx.actions:
         if id(act) in pre_dispatched_ids:
             continue
         act_res = await _execute_registered_action(ctx, act, skill_registry, _safe_post_sys_msg)
         if act_res and isinstance(act_res, dict) and act_res.get("halted"):
+            if act_res.get("action") == "rounds" and deferred_halt_res is None:
+                deferred_halt_res = act_res
+                continue
             return act_res
 
     # Update persistent word limits and off toggles
@@ -764,6 +772,11 @@ async def handle_slash_directives(
             existing_mods = dict(custom_mods)
         thread_state_manager.set_format_modifiers(ctx.input.channel_id, ctx.input.thread_ts, existing_mods)
 
+    if deferred_halt_res is not None:
+        # Plan 299 (T-2.5): every sibling modifier has been persisted — now honor the deferred
+        # /rounds halt (the confirmation notice was already posted by the rounds action).
+        return deferred_halt_res
+
     # If user message only contained directive toggles and no discussion prompt, halt cleanly
     is_pure_toggle = bool(
         (
@@ -832,6 +845,7 @@ async def handle_slash_directives(
             or thread_state_manager.get_initial_prompt(ctx.input.channel_id, ctx.input.thread_ts)
             or ""
         )
+        extra_guidance = ""
         if has_substantive_prompt(ctx.raw_text_cleaned):
             extra_guidance = strip_slack_user_mentions(ctx.raw_text_cleaned).strip()
             if extra_guidance:
@@ -853,9 +867,9 @@ async def handle_slash_directives(
 
         # DEEP-224 (T-2.3): when /continue resumes a Gather (end_chain) speaker in a
         # SCATTER_GATHER workflow, the resumed turn must run with the synthesis prompt and
-        # defer the round decrement to the unified scatter-gather driver (otherwise
-        # PostRecordStage resets remaining_agents to round_seq prematurely and Round 2's
-        # start_chain[0] opener gets scattered concurrently with the specialists).
+        # (when further turns remain) defer the round decrement to the unified scatter-gather
+        # driver (otherwise PostRecordStage resets remaining_agents to round_seq prematurely
+        # and Round 2's start_chain[0] opener gets scattered concurrently with the specialists).
         import dataclasses
 
         from core.models import OrchestrationMode
@@ -870,12 +884,24 @@ async def handle_slash_directives(
                 resume_sandwich.get("end_chain", []) if isinstance(resume_sandwich, dict) else []
             )
             if first_agent in resume_end_chain:
-                ctx.input = dataclasses.replace(ctx.input, defer_round_decrement=True)
                 synthesis_prompt = render_prompt_template(
                     "turn_directives", "scatter_gather_synthesis_prompt"
                 )
-                ctx.prompt = synthesis_prompt
-                ctx.raw_text_cleaned = synthesis_prompt
+                # Plan 299 (T-2.1): defer the round decrement ONLY when the resumed Gather
+                # turn is not the final turn of the final round — otherwise PostRecordStage
+                # skips clear_rounds()/clear_round_execution_state() forever, leaving
+                # status='active' with rounds=1 and ephemeral round state uncleaned.
+                if bool(remaining_after) or restored_rounds > 1:
+                    ctx.input = dataclasses.replace(ctx.input, defer_round_decrement=True)
+                # Preserve any /continue guidance the user appended — the synthesis prompt
+                # would otherwise overwrite the [User Continuation Guidance] block above.
+                gather_prompt = (
+                    synthesis_prompt
+                    if not extra_guidance
+                    else f"{synthesis_prompt}\n\n[User Continuation Guidance]: {extra_guidance}"
+                )
+                ctx.prompt = gather_prompt
+                ctx.raw_text_cleaned = gather_prompt
         ctx.was_explicit_target = False
         ctx.is_custom_flow = bool(snapshot.get("custom_flow"))
         ctx.is_open_debate = bool(snapshot.get("open_debate"))

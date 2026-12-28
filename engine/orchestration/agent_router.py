@@ -490,11 +490,17 @@ async def orchestrate_discussion(
     deps: PipelineDeps | None = None,
     guardrail_checked: bool = False,
     accumulated_history: list[dict[str, Any]] | None = None,
+    isolated_branch: bool = False,
 ) -> dict[str, Any]:
     """
     Internal multi-agent discussion loop:
     Orchestrates the entire multi-agent discussion chain in-memory without relying on
     Slack Events API webhook bounce-backs.
+
+    Plan 299 (T-2.3): ``isolated_branch=True`` re-enters Turn 1 as an isolated scatter
+    branch (used when Continue Sequence resumes a reserve_budget-denied Stage-2 checkpoint)
+    so the resumed agent never appends [NextAgent] nominations, runs the InternalRevisor,
+    or decrements rounds.
     """
     return await _build_discussion_loop(deps=deps).run(
         channel_id=channel_id,
@@ -508,6 +514,7 @@ async def orchestrate_discussion(
         is_bot_trigger=is_bot_trigger,
         guardrail_checked=guardrail_checked,
         accumulated_history=accumulated_history,
+        isolated_branch=isolated_branch,
     )
 
 

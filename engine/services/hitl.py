@@ -145,21 +145,35 @@ def get_hitl_request_status(request_id: str) -> str | None:
 
 
 def has_live_or_in_flight_hitl_request_for_thread(channel_id: str, thread_ts: str) -> bool:
-    """DEEP-225 (R-2): True when the thread has a live unexpired PENDING request OR an
-    APPROVED request whose background execution may still be in flight (unclaimed checkpoint).
-    Used by Continue Sequence so it never abandons a just-approved unclaimed checkpoint."""
+    """DEEP-225 (R-2) + Plan 299 (T-2.2): True when the thread has a live unexpired PENDING
+    request OR an unexpired APPROVED/DENIED request with a live paired checkpoint
+    (PENDING/ACTIVE/RESUMING, itself unexpired) whose background execution may still be in
+    flight. Used by Continue Sequence so it never abandons a just-approved unclaimed
+    checkpoint — and so an expired/aborted APPROVED row never locks the thread out forever."""
     _prune_expired()
     now = time.time()
     try:
         with get_connection() as conn:
             row = conn.execute(
                 """
-                SELECT 1 FROM hitl_approvals
-                WHERE channel_id = ? AND thread_ts = ?
-                  AND ((status = 'PENDING' AND expires_at > ?) OR status = 'APPROVED')
+                SELECT 1 FROM hitl_approvals ha
+                WHERE ha.channel_id = ? AND ha.thread_ts = ?
+                  AND ha.expires_at > ?
+                  AND (
+                      ha.status = 'PENDING'
+                      OR (
+                          ha.status IN ('APPROVED', 'DENIED')
+                          AND EXISTS (
+                              SELECT 1 FROM turn_checkpoints tc
+                              WHERE tc.hitl_request_id = ha.request_id
+                                AND tc.status IN ('PENDING', 'ACTIVE', 'RESUMING')
+                                AND tc.expires_at > ?
+                          )
+                      )
+                  )
                 LIMIT 1;
                 """,
-                (channel_id, thread_ts, now),
+                (channel_id, thread_ts, now, now),
             ).fetchone()
             return row is not None
     except Exception as e:  # noqa: BLE001
@@ -168,7 +182,12 @@ def has_live_or_in_flight_hitl_request_for_thread(channel_id: str, thread_ts: st
 
 
 def expire_hitl_request(request_id: str) -> bool:
-    """Immediately invalidates a single PENDING HITL approval request by ID."""
+    """Immediately invalidates a single PENDING or APPROVED HITL approval request by ID.
+
+    Plan 299 (T-2.2, Schema v18): the row transitions to status='DENIED' with
+    expires_at = now - 1.0 (NO 'EXPIRED' status — the Schema v18 CHECK constraint only
+    allows PENDING/APPROVED/DENIED/CONSUMED). Used to close APPROVED rows whose handler
+    aborted early (thread stop, supersession, invalid args, lost claim race)."""
     now = time.time()
     try:
         with get_db_transaction(immediate=True) as conn:
@@ -176,7 +195,7 @@ def expire_hitl_request(request_id: str) -> bool:
                 """
                 UPDATE hitl_approvals
                 SET status = 'DENIED', expires_at = ?
-                WHERE request_id = ? AND status = 'PENDING';
+                WHERE request_id = ? AND status IN ('PENDING', 'APPROVED');
                 """,
                 (now - 1.0, request_id),
             )

@@ -478,7 +478,6 @@ async def test_r1_single_agent_end_chain_stop_continue_crosses_two_rounds():
             "agent_key": "agent-10006",
             "displayname": "Synth",
             "final_text": "Round 1 synthesis",
-            "resumed_gather_turn": True,
         }
         calls: list[dict] = []
 

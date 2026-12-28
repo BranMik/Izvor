@@ -837,18 +837,14 @@ class TurnPipeline:
             # SCATTER_GATHER workflow must defer the round decrement — the scatter-gather
             # driver owns the single-authority decrement — otherwise PostRecordStage resets
             # remaining_agents = round_seq prematurely and Round N+1's opener is scattered
-            # concurrently with the specialists.
+            # concurrently with the specialists. Plan 299 (T-2.1): the defer is applied BELOW,
+            # after ctx.remaining/active_rounds are read, and only when further turns remain.
             _resume_wf_snap = thread_state_manager.get_workflow_snapshot(chk.channel_id, chk.thread_ts)
             _resume_mode = _resume_wf_snap.get("mode") if _resume_wf_snap else settings_manager.get_orchestration_mode()
             _resume_sandwich = (
                 _resume_wf_snap.get("sandwich_config") if _resume_wf_snap else settings_manager.get_sandwich_config()
             )
             _resume_end_chain = (_resume_sandwich or {}).get("end_chain", [])
-            if (
-                _resume_mode in (OrchestrationMode.SCATTER_GATHER, "scatter_gather")
-                and chk.agent_key in _resume_end_chain
-            ):
-                ctx.input = replace(ctx.input, defer_round_decrement=True)
             ctx.my_generation = thread_state_manager.get_generation(ctx.input.channel_id, ctx.input.thread_ts)
             ctx.current_task = asyncio.current_task()
             ctx.session_id = chk.session_id
@@ -890,6 +886,16 @@ class TurnPipeline:
             ctx.full_history = list(chk.accumulated_history or [])
 
             active_rounds = thread_state_manager.get_rounds(ctx.input.channel_id, ctx.input.thread_ts)
+            # Plan 299 (T-2.1): defer the round decrement ONLY when the resumed Gather turn
+            # is not the final turn of the final round — otherwise PostRecordStage skips
+            # clear_rounds()/clear_round_execution_state() forever, leaving status='active'
+            # with rounds=1 and ephemeral round state permanently uncleaned.
+            if (
+                _resume_mode in (OrchestrationMode.SCATTER_GATHER, "scatter_gather")
+                and chk.agent_key in _resume_end_chain
+                and (bool(ctx.remaining) or active_rounds > 1)
+            ):
+                ctx.input = replace(ctx.input, defer_round_decrement=True)
             pending_retries = thread_state_manager.get_retry_queue(ctx.input.channel_id, ctx.input.thread_ts)
             ctx.force_termination = bool(
                 (
