@@ -184,10 +184,12 @@ Expose local port `8000` over HTTPS using `cloudflared` (full instructions in [P
   cloudflared tunnel route dns izvor-hub izvor.yourdomain.com
   cloudflared tunnel run --url http://localhost:8000 izvor-hub
   ```
+- **Option A1 — Remotely-Managed Tunnel (Cloudflare Zero Trust Dashboard)**: create a tunnel in the [Zero Trust Dashboard](https://one.dash.cloudflare.com/) (Networks → Tunnels → Add a tunnel → Cloudflared), then copy its token into `CLOUDFLARE_TUNNEL_TOKEN` in your gitignored `.env`. The one-command startup scripts in Step 3 then launch `cloudflared` automatically (the token is passed via the `TUNNEL_TOKEN` environment variable, never on the command line). Alternatively set `CLOUDFLARE_TUNNEL_NAME=izvor-hub` for a CLI-created named tunnel.
 - **Option B — Instant Ephemeral Tunnel (No account required)**:
   ```bash
   cloudflared tunnel --url http://localhost:8000
   ```
+  (Or simply leave both `CLOUDFLARE_TUNNEL_TOKEN` and `CLOUDFLARE_TUNNEL_NAME` unset — the startup scripts launch an ephemeral Quick Tunnel automatically.)
 Copy your public HTTPS tunnel hostname (e.g., `https://izvor.yourdomain.com` or `https://<random>.trycloudflare.com`).
 
 ### Step 3: Configure `.env` & Start the Izvor Server
@@ -203,7 +205,14 @@ Copy your public HTTPS tunnel hostname (e.g., `https://izvor.yourdomain.com` or 
    ```
    **Production hardening:** on any internet-exposed deployment, set `ENVIRONMENT=production` (aliases `IZVOR_ENV`/`APP_ENV`), configure a strong `AUDIT_HMAC_SECRET` (or `AUDIT_HMAC_KEYS_JSON`), and change `ADMIN_USERNAME` away from the default `admin`. Production mode enforces HTTP Basic Auth on `/docs`, `/redoc`, and `/openapi.json`, and fails fast at startup if the audit HMAC secret is missing. Mutating `/api/*` endpoints additionally enforce same-origin browser checks (CSRF/origin validation) on top of Basic Auth.
    Your `.env` should contain at least the API keys for the models configured for system agents and platform defaults in [`config/settings/system_settings.json`](config/settings/system_settings.json) (`default_fast_model`, `default_reasoning_model`, and `rag.embedding_model`, which default to `GEMINI_API_KEY` and `MISTRAL_API_KEY` — also used by built-in system agents such as *DiscussionScribe*, *InternalRevisor*, *Challenger*, and *Arbitrator*). Default panel agents use Mistral, Gemini, Anthropic, and OpenAI models; if an agent's configured key is missing from `.env`, it automatically falls back to `default_reasoning_model` (if its key is present) or the first available model in `.env`, adding a brief fallback footer on the Slack message.
-2. Start the FastAPI server (so it can answer Slack's webhook `url_verification` challenge in Step 4):
+2. Start the FastAPI server (so it can answer Slack's webhook `url_verification` challenge in Step 4). **One-command startup (recommended)** — [`scripts/start_server.bat`](scripts/start_server.bat) on Windows or [`scripts/start_server.sh`](scripts/start_server.sh) on Linux/macOS launches Uvicorn and the Cloudflare tunnel together:
+   ```bash
+   # Windows
+   scripts\start_server.bat
+   # Linux / macOS
+   ./scripts/start_server.sh
+   ```
+   Both wrappers auto-detect the repo root, use the `.venv` Python, and read `PORT` plus optional `CLOUDFLARE_TUNNEL_TOKEN` / `CLOUDFLARE_TUNNEL_NAME` from `.env` (see [`.env.example`](.env.example)). They start `cloudflared` + Uvicorn together, disable `--reload` automatically when `ENVIRONMENT=production`, and on exit cleanly stop only the `cloudflared` process they spawned. Useful flags: `--no-tunnel` (Uvicorn only), `--no-reload` / `--reload`, `--port`, `--host`. **Manual start (custom setups)**:
    ```bash
    uvicorn main:app --host 0.0.0.0 --port 8000 --reload
    ```

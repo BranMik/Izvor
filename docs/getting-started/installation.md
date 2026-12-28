@@ -17,11 +17,13 @@ This guide covers installing, configuring, and running **Izvor** locally or in p
   - [3. Runtime & Slack UI State (`data/`) — *Managed Automatically at Runtime*](#3-runtime--slack-ui-state-data--managed-automatically-at-runtime)
   - [System Settings (`config/settings/system_settings.json`)](#system-settings-configsettingssystem_settingsjson)
 - [Running the Application](#running-the-application)
+  - [One-Command Startup (Server + Cloudflare Tunnel)](#one-command-startup-server--cloudflare-tunnel)
   - [Development Mode](#development-mode)
   - [Windows Proactor Loop Notice](#windows-proactor-loop-notice)
   - [Health Check Verification](#health-check-verification)
 - [Public Ingress & Cloudflare Tunnel Setup](#public-ingress--cloudflare-tunnel-setup)
   - [Option A: Cloudflare Tunnel — Persistent Named Domain (Recommended)](#option-a-cloudflare-tunnel--persistent-named-domain-recommended)
+  - [Option A1: Cloudflare Zero Trust Dashboard — Remotely-Managed Token Tunnel](#option-a1-cloudflare-zero-trust-dashboard--remotely-managed-token-tunnel)
   - [Option B: Cloudflare Quick Tunnel (Zero-Account Local Testing)](#option-b-cloudflare-quick-tunnel-zero-account-local-testing)
   - [Option C: `ngrok`](#option-c-ngrok)
 
@@ -115,6 +117,8 @@ Refer to [`core/config.py`](file:///engine/core/config.py) and [`core/paths.py`]
 | `AUDIT_HMAC_ACTIVE_KEY_ID` | Optional | `""` | Active key identifier in `AUDIT_HMAC_KEYS_JSON` used for newly written audit records (falls back to `SystemSettings.audit_hmac_key_id`). |
 | `ENVIRONMENT` | No | `development` | Runtime environment (aliases: `IZVOR_ENV`, `APP_ENV`). When `production`, `/docs`, `/redoc`, and `/openapi.json` require Admin Basic Auth and startup fails fast if `AUDIT_HMAC_SECRET`/`AUDIT_HMAC_KEYS_JSON` is missing. |
 | `PORT` | No | `8000` | HTTP port on which FastAPI listens. |
+| `CLOUDFLARE_TUNNEL_TOKEN` | Optional | `""` | Token for a Cloudflare Zero Trust Dashboard (remotely-managed) tunnel, read by [`scripts/start_server.py`](file:///scripts/start_server.py) and passed to `cloudflared` via the `TUNNEL_TOKEN` environment variable (never on the CLI). When set, the one-command startup scripts launch this tunnel automatically. |
+| `CLOUDFLARE_TUNNEL_NAME` | Optional | `""` | Name of a CLI-created named tunnel (e.g. `izvor-hub`), used by the one-command startup scripts when `CLOUDFLARE_TUNNEL_TOKEN` is unset. When both are unset, the scripts launch an ephemeral Quick Tunnel. |
 | `BASE_AVATAR_URL` | Recommended | `https://izvor.local/` | Public HTTPS URL of this deployment so Slack servers can fetch custom persona avatars at `/avatars/*`. |
 | `TOOLS_WORKSPACE_DIR` | No | `.` | Workspace root directory (`IZVOR_WORKSPACE_DIR` also supported); agent document tools remain sandboxed to `agents_resources/`. |
 | `IZVOR_DB_PATH` | No | `data/izvor.db` | Path to persistent SQLite WAL state database (part of the `IZVOR_*` path overrides in [`core/paths.py`](file:///engine/core/paths.py)). |
@@ -258,6 +262,25 @@ System operational parameters, security guardrails, and timeouts are managed by 
 
 ## Running the Application
 
+### One-Command Startup (Server + Cloudflare Tunnel)
+
+The tracked startup scripts launch Uvicorn and a Cloudflare tunnel together with zero edits to tracked files — all configuration comes from your gitignored `.env`:
+
+- Windows: [`scripts/start_server.bat`](file:///scripts/start_server.bat)
+- Linux / macOS: [`scripts/start_server.sh`](file:///scripts/start_server.sh)
+- Shared supervisor (stdlib-only Python): [`scripts/start_server.py`](file:///scripts/start_server.py)
+
+```bash
+# Windows
+scripts\start_server.bat
+# Linux / macOS
+./scripts/start_server.sh
+```
+
+Both wrappers auto-detect the repo root, use the `.venv` Python, and read `PORT` plus optional `CLOUDFLARE_TUNNEL_TOKEN` / `CLOUDFLARE_TUNNEL_NAME` from `.env` (process environment variables take precedence over `.env`). Tunnel selection: `CLOUDFLARE_TUNNEL_TOKEN` set → remotely-managed token tunnel (token passed via `TUNNEL_TOKEN` env var, never on the CLI); else `CLOUDFLARE_TUNNEL_NAME` set → named tunnel; else → ephemeral Quick Tunnel. `--reload` is disabled automatically when `ENVIRONMENT=production` (aliases `IZVOR_ENV`/`APP_ENV`), and on exit only the `cloudflared` process the script spawned is stopped.
+
+Useful flags: `--no-tunnel` (start Uvicorn only), `--no-reload` / `--reload` (override auto-reload), `--port <int>`, `--host <addr>`, `--env-file <path>`.
+
 ### Development Mode
 
 Run the server with Uvicorn:
@@ -323,6 +346,16 @@ If you manage a domain on Cloudflare, a named tunnel gives you a stable public h
    ```bash
    cloudflared tunnel run izvor-hub
    ```
+
+### Option A1: Cloudflare Zero Trust Dashboard — Remotely-Managed Token Tunnel
+If you prefer managing the tunnel from the Cloudflare dashboard instead of local config files, create a remotely-managed tunnel:
+
+1. Open the [Zero Trust Dashboard](https://one.dash.cloudflare.com/) → **Networks → Tunnels → Add a tunnel** → select **Cloudflared**, name it (e.g. `izvor-hub`), and create it.
+2. Copy the displayed tunnel token into your gitignored `.env`:
+   ```ini
+   CLOUDFLARE_TUNNEL_TOKEN=<your-secret-token>
+   ```
+3. Run [`scripts/start_server.bat`](file:///scripts/start_server.bat) (Windows) or [`scripts/start_server.sh`](file:///scripts/start_server.sh) (Linux/macOS) — the scripts pass the token to `cloudflared` via the `TUNNEL_TOKEN` environment variable (never on the command line, so it never appears in process listings or shell history) and start Uvicorn alongside it. No tracked file ever needs editing.
 
 ### Option B: Cloudflare Quick Tunnel (Zero-Account Local Testing)
 For instant local testing without a custom domain, start an ephemeral TryCloudflare tunnel:
