@@ -398,6 +398,19 @@ class ThreadContextStore:
     def set_file_context(self, channel_id: str, thread_ts: str, file_context: dict[str, Any] | FileContext) -> None:
         """Sets active file context for this thread."""
         ctx_dict = file_context.to_dict() if isinstance(file_context, FileContext) else file_context
+        # Plan 299 (T-1.3): canonicalize authorized_agents to internal agent keys at the
+        # storage choke point so every reader (ToolLoopRunner, ContextPrepStage,
+        # build_llm_messages, read_document) compares like-for-like keys. None stays
+        # unrestricted; display-name aliases resolve to their canonical internal key.
+        if isinstance(ctx_dict, dict):
+            auth_agents = ctx_dict.get("authorized_agents")
+            if auth_agents is not None:
+                from pipeline.entity_resolver import entity_resolver
+
+                ctx_dict = dict(ctx_dict)
+                ctx_dict["authorized_agents"] = {
+                    entity_resolver.resolve_internal_key(str(a)) or str(a) for a in auth_agents
+                }
         self._update_fields(channel_id, thread_ts, file_context=_safe_json(ctx_dict))
         logger.info(
             f"[CONTEXT STORE] Set active file context for thread {(channel_id, thread_ts)}: file='{ctx_dict.get('file_name')}', authorized_agents={ctx_dict.get('authorized_agents')}"

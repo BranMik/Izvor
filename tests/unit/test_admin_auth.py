@@ -591,3 +591,222 @@ def test_admin_csrf_safe_methods_unaffected(client):
     finally:
         config.set_admin_credentials_override(None, None)
 
+
+
+def test_t1_4_malformed_ipv6_origin_referer_returns_403_not_500(client):
+    """Plan 299 (T-1.4) negative: malformed IPv6 Origin/Referer headers (urlsplit ValueError)
+    must return 403 + a sanitized ADMIN_CSRF_BLOCKED audit — never an HTTP 500 — and the
+    Referer query string must not leak into the audit details."""
+    from unittest.mock import AsyncMock, patch
+
+    from api.dependencies import get_rag_sync_engine, reset_csrf_audit_tracker
+    import main
+
+    config.set_admin_credentials_override("testadmin", "secret123")
+    reset_csrf_audit_tracker()
+    logged_events = []
+
+    def mock_log_event(**kwargs):
+        logged_events.append(kwargs)
+        return kwargs
+
+    mock_engine = AsyncMock()
+    mock_engine.reconcile = AsyncMock(return_value={"reconciled": 1})
+    main.app.dependency_overrides[get_rag_sync_engine] = lambda: mock_engine
+    try:
+        with patch("services.audit_logger.log_audit_event", side_effect=mock_log_event):
+            # 1. Malformed IPv6 Origin -> 403 (TestClient would raise on a 500), audit emitted.
+            reset_csrf_audit_tracker()
+            logged_events.clear()
+            r = client.post(
+                "/api/rag/reconcile",
+                headers={**_basic_auth_headers(), "Origin": "https://[::1"},
+            )
+            assert r.status_code == 403, f"body={r.text}"
+            assert r.json()["detail"] == "Cross-origin state-changing request rejected"
+            blocked = [e for e in logged_events if e.get("event_type") == "ADMIN_CSRF_BLOCKED"]
+            assert len(blocked) == 1
+            assert blocked[0]["details"]["reason"] == "origin_host_mismatch"
+            assert blocked[0]["status"] == "BLOCKED"
+
+            # 2. Malformed IPv6 Referer with an embedded query secret -> 403, and the audited
+            # referer value is sanitized (query stripped) so "secret=1" never reaches the log.
+            reset_csrf_audit_tracker()
+            logged_events.clear()
+            r2 = client.post(
+                "/api/rag/reconcile",
+                headers={**_basic_auth_headers(), "Referer": "https://[::1/path?secret=1"},
+            )
+            assert r2.status_code == 403, f"body={r2.text}"
+            blocked2 = [e for e in logged_events if e.get("event_type") == "ADMIN_CSRF_BLOCKED"]
+            assert len(blocked2) == 1
+            assert blocked2[0]["details"]["reason"] == "referer_host_mismatch"
+            audited_referer = blocked2[0]["details"]["referer"]
+            assert "secret=1" not in audited_referer
+            assert "?" not in audited_referer
+    finally:
+        reset_csrf_audit_tracker()
+        main.app.dependency_overrides.pop(get_rag_sync_engine, None)
+        config.set_admin_credentials_override(None, None)
+
+
+def test_t1_4_csrf_userinfo_and_action_path_sanitization():
+    """Plan 299 (T-1.4) negative: CSRF audit records must strip userinfo (user:pass@) and query
+    strings from Referer values, and must sanitize Slack-mrkdwn angle brackets out of the
+    audited action path."""
+    import pytest as _pytest
+    from fastapi import HTTPException
+
+    from api.dependencies import reset_csrf_audit_tracker, verify_admin_request_origin
+    from core.slack_security import set_trust_proxy_headers_override
+    from unittest.mock import patch
+
+    set_trust_proxy_headers_override(False)
+    logged_events = []
+
+    def mock_log_event(**kwargs):
+        logged_events.append(kwargs)
+        return kwargs
+
+    try:
+        with patch("services.audit_logger.log_audit_event", side_effect=mock_log_event):
+            # 1. Referer with embedded userinfo credentials + query secret.
+            reset_csrf_audit_tracker()
+            logged_events.clear()
+            req = _make_request(
+                "POST",
+                "/api/rag/reconcile",
+                {
+                    "host": "testserver",
+                    "referer": "https://admin:hunter2@evil.example/p?k=v",
+                },
+                client_host="10.9.9.1",
+            )
+            with _pytest.raises(HTTPException) as exc_info:
+                verify_admin_request_origin(req)
+            assert exc_info.value.status_code == 403
+            blocked = [e for e in logged_events if e.get("event_type") == "ADMIN_CSRF_BLOCKED"]
+            assert len(blocked) == 1
+            audited_referer = blocked[0]["details"]["referer"]
+            assert audited_referer == "https://evil.example/p"
+            assert "hunter2" not in audited_referer
+            assert "admin@" not in audited_referer
+            assert "k=v" not in audited_referer
+
+            # 2. Request path containing Slack-mrkdwn angle brackets is sanitized out of the
+            # audited action string.
+            reset_csrf_audit_tracker()
+            logged_events.clear()
+            req2 = _make_request(
+                "DELETE",
+                "/api/threads/C1/<https://phish|click>",
+                {"host": "testserver", "origin": "https://evil.example"},
+                client_host="10.9.9.2",
+            )
+            with _pytest.raises(HTTPException) as exc_info2:
+                verify_admin_request_origin(req2)
+            assert exc_info2.value.status_code == 403
+            blocked2 = [e for e in logged_events if e.get("event_type") == "ADMIN_CSRF_BLOCKED"]
+            assert len(blocked2) == 1
+            action = blocked2[0]["action"]
+            assert action.startswith("DELETE /api/threads/C1/")
+            assert "<" not in action
+            assert ">" not in action
+    finally:
+        reset_csrf_audit_tracker()
+        set_trust_proxy_headers_override(None)
+
+
+def test_t1_4_global_limit_rollover_accounting(tmp_path):
+    """Plan 299 (T-1.4) boundary: when the global burst limit is already exhausted, a new IP's
+    first CSRF block must be accounted as suppressed (logged_count=0, suppressed_count=1) —
+    never recorded as logged — and must surface later as a rollover summary audit event."""
+    import json as _json
+    import time
+
+    import pytest as _pytest
+    from fastapi import HTTPException
+
+    import api.dependencies as deps_module
+    from api.dependencies import reset_csrf_audit_tracker, verify_admin_request_origin
+    from config_store.system_settings import system_settings_manager
+    from core.slack_security import set_trust_proxy_headers_override
+    from services.rate_limiter import ip_rate_limiter
+    from unittest.mock import patch
+
+    settings_file = tmp_path / "system_settings.json"
+    settings_file.write_text(
+        _json.dumps(
+            {
+                "security_burst_limits": {
+                    "auth_failure_window_seconds": 0.25,
+                    "auth_failure_burst_limit": 5,
+                    "global_auth_failure_burst_limit": 2,
+                    "max_tracker_entries": 1000,
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    paths_snapshot = system_settings_manager.snapshot_paths()
+    system_settings_manager.configure_paths(settings_file=settings_file)
+    set_trust_proxy_headers_override(False)
+    ip_rate_limiter.reset()
+    reset_csrf_audit_tracker()
+    logged_events = []
+
+    def mock_log_event(**kwargs):
+        logged_events.append(kwargs)
+        return kwargs
+
+    def _block(client_host: str) -> None:
+        req = _make_request(
+            "POST",
+            "/api/rag/reconcile",
+            {"host": "testserver", "origin": "https://evil.example"},
+            client_host=client_host,
+        )
+        with _pytest.raises(HTTPException) as exc_info:
+            verify_admin_request_origin(req)
+        assert exc_info.value.status_code == 403
+
+    try:
+        with patch("services.audit_logger.log_audit_event", side_effect=mock_log_event):
+            # IP A exhausts the global burst limit with two logged blocks.
+            _block("10.0.0.1")
+            _block("10.0.0.1")
+            individual = [
+                e for e in logged_events
+                if e.get("event_type") == "ADMIN_CSRF_BLOCKED"
+                and e.get("details", {}).get("reason") == "origin_host_mismatch"
+            ]
+            assert len(individual) == 2
+
+            # IP B's first block lands while the global limit is exhausted: no individual
+            # event, and the per-IP window honestly records suppressed_count == 1.
+            logged_events.clear()
+            _block("10.0.0.2")
+            assert [e for e in logged_events if e.get("event_type") == "ADMIN_CSRF_BLOCKED"] == []
+            state_b = deps_module._csrf_audit_tracker.get("10.0.0.2")
+            assert state_b is not None
+            assert state_b["logged_count"] == 0
+            assert state_b["suppressed_count"] == 1
+
+            # After the window rolls over, IP B's next block surfaces the suppressed attempt
+            # as a rollover summary audit event with the exact suppressed count.
+            time.sleep(0.35)
+            logged_events.clear()
+            _block("10.0.0.2")
+            summaries = [
+                e for e in logged_events
+                if e.get("event_type") == "ADMIN_CSRF_BLOCKED"
+                and e.get("details", {}).get("reason") == "csrf_burst_summary_rollover"
+            ]
+            assert len(summaries) == 1
+            assert summaries[0]["details"]["suppressed_attempts_count"] == 1
+            assert summaries[0]["actor"]["id"] == "10.0.0.2"
+    finally:
+        reset_csrf_audit_tracker()
+        ip_rate_limiter.reset()
+        set_trust_proxy_headers_override(None)
+        system_settings_manager.restore_paths(paths_snapshot)

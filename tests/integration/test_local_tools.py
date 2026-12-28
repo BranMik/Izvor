@@ -824,7 +824,7 @@ async def test_t1_2_hitl_read_document_acl_enforced_before_card_and_on_resume():
                     )
                 ],
             )
-            with patch("services.audit_logger.log_audit_event_async", new_callable=AsyncMock):
+            with patch("services.audit_logger.log_audit_event_async", new_callable=AsyncMock) as mock_audit_async:
                 await runner.run(
                     ctx,
                     active_tools=[],
@@ -841,7 +841,28 @@ async def test_t1_2_hitl_read_document_acl_enforced_before_card_and_on_resume():
             assert "CONFIDENTIAL ACQUISITION TERMS" not in tool_msgs[0]["content"]
             assert "Permission denied" in tool_msgs[0]["content"]
 
-            # 2. Direct HITL execution path also enforces authorized_agents on read_document
+            # Plan 299 (T-1.3): the ToolLoopRunner ACL denial emits exactly one
+            # SECURITY_POLICY_VIOLATION audit event (read_document is never invoked on this
+            # path, so there is no double-emit) and zero HITL rows are created.
+            violations = [
+                c.kwargs
+                for c in mock_audit_async.call_args_list
+                if c.kwargs.get("event_type") == "SECURITY_POLICY_VIOLATION"
+            ]
+            assert len(violations) == 1
+            assert violations[0]["action"] == "read_document"
+            assert "restricted_ma.txt" in violations[0]["target"]
+            assert violations[0]["severity"] == "CRITICAL"
+            assert violations[0]["status"] == "BLOCKED"
+
+            # 2. Direct HITL execution path also enforces authorized_agents on read_document.
+            # Grant the test skill to agent-10003 for this thread so the registry-level tool
+            # authorization passes and the per-file ACL inside read_document is what denies.
+            from services.thread_skills_store import thread_skills_manager
+
+            thread_skills_manager.grant_agent_skills(
+                channel_id, thread_ts, test_skill, ["agent-10003"], actor_user_id="U_TEST"
+            )
             req = register_hitl_request(
                 channel_id=channel_id,
                 thread_ts=thread_ts,
@@ -863,6 +884,7 @@ async def test_t1_2_hitl_read_document_acl_enforced_before_card_and_on_resume():
             with (
                 patch("adapters.slack.actions.hitl_actions.post_message_to_slack", side_effect=_capture_post),
                 patch("services.audit_logger.log_audit_event_async", new_callable=AsyncMock),
+                patch("services.audit_logger.log_audit_event") as mock_audit_sync,
             ):
                 await _execute_and_resume_hitl_approval_in_scope(approved, "U_ADMIN")
                 active_task = thread_state_manager.get_active_task(channel_id, thread_ts)
@@ -872,9 +894,25 @@ async def test_t1_2_hitl_read_document_acl_enforced_before_card_and_on_resume():
             combined = "\n".join(captured_posted)
             assert "CONFIDENTIAL ACQUISITION TERMS" not in combined
             assert "Permission denied" in combined
+
+            # Plan 299 (T-1.3): the direct HITL-resumed read_document denial emits exactly one
+            # SECURITY_POLICY_VIOLATION via read_document's synchronous audit logger.
+            sync_violations = [
+                c.kwargs
+                for c in mock_audit_sync.call_args_list
+                if c.kwargs.get("event_type") == "SECURITY_POLICY_VIOLATION"
+            ]
+            assert len(sync_violations) == 1
+            assert sync_violations[0]["action"] == "read_document"
+            assert "restricted_ma.txt" in sync_violations[0]["target"]
+            assert sync_violations[0]["severity"] == "CRITICAL"
+            assert sync_violations[0]["status"] == "BLOCKED"
         finally:
             reset_llm_completion_fn()
             skill_registry.remove_skill_definition_for_tests(test_skill)
+            from services.thread_skills_store import thread_skills_manager
+
+            thread_skills_manager.clear_thread(channel_id, thread_ts)
             thread_state_manager.cleanup_thread(channel_id, thread_ts)
             reset_paths()
 
@@ -943,4 +981,157 @@ def test_r3_3_read_document_valid_max_chars_still_works(tmp_path):
         assert "error" not in parsed
         assert "content" in parsed  # valid max_chars -> content returned (truncated to 600)
     finally:
+        reset_paths()
+
+
+@pytest.mark.anyio
+async def test_t1_3_direct_read_document_denial_emits_security_policy_violation(tmp_path):
+    """Plan 299 (T-1.3) negative: a direct skill_registry.execute_tool_async read_document call
+    denied by the per-file ACL returns permission denied AND emits exactly one
+    SECURITY_POLICY_VIOLATION audit event (CRITICAL / BLOCKED, target contains the document
+    path). An authorized call returns content and emits no violation (positive control)."""
+    from unittest.mock import patch
+
+    from core.domain import ToolPrincipal
+    from core.registry import get_skill_registry
+    from services.local_tools import configure_paths, reset_paths
+
+    configure_paths(agents_resources_dir=tmp_path)
+    try:
+        (tmp_path / "direct_secret.txt").write_text("DIRECT SECRET", encoding="utf-8")
+        registry = get_skill_registry()
+        skills = ["document_reader"]
+
+        with patch("services.audit_logger.log_audit_event") as mock_audit:
+            denied = await registry.execute_tool_async(
+                "read_document",
+                {"rel_path": "direct_secret.txt"},
+                authorized_skills=skills,
+                agent_name=ToolPrincipal(kind="agent", id="agent-10003"),
+                authorized_agents={"agent-10001"},
+            )
+            assert "Permission denied" in json.loads(denied)["error"]
+            assert "DIRECT SECRET" not in denied
+
+            violations = [
+                c.kwargs
+                for c in mock_audit.call_args_list
+                if c.kwargs.get("event_type") == "SECURITY_POLICY_VIOLATION"
+            ]
+            assert len(violations) == 1
+            v = violations[0]
+            assert v["action"] == "read_document"
+            assert "direct_secret.txt" in v["target"]
+            assert v["severity"] == "CRITICAL"
+            assert v["status"] == "BLOCKED"
+            assert v["details"]["reason"] == "per_file_acl_denied"
+
+            # Positive control: the authorized agent reads the document, zero violations.
+            mock_audit.reset_mock()
+            allowed = await registry.execute_tool_async(
+                "read_document",
+                {"rel_path": "direct_secret.txt"},
+                authorized_skills=skills,
+                agent_name=ToolPrincipal(kind="agent", id="agent-10001"),
+                authorized_agents={"agent-10001"},
+            )
+            assert json.loads(allowed).get("content") == "DIRECT SECRET"
+            violations_after = [
+                c.kwargs
+                for c in mock_audit.call_args_list
+                if c.kwargs.get("event_type") == "SECURITY_POLICY_VIOLATION"
+            ]
+            assert violations_after == []
+    finally:
+        reset_paths()
+
+
+def test_t1_3_display_name_alias_canonicalized_in_file_context(tmp_path):
+    """Plan 299 (T-1.3) boundary: authorized_agents stored with a display-name alias
+    ("Visionary") canonicalizes to the internal key ("agent-10001") at set_file_context time,
+    so read_document and build_llm_messages agree on the same ACL regardless of whether the
+    caller presents the alias or the internal key."""
+    from unittest.mock import patch
+
+    from core.domain import ToolPrincipal
+    from nlp.message_builder import build_llm_messages
+    from orchestration.thread_state import thread_state_manager
+    from services.local_tools import configure_paths, reset_paths
+
+    channel_id = "C_T1_3_ALIAS"
+    thread_ts = "1700002500.0001"
+    configure_paths(agents_resources_dir=tmp_path)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    try:
+        (tmp_path / "alias_doc.txt").write_text("ALIAS DOC CONTENT", encoding="utf-8")
+
+        # Storage-time canonicalization: display-name alias -> internal key.
+        thread_state_manager.set_file_context(
+            channel_id,
+            thread_ts,
+            {
+                "file_name": "alias_doc.txt",
+                "rel_path": "alias_doc.txt",
+                "content": "ALIAS DOC CONTENT",
+                "size": 17,
+                "authorized_agents": {"Visionary"},
+                "required_skill": "document_reader",
+            },
+        )
+        stored = thread_state_manager.get_file_context(channel_id, thread_ts)
+        assert stored is not None
+        assert stored["authorized_agents"] == {"agent-10001"}
+
+        # read_document agrees on the stored (canonical) ACL: insider allowed, outsider denied+audited.
+        with patch("services.audit_logger.log_audit_event") as mock_audit:
+            allowed = read_document(
+                "alias_doc.txt",
+                principal=ToolPrincipal(kind="agent", id="agent-10001"),
+                authorized_skills=["document_reader"],
+                authorized_agents=set(stored["authorized_agents"]),
+            )
+            assert json.loads(allowed).get("content") == "ALIAS DOC CONTENT"
+
+            denied = read_document(
+                "alias_doc.txt",
+                principal=ToolPrincipal(kind="agent", id="agent-10003"),
+                authorized_skills=["document_reader"],
+                authorized_agents=set(stored["authorized_agents"]),
+            )
+            assert "Permission denied" in json.loads(denied)["error"]
+            violations = [
+                c.kwargs
+                for c in mock_audit.call_args_list
+                if c.kwargs.get("event_type") == "SECURITY_POLICY_VIOLATION"
+            ]
+            assert len(violations) == 1
+
+        # read_document also canonicalizes both sides itself: a raw alias set passed directly
+        # (bypassing storage) still matches the canonical principal id.
+        direct_alias = read_document(
+            "alias_doc.txt",
+            principal=ToolPrincipal(kind="agent", id="agent-10001"),
+            authorized_skills=["document_reader"],
+            authorized_agents={"Visionary"},
+        )
+        assert json.loads(direct_alias).get("content") == "ALIAS DOC CONTENT"
+
+        # build_llm_messages agrees: an alias agent_key matches the canonical stored ACL and
+        # the file content is injected (no access-denied notice).
+        messages = build_llm_messages(
+            system_prompt="sys",
+            effective_history=[{"role": "user", "content": "hi"}],
+            prompt="summarize the doc",
+            is_bot_trigger=True,
+            agent_key="Visionary",
+            agent_cfg={"username": "Visionary", "skills": ["document_reader"]},
+            file_context=stored,
+            channel_id=channel_id,
+            thread_ts=thread_ts,
+        )
+        joined = "\n".join(str(m.get("content", "")) for m in messages)
+        assert "ALIAS DOC CONTENT" in joined
+        assert "not authorized" not in joined.lower()
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
         reset_paths()

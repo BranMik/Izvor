@@ -363,3 +363,42 @@ def test_r3_4_redact_text_no_port_at_overmatch_in_json_or_query():
     out = redact_text("https://admin:hunter2@mcp.example:8443/sse")
     assert "hunter2" not in out
     assert out == "https://admin:[REDACTED_CREDENTIAL]@mcp.example:8443/sse"
+
+
+# ---------- Plan 299 (T-1.5): spaces / unclosed quote / unquoted ${VAR} concat bypasses ----------
+
+
+def test_t1_5_redact_text_quoted_value_with_spaces_redacted():
+    """T-1.5 negative: a quoted credential value containing spaces is redacted (the old
+    generic pattern required whitespace-free values, leaving "my secret pass" exposed)."""
+    out = redact_text('{"password": "my secret pass"}')
+    assert "my secret pass" not in out
+    assert "[REDACTED_CREDENTIAL]" in out
+    parsed = json.loads(out)
+    assert parsed == {"password": "[REDACTED_CREDENTIAL]"}
+
+
+def test_t1_5_redact_text_unclosed_trailing_quoted_value_redacted():
+    """T-1.5 negative: a truncated JSON log line whose credential value lost its closing
+    quote is still redacted at end-of-string (previously the required closing-quote
+    backreference let it through)."""
+    out = redact_text('{"api_key": "live_secret_987654')
+    assert "live_secret_987654" not in out
+    assert "[REDACTED_CREDENTIAL]" in out
+
+
+def test_t1_5_redact_text_unquoted_env_var_concat_redacted():
+    """T-1.5 negative: an unquoted ${VAR}secret concatenation is redacted — the old lookahead
+    treated any ${VAR}-prefixed value as a pure placeholder (empty backreference had no
+    end-of-token anchor), leaking the concatenated secret."""
+    out = redact_text("api_key=${FOO}live_secret_12345")
+    assert "live_secret_12345" not in out
+    assert "[REDACTED_CREDENTIAL]" in out
+
+
+def test_t1_5_redact_text_pure_env_refs_preserved():
+    """T-1.5 positive: pure ${ENV_VAR} placeholder values stay byte-identical — quoted,
+    unquoted at end-of-string, and unquoted before a delimiter."""
+    assert redact_text('{"api_key": "${MCP_API_KEY}"}') == '{"api_key": "${MCP_API_KEY}"}'
+    assert redact_text("api_key=${MCP_API_KEY}") == "api_key=${MCP_API_KEY}"
+    assert redact_text("api_key=${FOO}, other=1") == "api_key=${FOO}, other=1"

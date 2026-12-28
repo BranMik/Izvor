@@ -247,9 +247,17 @@ def _sanitize_csrf_header_value(raw: str, *, strip_query: bool = False, max_len:
         return ""
     value = str(raw)
     if strip_query:
-        parsed = urlsplit(value)
-        if parsed.scheme and parsed.netloc:
-            value = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+        # Plan 299 (T-1.4): urlsplit raises ValueError on malformed IPv6 authorities
+        # (e.g. "https://[::1/path?token=1"); fall back to delimiter stripping so audit
+        # logging never fails, and strip userinfo (user:pass@) from the netloc so
+        # credentials embedded in Referer/Origin headers never reach the audit log.
+        try:
+            parsed = urlsplit(value)
+        except ValueError:
+            parsed = None
+        if parsed is not None and parsed.scheme and parsed.netloc:
+            host_only = parsed.netloc.rsplit("@", 1)[-1]
+            value = f"{parsed.scheme}://{host_only}{parsed.path}"
         else:
             value = value.split("?", 1)[0].split("#", 1)[0]
     cleaned = "".join(ch for ch in value if ord(ch) >= 0x20 and ord(ch) != 0x7F and ch not in "<>")
@@ -326,14 +334,24 @@ def _record_csrf_blocked_audit(
         if not state or (now - state["window_start"]) >= window_secs:
             if state and state.get("suppressed_count", 0) > 0:
                 summary_to_log = int(state["suppressed_count"])
-            _csrf_audit_tracker[client_ip] = {
-                "window_start": now,
-                "logged_count": 1,
-                "suppressed_count": 0,
-            }
+            # Plan 299 (T-1.4): account the first event of a new per-IP window
+            # honestly — when the global burst limit is already exhausted the event
+            # is suppressed (logged_count=0, suppressed_count=1), never recorded
+            # as logged while should_log stays False.
             if _csrf_global_count < global_burst_limit:
                 _csrf_global_count += 1
+                _csrf_audit_tracker[client_ip] = {
+                    "window_start": now,
+                    "logged_count": 1,
+                    "suppressed_count": 0,
+                }
                 should_log = True
+            else:
+                _csrf_audit_tracker[client_ip] = {
+                    "window_start": now,
+                    "logged_count": 0,
+                    "suppressed_count": 1,
+                }
         else:
             if state["logged_count"] < burst_limit:
                 state["logged_count"] += 1
@@ -351,11 +369,15 @@ def _record_csrf_blocked_audit(
             "from evicted tracker entries due to global burst limit."
         )
 
+    # Plan 299 (T-1.4): never log the raw request path — sanitize control chars and
+    # Slack mrkdwn angle brackets out of the audited action string.
+    safe_action = f"{request.method.upper()} {_sanitize_csrf_header_value(request.url.path, max_len=160)}"
+
     for ev_ip, ev_count in evicted_summaries:
         log_audit_event(
             event_type="ADMIN_CSRF_BLOCKED",
             actor={"type": "api_client", "id": ev_ip},
-            action=f"{request.method.upper()} {request.url.path}",
+            action=safe_action,
             target="/api/*",
             details={
                 "reason": "csrf_burst_summary_evicted",
@@ -371,7 +393,7 @@ def _record_csrf_blocked_audit(
         log_audit_event(
             event_type="ADMIN_CSRF_BLOCKED",
             actor={"type": "api_client", "id": client_ip},
-            action=f"{request.method.upper()} {request.url.path}",
+            action=safe_action,
             target="/api/*",
             details={
                 "reason": "csrf_burst_summary_rollover",
@@ -386,7 +408,7 @@ def _record_csrf_blocked_audit(
         log_audit_event(
             event_type="ADMIN_CSRF_BLOCKED",
             actor={"type": "api_client", "id": client_ip},
-            action=f"{request.method.upper()} {request.url.path}",
+            action=safe_action,
             target="/api/*",
             details={
                 "reason": reason,
@@ -435,16 +457,26 @@ def verify_admin_request_origin(request: Request) -> None:
     if origin:
         if origin.lower() == "null":
             _reject_cross_origin(request, "null_origin", sec_fetch_site, origin, referer)
-        parsed = urlsplit(origin)
-        if parsed.scheme.lower() not in {"http", "https"}:
+        # Plan 299 (T-1.4): urlsplit raises ValueError on malformed IPv6 authorities
+        # (e.g. "https://[::1"); reject as a host mismatch (403 + audit), never a 500.
+        try:
+            parsed = urlsplit(origin)
+        except ValueError:
+            parsed = None
+        if parsed is None or parsed.scheme.lower() not in {"http", "https"}:
             _reject_cross_origin(request, "origin_host_mismatch", sec_fetch_site, origin, referer)
-        normalized = _normalize_host_authority(parsed.netloc, parsed.scheme)
-        if normalized is None or normalized not in expected_hosts:
-            _reject_cross_origin(request, "origin_host_mismatch", sec_fetch_site, origin, referer)
+        else:
+            normalized = _normalize_host_authority(parsed.netloc, parsed.scheme)
+            if normalized is None or normalized not in expected_hosts:
+                _reject_cross_origin(request, "origin_host_mismatch", sec_fetch_site, origin, referer)
     elif referer:
-        parsed = urlsplit(referer)
-        if parsed.scheme.lower() not in {"http", "https"}:
+        try:
+            parsed = urlsplit(referer)
+        except ValueError:
+            parsed = None
+        if parsed is None or parsed.scheme.lower() not in {"http", "https"}:
             _reject_cross_origin(request, "referer_host_mismatch", sec_fetch_site, origin, referer)
-        normalized = _normalize_host_authority(parsed.netloc, parsed.scheme)
-        if normalized is None or normalized not in expected_hosts:
-            _reject_cross_origin(request, "referer_host_mismatch", sec_fetch_site, origin, referer)
+        else:
+            normalized = _normalize_host_authority(parsed.netloc, parsed.scheme)
+            if normalized is None or normalized not in expected_hosts:
+                _reject_cross_origin(request, "referer_host_mismatch", sec_fetch_site, origin, referer)

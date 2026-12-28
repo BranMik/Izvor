@@ -363,7 +363,21 @@ class ContextPrepStage:
         file_name_for_ctx: str | None = None
         if ctx.file_context:
             auth_agents = ctx.file_context.get("authorized_agents")
-            is_agent_auth = auth_agents is None or ctx.agent_key in auth_agents
+            # Plan 299 (T-1.3): compare canonical internal keys on both sides so
+            # display-name aliases cannot bypass or wrongly trigger the file ACL.
+            from pipeline.entity_resolver import entity_resolver
+
+            canon_agent_key = entity_resolver.resolve_internal_key(str(ctx.agent_key)) or str(ctx.agent_key)
+            canon_auth_agents = (
+                {entity_resolver.resolve_internal_key(str(a)) or str(a) for a in auth_agents}
+                if auth_agents is not None
+                else None
+            )
+            is_agent_auth = (
+                auth_agents is None
+                or ctx.agent_key in auth_agents
+                or canon_agent_key in canon_auth_agents
+            )
             file_name_for_ctx = ctx.file_context.get("file_name", "unknown")
             file_req_skill = ctx.file_context.get("required_skill")
             if not file_req_skill:

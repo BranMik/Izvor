@@ -249,7 +249,20 @@ def build_llm_messages(
         content = file_context.get("content", "")
         size = file_context.get("size", 0)
 
-        is_agent_authorized = authorized_agents is None or agent_key in authorized_agents
+        # Plan 299 (T-1.3): compare canonical internal keys on both sides — stored
+        # authorized_agents are canonicalized at set_file_context time, and the
+        # incoming agent_key may be a display-name alias.
+        canon_agent_key = entity_resolver.resolve_internal_key(str(agent_key)) or str(agent_key)
+        canon_authorized_agents = (
+            {entity_resolver.resolve_internal_key(str(a)) or str(a) for a in authorized_agents}
+            if authorized_agents is not None
+            else None
+        )
+        is_agent_authorized = (
+            authorized_agents is None
+            or agent_key in authorized_agents
+            or canon_agent_key in canon_authorized_agents
+        )
         agent_skills = agent_cfg.get("skills") or []
         has_skill = (required_skill in agent_skills) if required_skill else True
 

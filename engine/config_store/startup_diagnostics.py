@@ -30,6 +30,9 @@ _ENV_REF_RE = re.compile(r"^\$\{[A-Za-z_][A-Za-z0-9_]*\}$")
 # extent is determined by a brace-aware scan so unclosed (syntax-broken) blocks are still redacted.
 _BLOCK_START_RE = re.compile(r'"(?:headers|env)"\s*:\s*\{')
 _JSON_PAIR_RE = re.compile(r'("(?:[^"\\]|\\.)*")\s*:\s*("(?:[^"\\]|\\.)*")')
+# Plan 299 (T-1.5): matches a trailing UNCLOSED "key": "value pair (value missing its
+# closing quote because the JSON was truncated) anchored at the end of the block slice.
+_UNCLOSED_JSON_PAIR_RE = re.compile(r'("(?:[^"\\]|\\.)*")\s*:\s*"([^"\r\n]*)\Z')
 
 
 def _redact_pair_in_block(block: str) -> str:
@@ -42,7 +45,17 @@ def _redact_pair_in_block(block: str) -> str:
             return pair.group(0)
         return f'{key}: "[REDACTED]"'
 
-    return _JSON_PAIR_RE.sub(_repl, block)
+    redacted = _JSON_PAIR_RE.sub(_repl, block)
+
+    # Plan 299 (T-1.5): second pass for a truncated trailing pair whose value lost its
+    # closing quote — still a literal secret and must not leak into the archive.
+    def _repl_unclosed(pair: re.Match[str]) -> str:
+        key, val = pair.group(1), pair.group(2)
+        if _ENV_REF_RE.match(val):
+            return pair.group(0)
+        return f'{key}: "[REDACTED]"'
+
+    return _UNCLOSED_JSON_PAIR_RE.sub(_repl_unclosed, redacted)
 
 
 def _scan_block_end(text: str, i: int, depth: int) -> int:

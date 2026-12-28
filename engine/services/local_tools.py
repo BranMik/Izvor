@@ -250,10 +250,34 @@ def read_document(
     if authorized_agents is not None:
         actor_id = principal.id if hasattr(principal, "id") else str(principal)
         actor_kind = getattr(principal, "kind", "agent")
-        if actor_kind != "system" and actor_id != "system" and actor_id not in authorized_agents:
-            return json.dumps(
-                {"error": f"Permission denied: Agent '{actor_id}' is not authorized to access document '{rel_path}'."}
-            )
+        if actor_kind != "system" and actor_id != "system":
+            # Plan 299 (T-1.3): compare canonical internal keys on both sides so
+            # display-name aliases in authorized_agents cannot bypass (or wrongly
+            # trigger) the per-file ACL, then audit the denial as a security event.
+            from pipeline.entity_resolver import entity_resolver
+
+            canon_actor = entity_resolver.resolve_internal_key(str(actor_id)) or str(actor_id)
+            canon_allowed = {
+                entity_resolver.resolve_internal_key(str(a)) or str(a) for a in authorized_agents
+            }
+            if actor_id not in authorized_agents and canon_actor not in canon_allowed:
+                from services.audit_logger import log_audit_event
+
+                log_audit_event(
+                    event_type="SECURITY_POLICY_VIOLATION",
+                    actor={"type": actor_kind, "id": actor_id},
+                    action="read_document",
+                    target=f"document:{rel_path}",
+                    details={
+                        "reason": "per_file_acl_denied",
+                        "authorized_agents": sorted(str(a) for a in authorized_agents),
+                    },
+                    severity="CRITICAL",
+                    status="BLOCKED",
+                )
+                return json.dumps(
+                    {"error": f"Permission denied: Agent '{actor_id}' is not authorized to access document '{rel_path}'."}
+                )
 
     from config_store.system_settings import (
         get_max_file_size_bytes,

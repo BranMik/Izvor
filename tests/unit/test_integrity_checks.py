@@ -1082,6 +1082,36 @@ class TestDA1_17ArchiveRedaction:
         assert archived is not None
         assert archived.read_bytes() == raw
 
+    def test_t1_5_truncated_unclosed_headers_value_redacted(self, tmp_path):
+        """Plan 299 (T-1.5) negative: a truncated JSON archive whose headers block ends mid-value
+        (the literal secret lost its closing quote) must still be redacted — the unclosed
+        trailing pair can no longer leak the raw secret into data/invalid_settings/."""
+        invalid_dir = tmp_path / "invalid_settings"
+        mgr = StartupDiagnosticsManager(
+            invalid_settings_dir=invalid_dir,
+            warnings_file=tmp_path / "warnings.md",
+        )
+        src = tmp_path / "system_settings.json"
+        raw = b'{"mcp_servers": {"s": {"headers": {"X-API-Key": "raw-secret-12345'
+        src.write_bytes(raw)
+
+        archived = mgr.archive_file(src, reason="broken_json")
+        assert archived is not None
+        text = archived.read_text(encoding="utf-8")
+
+        assert "raw-secret-12345" not in text
+        assert '"X-API-Key": "[REDACTED]"' in text
+
+        # Positive control: an unclosed pure ${ENV_VAR} ref is preserved, not redacted.
+        src2 = tmp_path / "system_settings2.json"
+        raw2 = b'{"mcp_servers": {"s": {"headers": {"X-API-Key": "${MCP_API_KEY}'
+        src2.write_bytes(raw2)
+        archived2 = mgr.archive_file(src2, reason="broken_json")
+        assert archived2 is not None
+        text2 = archived2.read_text(encoding="utf-8")
+        assert "${MCP_API_KEY}" in text2
+        assert "[REDACTED]" not in text2
+
 
 
 

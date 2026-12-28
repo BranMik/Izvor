@@ -444,6 +444,7 @@ class ToolLoopRunner:
                         )
                     cached_evidence = None
                     doc_authorized_agents: set[str] | None = None
+                    req_rel_path: str = ""
 
                     from core.domain import ToolPrincipal
 
@@ -635,6 +636,31 @@ class ToolLoopRunner:
                                 tool_result = cached_evidence.result
                                 logger.info(
                                     f"[EVIDENCE] Reusing cached round evidence for tool '{fn_name}' from agent {cached_evidence.agent_key} in {ctx.input.channel_id}:{ctx.input.thread_ts}"
+                                )
+                            elif is_doc_acl_denied:
+                                # Plan 299 (T-1.3): per-file ACL denial short-circuits BEFORE
+                                # dispatch — emit exactly one SECURITY_POLICY_VIOLATION audit
+                                # event here (read_document is never invoked, so it cannot
+                                # double-emit) and return the standard permission-denied
+                                # payload without registering HITL.
+                                from services.audit_logger import log_audit_event_async
+
+                                await log_audit_event_async(
+                                    event_type="SECURITY_POLICY_VIOLATION",
+                                    actor={"type": "agent", "id": ctx.agent_key},
+                                    action="read_document",
+                                    target=f"document:{req_rel_path}",
+                                    details={"reason": "per_file_acl_denied"},
+                                    severity="CRITICAL",
+                                    status="BLOCKED",
+                                )
+                                tool_result = json.dumps(
+                                    {
+                                        "error": (
+                                            f"Permission denied: Agent '{ctx.agent_key}' is not authorized "
+                                            f"to access document '{req_rel_path}'."
+                                        )
+                                    }
                                 )
                             else:
                                 if custom_tool_executor is not None and custom_tool_executor is not execute_local_tool:

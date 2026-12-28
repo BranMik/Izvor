@@ -209,7 +209,14 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
                 if isinstance(file_ctx, dict) and file_ctx.get("authorized_agents") is not None:
                     req_rel_path = str(exec_fn_args.get("rel_path", "") or "") if isinstance(exec_fn_args, dict) else ""
                     if is_same_resource_document(req_rel_path, file_ctx):
-                        doc_authorized_agents = set(file_ctx["authorized_agents"])
+                        # Plan 299 (T-1.3): canonicalize at ingress so the per-file ACL
+                        # comparison in read_document is like-for-like internal keys.
+                        from pipeline.entity_resolver import entity_resolver
+
+                        doc_authorized_agents = {
+                            entity_resolver.resolve_internal_key(str(a)) or str(a)
+                            for a in file_ctx["authorized_agents"]
+                        }
             tool_result = await skill_registry.execute_tool_async(
                 fn_name,
                 exec_fn_args,

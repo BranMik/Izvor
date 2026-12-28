@@ -75,11 +75,25 @@ _CREDENTIAL_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # (R3-4 / DEEP-324: the negative lookahead also excludes a pure ${ENV_VAR} placeholder value
     # terminated by the same quote as \4, so "api_key": "${MCP_API_KEY}" is preserved instead of
     # being clobbered with [REDACTED_CREDENTIAL]; mixed values like "${FOO}extra" still redact.)
+    # (Plan 299 / T-1.5: the generic matcher is split into two zero-backtracking patterns so
+    # quoted values may contain spaces, truncated unclosed quoted values still redact at
+    # EOL/EOF, and unquoted ${VAR}secret concatenations can no longer bypass via the
+    # end-of-token-anchored ${ENV_VAR} lookahead.)
+    # 1. Quoted value (closed, or truncated at EOL/EOF — spaces allowed inside the value):
     (
         re.compile(
-            r"""(?i)(["']?)\b([A-Za-z0-9_]*(?:password|passwd|secret|api_key|access_token|client_secret|auth_token))\1\s*([:=])\s*(["']?)(?!\[REDACTED_|\$\{[A-Za-z_][A-Za-z0-9_]*\}\4)([^\s"']{6,})\4"""
+            r"""(?i)(["']?)\b([A-Za-z0-9_]*(?:password|passwd|secret|api_key|access_token|client_secret|auth_token))\1\s*([:=])\s*(["'])(?!\[REDACTED_|\$\{[A-Za-z_][A-Za-z0-9_]*\}\4)([^"'\r\n]{6,})(\4|(?=$|\r|\n))"""
         ),
         r"""\1\2\1\3 \4[REDACTED_CREDENTIAL]\4""",
+    ),
+    # 2. Unquoted value (the ${ENV_VAR} lookahead requires an end-of-token boundary —
+    # end-of-string or a delimiter — so pure refs are preserved while ${VAR}secret
+    # concatenations redact; } is allowed inside the value so the concat matches fully):
+    (
+        re.compile(
+            r"""(?i)(["']?)\b([A-Za-z0-9_]*(?:password|passwd|secret|api_key|access_token|client_secret|auth_token))\1\s*([:=])\s*(?!["']|\[REDACTED_|\$\{[A-Za-z_][A-Za-z0-9_]*\}(?=$|[\s,;}\]"']))([^\s"',;\]]{6,})"""
+        ),
+        r"""\1\2\1\3 [REDACTED_CREDENTIAL]""",
     ),
 ]
 

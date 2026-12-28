@@ -94,9 +94,15 @@ class TurnFinalizer:
         final_text = content or ctx.output.final_text or ""
         mapping = getattr(ctx, "turn_token_mapping", None)
         if final_text and mapping:
+            # Plan 299 (T-1.2): unmask only in strict privacy mode (matching
+            # hitl_actions.py). In non-strict mode, secret placeholders minted by
+            # outbound MCP mask_secrets_only must never be restored to plaintext
+            # in agent-facing Slack messages.
+            from config_store.system_settings import system_settings_manager
             from services.security.pii_masker import pii_masker
 
-            final_text = pii_masker.unmask(final_text, mapping)
+            if system_settings_manager.is_strict_privacy_mode_enabled():
+                final_text = pii_masker.unmask(final_text, mapping)
         ctx.output.final_text = final_text
 
     def resolve_synthesis_timeout(self) -> float:

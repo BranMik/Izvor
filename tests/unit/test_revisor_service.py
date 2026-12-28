@@ -1473,3 +1473,52 @@ def test_t1_2_revisor_respects_file_context_and_evidence_allowed_agents():
     finally:
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
+
+
+def test_t1_1_revisor_skips_fail_closed_file_context():
+    """Plan 299 (T-1.1) boundary: _collect_ground_truth_evidence must NOT treat a fail-closed
+    screening placeholder as verified DOCUMENT/RAG evidence — the raw file content was never
+    verified, so has_verified_evidence stays False and the placeholder is omitted. A normally
+    screened file context (positive control) is still included."""
+    from orchestration.revisor_service import _collect_ground_truth_evidence
+    from services.security.guardrail import FAIL_CLOSED_TOOL_OUTPUT_PLACEHOLDER
+
+    channel_id = "C_REVISOR_FAILCLOSED"
+    thread_ts = "99999.0301"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    try:
+        # Fail-closed file context: placeholder content must be skipped as evidence.
+        thread_state_manager.set_file_context(
+            channel_id,
+            thread_ts,
+            {
+                "file_name": "outage.txt",
+                "content": FAIL_CLOSED_TOOL_OUTPUT_PLACEHOLDER,
+                "size": 30,
+                "screening_method": "fail_closed",
+            },
+        )
+        ctx_fc = TurnContext(channel_id=channel_id, thread_ts=thread_ts, raw_text="check", is_bot_trigger=True)
+        ctx_fc.agent_key = "agent-10001"
+        ev_fc, has_fc = _collect_ground_truth_evidence(ctx_fc)
+        assert has_fc is False
+        assert FAIL_CLOSED_TOOL_OUTPUT_PLACEHOLDER not in ev_fc
+
+        # Positive control: same file with a completed (non-fail-closed) screening is evidence.
+        thread_state_manager.set_file_context(
+            channel_id,
+            thread_ts,
+            {
+                "file_name": "outage.txt",
+                "content": "Quarterly roadmap looks solid.",
+                "size": 30,
+                "screening_method": "heuristic",
+            },
+        )
+        ctx_ok = TurnContext(channel_id=channel_id, thread_ts=thread_ts, raw_text="check", is_bot_trigger=True)
+        ctx_ok.agent_key = "agent-10001"
+        ev_ok, has_ok = _collect_ground_truth_evidence(ctx_ok)
+        assert has_ok is True
+        assert "Quarterly roadmap looks solid." in ev_ok
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)

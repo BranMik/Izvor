@@ -768,10 +768,17 @@ class ValidationStage:
                 )
                 required_skill = file_action
 
+                # Plan 299 (T-1.3): canonicalize authorized_agents to internal keys so
+                # display-name aliases (e.g. Slack tags) compare equal to agent_key
+                # everywhere downstream; set_file_context re-canonicalizes as a safety net.
                 if tagged:
-                    authorized_agents = set(tagged)
+                    authorized_agents = {
+                        entity_resolver.resolve_internal_key(str(a)) or str(a) for a in tagged
+                    }
                 elif ctx.was_explicit_target:
-                    authorized_agents = {ctx.agent_key}
+                    authorized_agents = {
+                        entity_resolver.resolve_internal_key(str(ctx.agent_key)) or str(ctx.agent_key)
+                    }
                 else:
                     authorized_agents = None
 
@@ -826,7 +833,10 @@ class ValidationStage:
                     if dl_res.get("ok"):
                         raw_content = str(dl_res.get("content", "") or "")
                         screening_method: str | None = None
-                        if raw_content and not raw_content.startswith(("[Error", "[No attached file")):
+                        # Plan 299 (T-1.1): screen unconditionally — an attacker-controlled file
+                        # starting with "[Error"/"[No attached file" must NOT bypass guardrail
+                        # screening. Genuine download/read errors take the else: branch below.
+                        if raw_content and raw_content.strip():
                             from services.security.guardrail import guardrail_service
 
                             screening = await guardrail_service.screen_untrusted_tool_output(source_tool, raw_content)

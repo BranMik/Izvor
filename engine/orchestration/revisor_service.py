@@ -311,7 +311,11 @@ def _collect_ground_truth_evidence(ctx: TurnContext) -> tuple[str, bool]:
             is_file_allowed = (
                 norm_auth is None or ctx.agent_key in auth_agents or canon_agent in norm_auth
             )
-            if is_file_allowed:
+            # Plan 299 (T-1.1): a fail-closed screening result replaced the raw file content
+            # with FAIL_CLOSED_TOOL_OUTPUT_PLACEHOLDER — it is NOT verified DOCUMENT/RAG
+            # evidence and must never be injected as ground truth.
+            is_fail_closed_placeholder = file_ctx.get("screening_method") == "fail_closed"
+            if is_file_allowed and not is_fail_closed_placeholder:
                 f_name = (
                     file_ctx.get("file_name")
                     or file_ctx.get("filename")
