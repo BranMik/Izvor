@@ -43,6 +43,8 @@ Control how many debate cycles take place before synthesis, and slice conversati
 
 > [!IMPORTANT]
 > To prevent adversarial prompt injection from escalating debate costs or locking a thread in an infinite loop, `/rounds` directives require explicit slash syntax (`origin: "slash"`). When `/history N` slices earlier messages, Izvor automatically injects the Scribe's `<episodic_thread_summary>` so historical context is preserved.
+>
+> **`/rounds N` on a Stopped Thread**: A standalone `/rounds N` issued after `/stop` does not launch a fresh discussion — it persists the new round count, posts a confirmation, and halts while preserving the pending `stop_snapshot` (the thread remains in its stopped state). A subsequent `/continue` honors the new round count (a live post-stop `/rounds` value wins over the pre-stop snapshotted rounds). Combined forms like `/rounds 3 /continue` resume immediately with the new count.
 
 ---
 
@@ -74,6 +76,8 @@ Workspace administrators (`SLACK_ADMIN_USER_IDS`) can grant or revoke tool capab
 
 > [!CAUTION]
 > Governed declaratively by `requires_admin: true` in `SKILL.md` frontmatter and enforced centrally in [`orchestration/stages/directive_handlers.py`](file:///engine/orchestration/stages/directive_handlers.py), `/grant_skill`, `/grant_skill_for_all`, `/revoke_skill_for_all`, `/revoke_constraint`, `/select_workflow`, `/create_workflow_fixed`, `/forget_thread`, and disabling constraints via `=off` require **Slack Workspace Admin** privileges (`is_slack_admin(user_id)`) AND explicit slash invocation (`origin: "slash"`). Unauthorized attempts are rejected and emit an `UNAUTHORIZED_DIRECTIVE_ATTEMPT` security audit log; authorized executions emit `ADMIN_DIRECTIVE_EXECUTED` (plus `GDPR_THREAD_FORGOTTEN` for `/forget_thread`).
+>
+> **Workflow Directives & Pending `/stop` Snapshots**: Workflow-changing directives — `/select_workflow`, `/create_workflow_fixed`, and `/revoke_constraint` targeting the `workflow` constraint — clear any pending `stop_snapshot`, since applying a new workflow (or revoking the workflow override) invalidates the paused discussion's snapshotted queue and workflow state. Use `/continue` before issuing them if you intend to resume the paused debate under its original workflow.
 
 ---
 

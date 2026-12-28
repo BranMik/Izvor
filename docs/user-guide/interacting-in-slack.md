@@ -76,10 +76,11 @@ Let's focus strictly on AWS serverless options; discount on-premise Kubernetes e
 - The next speaker takes your latest reply as the active instruction.
 
 ### 2. Interactive Thread Pauses & Resumption
-A deliberation may automatically pause and wait for human interaction in three scenarios:
+A deliberation may pause and wait for human interaction in four scenarios:
 1. **Clarification Request (`request_user_clarification`)**: If a prompt lacks essential context, an agent can invoke `request_user_clarification` to ask a direct question in Slack and suspend the loop until you reply.
 2. **Human-in-the-Loop (HITL) Tool Approval**: When an agent invokes a mutating tool (such as `write_document` in `document_authoring`), Izvor saves a durable `TurnCheckpoint` ([`services/turn_checkpoint_store.py`](file:///engine/services/turn_checkpoint_store.py)) and renders **Approve** / **Deny** Block Kit buttons. Clicking **Approve** executes the tool and seamlessly resumes the turn and discussion loop.
 3. **Spend Governance Circuit Breaker**: If a thread reaches `circuit_breaker_threshold_usd` (default: `$1.50`), Izvor saves a checkpoint, pauses the debate, and renders a **Continue Sequence** button so you can explicitly authorize additional spend.
+4. **Manual `/stop` → `/continue` (`/resume`) Resumable Pause**: You can halt the debate at any time with `/stop`, which preserves the shared round evidence and persists a resumable `stop_snapshot` (interrupted speaker, remaining queue, rounds, prompt, and file context) in SQLite. Later, `/continue` (or `/resume`) restores that snapshot and resumes from the interrupted speaker; optional trailing text is appended as `[User Continuation Guidance]`. Sending any new normal prompt after `/stop` pivots the thread and clears the snapshot.
 
 ---
 

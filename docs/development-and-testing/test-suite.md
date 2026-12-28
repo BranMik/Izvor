@@ -9,7 +9,7 @@ This document details the test suites, testing practices, and quality assurance 
 Izvor organizes its tests into a clean, 4-tier hierarchy:
 1. **Unit Tests** ([`tests/unit/`](file:///tests/unit)): Fast, isolated component test files verifying models, parsers, policies, security sanitizers, pricing logic, eval framework schemas/scorers, and architectural rules.
 2. **Integration Tests** ([`tests/integration/`](file:///tests/integration)): Multi-component test files verifying SQLite engines, Turn Pipeline lifecycle, Slack interactivity endpoints, RAG Vector DB, HITL checkpoints, and multi-agent loops.
-3. **E2E Behavioral Simulation Harness** ([`tests/e2e/`](file:///tests/e2e)): 28 comprehensive Slack event, WebClient interception, and dialectical scenario simulations (**8** harness modules, executed explicitly via `test_e2e_suite.py` or `tests.e2e.runner`).
+3. **E2E Behavioral Simulation Harness** ([`tests/e2e/`](file:///tests/e2e)): 45 comprehensive Slack event, WebClient interception, and dialectical scenario simulations (`TC-01`–`TC-45`, **10** harness modules, executed explicitly via `test_e2e_suite.py` or `tests.e2e.runner`).
 4. **Live AI Evaluation & Rating Suite** ([`tests/evals/`](file:///tests/evals)): Live-LLM & live-embedding quality ratings (1–5 LLM-as-judge rubrics, InternalRevisor precision/recall/F1, RAG Recall@K/MRR/scope isolation, and Guardrail holdout metrics) with cost budget circuit breakers and baseline diffing. See the [AI Evaluation & Rating Suite Guide](eval-suite.md).
 
 ```
@@ -27,7 +27,7 @@ tests/
 │   ├── test_intent_extractor.py               # Unified pre-flight NLP directive & language detection
 │   ├── test_pricing_service.py                # Token cost lookup, price bounds & fail-expensive fallback
 │   ├── test_rate_limiter.py                   # Token bucket / rate limiter tests
-│   └── ...                                    # (74 unit test files total)
+│   └── ...                                    # (83 unit test files total)
 ├── integration/                               # Tier 2: Multi-component & lifecycle integration tests
 │   ├── test_db_migrations.py                  # SQLite PRAGMA user_version numbered MIGRATIONS tests
 │   ├── test_discussion_loop.py                # DiscussionLoop multi-turn routing & continuation tests
@@ -46,14 +46,17 @@ tests/
 │   ├── test_turn_pipeline_di.py               # 5-stage pipeline dependency injection isolation
 │   ├── test_turn_pipeline_hooks.py            # PipelineDeps hooks & telemetry trace recording
 │   ├── test_web_tools_security.py             # PinnedIPTransport DNS rebinding, IPv6/NAT64 & fetch cap
-│   └── ...                                    # (45 integration test files total)
+│   └── ...                                    # (46 integration test files total)
 └── e2e/                                       # Tier 3: Synthetic Slack event & behavioral harness
     ├── conftest.py                            # E2E CLI parser flags (--mock, --hybrid--mocked-llm)
+    ├── guardrail_stub.py                      # Fail-closed guardrail stub for --mock E2E runs
     ├── hybrid_interceptor.py                  # Intercepts outbound WebClient calls & records assertions
     ├── protocol_client.py                     # Synthesizes authentic HMAC-signed Slack Events API POSTs
     ├── runner.py                              # Standalone CLI test runner
-    ├── scenarios.py                           # 28 behavioral scenario specifications
+    ├── scenarios.py                           # 45 behavioral scenario specifications (TC-01–TC-45)
     ├── test_e2e_suite.py                      # Pytest runner wrapper
+    ├── test_guardrail_stub.py                 # Guardrail stub unit tests
+    ├── test_mock_guard.py                     # Fail-closed mock-guard enforcement tests
     ├── workspace_adapter.py                   # In-memory workspace adapter
     └── SLACK_BEHAVIOURAL_TEST_CASES.md        # Comprehensive scenario specifications
 └── evals/                                     # Tier 4: Live AI evaluation & rating suite
@@ -164,7 +167,7 @@ cmd /c .venv\Scripts\python.exe -u -m pytest tests/unit/test_code_hygiene.py tes
 
 ## 🛡️ Testing Conventions & Principles
 
-1. **Deterministic Mocking, Fail-Closed LLM Guard & `InMemoryWorkspaceAdapter`**: Real LLM API calls and Slack HTTP calls must never be executed in standard unit/integration tests. [`tests/conftest.py`](file:///tests/conftest.py) enforces both a fail-closed `_UnmockedSlackClientGuard` and `guard_unmocked_llm_calls_for_tests` (via `configure_default_llm_guard` in [`llm_utils.py`](file:///engine/core/llm_utils.py)), failing any test that triggers an unmocked `litellm.acompletion` or `litellm.aembedding` call even behind `try/except` fallbacks. Its `make_mock_acompletion()` helper automatically intercepts system-agent prompts (`Language_Detector`, `Intent_Extractor`, `InternalRevisor`, and `Discussion_Scribe_Live` / `Discussion_Scribe_Conclusion`), and router/orchestration integration suites stub `trigger_thread_notes_update` in autouse fixtures to prevent background Scribe races. Use [`InMemoryWorkspaceAdapter`](file:///engine/adapters/slack/workspace_adapter.py), [`PipelineDeps`](file:///engine/orchestration/protocols.py), `configure_llm_completion_fn(...)`, `configure_intent_extractor(...)` (e.g. `noop_intent_extractor`), and `conftest.py` stubs.
+1. **Deterministic Mocking, Fail-Closed LLM Guard & `InMemoryWorkspaceAdapter`**: Real LLM API calls and Slack HTTP calls must never be executed in standard unit/integration tests. [`tests/conftest.py`](file:///tests/conftest.py) enforces both a fail-closed `_UnmockedSlackClientGuard` and `guard_unmocked_llm_calls_for_tests` (via `configure_default_llm_guard` in [`llm_utils.py`](file:///engine/core/llm_utils.py)), failing any test that triggers an unmocked `litellm.acompletion` or `litellm.aembedding` call even behind `try/except` fallbacks. The fail-closed LLM guard scope is shared via [`tests/_llm_guard_helper.py`](file:///tests/_llm_guard_helper.py), wired into both [`tests/conftest.py`](file:///tests/conftest.py) and [`tests/e2e/conftest.py`](file:///tests/e2e/conftest.py) so `--mock` E2E runs remain fail-closed. Live eval runs execute inside `eval_isolation()` ([`tests/evals/isolation.py`](file:///tests/evals/isolation.py)), whose try/finally teardown restores the exact pre-entry `env_provider`, `embeddings_fn`, and `default_llm_guard` on every exit path. Its `make_mock_acompletion()` helper automatically intercepts system-agent prompts (`Language_Detector`, `Intent_Extractor`, `InternalRevisor`, and `Discussion_Scribe_Live` / `Discussion_Scribe_Conclusion`), and router/orchestration integration suites stub `trigger_thread_notes_update` in autouse fixtures to prevent background Scribe races. Use [`InMemoryWorkspaceAdapter`](file:///engine/adapters/slack/workspace_adapter.py), [`PipelineDeps`](file:///engine/orchestration/protocols.py), `configure_llm_completion_fn(...)`, `configure_intent_extractor(...)` (e.g. `noop_intent_extractor`), and `conftest.py` stubs.
 2. **Scoped Presidio NER (`@pytest.mark.presidio`)**: Heavy spaCy/Presidio NER initialization (`en_core_web_md`) is disabled by default on the global `pii_masker` singleton during unit/integration tests (running deterministic regex scrubbing in `<0.1ms`). Tests exercising real Presidio NER on the singleton must be marked `@pytest.mark.presidio`.
 3. **Generation Divergence Tests**: Concurrency tests must verify that incrementing thread generation aborts ongoing background tasks without dangling coroutines.
 4. **Clean Fixture Teardown**: Async tests using `ThreadStateManager`, `TurnTraceRecorder`, or SQLite connections must cleanly close background worker coroutines and reset database connections upon teardown.

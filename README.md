@@ -85,11 +85,11 @@ https://github.com/user-attachments/assets/53767391-790a-4f28-ba39-7cfc34ef92cc
 
 ## 3. Architecture Overview
 
-Izvor is structured around a **3-Pillar Physical Layout** ([paths.py](engine/core/paths.py)) and a strict **5-Tier Unidirectional DAG Architecture** (`155` Python files across `11` engine packages):
+Izvor is structured around a **3-Pillar Physical Layout** ([paths.py](engine/core/paths.py)) and a strict **5-Tier Unidirectional DAG Architecture** (`167` Python files across `11` engine packages):
 
 1. **`config/` (Implementer Configuration Pillar)**: Shipped OOB agent defaults ([agent_settings.json](config/settings/agent_settings.json)), gitignored local overlay (`config/settings/agent_settings_custom.json`), system settings ([system_settings.json](config/settings/system_settings.json)), 17 persona Markdown prompts (`config/personas/`), agent tool skills (`config/skills/`, 4 OOB), custom workflows (`config/workflows/`), and RAG documents (`config/rag_knowledge/`).
 2. **`engine/` (Immutable Core Engine Pillar)**: Python modules across 5 DAG tiers enforced by AST checks in [test_architecture_layers.py](tests/unit/test_architecture_layers.py):
-   - **Tier 1 (`engine/core/`)**: Zero-upward-import foundation (`database.py`, `domain.py`, `models.py`, `paths.py`, `llm_utils.py`, `slack_security.py`, `logging_filters.py`).
+   - **Tier 1 (`engine/core/`)**: Zero-upward-import foundation (`database.py`, `domain.py`, `models.py`, `paths.py`, `llm_utils.py`, `slack_security.py`, `logging_filters.py`, `thread_locks.py`).
    - **Tier 1.5 (`engine/config_store/`)**: Single-Source-of-Truth config & preset persistence (`WorkflowManager`, `AgentSettingsManager`, `SystemSettingsManager`, `AppSettingsManager`, `JsonSettingsStore`, `ConfigIntegrityValidator`, `StartupDiagnosticsManager`).
    - **Tier 2 (`engine/services/`, `engine/skills/`, `engine/nlp/`, `engine/prompts/`, `engine/pipeline/`)**: Directive parsing, Sandwich/Scatter-Gather routing, hybrid RAG (`LanceDB` + `Tantivy` BM25), MCP client manager, PII masking, HITL, pricing, audit logging, `ReadinessRegistry` (`readiness.py`), Prometheus metrics (`metrics.py`), loop-aware telemetry batch flusher (`telemetry.py`), and `ThreadSkillsManager`.
    - **Tier 3 (`engine/orchestration/`, `engine/agents/`)**: `DiscussionLoop`, the 5-stage `TurnPipeline` (`ValidationStage`, `ResolutionStage`, `ContextPrepStage`,`ExecutionStage`,`PostRecordStage`), `ThreadStateManager`, `RevisorService`, `AppIntegrityValidator`, and background support agents (`ThreadNotesAgent`, `UsageAgent`).

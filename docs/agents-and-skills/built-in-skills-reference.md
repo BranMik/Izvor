@@ -81,6 +81,7 @@ This document provides a complete reference guide for all **28 platform skills a
 - **Location**: [`skills/rounds/SKILL.md`](file:///engine/skills/builtin/rounds/SKILL.md)
 - **Bounds**: Clamped between `1` and `5` rounds. System enforces a global maximum limit of `MAX_DISCUSSION_TURNS = 20`.
 - **Privilege Boundary**: Must have `origin: "slash"` (cannot be activated by inferred conversational text).
+- **Stopped-Thread Behavior**: A standalone `/rounds N` issued on a `/stop`-ped thread persists the new round count, posts a "Rounds Updated" confirmation, and halts while preserving the pending `stop_snapshot` (the thread keeps its stopped `status='completed'` state) — so a subsequent `/continue` resumes the paused discussion honoring the new round count (a live post-stop `/rounds` value wins over the pre-stop snapshotted rounds). Combined forms like `/rounds 3 /continue` resume immediately with the new count instead of halting.
 
 ### `first`
 - **Location**: [`skills/first/SKILL.md`](file:///engine/skills/builtin/first/SKILL.md)
@@ -111,6 +112,7 @@ This document provides a complete reference guide for all **28 platform skills a
 - **Location**: [`skills/select_workflow/SKILL.md`](file:///engine/skills/builtin/select_workflow/SKILL.md)
 - **Triggers**: `/select_workflow`, `/select-workflow`, `/workflow`
 - **Behavior & Privilege Boundary**: Applies a workflow preset strictly to the current Slack thread via a `thread_override` snapshot (never mutating App Home / `agent_settings` / `agent_state.json`). Supports standalone (confirm & halt) and inline (confirm & continue) usage, plus reset via `off|default|reset|clear|none`. Requires both `origin: "slash"` and **Slack Workspace Admin** membership.
+- **Stop-Snapshot Interaction**: Switching or resetting the thread workflow mutates thread topology, so it clears any pending `/stop` `stop_snapshot` (the paused queue and workflow state are invalidated). The same applies to `/create_workflow_fixed` and to `/revoke_constraint workflow` — issue `/continue` first if you intend to resume the paused debate under its original workflow.
 
 ### `create_workflow_fixed`
 - **Location**: [`skills/create_workflow_fixed/SKILL.md`](file:///engine/skills/builtin/create_workflow_fixed/SKILL.md)
