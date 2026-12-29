@@ -421,7 +421,7 @@ async def test_t43_mid_download_stop_continue_preserves_interrupted_speaker() ->
     speaker is genuinely queued — a single-agent mention overwrites remaining_agents to empty
     and made the previous 'spoken == []' assertion vacuous."""
     ch, ts = "C_T43_DL", "4300.0001"
-    thread_state_manager.set_language(ch, ts, "English")  # skip language-detection LLM path
+    thread_state_manager.set_language(ch, ts, "English")
     _seed_thread(
         ch, ts, remaining=["agent-10001", "agent-10003"], rounds=1, with_workflow_snapshot=False
     )
@@ -439,6 +439,9 @@ async def test_t43_mid_download_stop_continue_preserves_interrupted_speaker() ->
 
     cap = _FlowCapture()
     cap.install({"agent-10001": "Analyzed the report.", "agent-10003": "Third speaker."})
+    # Plan 305: per-turn language evaluation runs on the substantive prompt — pin
+    # detected_language via the intent extractor stub so no fallback LLM call is attempted.
+    configure_intent_extractor(AsyncMock(return_value=ExtractedIntent(detected_language="English")))
 
     pipeline = TurnPipeline(files_fetcher=files_fetcher, download_file_fn=blocking_download)
     ctx = TurnContext(
@@ -547,7 +550,7 @@ async def test_plan303_stop_during_post_send_pause_does_not_requeue_or_clobber_p
     with "_⏹️ Stopped._" / "_⏹️ Superseded by a newer message._" (intermediate_msg_ts
     cleared). /continue then runs each of the 3 panel speakers exactly once."""
     ch, ts = "C_P303_PAUSE", "4700.0001"
-    thread_state_manager.set_language(ch, ts, "English")  # skip language-detection LLM path
+    thread_state_manager.set_language(ch, ts, "English")
     _seed_thread(
         ch,
         ts,
@@ -564,6 +567,9 @@ async def test_plan303_stop_during_post_send_pause_does_not_requeue_or_clobber_p
             "agent-10008": "Security Architect reply.",
         }
     )
+    # Plan 305: per-turn language evaluation runs on the substantive prompt — pin
+    # detected_language via the intent extractor stub so no fallback LLM call is attempted.
+    configure_intent_extractor(AsyncMock(return_value=ExtractedIntent(detected_language="English")))
 
     update_calls: list[dict] = []
     final_delivered = asyncio.Event()

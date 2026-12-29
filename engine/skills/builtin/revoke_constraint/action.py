@@ -30,7 +30,7 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any] 
     msg = ""
     if not target or target in ("all", "everything"):
         thread_state_manager.revoke_all(channel_id, thread_ts)
-        msg = "🗑️ *Revoked all thread constraints* (word limits, language lock, inclusions, exclusions, and workflow override) for this thread."
+        msg = "🗑️ *Revoked all thread constraints* (word limits, thread language, inclusions, exclusions, and workflow override) for this thread."
     elif target in ("max_words", "max-words", "maxwords"):
         thread_state_manager.clear_max_words(channel_id, thread_ts)
         msg = "🗑️ *Revoked constraint*: `max_words` cleared for this thread."
@@ -51,7 +51,7 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any] 
         msg = "🗑️ *Revoked constraint*: Forced agent inclusions cleared for this thread."
     elif target in ("language", "lang"):
         thread_state_manager.clear_language(channel_id, thread_ts)
-        msg = "🗑️ *Revoked language lock*: Thread language cleared."
+        msg = "🗑️ *Revoked thread language*: Thread language cleared."
     elif target in ("modifiers", "modifier"):
         thread_state_manager.clear_format_modifiers(channel_id, thread_ts)
         msg = "🗑️ *Revoked constraint*: `format_modifiers` cleared for this thread."

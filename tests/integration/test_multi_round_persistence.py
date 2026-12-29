@@ -514,3 +514,160 @@ async def test_off_toggles_execution():
     assert res_sm.get("ok")
     assert thread_state_manager.get_scribe_max_words(channel, thread_ts) is None
 
+
+
+# ==============================================================================
+# Plan 305: persistent multi-day thread retention & dynamic per-turn language
+# ==============================================================================
+
+
+def test_thread_context_and_sessions_survive_1h_ttl_and_lru_eviction():
+    """Plan 305 positive/boundary: 1h TTL and LRU capacity eviction are strictly RAM-only.
+    In-memory tracking and round evidence are evicted, while SQLite thread_sessions
+    (initial_prompt, round_sequence) and thread_context (max_words, language,
+    excluded_agents) remain 100% intact for multi-day retention or /forget_thread."""
+    import time
+
+    from core.database import get_connection, get_db_transaction
+
+    ch, ts = "C_TTL_SURVIVE", "555.003"
+    thread_state_manager.cleanup_thread(ch, ts)
+    try:
+        thread_state_manager.set_max_words(ch, ts, 2)
+        thread_state_manager.set_language(ch, ts, "Croatian")
+        thread_state_manager.set_excluded_agents(ch, ts, ["agent-10011"])
+        thread_state_manager.set_initial_prompt(ch, ts, "Ovo je test")
+        thread_state_manager.set_round_sequence(ch, ts, ["agent-10001", "agent-10002"])
+        thread_state_manager.add_round_evidence(
+            ch, ts, tool_name="web_search", arguments={}, result="evidence", agent_key="agent-10001"
+        )
+        assert thread_state_manager.get_round_evidence(ch, ts) != []
+
+        # Backdate RAM tracking and the DB row by 2 hours
+        old = time.time() - 7200.0
+        thread_state_manager.thread_last_activity[(ch, ts)] = old
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute(
+                "UPDATE thread_sessions SET last_activity = ? WHERE channel_id = ? AND thread_ts = ?",
+                (old, ch, ts),
+            )
+
+        # 1h TTL eviction: RAM tracking + ephemeral evidence evicted
+        evicted = thread_state_manager.cleanup_expired_threads(ttl_seconds=3600.0)
+        assert evicted >= 1
+        assert (ch, ts) not in thread_state_manager.thread_last_activity
+        assert thread_state_manager.get_round_evidence(ch, ts) == []
+
+        # LRU capacity pressure: re-track, then force eviction with max_tracked_threads=0
+        thread_state_manager.configure_capacity(max_tracked_threads=0, ttl_seconds=86400.0)
+        try:
+            thread_state_manager.touch(ch, ts)
+            assert (ch, ts) not in thread_state_manager.thread_last_activity
+        finally:
+            thread_state_manager.reset_capacity()
+
+        # SQLite state remains fully intact through both eviction paths
+        assert thread_state_manager.get_max_words(ch, ts) == 2
+        assert thread_state_manager.get_language(ch, ts) == "Croatian"
+        assert thread_state_manager.get_excluded_agents(ch, ts) == ["agent-10011"]
+        assert thread_state_manager.get_initial_prompt(ch, ts) == "Ovo je test"
+        assert thread_state_manager.get_round_sequence(ch, ts) == ["agent-10001", "agent-10002"]
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT initial_prompt, round_sequence FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?",
+                (ch, ts),
+            ).fetchone()
+            assert row is not None
+            assert row["initial_prompt"] == "Ovo je test"
+    finally:
+        thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_language_updates_across_turns_while_preserving_constraints():
+    """Plan 305 positive: the thread's active language follows every substantive human prompt
+    (Croatian -> English -> German) on immediate follow-up turns, while max_words and other
+    constraints stay intact and the Scribe receives the updated thread language."""
+    from core.models import ExtractedIntent
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+    from orchestration.turn_pipeline import TurnContext, TurnPipeline
+
+    captured_scribe_calls = []
+
+    async def mock_generate_thread_notes(
+        history,
+        is_completed=False,
+        thread_language="English",
+        scribe_max_words=None,
+        scribe_min_words=None,
+        thread_key=None,
+    ):
+        captured_scribe_calls.append({"thread_language": thread_language, "is_completed": is_completed})
+        return "Notes", {"prompt_tokens": 10, "completion_tokens": 10, "total_tokens": 20}
+
+    mock_choice = MagicMock()
+    mock_choice.message.content = "Agent reply."
+    mock_choice.message.tool_calls = None
+    mock_resp = MagicMock(choices=[mock_choice], usage=None)
+
+    def mock_llm_handler(*args, **kwargs):
+        return mock_resp
+
+    configure_llm_completion_fn(make_mock_acompletion(mock_llm_handler))
+    # Non-empty history so the Scribe path actually runs
+    configure_fetch_thread_history(
+        AsyncMock(
+            return_value=[
+                {"role": "user", "content": "Ovo je test"},
+                {"role": "assistant", "content": "Agent reply."},
+            ]
+        )
+    )
+
+    channel, thread_ts = "C_LANG_SWITCH", "555.002"
+    thread_state_manager.cleanup_thread(channel, thread_ts)
+
+    async def _run_turn(raw_text: str, detected_language: str):
+        configure_intent_extractor(
+            AsyncMock(return_value=ExtractedIntent(detected_language=detected_language))
+        )
+        pipeline = TurnPipeline()
+        ctx = TurnContext(
+            channel_id=channel, thread_ts=thread_ts, raw_text=raw_text, user_id="U_ADMIN"
+        )
+        ctx.my_generation = thread_state_manager.get_generation(channel, thread_ts)
+        await pipeline.run(ctx)
+        return ctx
+
+    try:
+        with patch(
+            "agents.thread_notes_agent.generate_thread_notes", side_effect=mock_generate_thread_notes
+        ):
+            # Turn 1: Croatian prompt with /max_words 2
+            ctx1 = await _run_turn("/[Innovator] Ovo je test /max_words 2", "Croatian")
+            assert thread_state_manager.get_language(channel, thread_ts) == "Croatian"
+            assert ctx1.thread_language == "Croatian"
+            assert thread_state_manager.get_max_words(channel, thread_ts) == 2
+
+            # Turn 2 (immediate, no 1h wait): English follow-up updates the language while
+            # max_words and other constraints are preserved
+            ctx2 = await _run_turn("/next-round Give me one more", "English")
+            assert thread_state_manager.get_language(channel, thread_ts) == "English"
+            assert ctx2.thread_language == "English"
+            assert thread_state_manager.get_max_words(channel, thread_ts) == 2
+
+            # Scribe receives the updated thread language
+            from agents.thread_notes_agent import update_notes_for_thread
+
+            await update_notes_for_thread(channel, thread_ts, is_completed=False)
+            assert captured_scribe_calls, "scribe never ran"
+            assert captured_scribe_calls[-1]["thread_language"] == "English"
+
+            # Turn 3: German prompt switches the language again, constraints still intact
+            ctx3 = await _run_turn("/next-round Bitte gib mir noch einen", "German")
+            assert thread_state_manager.get_language(channel, thread_ts) == "German"
+            assert ctx3.thread_language == "German"
+            assert thread_state_manager.get_max_words(channel, thread_ts) == 2
+    finally:
+        reset_intent_extractor()
+        thread_state_manager.cleanup_thread(channel, thread_ts)

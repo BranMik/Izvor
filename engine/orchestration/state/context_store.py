@@ -20,7 +20,7 @@ def _safe_json(obj: Any) -> str:
 
 
 class ThreadContextStore:
-    """Manages thread-level contextual constraints (history limits, word limits, language locks, and file attachments) using pure SQLite state."""
+    """Manages thread-level contextual constraints (history limits, word limits, active thread language, and file attachments) using pure SQLite state."""
 
     def __init__(self) -> None:
         pass
@@ -224,17 +224,17 @@ class ThreadContextStore:
         self._update_fields(channel_id, thread_ts, scribe_min_words=None)
 
     def get_language(self, channel_id: str, thread_ts: str) -> str | None:
-        """Returns the locked language for this thread, if any."""
+        """Returns the active thread language for this thread, if any."""
         row = self._get_row(channel_id, thread_ts)
         return str(row["language"]) if row and row.get("language") else None
 
     def set_language(self, channel_id: str, thread_ts: str, language: str) -> None:
-        """Sets and locks the language for this thread."""
+        """Sets the active language for this thread (updated per substantive human prompt)."""
         self._update_fields(channel_id, thread_ts, language=str(language))
-        logger.info(f"[CONTEXT STORE] Set locked language for thread {(channel_id, thread_ts)}: {language}")
+        logger.info(f"[CONTEXT STORE] Set active thread language for thread {(channel_id, thread_ts)}: {language}")
 
     def clear_language(self, channel_id: str, thread_ts: str) -> None:
-        """Clears locked language for this thread."""
+        """Clears the active thread language for this thread."""
         self._update_fields(channel_id, thread_ts, language=None)
 
     def get_excluded_agents(self, channel_id: str, thread_ts: str) -> list[str]:
@@ -421,7 +421,7 @@ class ThreadContextStore:
         self._update_fields(channel_id, thread_ts, file_context=None)
 
     def revoke_all(self, channel_id: str, thread_ts: str) -> None:
-        """Revokes all format constraints, language locks, and agent exclusions/inclusions for this thread."""
+        """Revokes all format constraints, the active thread language, and agent exclusions/inclusions for this thread."""
         self._update_fields(
             channel_id,
             thread_ts,

@@ -267,6 +267,8 @@ def test_thread_state_manager():
 
 
 def test_thread_state_manager_eviction():
+    """Plan 305: TTL eviction is RAM-only — in-memory tracking/evidence are evicted while
+    SQLite thread_context constraints (max_words, history_limit) survive intact."""
     mgr = ThreadStateManager()
     channel = "C_TEST_EVICT"
     ts_inactive = "100.001"
@@ -291,23 +293,26 @@ def test_thread_state_manager_eviction():
     # Prune with TTL=60s
     pruned = mgr.cleanup_expired_threads(ttl_seconds=60.0)
 
-    # Inactive thread should be evicted
+    # Inactive thread should be evicted from RAM only
     assert pruned == 1
-    assert mgr.get_max_words(channel, ts_inactive) is None
-    assert mgr.get_history_limit(channel, ts_inactive) is None
     assert (channel, ts_inactive) not in mgr.thread_last_activity
+    # Plan 305: SQLite constraints are PRESERVED by RAM eviction (multi-day retention prunes them)
+    assert mgr.get_max_words(channel, ts_inactive) == 150
+    assert mgr.get_history_limit(channel, ts_inactive) == {"limit": 5, "prior_cutoff_index": 2}
 
-    # Active thread must be preserved
+    # Active thread must be preserved in RAM
     assert mgr.get_remaining_agents(channel, ts_active) == ["agent-10001"]
     assert (channel, ts_active) in mgr.thread_last_activity
 
-    # Clean active thread and ensure it can be evicted once task is completed
+    # Clean active thread and ensure it can be evicted from RAM once task is completed
     task_mock.done.return_value = True
     mgr.clear_remaining_agents(channel, ts_active)
     assert mgr.is_discussion_active(channel, ts_active) is False
     pruned_2 = mgr.cleanup_expired_threads(ttl_seconds=60.0)
     assert pruned_2 == 1
     assert (channel, ts_active) not in mgr.thread_last_activity
+    # SQLite rows still survive RAM eviction
+    assert mgr.get_remaining_agents(channel, ts_active) == []
 
     # Reset all cleans last activity
     mgr.set_max_words(channel, "999.001", 50)

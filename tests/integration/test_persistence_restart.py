@@ -298,12 +298,14 @@ def test_da1_11_live_claim_and_exclude_threads_protect_stale_recovery():
 
 
 def test_da1_09_stale_remaining_agents_thread_is_evicted():
-    """DA1-09 (DEEP-213) negative counterpart: an expired NON-paused thread with stale
-    remaining_agents but no live task, active checkpoint, or pending HITL IS cleanly evicted by
-    both cleanup_expired_threads (TTL) and _check_capacity (LRU), while a paused/checkpointed
-    thread survives both."""
+    """DA1-09 (DEEP-213) negative counterpart, Plan 305 edition: an expired NON-paused thread
+    with stale remaining_agents but no live task, active checkpoint, or pending HITL IS evicted
+    from RAM by both cleanup_expired_threads (TTL) and _check_capacity (LRU), while a
+    paused/checkpointed thread survives both. Plan 305: RAM eviction never deletes SQLite rows —
+    multi-day retention (prune_expired_records) is the sole SQLite pruner."""
     from core.database import get_db_transaction
     from orchestration.thread_state import thread_state_manager
+    from services.retention_service import prune_expired_records
 
     ch_stale, ts_stale = "C_DA109_STALE", "1700000700.0001"
     ch_live, ts_live = "C_DA109_LIVE", "1700000700.0002"
@@ -315,6 +317,7 @@ def test_da1_09_stale_remaining_agents_thread_is_evicted():
 
         # Stale thread: leftover remaining_agents, not paused, no task/checkpoint/HITL.
         thread_state_manager.set_remaining_agents(ch_stale, ts_stale, ["agent-10011"])
+        thread_state_manager.set_max_words(ch_stale, ts_stale, 42)
         thread_state_manager.thread_last_activity[(ch_stale, ts_stale)] = old
         # is_discussion_active still reports True (remaining_agents non-empty) — that is the
         # root cause being fixed; eviction protection must NOT follow it.
@@ -340,7 +343,7 @@ def test_da1_09_stale_remaining_agents_thread_is_evicted():
         thread_state_manager.thread_last_activity[(ch_live, ts_live)] = old
         assert thread_state_manager.is_eviction_protected(ch_live, ts_live) is True
 
-        # TTL eviction: exactly the stale thread is evicted, in-memory and in SQLite.
+        # TTL eviction: exactly the stale thread is evicted from RAM; SQLite rows survive.
         evicted = thread_state_manager.cleanup_expired_threads(ttl_seconds=3600.0)
         assert evicted == 1
         assert (ch_stale, ts_stale) not in thread_state_manager.thread_last_activity
@@ -350,15 +353,22 @@ def test_da1_09_stale_remaining_agents_thread_is_evicted():
                 "SELECT 1 FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?;",
                 (ch_stale, ts_stale),
             ).fetchone()
+            stale_ctx = conn.execute(
+                "SELECT max_words FROM thread_context WHERE channel_id = ? AND thread_ts = ?;",
+                (ch_stale, ts_stale),
+            ).fetchone()
             live_row = conn.execute(
                 "SELECT status FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?;",
                 (ch_live, ts_live),
             ).fetchone()
-        assert stale_row is None, "stale thread_sessions row was not purged"
+        assert stale_row is not None, "Plan 305: RAM eviction must not delete SQLite thread_sessions"
+        assert stale_ctx is not None and stale_ctx["max_words"] == 42, (
+            "Plan 305: RAM eviction must not delete SQLite thread_context constraints"
+        )
         assert live_row is not None and live_row["status"] == "paused"
 
-        # LRU capacity eviction: a stale remaining_agents thread is evicted under capacity
-        # pressure while the paused/checkpointed thread survives.
+        # LRU capacity eviction: a stale remaining_agents thread is evicted from RAM under
+        # capacity pressure while the paused/checkpointed thread survives.
         thread_state_manager.set_remaining_agents(ch_lru, ts_lru, ["agent-10011"])
         assert thread_state_manager.is_eviction_protected(ch_lru, ts_lru) is False
         thread_state_manager.configure_capacity(max_tracked_threads=1, ttl_seconds=86400.0)
@@ -372,6 +382,44 @@ def test_da1_09_stale_remaining_agents_thread_is_evicted():
                 (ch_live, ts_live),
             ).fetchone()
         assert live_row2 is not None and live_row2["status"] == "paused"
+
+        # Plan 305: multi-day retention is the sole SQLite pruner — aged stale rows are
+        # cascade-deleted while the paused/checkpointed thread is preserved.
+        aged = time.time() - (2 * 86400.0)
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute(
+                "UPDATE thread_sessions SET last_activity = ? WHERE channel_id = ? AND thread_ts = ?;",
+                (aged, ch_stale, ts_stale),
+            )
+            conn.execute(
+                "UPDATE thread_sessions SET last_activity = ? WHERE channel_id = ? AND thread_ts = ?;",
+                (aged, ch_lru, ts_lru),
+            )
+        counts = prune_expired_records(retention_thread_sessions_days=1)
+        assert counts.get("thread_sessions", 0) >= 2
+        with get_db_transaction(immediate=True) as conn:
+            stale_row2 = conn.execute(
+                "SELECT 1 FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?;",
+                (ch_stale, ts_stale),
+            ).fetchone()
+            stale_ctx2 = conn.execute(
+                "SELECT 1 FROM thread_context WHERE channel_id = ? AND thread_ts = ?;",
+                (ch_stale, ts_stale),
+            ).fetchone()
+            lru_row = conn.execute(
+                "SELECT 1 FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?;",
+                (ch_lru, ts_lru),
+            ).fetchone()
+            live_row3 = conn.execute(
+                "SELECT status FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?;",
+                (ch_live, ts_live),
+            ).fetchone()
+        assert stale_row2 is None, "retention must prune the aged stale thread_sessions row"
+        assert stale_ctx2 is None, "retention must cascade-prune the aged stale thread_context row"
+        assert lru_row is None, "retention must prune the aged LRU thread_sessions row"
+        assert live_row3 is not None and live_row3["status"] == "paused", (
+            "retention must preserve the paused/checkpointed thread"
+        )
     finally:
         thread_state_manager.reset_capacity()
         turn_checkpoint_store.abandon_thread_checkpoints(ch_live, ts_live)

@@ -323,6 +323,8 @@ def test_forget_thread_purges_thread_notes_via_configured_dir(tmp_path):
 def test_prune_extended_sessions_spend_archives_and_audit_anchors(tmp_path):
     """TKT-1243: Tests inactive thread_sessions cascade, opt-in spend/archive pruning, downloads, and safe audit_anchors compaction."""
     import os
+    from unittest.mock import MagicMock
+
     from services.audit_logger import audit_logger, log_audit_event, verify_audit_log_integrity
     from services.flat_history_recorder import configure_paths as cfg_flat, reset_paths as rst_flat
     from services.slack.files import cleanup_old_downloads
@@ -333,7 +335,9 @@ def test_prune_extended_sessions_spend_archives_and_audit_anchors(tmp_path):
     current_month = time.strftime("%Y_%m", time.gmtime(now))
 
     with get_db_transaction(immediate=True) as conn:
-        # 1. Inactive stale session (should cascade) vs active stale session (must stay)
+        # 1. Inactive stale session (should cascade) vs active stale session WITH a live
+        #    in-process task (must stay — Plan 305: abandoned 'active' rows without a live
+        #    task are now reclaimed by multi-day retention).
         conn.execute(
             """
             INSERT INTO thread_sessions (channel_id, thread_ts, status, created_at, last_activity) VALUES
@@ -425,6 +429,11 @@ def test_prune_extended_sessions_spend_archives_and_audit_anchors(tmp_path):
 
     cfg_flat(flat_dir)
     cfg_notes(notes_dir)
+    # Plan 305: register a live (not-done) in-process task for the 'active' session so the
+    # retention sweep must preserve it via the live-task filter.
+    live_task = MagicMock()
+    live_task.done.return_value = False
+    thread_state_manager.set_active_task("C_ACTIVE", "20.2", live_task)
     try:
         # First pass: opt-in defaults (0) preserve spend_ledger and flat/notes archives
         res_opt_in = prune_expired_records(
@@ -477,6 +486,8 @@ def test_prune_extended_sessions_spend_archives_and_audit_anchors(tmp_path):
         assert res_enabled["thread_notes"] == 1
         assert not old_flat.exists() and not old_note.exists()
     finally:
+        thread_state_manager.pop_active_task("C_ACTIVE", "20.2")
+        thread_state_manager.evict_in_memory_thread("C_ACTIVE", "20.2")
         rst_flat()
         rst_notes()
 
@@ -768,3 +779,117 @@ async def test_t24_gdpr_erasure_not_blocked_by_hitl_continuation():
         reset_thread_ingress_locks()
         with get_db_transaction(immediate=True) as conn:
             conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch,))
+
+
+def test_multi_day_retention_prunes_aged_context_and_abandoned_active_sessions():
+    """Plan 305 positive/boundary: multi-day retention prunes aged completed rows AND abandoned
+    crashed 'active' rows (no live task) from thread_sessions + thread_context, while threads
+    with a live in-process task, paused status, an unexpired active checkpoint, or a pending
+    HITL request are all preserved."""
+    from unittest.mock import MagicMock
+
+    from core.database import get_db_transaction
+    from services.retention_service import prune_expired_records
+
+    now = time.time()
+    day = 86400.0
+    aged = now - 2 * day
+
+    ch_done, ts_done = "C_RET_DONE", "1.1"
+    ch_abandoned, ts_abandoned = "C_RET_ABANDONED", "2.2"
+    ch_live, ts_live = "C_RET_LIVE", "3.3"
+    ch_paused, ts_paused = "C_RET_PAUSED", "4.4"
+    ch_chk, ts_chk = "C_RET_CHK", "5.5"
+    ch_hitl, ts_hitl = "C_RET_HITL", "6.6"
+    all_keys = [
+        (ch_done, ts_done),
+        (ch_abandoned, ts_abandoned),
+        (ch_live, ts_live),
+        (ch_paused, ts_paused),
+        (ch_chk, ts_chk),
+        (ch_hitl, ts_hitl),
+    ]
+
+    with get_db_transaction(immediate=True) as conn:
+        for ch, ts, status in [
+            (ch_done, ts_done, "completed"),
+            (ch_abandoned, ts_abandoned, "active"),  # abandoned crash: no live task
+            (ch_live, ts_live, "active"),  # protected by live task below
+            (ch_paused, ts_paused, "paused"),
+            (ch_chk, ts_chk, "completed"),
+            (ch_hitl, ts_hitl, "completed"),
+        ]:
+            conn.execute(
+                "INSERT OR REPLACE INTO thread_sessions (channel_id, thread_ts, status, created_at, last_activity) VALUES (?, ?, ?, ?, ?);",
+                (ch, ts, status, aged, aged),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO thread_context (channel_id, thread_ts, max_words) VALUES (?, ?, 7);",
+                (ch, ts),
+            )
+        # Unexpired ACTIVE checkpoint protects ch_chk
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO turn_checkpoints (
+                checkpoint_id, session_id, channel_id, thread_ts, agent_key,
+                pause_reason, messages_json, status, created_at, expires_at
+            ) VALUES ('chk_ret_keep', 'S', ?, ?, 'A1', 'hitl', '[]', 'ACTIVE', ?, ?);
+            """,
+            (ch_chk, ts_chk, aged, now + 1000),
+        )
+        # Pending HITL request protects ch_hitl
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO hitl_approvals (
+                request_id, channel_id, thread_ts, agent_name, skill_name,
+                fn_name, fn_args, args_hash, status, created_at, expires_at
+            ) VALUES ('req_ret_keep', ?, ?, 'A', 's', 'f', '{}', 'h', 'PENDING', ?, ?);
+            """,
+            (ch_hitl, ts_hitl, aged, now + 1000),
+        )
+
+    # Live in-process (not-done) task protects ch_live
+    live_task = MagicMock()
+    live_task.done.return_value = False
+    thread_state_manager.set_active_task(ch_live, ts_live, live_task)
+    try:
+        counts = prune_expired_records(retention_thread_sessions_days=1)
+        assert counts.get("thread_sessions", 0) >= 2
+        with get_connection() as conn:
+            # Aged completed + abandoned 'active' rows are pruned from both tables
+            for ch, ts in [(ch_done, ts_done), (ch_abandoned, ts_abandoned)]:
+                assert (
+                    conn.execute(
+                        "SELECT 1 FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?", (ch, ts)
+                    ).fetchone()
+                    is None
+                ), f"{ch}:{ts} should have been pruned from thread_sessions"
+                assert (
+                    conn.execute(
+                        "SELECT 1 FROM thread_context WHERE channel_id = ? AND thread_ts = ?", (ch, ts)
+                    ).fetchone()
+                    is None
+                ), f"{ch}:{ts} should have been cascade-pruned from thread_context"
+            # Live task / paused / checkpointed / HITL-pending threads are preserved
+            for ch, ts in [(ch_live, ts_live), (ch_paused, ts_paused), (ch_chk, ts_chk), (ch_hitl, ts_hitl)]:
+                assert (
+                    conn.execute(
+                        "SELECT 1 FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?", (ch, ts)
+                    ).fetchone()
+                    is not None
+                ), f"{ch}:{ts} must be preserved in thread_sessions"
+                assert (
+                    conn.execute(
+                        "SELECT 1 FROM thread_context WHERE channel_id = ? AND thread_ts = ?", (ch, ts)
+                    ).fetchone()
+                    is not None
+                ), f"{ch}:{ts} must be preserved in thread_context"
+    finally:
+        thread_state_manager.pop_active_task(ch_live, ts_live)
+        thread_state_manager.evict_in_memory_thread(ch_live, ts_live)
+        with get_db_transaction(immediate=True) as conn:
+            for ch, ts in all_keys:
+                conn.execute("DELETE FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?", (ch, ts))
+                conn.execute("DELETE FROM thread_context WHERE channel_id = ? AND thread_ts = ?", (ch, ts))
+            conn.execute("DELETE FROM turn_checkpoints WHERE checkpoint_id = 'chk_ret_keep'")
+            conn.execute("DELETE FROM hitl_approvals WHERE request_id = 'req_ret_keep'")

@@ -672,3 +672,170 @@ async def test_da1_02_llm_inferred_non_modifier_and_non_primitive_modifiers_drop
     assert "forget_thread" not in intent.modifiers
     assert "max_words" not in intent.modifiers
     assert intent.modifiers.get("language") == "English"
+
+
+# ==============================================================================
+# Plan 305: dynamic per-turn language detection (positive / negative / boundary)
+# ==============================================================================
+
+
+def _lang_test_context(channel_id: str, thread_ts: str, raw_text: str, *, is_bot_trigger: bool = False):
+    from orchestration.turn_pipeline import TurnContext
+
+    ctx = TurnContext(
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        raw_text=raw_text,
+        user_id="U_USER",
+        is_bot_trigger=is_bot_trigger,
+    )
+    from orchestration.thread_state import thread_state_manager
+
+    ctx.my_generation = thread_state_manager.get_generation(channel_id, thread_ts)
+    return ctx
+
+
+@pytest.mark.anyio
+async def test_language_switch_uses_fallback_detector_when_intent_extractor_omits_language():
+    """Plan 305 boundary: when the unified IntentExtractor omits detected_language, the
+    injected language_detector_fn fallback re-detects and updates the thread language
+    (Croatian -> English) on a substantive follow-up prompt."""
+    from core.models import ExtractedIntent
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+    from orchestration.thread_state import thread_state_manager
+    from orchestration.turn_pipeline import TurnPipeline
+
+    channel_id, thread_ts = "C_LANG_FALLBACK", "12345.0001"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    thread_state_manager.set_language(channel_id, thread_ts, "Croatian")
+
+    detector_calls: list[str] = []
+
+    async def fake_detector(text, **kwargs):
+        detector_calls.append(text)
+        return "en"
+
+    # Intent extractor omits language -> fallback detector must fire exactly once.
+    configure_intent_extractor(AsyncMock(return_value=ExtractedIntent()))
+    try:
+        pipeline = TurnPipeline(language_detector_fn=fake_detector)
+        pipeline.post_system_message_fn = AsyncMock()
+        ctx = _lang_test_context(channel_id, thread_ts, "Give me one more example please")
+        res = await pipeline.validation_stage.stage_validate_and_parse(ctx)
+
+        assert res is None  # no halt
+        assert detector_calls == ["Give me one more example please"]
+        assert thread_state_manager.get_language(channel_id, thread_ts) == "English"
+        assert ctx.thread_language == "English"
+    finally:
+        reset_intent_extractor()
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_promptless_slash_commands_preserve_existing_language():
+    """Plan 305 negative: bare slash commands (/next-round, /first [Visionary], /rounds 2)
+    leave no substantive cleaned text, so the existing thread language is preserved and
+    neither the intent extractor language nor the fallback detector may overwrite it."""
+    from core.models import ExtractedIntent
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+    from orchestration.thread_state import thread_state_manager
+    from orchestration.turn_pipeline import TurnPipeline
+
+    channel_id, thread_ts = "C_LANG_SLASH", "12345.0002"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    thread_state_manager.set_language(channel_id, thread_ts, "Croatian")
+
+    detector_calls: list[str] = []
+
+    async def fake_detector(text, **kwargs):
+        detector_calls.append(text)
+        return "English"
+
+    # Even a guessed 'English' from the extractor must not apply to promptless commands.
+    configure_intent_extractor(AsyncMock(return_value=ExtractedIntent(detected_language="English")))
+    try:
+        pipeline = TurnPipeline(language_detector_fn=fake_detector)
+        pipeline.post_system_message_fn = AsyncMock()
+        for raw in ("/next-round", "/first [Visionary]", "/rounds 2"):
+            ctx = _lang_test_context(channel_id, thread_ts, raw)
+            await pipeline.validation_stage.stage_validate_and_parse(ctx)
+            assert thread_state_manager.get_language(channel_id, thread_ts) == "Croatian", (
+                f"bare command {raw!r} must not change the thread language"
+            )
+            assert ctx.thread_language == "Croatian"
+        assert detector_calls == []
+    finally:
+        reset_intent_extractor()
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_pure_code_and_numeric_followups_preserve_existing_language():
+    """Plan 305 boundary: pure code / numeric follow-ups never trigger re-detection, even
+    when the intent extractor guesses 'English'."""
+    from core.models import ExtractedIntent
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+    from orchestration.thread_state import thread_state_manager
+    from orchestration.turn_pipeline import TurnPipeline
+
+    channel_id, thread_ts = "C_LANG_CODE", "12345.0003"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    thread_state_manager.set_language(channel_id, thread_ts, "Croatian")
+
+    detector_calls: list[str] = []
+
+    async def fake_detector(text, **kwargs):
+        detector_calls.append(text)
+        return "English"
+
+    configure_intent_extractor(AsyncMock(return_value=ExtractedIntent(detected_language="English")))
+    try:
+        pipeline = TurnPipeline(language_detector_fn=fake_detector)
+        pipeline.post_system_message_fn = AsyncMock()
+        for raw in ("```python\nx = 1\n```", "12345"):
+            ctx = _lang_test_context(channel_id, thread_ts, raw)
+            await pipeline.validation_stage.stage_validate_and_parse(ctx)
+            assert thread_state_manager.get_language(channel_id, thread_ts) == "Croatian", (
+                f"pure code/numeric input {raw!r} must not change the thread language"
+            )
+            assert ctx.thread_language == "Croatian"
+        assert detector_calls == []
+    finally:
+        reset_intent_extractor()
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_bot_trigger_does_not_redetect_language():
+    """Plan 305 negative: bot-triggered turns never invoke language re-detection — they read
+    the persisted thread language, which stays untouched."""
+    from core.models import ExtractedIntent
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+    from orchestration.thread_state import thread_state_manager
+    from orchestration.turn_pipeline import TurnPipeline
+
+    channel_id, thread_ts = "C_LANG_BOT", "12345.0004"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    thread_state_manager.set_language(channel_id, thread_ts, "German")
+
+    detector_calls: list[str] = []
+
+    async def fake_detector(text, **kwargs):
+        detector_calls.append(text)
+        return "English"
+
+    configure_intent_extractor(AsyncMock(return_value=ExtractedIntent(detected_language="English")))
+    try:
+        pipeline = TurnPipeline(language_detector_fn=fake_detector)
+        pipeline.post_system_message_fn = AsyncMock()
+        ctx = _lang_test_context(
+            channel_id, thread_ts, "Agent follow-up reply text", is_bot_trigger=True
+        )
+        await pipeline.validation_stage.stage_validate_and_parse(ctx)
+
+        assert detector_calls == []
+        assert thread_state_manager.get_language(channel_id, thread_ts) == "German"
+    finally:
+        reset_intent_extractor()
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)

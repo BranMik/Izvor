@@ -853,13 +853,14 @@ async def _run_validation(
     channel_id: str = PCH,
     thread_ts: str = PTS,
     user_id: str = "U_USER",
+    intent: ExtractedIntent | None = None,
 ):
     """Runs Stage 1 (ValidationStage) exactly like TurnPipeline._run_in_scope does for a
     human turn: fresh TurnContext, generation synced, stage_validate_and_parse."""
     from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
 
     llm_calls: list[str] = []
-    configure_intent_extractor(_counting_extractor(llm_calls))
+    configure_intent_extractor(_counting_extractor(llm_calls, intent=intent))
     try:
         ctx = TurnContext(channel_id=channel_id, thread_ts=thread_ts, raw_text=raw_text, user_id=user_id)
         ctx.my_generation = thread_state_manager.get_generation(channel_id, thread_ts)
@@ -1051,13 +1052,19 @@ async def test_pivot_to_new_prompt_discards_snapshot_and_later_resume_halts():
     reason='no_stop_snapshot' and a 'Nothing to Resume' notice."""
     ch, ts = PCH, "1794900100.000005"
     _seed_pipeline_discussion(ch, ts)
-    thread_state_manager.set_language(ch, ts, "English")  # avoid language-detection LLM path
+    thread_state_manager.set_language(ch, ts, "English")
     thread_state_manager.request_stop(ch, ts)
     assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
 
     pipeline, post_mock = _make_pipeline()
+    # Plan 305: per-turn language evaluation runs on every substantive human prompt — provide
+    # detected_language from the intent extractor stub so no fallback LLM call is attempted.
     ctx, res, _ = await _run_validation(
-        pipeline, f"{BOT_MENTION} Let's discuss pricing instead", channel_id=ch, thread_ts=ts
+        pipeline,
+        f"{BOT_MENTION} Let's discuss pricing instead",
+        channel_id=ch,
+        thread_ts=ts,
+        intent=ExtractedIntent(detected_language="English"),
     )
     assert res is None  # normal new-prompt turn proceeds
     assert getattr(ctx, "resumed_from_stop", False) is False
@@ -1541,16 +1548,19 @@ async def test_r3_1_promptless_first_directive_clears_stop_snapshot_unconditiona
 
 
 def test_da227_stopped_snapshot_exempt_from_ttl_eviction_but_retention_prunes():
-    """Boundary: a thread with stop_snapshot survives cleanup_expired_threads(ttl=0) and
-    is_eviction_protected, but multi-day retention still prunes it."""
+    """Boundary (Plan 305): a stopped thread's stop_snapshot + thread_sessions row survive
+    cleanup_expired_threads(ttl=0) — TTL eviction is RAM-only and never touches SQLite, and a
+    bare stop_snapshot no longer grants RAM-eviction exemption — while multi-day retention
+    still prunes the persisted row."""
     from services.retention_service import prune_expired_records
 
     ch, ts = "C_DA227_TTL", "1.0"
     _seed_active_discussion(ch, ts)
     thread_state_manager.request_stop(ch, ts)
     assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
-    # Public eviction-protection check now covers stopped snapshots.
-    assert thread_state_manager.is_eviction_protected(ch, ts) is True
+    # Plan 305: is_eviction_protected covers runtime protection only (live task, paused status,
+    # active checkpoint, pending HITL) — a bare stop_snapshot no longer exempts RAM eviction.
+    assert thread_state_manager.is_eviction_protected(ch, ts) is False
 
     # Age the DB row beyond the TTL.
     old = time.time() - 7200
@@ -1560,13 +1570,14 @@ def test_da227_stopped_snapshot_exempt_from_ttl_eviction_but_retention_prunes():
             (old, ch, ts),
         )
 
-    # 1h TTL cleanup must NOT delete the row (stop_snapshot IS NOT NULL).
+    # 1h TTL cleanup is RAM-only: the SQLite row + stop_snapshot survive untouched.
     thread_state_manager.cleanup_expired_threads(ttl_seconds=0)
     with get_db_transaction() as conn:
         row = conn.execute(
             "SELECT 1 FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?", (ch, ts)
         ).fetchone()
-    assert row is not None  # preserved by the stop_snapshot exemption
+    assert row is not None  # preserved — RAM eviction never deletes SQLite rows
+    assert thread_state_manager.get_stop_snapshot(ch, ts) is not None
 
     # Multi-day retention still prunes it once past retention_thread_sessions_days.
     aged = time.time() - (2 * 86400)
@@ -1600,7 +1611,7 @@ async def test_da228_mid_download_stop_captures_in_flight_agent_first():
 
     ch, ts = PCH, "1794900203.000001"
     thread_state_manager.cleanup_thread(ch, ts)
-    thread_state_manager.set_language(ch, ts, "English")  # avoid language-detection LLM path
+    thread_state_manager.set_language(ch, ts, "English")
     thread_state_manager.set_remaining_agents(ch, ts, ["agent-10003", "agent-10007"])
     thread_state_manager.set_rounds(ch, ts, 1)
     thread_state_manager.set_active_prompt(ch, ts, "analyze the report")
@@ -1620,7 +1631,8 @@ async def test_da228_mid_download_stop_captures_in_flight_agent_first():
     pipeline = TurnPipeline(files_fetcher=files_fetcher, download_file_fn=download_file_fn)
     pipeline.post_system_message_fn = AsyncMock()
 
-    configure_intent_extractor(_counting_extractor([]))
+    # Plan 305: per-turn language evaluation — pin detected_language via the extractor stub.
+    configure_intent_extractor(_counting_extractor([], intent=ExtractedIntent(detected_language="English")))
     try:
         ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="/[Visionary] /read-file report.pdf summarize", user_id="U_USER")
         ctx.my_generation = thread_state_manager.get_generation(ch, ts)
@@ -1701,12 +1713,13 @@ async def test_da228_normal_turn_leaves_no_duplicate_in_flight_entries():
 
     ch, ts = PCH, "1794900203.000002"
     thread_state_manager.cleanup_thread(ch, ts)
-    thread_state_manager.set_language(ch, ts, "English")  # avoid language-detection LLM path
+    thread_state_manager.set_language(ch, ts, "English")
 
     posted: list = []
     inflight_during_llm: list = []
     _wire_real_pipeline_run(ch, ts, posted, inflight_during_llm)
-    configure_intent_extractor(_counting_extractor([]))
+    # Plan 305: per-turn language evaluation — pin detected_language via the extractor stub.
+    configure_intent_extractor(_counting_extractor([], intent=ExtractedIntent(detected_language="English")))
     try:
         pipeline = TurnPipeline(
             files_fetcher=AsyncMock(return_value=[]),
@@ -1742,7 +1755,7 @@ async def test_t43_stage1_download_exception_clears_in_flight_via_pipeline_final
 
     ch, ts = PCH, "1794900203.000003"
     thread_state_manager.cleanup_thread(ch, ts)
-    thread_state_manager.set_language(ch, ts, "English")  # avoid language-detection LLM path
+    thread_state_manager.set_language(ch, ts, "English")
 
     async def files_fetcher(c, t):
         return [{"name": "report.pdf", "id": "F1", "file_ts": "1", "size": 10, "is_resource_file": False}]
@@ -1752,7 +1765,8 @@ async def test_t43_stage1_download_exception_clears_in_flight_via_pipeline_final
 
     posted: list = []
     _wire_real_pipeline_run(ch, ts, posted)
-    configure_intent_extractor(_counting_extractor([]))
+    # Plan 305: per-turn language evaluation — pin detected_language via the extractor stub.
+    configure_intent_extractor(_counting_extractor([], intent=ExtractedIntent(detected_language="English")))
     try:
         pipeline = TurnPipeline(files_fetcher=files_fetcher, download_file_fn=failing_download)
         ctx = TurnContext(

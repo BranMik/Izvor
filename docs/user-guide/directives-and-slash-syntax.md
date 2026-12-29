@@ -100,7 +100,7 @@ Workspace administrators (`SLACK_ADMIN_USER_IDS`) can grant or revoke tool capab
 
 ## 🗣️ Unified Pre-Flight Intent & Language Extraction
 
-Izvor's [`nlp/intent_extractor.py`](file:///engine/nlp/intent_extractor.py) extracts safe conversational directives (`auto_detect: true`), `is_pure_skill_task`, and the user's `detected_language` in a single pre-flight LLM pass:
+Izvor's [`nlp/intent_extractor.py`](file:///engine/nlp/intent_extractor.py) extracts safe conversational directives (`auto_detect: true`), `is_pure_skill_task`, and the user's `detected_language` in a single pre-flight LLM pass. Since v0.14.0, `detected_language` **dynamically updates the thread's active response language on every substantive human input** (not just the first turn) — bare slash commands, pure code/numeric inputs, and bot-triggered turns never re-trigger detection, and all other thread constraints (`max_words`, exclusions, etc.) stay intact across language switches:
 
 - *"Please keep all answers under 100 words"* ➔ Automatically parses as `max_words = 100` (`origin: "inferred"`).
 - *"Have the security architect look at this"* ➔ Automatically includes `SecurityArchitect` (`include_agents`).

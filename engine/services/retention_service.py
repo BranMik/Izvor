@@ -235,6 +235,9 @@ def prune_expired_records(
             # 6. Inactive thread_sessions cascade (when sessions_days > 0)
             # DA1-09 (DEEP-213): retention sweeps never delete paused sessions or threads with
             # unexpired active checkpoints / pending HITL requests (protects thread_generations).
+            # Plan 305: abandoned crashed 'active' rows are reclaimed here too — the legacy 1h
+            # TTL cleanup no longer deletes SQLite rows, so multi-day retention is the sole
+            # SQLite pruner for thread state.
             if sessions_days > 0:
                 sessions_cutoff = now - (sessions_days * 86400.0)
                 stale_sessions = conn.execute(
@@ -242,7 +245,6 @@ def prune_expired_records(
                     SELECT ts.channel_id, ts.thread_ts
                     FROM thread_sessions ts
                     WHERE ts.last_activity < ?
-                      AND ts.status != 'active'
                       AND ts.status != 'paused'
                       AND NOT EXISTS (
                           SELECT 1 FROM turn_checkpoints tc
@@ -258,7 +260,26 @@ def prune_expired_records(
                     (sessions_cutoff, now, now),
                 ).fetchall()
                 if stale_sessions:
-                    stale_keys = [(row["channel_id"], row["thread_ts"]) for row in stale_sessions]
+                    # Plan 305: never prune a thread that currently has a live in-process task.
+                    live_task_keys: set[tuple[str, str]] = set()
+                    try:
+                        from core.registry import get_thread_state_manager
+
+                        _tsm = get_thread_state_manager()
+                        _tasks = getattr(getattr(_tsm, "discussion", None), "active_thread_tasks", None)
+                        if isinstance(_tasks, dict):
+                            live_task_keys = {
+                                key
+                                for key, task in list(_tasks.items())
+                                if task is not None and not task.done()
+                            }
+                    except Exception as e:  # noqa: BLE001
+                        logger.debug(f"[RETENTION] Could not inspect live thread tasks: {e}")
+                    stale_keys = [
+                        (row["channel_id"], row["thread_ts"])
+                        for row in stale_sessions
+                        if (row["channel_id"], row["thread_ts"]) not in live_task_keys
+                    ]
                     for tbl in (
                         "thread_context",
                         "thread_usage_meta",

@@ -128,7 +128,7 @@ Izvor uses the modern async context manager lifespan pattern in [`main.py`](file
 ### 3. Periodic Thread State Cleanup (`periodic_thread_state_cleanup`)
 - **File**: [`main.py`](file:///main.py)
 - **Schedule**: Dynamically loaded from `thread_cleanup_interval_seconds` in `system_settings.json` (default: 600.0 seconds / 10 minutes).
-- **Behavior**: Calls [`thread_state_manager.cleanup_expired_threads()`](file:///engine/orchestration/thread_state.py) and `cleanup_old_downloads()` using `retention_downloads_hours` (default: `24` hours). Frees in-memory session contexts and cached file downloads that have exceeded their idle time-to-live (TTL).
+- **Behavior**: Calls [`thread_state_manager.cleanup_expired_threads()`](file:///engine/orchestration/thread_state.py) and `cleanup_old_downloads()` using `retention_downloads_hours` (default: `24` hours). Evicts in-memory thread tracking and round-evidence caches that have exceeded their idle time-to-live (TTL) — RAM-only since v0.14.0; persisted SQLite thread state (`thread_sessions`, `thread_context`) is pruned exclusively by `periodic_retention_prune` (multi-day retention) or `/forget_thread`.
 
 ### 4. Audit Log Integrity Guard (`periodic_audit_integrity_guard`)
 - **File**: [`main.py`](file:///main.py)

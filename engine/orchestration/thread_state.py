@@ -36,7 +36,7 @@ class ThreadStateManager:
     Decomposed into cohesive domain stores:
     - self.discussion: DiscussionStateStore (tasks, remaining agents, custom flows, stop requests)
     - self.retry: TurnRetryStateStore (rate-limit retries, 503 error backoff, generations)
-    - self.context: ThreadContextStore (history limits, word limits, locked languages, file context)
+    - self.context: ThreadContextStore (history limits, word limits, active thread language, file context)
     - self.evidence: RoundEvidenceStore (shared read-only tool results per round)
     """
 
@@ -116,25 +116,18 @@ class ThreadStateManager:
             if len(self.thread_last_activity) <= self.max_tracked_threads:
                 return
             # DA1-09 (DEEP-213): snapshot candidates under the lock, then evict outside it so
-            # cleanup_thread (which takes SQLite locks) can never invert lock order.
+            # lock order stays consistent.
             sorted_threads = sorted(self.thread_last_activity.items(), key=lambda item: item[1])
         for (c_id, t_ts), _ in sorted_threads:
             with self._activity_lock:
                 if len(self.thread_last_activity) <= self.max_tracked_threads:
                     break
             # DA1-09 (DEEP-213): never evict a thread protected by a live task, paused status,
-            # active checkpoint, or pending HITL request.
-            if self.is_eviction_protected(c_id, t_ts):
-                # Plan 299 (T-2.5): a thread protected ONLY by its resumable stop_snapshot keeps
-                # its SQLite row + snapshot fully intact (cleanup_expired_threads and retention
-                # pruning still see them, and /continue can still resume) but must not pin the
-                # in-memory activity entry — pop just the dict entry so the bounded registry
-                # stays bounded when many threads are stopped.
-                if not self._has_active_runtime_protection(c_id, t_ts):
-                    with self._activity_lock:
-                        self.thread_last_activity.pop((c_id, t_ts), None)
+            # active checkpoint, or pending HITL request. Plan 305: LRU eviction is strictly
+            # in-memory — SQLite rows are never deleted here.
+            if self._has_active_runtime_protection(c_id, t_ts):
                 continue
-            self.cleanup_thread(c_id, t_ts)
+            self.evict_in_memory_thread(c_id, t_ts)
 
     def _touch(self, channel_id: str, thread_ts: str, sync_db: bool = False) -> None:
         now = time.time()
@@ -591,22 +584,18 @@ class ThreadStateManager:
 
     def is_eviction_protected(self, channel_id: str, thread_ts: str) -> bool:
         """DA1-09 (DEEP-213): True only when a live task, paused status, active checkpoint, or
-        pending HITL request makes the thread ineligible for TTL/LRU eviction. A stale non-paused
-        thread with leftover remaining_agents but none of those is NOT protected, mirroring the
-        SQLite cleanup query (status != 'paused' AND no active checkpoint AND no pending HITL).
-        DEEP-227 (T-3.1): a thread holding a resumable /stop snapshot is also protected so
-        /continue can still resume it."""
-        if self._has_active_runtime_protection(channel_id, thread_ts):
-            return True
-        if self.discussion.get_stop_snapshot(channel_id, thread_ts) is not None:
-            return True
-        return False
+        pending HITL request makes the thread ineligible for TTL/LRU eviction.
+
+        Plan 305: TTL and LRU eviction are strictly in-memory operations that never touch
+        SQLite, so a resumable stop_snapshot no longer exempts a thread from RAM eviction —
+        its persisted row and snapshot survive untouched and /continue can still resume it.
+        """
+        return self._has_active_runtime_protection(channel_id, thread_ts)
 
     def _has_active_runtime_protection(self, channel_id: str, thread_ts: str) -> bool:
-        """Plan 299 (T-2.5): the runtime-protection subset of is_eviction_protected — live task,
-        paused status, active checkpoint, or pending HITL request — EXCLUDING the resumable
-        stop_snapshot. The snapshot protects the SQLite row (TTL cleanup / retention) but must
-        not pin the in-memory thread_last_activity entry (bounded-registry eviction)."""
+        """Runtime-protection check for in-memory eviction — live task, paused status, active
+        checkpoint, or pending HITL request. SQLite persistence is governed exclusively by
+        multi-day retention pruning and explicit GDPR erasure, never by RAM eviction."""
         task = self.get_active_task(channel_id, thread_ts)
         if task and not task.done():
             return True
@@ -986,7 +975,7 @@ class ThreadStateManager:
         follow-up turns, later rounds, and the InternalRevisor keep access to ground truth gathered
         earlier in the thread. Evidence remains bounded by TTL (3600s), per-thread cap (32 items),
         and global LRU cap (256 entries), and is only wiped on interrupt_discussion(), request_stop(),
-        cleanup_thread(), and reset_all().
+        evict_in_memory_thread() (RAM TTL/LRU eviction), cleanup_thread(), and reset_all().
 
         DA1-09 (DEEP-213): with ``preserve_stop=True`` the ``stop_requested`` flag survives the
         cleanup (used on loop-stop exit) while ``thread_generations``, ``thread_context``, and
@@ -1026,6 +1015,27 @@ class ThreadStateManager:
         # Persistent context (language, max_words, min_words, scribe_max_words, scribe_min_words,
         # excluded_agents, included_agents, format_modifiers, round_sequences, initial_prompts)
         # remains intact for subsequent rounds, as does verified round evidence.
+
+    def evict_in_memory_thread(self, channel_id: str, thread_ts: str) -> None:
+        """Evicts only in-memory tracking state for a thread (TTL/LRU pressure).
+
+        Plan 305: SQLite rows (thread_sessions, thread_context, thread_retry_state,
+        thread_generations) are NEVER deleted here — persisted user constraints survive
+        until multi-day retention pruning (retention_service.prune_expired_records) or
+        explicit GDPR /forget_thread erasure (cleanup_thread). A running task is never
+        cancelled; only a finished task entry is reaped.
+        """
+        with self._activity_lock:
+            self.thread_last_activity.pop((channel_id, thread_ts), None)
+        task = self.discussion.active_thread_tasks.get((channel_id, thread_ts))
+        if task is not None and task.done():
+            self.discussion.active_thread_tasks.pop((channel_id, thread_ts), None)
+        self.evidence.clear_thread_evidence(channel_id, thread_ts)
+        for hook in list(self._cleanup_hooks):
+            try:
+                hook(channel_id, thread_ts)
+            except Exception as e:  # noqa: BLE001 - Error boundary isolates third-party hook failure from thread cleanup
+                logger.debug(f"[THREAD STATE] Error executing cleanup hook for {(channel_id, thread_ts)}: {e}")
 
     def cleanup_thread(
         self,
@@ -1204,6 +1214,13 @@ class ThreadStateManager:
 
 
     def cleanup_expired_threads(self, ttl_seconds: float | None = None) -> int:
+        """Evicts in-memory thread tracking entries inactive beyond ``ttl_seconds``.
+
+        Plan 305: this is a RAM-only operation. SQLite thread_sessions / thread_context /
+        thread_retry_state / thread_generations rows are never deleted here — they persist
+        until multi-day retention pruning (retention_service.prune_expired_records) or
+        explicit GDPR erasure (cleanup_thread via /forget_thread).
+        """
         if ttl_seconds is None:
             ttl_seconds = self.ttl_seconds
         now = time.time()
@@ -1214,88 +1231,18 @@ class ThreadStateManager:
         for k in done_keys:
             self.discussion.active_thread_tasks.pop(k, None)
 
-        # Prune inactive threads exceeding TTL (only skip if task is currently running or the
-        # discussion is active/paused/checkpointed/HITL-pending — DA1-09 DEEP-213 protection)
+        # Evict inactive in-memory tracking entries exceeding TTL (skip threads protected by a
+        # live task, paused status, active checkpoint, or pending HITL — DA1-09 DEEP-213).
         with self._activity_lock:
             candidates = [key for key, last_time in list(self.thread_last_activity.items()) if (now - last_time) > ttl_seconds]
         for channel_id, thread_ts in candidates:
-            if self.is_eviction_protected(channel_id, thread_ts):
+            if self._has_active_runtime_protection(channel_id, thread_ts):
                 continue
-            self.cleanup_thread(channel_id, thread_ts)
+            self.evict_in_memory_thread(channel_id, thread_ts)
             evicted_count += 1
 
-        # Purge from SQLite thread_sessions & thread_context for any inactive threads exceeding TTL
-        # Only delete threads that do not have an active in-memory task running, are not paused,
-        # and have no unexpired active checkpoints or pending HITL requests (DA1-09 DEEP-213)
-        cutoff = now - ttl_seconds
-        active_running_keys = {
-            (c_id, t_ts)
-            for (c_id, t_ts), task in list(self.discussion.active_thread_tasks.items())
-            if task and not task.done()
-        }
-        try:
-            with get_db_transaction(immediate=True) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    """
-                    SELECT ts.channel_id, ts.thread_ts
-                    FROM thread_sessions ts
-                    WHERE ts.last_activity < ?
-                      AND ts.status != 'paused'
-                      -- DEEP-227 (T-3.1): exempt stopped threads with a resumable snapshot
-                      -- from the 1h TTL purge (longer retention still prunes them).
-                      AND ts.stop_snapshot IS NULL
-                      AND NOT EXISTS (
-                          SELECT 1 FROM turn_checkpoints tc
-                          WHERE tc.channel_id = ts.channel_id AND tc.thread_ts = ts.thread_ts
-                            AND tc.status IN ('PENDING', 'ACTIVE', 'RESUMING') AND tc.expires_at > ?
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM hitl_approvals ha
-                          WHERE ha.channel_id = ts.channel_id AND ha.thread_ts = ts.thread_ts
-                            AND ha.status = 'PENDING' AND ha.expires_at > ?
-                      )
-                    """,
-                    (cutoff, now, now),
-                )
-                expired_rows = cursor.fetchall()
-                to_delete = [
-                    (row[0], row[1])
-                    for row in expired_rows
-                    if (row[0], row[1]) not in active_running_keys
-                ]
-                if to_delete:
-                    cursor.executemany(
-                        "DELETE FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?",
-                        to_delete,
-                    )
-                    cursor.executemany(
-                        "DELETE FROM thread_context WHERE channel_id = ? AND thread_ts = ?",
-                        to_delete,
-                    )
-                    cursor.executemany(
-                        "DELETE FROM thread_retry_state WHERE channel_id = ? AND thread_ts = ?",
-                        to_delete,
-                    )
-                    # thread_generations survives whenever an unexpired checkpoint exists so a
-                    # resumed checkpoint still sees its original my_generation (DA1-09).
-                    cursor.executemany(
-                        """
-                        DELETE FROM thread_generations WHERE channel_id = ? AND thread_ts = ?
-                          AND NOT EXISTS (
-                              SELECT 1 FROM turn_checkpoints tc
-                              WHERE tc.channel_id = thread_generations.channel_id
-                                AND tc.thread_ts = thread_generations.thread_ts
-                                AND tc.status IN ('PENDING', 'ACTIVE', 'RESUMING') AND tc.expires_at > ?
-                          )
-                        """,
-                        [(row[0], row[1], now) for row in to_delete],
-                    )
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[THREAD STATE] SQLite cleanup error: {e}")
-
         if evicted_count > 0:
-            logger.info(f"[THREAD STATE] Pruned {evicted_count} inactive thread state(s) exceeding TTL ({ttl_seconds}s)")
+            logger.info(f"[THREAD STATE] Evicted {evicted_count} inactive in-memory thread tracking entry(ies) exceeding TTL ({ttl_seconds}s)")
         return evicted_count
 
 

@@ -138,8 +138,10 @@ class DiscussionStateStore:
                     # Plan 299 (T-2.5): a thread holding a resumable stop_snapshot stays
                     # 'completed' even when /rounds N (or remaining_agents) is updated after
                     # /stop — otherwise abandoned stopped threads flip back to 'active' and
-                    # become permanently immune to multi-day retention pruning. The snapshot
-                    # still protects the row from the 1h TTL cleanup (stop_snapshot IS NOT NULL).
+                    # become permanently immune to multi-day retention pruning. Plan 305: the
+                    # 1h TTL cleanup is RAM-only and never deletes SQLite rows, so the snapshot
+                    # needs no TTL exemption; multi-day retention (retention_service.py)
+                    # reclaims aged rows.
                     has_stop_snapshot = data.get("stop_snapshot") is not None
                     is_active = (not has_stop_snapshot) and (
                         (rounds_count > 0) or (rem_agents_val is not None and rem_agents_val != "[]")

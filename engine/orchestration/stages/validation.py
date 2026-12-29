@@ -10,7 +10,13 @@ from typing import TYPE_CHECKING, Any
 
 from core.config import AGENTS_CONFIG
 from core.models import OrchestrationMode
-from nlp.language_detector import clean_system_and_tags, detect_language_llm, is_system_message
+from nlp.language_detector import (
+    clean_system_and_tags,
+    detect_language_llm,
+    is_empty_or_pure_code,
+    is_system_message,
+    normalize_language_name,
+)
 from config_store.agent_settings import settings_manager
 from pipeline.orchestrator import SandwichOrchestrator
 from orchestration.nomination import (
@@ -196,36 +202,46 @@ class ValidationStage:
                     ctx.input.channel_id, ctx.input.thread_ts, ctx.is_pure_skill_task
                 )
 
-            # Lock language for this thread on first human prompt or preserve existing
+            # Plan 305: dynamic per-turn language evaluation on every substantive human prompt.
+            # The thread's active language follows the newest substantive input while all other
+            # constraints (max_words, exclusions, ...) stay intact. Bare slash commands, pure
+            # code/numeric inputs, and system messages never trigger re-detection.
             current_lang = thread_state_manager.get_language(ctx.input.channel_id, ctx.input.thread_ts)
-            if not current_lang:
+            cleaned_candidate = (ctx.raw_text_cleaned or "").strip()
+            pure_user_text = clean_system_and_tags(cleaned_candidate)
+            should_evaluate_language = (
+                has_substantive_prompt(cleaned_candidate)
+                and bool(pure_user_text)
+                and not is_system_message(cleaned_candidate)
+                and not is_empty_or_pure_code(pure_user_text)
+                and not (cleaned_candidate.startswith("/") and not cleaned_candidate.startswith("/["))
+            )
+            if should_evaluate_language:
+                # Prefer the unified IntentExtractor pass (zero extra LLM calls in normal
+                # operation); fall back to the dedicated detector only when it omitted language.
                 detected_lang = getattr(directives, "detected_language", None)
-                if detected_lang and isinstance(detected_lang, str):
-                    d_lower = detected_lang.lower().strip()
-                    if d_lower.startswith("hr") or "croat" in d_lower:
-                        current_lang = "Croatian"
-                    elif d_lower.startswith("en") or "engl" in d_lower:
-                        current_lang = "English"
-                    else:
-                        current_lang = detected_lang.capitalize()
-                    thread_state_manager.set_language(ctx.input.channel_id, ctx.input.thread_ts, current_lang)
-                    logger.info(
-                        f"[ROUTER] Locked thread language from unified intent extractor for {ctx.thread_key}: {current_lang}"
+                resolved_lang = (
+                    normalize_language_name(detected_lang) if isinstance(detected_lang, str) else ""
+                )
+                lang_source = "unified intent extractor"
+                if not resolved_lang:
+                    detect_lang_fn = self._get_dep("language_detector_fn", detect_language_llm)
+                    resolved_lang = normalize_language_name(
+                        await detect_lang_fn(pure_user_text, thread_key=ctx.thread_key)
                     )
-                else:
-                    raw_candidate = ctx.raw_text_cleaned or ctx.input.raw_text
-                    # Never infer or lock language from system warnings, runner banners, or slash commands
-                    if not is_system_message(raw_candidate) and not (
-                        raw_candidate.strip().startswith("/") and not raw_candidate.strip().startswith("/[")
-                    ):
-                        pure_user_text = clean_system_and_tags(raw_candidate)
-                        if pure_user_text:
-                            logger.info(
-                                f"[ROUTER] Inferring language for thread {ctx.thread_key} from user prompt (len: {len(pure_user_text)})"
-                            )
-                            current_lang = await detect_language_llm(pure_user_text, thread_key=ctx.thread_key)
-                            thread_state_manager.set_language(ctx.input.channel_id, ctx.input.thread_ts, current_lang)
-                            logger.info(f"[ROUTER] Locked thread language for {ctx.thread_key}: {current_lang}")
+                    lang_source = "fallback language detector"
+                if resolved_lang:
+                    if current_lang is None:
+                        thread_state_manager.set_language(ctx.input.channel_id, ctx.input.thread_ts, resolved_lang)
+                        logger.info(
+                            f"[ROUTER] Set thread language for {ctx.thread_key}: {resolved_lang} (via {lang_source})"
+                        )
+                    elif resolved_lang != current_lang:
+                        thread_state_manager.set_language(ctx.input.channel_id, ctx.input.thread_ts, resolved_lang)
+                        logger.info(
+                            f"[ROUTER] Updated thread language for {ctx.thread_key}: {current_lang} -> {resolved_lang} (via {lang_source})"
+                        )
+                    current_lang = resolved_lang
             ctx.thread_language = current_lang or "English"
 
             ambiguous_tags = entity_resolver.detect_ambiguous_tags(ctx.raw_text_cleaned)

@@ -128,7 +128,7 @@ Refer to [`core/config.py`](file:///engine/core/config.py) and [`core/paths.py`]
 | `TRUSTED_IP_HEADER` | No | `x-forwarded-for` | Single header to read when proxy headers are trusted; allowed values: `x-forwarded-for`, `cf-connecting-ip`, `x-real-ip`. Cloudflare Tunnel operators should set `cf-connecting-ip`. |
 | `IZVOR_STARTUP_WARNINGS_FILE` | No | `data/startup_warnings.md` | Path to the persistent date-grouped Markdown log of startup configuration warnings. |
 | `WEB_CONCURRENCY` | No | `1` | Must remain `1`; Izvor coordinates in-memory `asyncio.Task` cancellation and thread state within a single worker process. |
-| `THREAD_STATE_TTL_SECONDS` | No | `3600.0` | Idle TTL in seconds before inactive in-memory thread state is evicted (`MAX_TRACKED_THREADS` defaults to `500`). |
+| `THREAD_STATE_TTL_SECONDS` | No | `3600.0` | Idle TTL in seconds before inactive **in-memory** thread tracking/evidence entries are evicted (RAM-only; SQLite thread state persists until multi-day retention) (`MAX_TRACKED_THREADS` defaults to `500`). |
 | `USAGE_CHANNEL_NAME` | No | `izvor-usage` | Default Slack channel name (`USAGE_CHANNEL_ID` optional) for posting thread token/cost summaries. |
 | `IZVOR_TIMEZONE` | No | `Europe/Zagreb` | IANA timezone governing calendar day, week, and month boundaries for `daily_budget_usd` and `/usage`. |
 

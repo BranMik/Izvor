@@ -41,7 +41,7 @@
 
 ## 1. System Definition
 
-**Izvor** (`v0.13.4`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation and Orchestration Platform for Slack** built on FastAPI, LiteLLM, SQLite (WAL mode), LanceDB + Tantivy hybrid RAG, and Microsoft Presidio privacy filters, with built-in client support for external Model Context Protocol (MCP) servers.
+**Izvor** (`v0.14.0`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation and Orchestration Platform for Slack** built on FastAPI, LiteLLM, SQLite (WAL mode), LanceDB + Tantivy hybrid RAG, and Microsoft Presidio privacy filters, with built-in client support for external Model Context Protocol (MCP) servers.
 
 Instead of relying on a single generic chatbot that is prone to sycophancy or narrow framing, Izvor orchestrates structured, multi-turn discussions among **multiple specialized debate personas** (17 default OOB, such as *Visionary*, *Innovator*, *Sceptic*, *Security Architect*, *ROI Strategist*, *Legal Advisor*, and *Tactician*) and **5 built-in system agents** (*Discussion Scribe*, *Internal Revisor*, *Dialectical Challenger*, *Arbitrator*, and *Pricing Agent*) directly inside Slack threads. Personas critique one another, dynamically nominate peers, invoke sandboxed tools, and synthesize actionable conclusions under strict cost, privacy, and security guardrails.
 
@@ -378,7 +378,7 @@ Slash directives are parsed deterministically by [`DirectiveParser`](engine/pipe
 ### 6.4 Inferred Skills (`auto_detect: true`)
 
 Instead of memorizing slash commands, users can express constraints and tool requests in natural language (in any language). During pre-flight parsing, [`IntentExtractor`](engine/nlp/intent_extractor.py) performs a single LLM pass over the cleaned text to extract:
-1. `detected_language` (locks the thread's response language on the first turn),
+1. `detected_language` (dynamically updates the thread's active response language on every substantive human prompt, not just the first turn),
 2. `is_pure_skill_task` (whether the request is a focused skill/file lookup rather than an open strategic debate), and
 3. Modifiers and actions **strictly allowlisted** to skills configured with `auto_detect: true` (tagged `origin: "inferred"`).
 

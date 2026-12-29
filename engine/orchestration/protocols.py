@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Protocol, cast, runtime_checkable
+from typing import Any, Awaitable, Callable, Protocol, cast, runtime_checkable
 
 from core.registry import get_default_workspace_adapter_factory, get_skill_registry
 
@@ -259,6 +259,7 @@ class PipelineDeps:
     intermediate_post_settle_timeout_secs: float | None = None
     skill_registry: Any = None
     spend_governance: Any = None
+    language_detector_fn: Callable[..., Awaitable[str]] | None = None
 
 
 def resolve_pipeline_deps(
@@ -388,6 +389,8 @@ def resolve_pipeline_deps(
 
         spend_gov = default_spend_governance
 
+    language_detector_fn = _get("language_detector_fn")
+
     return PipelineDeps(
         llm_executor=llm_executor,
         tool_executor=tool_executor,
@@ -412,6 +415,7 @@ def resolve_pipeline_deps(
         intermediate_post_settle_timeout_secs=intermediate_post_settle_timeout_s,
         skill_registry=skill_reg,
         spend_governance=spend_gov,
+        language_detector_fn=language_detector_fn,
     )
 
 
