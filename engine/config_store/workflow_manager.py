@@ -206,7 +206,7 @@ class WorkflowManager:
         w_id = workflow_id or slugify(name)
         mode_normalized = str(mode or "").strip().lower()
         if mode_normalized == OrchestrationMode.FIXED.value:
-            sw_cfg = {"start_chain": [], "end_chain": []}
+            sw_cfg: dict[str, list[str]] = {"start_chain": [], "end_chain": []}
             fx_cfg = dict(fixed_config or {"chain": []})
         elif mode_normalized == OrchestrationMode.SCATTER_GATHER.value:
             sw_cfg = dict(sandwich_config or {"start_chain": [], "end_chain": []})

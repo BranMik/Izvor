@@ -162,12 +162,12 @@ class SpendGovernance:
 
     def estimate_cost_usd(self, model_name: str, prompt_tokens: int, completion_tokens: int) -> float:
         pricing = get_model_pricing(model_name)
-        p_rate = (
+        p_rate = float(
             pricing.input_price_per_1m
             if hasattr(pricing, "input_price_per_1m")
             else pricing.get("input_price_per_1m", 0.0)
         )
-        c_rate = (
+        c_rate = float(
             pricing.output_price_per_1m
             if hasattr(pricing, "output_price_per_1m")
             else pricing.get("output_price_per_1m", 0.0)

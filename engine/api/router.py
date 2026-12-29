@@ -21,6 +21,7 @@ from api.schemas import (
     PublicReadinessResponse,
     RagReconcileResponse,
     RagStatusResponse,
+    SkillItemResponse,
     SkillsListResponse,
     ThreadDeleteResponse,
     TurnTracesResponse,
@@ -115,16 +116,16 @@ async def get_registered_skills() -> SkillsListResponse:
     from core.registry import get_skill_registry
 
     skill_registry = get_skill_registry()
-    skills_data = []
+    skills_data: list[SkillItemResponse] = []
     for s in skill_registry.list_skills():
         skills_data.append(
-            {
-                "name": s.name,
-                "display_name": s.display_name,
-                "description": s.description,
-                "tools": [t.get("function", {}).get("name") for t in s.get_tool_schemas()],
-                "schemas": s.get_tool_schemas(),
-            }
+            SkillItemResponse(
+                name=s.name,
+                display_name=s.display_name,
+                description=s.description,
+                tools=[t.get("function", {}).get("name") for t in s.get_tool_schemas()],
+                schemas=s.get_tool_schemas(),
+            )
         )
     return SkillsListResponse(skills=skills_data)
 

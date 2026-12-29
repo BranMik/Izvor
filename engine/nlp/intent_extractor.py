@@ -1,8 +1,8 @@
 import asyncio
-import inspect
 import json
 import logging
 import re
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 import litellm
@@ -20,10 +20,12 @@ logger = logging.getLogger(__name__)
 EXTRACTOR_SYSTEM_PROMPT = load_system_prompt("Intent_Extractor")
 
 
-_extractor_override: Any = None
+_IntentExtractorOverride = Callable[..., ExtractedIntent | Awaitable[ExtractedIntent]]
+
+_extractor_override: _IntentExtractorOverride | None = None
 
 
-def configure_intent_extractor(fn: Any) -> None:
+def configure_intent_extractor(fn: _IntentExtractorOverride) -> None:
     """Configures an in-memory intent extractor override for tests and DI."""
     global _extractor_override
     _extractor_override = fn
@@ -45,6 +47,18 @@ def _resolve_agent_names(raw_agents: Any) -> list[str]:
         if res and res not in resolved:
             resolved.append(res)
     return resolved
+
+
+def _collect_available_file_names(available_files: list[dict[str, Any]] | None) -> list[str]:
+    """Collects non-empty string filenames from raw file metadata, skipping None/non-string entries."""
+    if not available_files:
+        return []
+    names: list[str] = []
+    for f in available_files:
+        name = f.get("name")
+        if isinstance(name, str) and name:
+            names.append(name)
+    return names
 
 
 class IntentExtractor:
@@ -74,7 +88,7 @@ class IntentExtractor:
             from core.registry import get_skill_registry
 
             skill_registry = get_skill_registry()
-            prompt = skill_registry.build_extractor_catalog_prompt()
+            prompt: str = skill_registry.build_extractor_catalog_prompt()
             if prompt:
                 return prompt
         except (ImportError, AttributeError, KeyError, TypeError) as e:
@@ -113,7 +127,7 @@ class IntentExtractor:
 
         if _extractor_override is not None:
             res = _extractor_override(text, available_files=available_files, timeout_seconds=timeout_seconds, thread_key=thread_key)
-            if inspect.isawaitable(res):
+            if isinstance(res, Awaitable):
                 return await res
             return res
 
@@ -123,10 +137,9 @@ class IntentExtractor:
             return default_intent
 
         file_hint = ""
-        if available_files:
-            filenames = [f.get("name") for f in available_files if f.get("name")]
-            if filenames:
-                file_hint = f"\n(Files currently available in thread: {', '.join(filenames)})"
+        filenames = _collect_available_file_names(available_files)
+        if filenames:
+            file_hint = f"\n(Files currently available in thread: {', '.join(filenames)})"
 
         user_content = f"User message: {text}{file_hint}"
 

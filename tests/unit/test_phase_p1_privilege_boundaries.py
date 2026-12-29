@@ -376,6 +376,51 @@ def test_message_builder_wraps_slack_files():
     assert "</untrusted_file_content>" in content
 
 
+def test_message_builder_file_authorization_canonical_alias_guard():
+    """Guarded canon-set membership: direct key, canonical alias, and unauthorized agent branches."""
+    from nlp.message_builder import build_llm_messages
+    from pipeline.entity_resolver import entity_resolver
+
+    # Precondition: the live resolver maps the username alias to its canonical key.
+    assert entity_resolver.resolve_internal_key("Visionary") == "agent-10001"
+
+    agent_cfg = {"username": "Visionary", "role": "Assistant", "skills": ["document_reader"]}
+
+    def _build_user_content(agent_key: str, authorized_agents) -> str:
+        file_ctx = {
+            "file_name": "secret.env",
+            "content": "KEY=12345",
+            "size": 9,
+            "authorized_agents": authorized_agents,
+        }
+        messages = build_llm_messages(
+            system_prompt="You are an assistant.",
+            effective_history=[],
+            prompt="Check this file",
+            is_bot_trigger=False,
+            agent_key=agent_key,
+            agent_cfg=agent_cfg,
+            file_context=file_ctx,
+        )
+        return next(m for m in messages if m["role"] == "user")["content"]
+
+    # Direct canonical key membership -> authorized, file content injected.
+    direct = _build_user_content("agent-10001", {"agent-10001"})
+    assert "KEY=12345" in direct
+    assert "<untrusted_file_content>" in direct
+
+    # Username alias not directly listed, but its canonical key is -> authorized via guarded canon set.
+    alias = _build_user_content("Visionary", {"agent-10001"})
+    assert "KEY=12345" in alias
+    assert "<untrusted_file_content>" in alias
+
+    # Neither direct nor canonical membership -> fail-closed notice, file content withheld.
+    denied = _build_user_content("agent-10002", {"agent-10001"})
+    assert "KEY=12345" not in denied
+    assert "<untrusted_file_content>" not in denied
+    assert "FILE ACCESS RESTRICTED: NOT AUTHORIZED" in denied
+
+
 def test_message_builder_fail_closed_skills():
     """message_builder defaults agent skills to empty list if key is missing or None."""
     from nlp.message_builder import build_llm_messages

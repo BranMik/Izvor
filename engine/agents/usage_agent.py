@@ -2,6 +2,7 @@ import asyncio
 import logging
 import math
 import time
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
@@ -38,7 +39,7 @@ class ThreadUsageTracker:
 
     def __init__(self) -> None:
         self.usage_locks: dict[tuple[str, str], asyncio.Lock] = {}
-        self.running_usage_tasks: dict[tuple[str, str], asyncio.Task] = {}
+        self.running_usage_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
         self.pending_usage_updates: dict[tuple[str, str], bool] = {}
         self.pending_usage_completed: dict[tuple[str, str], bool] = {}
 
@@ -75,7 +76,7 @@ class ThreadUsageTracker:
         self,
         channel_id: str,
         thread_ts: str,
-        caller_task: asyncio.Task | None = None,
+        caller_task: asyncio.Task[None] | None = None,
     ) -> None:
         """DA1-15 (DEEP-219): clears pending flags, pops the running usage task, and cancels+awaits it on the event loop."""
         thread_key = (channel_id, thread_ts)
@@ -513,7 +514,7 @@ class ThreadUsageTracker:
                 usage_msg_ts = entry.get("usage_msg_ts")
 
                 if not usage_msg_ts:
-                    post_res = await post_usage_message(
+                    post_res: dict[str, Any] = await post_usage_message(
                         channel_id=usage_ch_id,
                         text=formatted_text,
                         username="Izvor Usage Analyst",
@@ -527,7 +528,7 @@ class ThreadUsageTracker:
                         )
                     return post_res
                 else:
-                    update_res = await update_usage_message(
+                    update_res: dict[str, Any] = await update_usage_message(
                         channel_id=usage_ch_id,
                         message_ts=usage_msg_ts,
                         text=formatted_text,
@@ -589,7 +590,7 @@ class ThreadUsageTracker:
         channel_id: str,
         thread_ts: str,
         is_completed: bool = False,
-    ) -> asyncio.Task | None:
+    ) -> asyncio.Task[None] | None:
         """
         Dispatches live thread usage calculation/update as a non-blocking background task.
         Coalesces rapid successive triggers so only one worker runs with pending follow-up.
@@ -633,12 +634,12 @@ class ThreadUsageTracker:
 # Default singleton instance
 usage_tracker = ThreadUsageTracker()
 
-_record_thread_tokens_override: Any = None
-_calculate_thread_costs_override: Any = None
-_trigger_usage_update_override: Any = None
+_record_thread_tokens_override: Callable[..., dict[str, Any]] | None = None
+_calculate_thread_costs_override: Callable[..., dict[str, Any]] | None = None
+_trigger_usage_update_override: Callable[..., asyncio.Task[None] | None] | None = None
 
 
-def configure_record_thread_tokens(fn: Any) -> None:
+def configure_record_thread_tokens(fn: Callable[..., dict[str, Any]]) -> None:
     """Configures an in-memory record_thread_tokens override for tests and DI."""
     global _record_thread_tokens_override
     _record_thread_tokens_override = fn
@@ -650,7 +651,7 @@ def reset_record_thread_tokens() -> None:
     _record_thread_tokens_override = None
 
 
-def configure_calculate_thread_costs(fn: Any) -> None:
+def configure_calculate_thread_costs(fn: Callable[..., dict[str, Any]]) -> None:
     """Configures an in-memory calculate_thread_costs override for tests and DI."""
     global _calculate_thread_costs_override
     _calculate_thread_costs_override = fn
@@ -662,7 +663,7 @@ def reset_calculate_thread_costs() -> None:
     _calculate_thread_costs_override = None
 
 
-def configure_trigger_usage_update(fn: Any) -> None:
+def configure_trigger_usage_update(fn: Callable[..., asyncio.Task[None] | None]) -> None:
     """Configures an in-memory trigger_usage_update override for tests and DI."""
     global _trigger_usage_update_override
     _trigger_usage_update_override = fn
@@ -729,7 +730,7 @@ def trigger_usage_update(
     channel_id: str,
     thread_ts: str,
     is_completed: bool = False,
-) -> asyncio.Task | None:
+) -> asyncio.Task[None] | None:
     if _trigger_usage_update_override is not None:
         return _trigger_usage_update_override(channel_id, thread_ts, is_completed=is_completed)
     return usage_tracker.trigger_update(

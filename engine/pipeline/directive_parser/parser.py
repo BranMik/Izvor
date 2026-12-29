@@ -62,7 +62,8 @@ def is_stop_command(raw_text: str) -> bool:
 
     skill_registry = get_skill_registry()
 
-    return skill_registry.is_stop_command(raw_text)
+    is_stop: bool = skill_registry.is_stop_command(raw_text)
+    return is_stop
 
 
 def is_continue_command(raw_text: str) -> bool:
@@ -75,7 +76,8 @@ def is_continue_command(raw_text: str) -> bool:
 
     skill_registry = get_skill_registry()
 
-    return skill_registry.is_continue_command(raw_text)
+    is_continue: bool = skill_registry.is_continue_command(raw_text)
+    return is_continue
 
 
 _CONTROL_AND_ANGLE_RE = re.compile(r"[\r\n\x00-\x1f\x7f<>]")
@@ -376,15 +378,15 @@ class DirectiveParser:
                     )
                     if matched:
                         p_name = param_name or "first_agent"
-                        params_dict: dict[str, Any] = {}
+                        token_params: dict[str, Any] = {}
                         if agent_target:
-                            params_dict[p_name] = agent_target
+                            token_params[p_name] = agent_target
                             if not is_resolved:
-                                params_dict["unresolved"] = True
+                                token_params["unresolved"] = True
                         actions.append(
                             ActionDirective(
                                 name=skill_def.name,
-                                params=params_dict,
+                                params=token_params,
                             )
                         )
 

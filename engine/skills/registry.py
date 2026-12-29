@@ -1057,7 +1057,7 @@ class SkillRegistry:
         if is_mcp_namespaced_tool(tool_name):
             from services.mcp.security_bridge import execute_external_mcp_tool
 
-            return await execute_external_mcp_tool(
+            mcp_result: str = await execute_external_mcp_tool(
                 namespaced_tool_name=tool_name,
                 arguments=arguments,
                 agent_name=agent_name,
@@ -1065,6 +1065,7 @@ class SkillRegistry:
                 skill_registry=self,
                 token_mapping=token_mapping,
             )
+            return mcp_result
 
         skills_snapshot = self._skills
         for s_def in skills_snapshot.values():
@@ -1084,19 +1085,21 @@ class SkillRegistry:
                     if "token_mapping" in sig.parameters:
                         kwargs["token_mapping"] = token_mapping
                     if inspect.iscoroutinefunction(async_fn):
-                        return await async_fn(arguments, **kwargs)
+                        handler_result: str = await async_fn(arguments, **kwargs)
+                        return handler_result
                     return await asyncio.to_thread(handler, arguments, **kwargs)
                 except Exception as e:  # noqa: BLE001 - Isolate arbitrary skill plugin errors
                     logger.error(f"[SKILLS] Custom tool handler error for '{tool_name}': {e}")
                     return json.dumps({"error": f"Tool execution failed: {e}"})
 
-        return await execute_local_tool(
+        local_result: str = await execute_local_tool(
             tool_name,
             arguments,
             agent_name=agent_name,
             authorized_skills=list(effective_authorized_skills),
             authorized_agents=authorized_agents,
         )
+        return local_result
 
 
 _skill_registry_instance: SkillRegistry | None = None

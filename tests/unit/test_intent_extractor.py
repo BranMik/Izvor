@@ -839,3 +839,39 @@ async def test_bot_trigger_does_not_redetect_language():
     finally:
         reset_intent_extractor()
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+def test_collect_available_file_names_guards_none_and_non_string_entries():
+    """Guarded edge branch: None/non-string/empty/missing names are skipped before str.join."""
+    from nlp.intent_extractor import _collect_available_file_names
+
+    assert _collect_available_file_names(None) == []
+    assert _collect_available_file_names([]) == []
+    assert _collect_available_file_names([{"name": "a.pdf"}, {"name": "b.txt"}]) == ["a.pdf", "b.txt"]
+    # None, non-string, empty, and missing 'name' entries are filtered out instead of crashing str.join
+    assert _collect_available_file_names(
+        [{"name": None}, {"name": 42}, {"name": ""}, {}, {"name": "keep.md"}, {"name": None}]
+    ) == ["keep.md"]
+
+
+@pytest.mark.anyio
+async def test_extract_intent_override_supports_sync_and_awaitable_results():
+    """DI override honours both plain and awaitable returns (both isinstance Awaitable guard branches)."""
+    from core.models import ExtractedIntent
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+
+    try:
+        configure_intent_extractor(lambda text, **kwargs: ExtractedIntent(modifiers={"max_words": 42}))
+        sync_result = await intent_extractor.extract_intent("hello there")
+        assert sync_result.modifiers == {"max_words": 42}
+        assert sync_result.actions == []
+
+        async def _async_override(text, **kwargs):
+            return ExtractedIntent(modifiers={"min_words": 7})
+
+        configure_intent_extractor(_async_override)
+        async_result = await intent_extractor.extract_intent("hello there")
+        assert async_result.modifiers == {"min_words": 7}
+        assert async_result.actions == []
+    finally:
+        reset_intent_extractor()

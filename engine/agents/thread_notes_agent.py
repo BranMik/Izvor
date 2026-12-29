@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from collections.abc import Callable
 from typing import Any
 
 from core.registry import active_thread_scope
@@ -23,7 +24,7 @@ logger = logging.getLogger(__name__)
 THREAD_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
 
 # Track active background worker task and pending updates per thread
-_RUNNING_TASKS: dict[tuple[str, str], asyncio.Task] = {}
+_RUNNING_TASKS: dict[tuple[str, str], asyncio.Task[None]] = {}
 _PENDING_UPDATES: dict[tuple[str, str], bool] = {}
 _PENDING_COMPLETED: dict[tuple[str, str], bool] = {}
 
@@ -386,7 +387,7 @@ def clear_thread_note(channel_id: str, thread_ts: str) -> None:
 async def drain_thread_note_task(
     channel_id: str,
     thread_ts: str,
-    caller_task: asyncio.Task | None = None,
+    caller_task: asyncio.Task[None] | None = None,
 ) -> None:
     """DA1-15 (DEEP-219): clears pending flags, pops the running notes task, and cancels+awaits it on the event loop."""
     thread_key = (channel_id, thread_ts)
@@ -843,10 +844,10 @@ async def _notes_worker(
         _PENDING_COMPLETED.pop(thread_key, None)
 
 
-_trigger_thread_notes_update_override: Any = None
+_trigger_thread_notes_update_override: Callable[..., asyncio.Task[None] | None] | None = None
 
 
-def configure_trigger_thread_notes_update(fn: Any) -> None:
+def configure_trigger_thread_notes_update(fn: Callable[..., asyncio.Task[None] | None]) -> None:
     """Configures an in-memory trigger_thread_notes_update override for tests and DI."""
     global _trigger_thread_notes_update_override
     _trigger_thread_notes_update_override = fn
@@ -863,7 +864,7 @@ def trigger_thread_notes_update(
     thread_ts: str,
     is_completed: bool = False,
     bot_user_id: str | None = None,
-) -> asyncio.Task | None:
+) -> asyncio.Task[None] | None:
     """
     Dispatches live thread note creation/update as a non-blocking background task.
     Coalesces rapid successive triggers so only one worker runs with pending follow-up.
