@@ -519,7 +519,7 @@ def write_document(
 
 
 # LiteLLM compatible tool schemas (OpenAI / Function calling standard)
-LOCAL_TOOLS_SCHEMAS = [
+LOCAL_TOOLS_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
@@ -678,7 +678,7 @@ def is_agent_authorized_for_tool(
 
 def _mask_tool_args(args_dict: dict[str, Any]) -> dict[str, Any]:
     sensitive_keys = {"token", "secret", "password", "key", "auth", "credential", "api_key", "cookie"}
-    masked = {}
+    masked: dict[str, Any] = {}
     for k, v in args_dict.items():
         k_str = str(k).lower()
         if any(s in k_str for s in sensitive_keys):
@@ -712,8 +712,12 @@ async def execute_local_tool(
     raw_args = arguments
     normalized_authorized_agents = set(authorized_agents) if authorized_agents is not None else None
     args_hash = hashlib.sha256(json.dumps(raw_args, sort_keys=True, default=str).encode("utf-8")).hexdigest()
-    actor_id = agent_name.id if hasattr(agent_name, "id") else str(agent_name or "unknown")
-    actor_kind = getattr(agent_name, "kind", "agent")
+    if isinstance(agent_name, ToolPrincipal):
+        actor_id = agent_name.id
+        actor_kind: str = agent_name.kind
+    else:
+        actor_id = str(agent_name or "unknown")
+        actor_kind = "agent"
     logger.info(
         f"[Tool Call] Executing '{tool_name}' keys={list(raw_args.keys())} args_sha256={args_hash} (agent: {actor_id})"
     )
@@ -746,7 +750,7 @@ async def execute_local_tool(
         exec_error: Exception | None = None
         try:
             sig = inspect.signature(handler)
-            kwargs = {}
+            kwargs: dict[str, Any] = {}
             if "principal" in sig.parameters or any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             ):

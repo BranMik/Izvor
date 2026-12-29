@@ -704,7 +704,7 @@ class TurnCheckpointStore:
                 """,
                 tuple(request_ids),
             )
-            return cur.rowcount
+            return int(cur.rowcount)
 
         try:
             if conn is not None:

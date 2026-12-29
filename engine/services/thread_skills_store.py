@@ -6,15 +6,18 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 from config_store.app_settings import app_settings_manager
 from core.database import get_connection, get_db_transaction
 
+if TYPE_CHECKING:
+    from services.audit_logger import AuditActor
+
 logger = logging.getLogger(__name__)
 
 
-def _build_skill_actor(actor_user_id: str | None):
+def _build_skill_actor(actor_user_id: str | None) -> AuditActor:
     """DA1-18 (DEEP-318): attributes skill-grant audits to the acting admin when known."""
     from services.audit_logger import AuditActor
 

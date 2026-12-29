@@ -193,7 +193,7 @@ class ResolutionStage:
                 event_type="CIRCUIT_BREAKER_TRIGGERED",
                 actor={"type": "system", "id": "spend_governance"},
                 action="trip_circuit_breaker",
-                target=ctx.thread_key,
+                target=f"{ctx.thread_key[0]}:{ctx.thread_key[1]}",
                 details={
                     "channel_id": ctx.input.channel_id,
                     "thread_ts": ctx.input.thread_ts,

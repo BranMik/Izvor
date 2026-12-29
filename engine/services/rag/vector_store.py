@@ -2,6 +2,7 @@ import logging
 import re
 import threading
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +74,7 @@ class VectorStore:
         self._db: Any = None
         self._table: Any = None
         self._lock = threading.RLock()
+        self._ensure_fts_index: Callable[[Any], None] = self._ensure_fts_index_impl
 
     def configure_paths(self, *, db_dir: Path | None = None) -> None:
         """Repoints the LanceDB directory and drops cached connections/tables (DI for tests)."""
@@ -87,12 +89,12 @@ class VectorStore:
         self.configure_paths(db_dir=LANCEDB_DIR)
 
     def configure_ensure_fts_index_for_tests(self, fn: Any) -> None:
-        """Test-only override of the FTS-index ensure step (instance attr shadows the method)."""
+        """Test-only override of the FTS-index ensure step (instance attr shadows the default)."""
         self._ensure_fts_index = fn
 
     def reset_ensure_fts_index_for_tests(self) -> None:
-        """Restores the real _ensure_fts_index method."""
-        self.__dict__.pop("_ensure_fts_index", None)
+        """Restores the real FTS-index ensure step."""
+        self._ensure_fts_index = self._ensure_fts_index_impl
 
     def _get_db(self) -> Any:
         if self._db is None:
@@ -147,7 +149,7 @@ class VectorStore:
             self._ensure_fts_index(self._table)
             return self._table
 
-    def _ensure_fts_index(self, table: Any) -> None:
+    def _ensure_fts_index_impl(self, table: Any) -> None:
         """Creates or updates BM25 full-text index on the text column."""
         try:
             import lancedb.index
@@ -269,11 +271,14 @@ class VectorStore:
 
             def _execute_query(q: Any) -> list[dict[str, Any]]:
                 if hasattr(q, "to_list"):
-                    return q.to_list()
+                    rows: list[dict[str, Any]] = q.to_list()
+                    return rows
                 if hasattr(q, "to_arrow"):
-                    return q.to_arrow().to_pylist()
+                    rows = q.to_arrow().to_pylist()
+                    return rows
                 if hasattr(q, "to_pandas"):
-                    return q.to_pandas().to_dict(orient="records")
+                    rows = q.to_pandas().to_dict(orient="records")
+                    return rows
                 return []
 
             raw_results: list[dict[str, Any]] = []

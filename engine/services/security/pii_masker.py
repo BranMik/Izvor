@@ -1,5 +1,6 @@
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -15,7 +16,7 @@ from services.rag.config import get_pii_masking_mode
 logger = logging.getLogger(__name__)
 
 # Precompiled regex patterns for deterministic secret and PII detection
-_SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
+_SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Private Key blocks
     (
         re.compile(
@@ -100,7 +101,7 @@ _SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
 # block the following token.
 _WS_SEP: str = r"(?:[ \t]*(?:\r\n|\r|\n)[ \t]*|[ \t]+)"
 
-_PII_PATTERNS: list[tuple[re.Pattern, str]] = [
+_PII_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Email addresses
     (
         re.compile(r"\b[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+\b"),
@@ -434,7 +435,7 @@ _SKILL_STOPWORDS: frozenset[str] = frozenset({
 
 MAX_SKILL_KEYWORDS: int = 5
 
-_PROTECTED_SPAN_PATTERNS: list[re.Pattern] = [
+_PROTECTED_SPAN_PATTERNS: list[re.Pattern[str]] = [
     # Already-tokenized placeholders (e.g. <EMAIL_0>, <REDACTED_SECRET_1>)
     re.compile(r"<[A-Z][A-Z0-9_]*_\d+>"),
     # Slack user/channel/subteam mentions (<@U...>, <!subteam^...>, <#C...>)
@@ -942,14 +943,14 @@ class PIIMasker:
     @staticmethod
     def _apply_regex_patterns(
         text: str,
-        patterns: list[tuple[re.Pattern, str]],
+        patterns: list[tuple[re.Pattern[str], str]],
         token_mapping: dict[str, str],
         counts: dict[str, int],
     ) -> str:
-        def get_replacer(base_token: str):
+        def get_replacer(base_token: str) -> Callable[[re.Match[str]], str]:
             base_token_bare = base_token.strip("<>")
 
-            def replacer(match: re.Match) -> str:
+            def replacer(match: re.Match[str]) -> str:
                 original = match.group(0)
 
                 if base_token in (r"\1\2 <REDACTED_SECRET>", r"\1\2 <TOKEN_HASH>") and len(match.groups()) == 3:
@@ -1240,14 +1241,17 @@ class PIIMasker:
             for m in p_pat.finditer(text):
                 protected_intervals.append((m.start(), m.end()))
 
-        def _sub(m: re.Match) -> str:
+        def _sub(m: re.Match[str]) -> str:
             s, e = m.start(), m.end()
             if any(s < p_end and e > p_start for p_start, p_end in protected_intervals):
                 return m.group(0)
             clean_norm = re.sub(r"\s+", " ", m.group(0).strip(_SPAN_EDGE_TRIM_CHARS)).lower()
             if clean_norm in self._sentence_start_allowlist and _is_at_sentence_or_clause_start(text, s):
                 return m.group(0)
-            return group_tokens[m.lastindex - 1]
+            lastindex = m.lastindex
+            if lastindex is None:
+                return m.group(0)
+            return group_tokens[lastindex - 1]
 
         return pattern.sub(_sub, text)
 

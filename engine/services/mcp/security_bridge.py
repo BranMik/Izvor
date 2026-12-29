@@ -234,8 +234,12 @@ async def execute_external_mcp_tool(
     raw_args = arguments
     args_hash = hashlib.sha256(json.dumps(raw_args, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
-    actor_id = agent_name.id if hasattr(agent_name, "id") else str(agent_name or "unknown")
-    actor_kind = getattr(agent_name, "kind", "agent")
+    if isinstance(agent_name, ToolPrincipal):
+        actor_id = agent_name.id
+        actor_kind: str = agent_name.kind
+    else:
+        actor_id = str(agent_name or "unknown")
+        actor_kind = "agent"
 
     logger.info(
         f"[MCP Tool Call] Executing '{namespaced_tool_name}' ({server_name}.{raw_tool_name}) "

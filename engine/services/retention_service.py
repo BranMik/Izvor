@@ -31,11 +31,14 @@ from core.database import get_db_transaction
 logger = logging.getLogger(__name__)
 
 _purge_hooks_lock = threading.RLock()
-_thread_purge_hooks: dict[str, Callable[[str, str], None]] = {}
+_thread_purge_hooks: dict[str, Callable[..., None]] = {}
 
 
-def register_thread_purge_hook(name: str, hook: Callable[[str, str], None]) -> None:
-    """Registers an in-memory purge callback invoked by forget_thread(channel_id, thread_ts)."""
+def register_thread_purge_hook(name: str, hook: Callable[..., None]) -> None:
+    """Registers an in-memory purge callback invoked by forget_thread(channel_id, thread_ts).
+
+    Hooks may optionally accept a ``skip_task`` keyword (detected via signature inspection
+    at call time), so the callable type is intentionally broad."""
     with _purge_hooks_lock:
         _thread_purge_hooks[name] = hook
 

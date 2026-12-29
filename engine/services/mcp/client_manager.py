@@ -183,6 +183,7 @@ class McpClientManager:
         self._discovered_tools: dict[str, list[McpDiscoveredTool]] = {}
         self._mutating_tools: set[str] = set()
         self._custom_transport_factory: Callable[[str, McpServerConfig], Any] | None = None
+        self._streamable_http_client_factory: Callable[..., Any] | None = None
         self._lock: asyncio.Lock | None = None
         self._lock_loop: asyncio.AbstractEventLoop | None = None
         self._sessions: dict[str, _ManagedServerSession] = {}
@@ -219,9 +220,19 @@ class McpClientManager:
         """Dependency injection hook for testing without real subprocesses or network."""
         self._custom_transport_factory = factory_fn
 
+    def configure_streamable_http_client_factory(
+        self,
+        factory_fn: Callable[..., Any] | None,
+    ) -> None:
+        """DI hook (Plan 307 Phase 4): tests may override the mcp>=2.0 streamable_http
+        transport client factory to verify the 2-tuple TransportStreams unpacking
+        contract without network access. Pass None to restore the real SDK client."""
+        self._streamable_http_client_factory = factory_fn
+
     def reset_transport_factory(self) -> None:
         """Resets the custom transport factory and clears sessions and discovery caches."""
         self._custom_transport_factory = None
+        self._streamable_http_client_factory = None
         # Best-effort cleanup of owner tasks so tests never leak pending MCP session owners.
         for entry in list(self._sessions.values()):
             entry.closed = True
@@ -282,7 +293,11 @@ class McpClientManager:
             target_url = cleaned_url
             pinned_ip = resolved_ip
 
-        def _pinned_httpx_client(headers=None, timeout=None, auth=None) -> Any:
+        def _pinned_httpx_client(
+            headers: dict[str, Any] | None = None,
+            timeout: Any = None,
+            auth: Any = None,
+        ) -> Any:
             """Builds an httpx2 client pinned to the validated IP (no redirect following)."""
             return _build_pinned_mcp_http_client(
                 pinned_ip,
@@ -322,13 +337,18 @@ class McpClientManager:
                 )
             from mcp.client.streamable_http import streamable_http_client
 
+            # mcp>=2.0.0's streamable_http_client yields the 2-tuple TransportStreams
+            # (read_stream, write_stream) — NOT the legacy 3-tuple with a session-id
+            # getter; unpacking 3 values here raised ValueError on every connection.
+            streamable_http_factory: Callable[..., Any] = (
+                self._streamable_http_client_factory or streamable_http_client
+            )
             http_headers = dict(server_cfg.headers) if server_cfg.headers else None
             http_timeout = httpx2.Timeout(server_cfg.timeout_seconds or 30.0, read=300.0)
             async with _pinned_httpx_client(headers=http_headers, timeout=http_timeout) as http_client:
-                async with streamable_http_client(target_url, http_client=http_client) as (
+                async with streamable_http_factory(target_url, http_client=http_client) as (
                     read_stream,
                     write_stream,
-                    _get_session_id,
                 ):
                     async with ClientSession(read_stream, write_stream) as session:
                         yield session
@@ -555,7 +575,8 @@ class McpClientManager:
 
                     discovered: list[McpDiscoveredTool] = []
                     for tool in raw_tools:
-                        raw_name = getattr(tool, "name", None) or (tool.get("name") if isinstance(tool, dict) else "unknown")
+                        raw_name_value = getattr(tool, "name", None) or (tool.get("name") if isinstance(tool, dict) else "unknown")
+                        raw_name = raw_name_value if isinstance(raw_name_value, str) else "unknown"
                         description = getattr(tool, "description", None) or (tool.get("description") if isinstance(tool, dict) else "")
                         input_schema = getattr(tool, "inputSchema", None) or (tool.get("inputSchema") if isinstance(tool, dict) else {})
                         annotations = getattr(tool, "annotations", None) or (tool.get("annotations") if isinstance(tool, dict) else None)
@@ -564,11 +585,13 @@ class McpClientManager:
                         namespaced_name = litellm_schema["function"]["name"]
                         is_mutating = is_mcp_tool_destructive(server_cfg, raw_name, annotations)
 
-                        schema_dict = (
-                            input_schema.model_dump()
-                            if hasattr(input_schema, "model_dump")
-                            else (dict(input_schema) if isinstance(input_schema, dict) else {})
-                        )
+                        model_dump_fn = getattr(input_schema, "model_dump", None)
+                        if callable(model_dump_fn):
+                            schema_dict: dict[str, Any] = model_dump_fn()
+                        elif isinstance(input_schema, dict):
+                            schema_dict = dict(input_schema)
+                        else:
+                            schema_dict = {}
 
                         discovered.append(
                             McpDiscoveredTool(

@@ -23,9 +23,10 @@ import os
 import sys
 import threading
 import time
+from collections.abc import Coroutine, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from core.paths import AUDIT_DIR
 
@@ -46,7 +47,7 @@ AUDIT_HMAC_SECRET = os.getenv("AUDIT_HMAC_SECRET", "").encode("utf-8")
 
 
 @contextmanager
-def _cross_process_file_lock(lock_path: Path):
+def _cross_process_file_lock(lock_path: Path) -> Iterator[BinaryIO]:
     """
     Cross-process file lock using msvcrt on Windows and fcntl on POSIX.
     Ensures safe serialization across multiple processes or CLI tools.
@@ -352,7 +353,7 @@ def _dispatch_security_alert(record: AuditRecord | dict[str, Any]) -> None:
 
         sev = str(rec.get("severity") or "CRITICAL").upper()
 
-        def _make_coro():
+        def _make_coro() -> Coroutine[Any, Any, bool]:
             return send_admin_audit_alert(
                 title=f"Security Alert: {rec.get('event_type')}",
                 message=f"Action '{rec.get('action')}' on target '{rec.get('target')}' recorded with status '{rec.get('status')}'.",
@@ -477,6 +478,9 @@ class AuditLogger:
 
     _instance: AuditLogger | None = None
     _instance_lock = threading.Lock()
+    _cached_last_state: tuple[int, str] | None
+    _cached_file_size: int
+    _cached_file_path: Path | None
 
     def __new__(cls, audit_dir: Path | None = None) -> AuditLogger:
         with cls._instance_lock:
@@ -545,9 +549,9 @@ class AuditLogger:
             return
 
         self._write_lock = threading.RLock()
-        self._cached_last_state: tuple[int, str] | None = None
-        self._cached_file_size: int = 0
-        self._cached_file_path: Path | None = None
+        self._cached_last_state = None
+        self._cached_file_size = 0
+        self._cached_file_path = None
         self.audit_dir = audit_dir or DEFAULT_AUDIT_DIR
         self._initialized = True
 
@@ -1397,12 +1401,12 @@ def verify_audit_log_integrity(
                         m = str(row["month"])
                         anchored_sizes[m] = max(anchored_sizes.get(m, 0), int(fs))
                 for m, expected_size in anchored_sizes.items():
-                    f = base_dir / f"audit_{m}.jsonl"
-                    if f.exists():
-                        actual_size = f.stat().st_size
+                    audit_file = base_dir / f"audit_{m}.jsonl"
+                    if audit_file.exists():
+                        actual_size = audit_file.stat().st_size
                         if actual_size < expected_size:
                             errors.append(
-                                f"Tail truncation detected: file '{f.name}' is {actual_size} bytes "
+                                f"Tail truncation detected: file '{audit_file.name}' is {actual_size} bytes "
                                 f"but the anchored head expects >= {expected_size} bytes."
                             )
         except Exception as e:  # noqa: BLE001

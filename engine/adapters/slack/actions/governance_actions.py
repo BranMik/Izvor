@@ -248,7 +248,7 @@ async def _handle_resume_sequence(
                     return None
                 resumed_history = list(chk.accumulated_history) if chk.accumulated_history else None
                 turn_checkpoint_store.mark_resumed(chk.checkpoint_id)
-            target_agent = chk.agent_key
+            target_agent: str | None = chk.agent_key
             remaining = thread_state_manager.get_remaining_agents(channel_id, thread_ts)
             if target_agent and target_agent not in remaining:
                 thread_state_manager.set_remaining_agents(channel_id, thread_ts, [target_agent] + remaining)

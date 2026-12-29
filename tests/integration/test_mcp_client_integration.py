@@ -11,10 +11,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from core.domain import ToolPrincipal
-from config_store.system_settings import set_mcp_servers
+from config_store.system_settings import McpServerConfig, set_mcp_servers
 from services.mcp.client_manager import (
     McpClientManager,
+    configure_url_security_validator,
     get_mcp_client_manager,
+    reset_url_security_validator,
 )
 from services.mcp.security_bridge import execute_external_mcp_tool
 from skills.registry import SkillDefinition, SkillRegistry
@@ -888,3 +890,75 @@ async def test_t34_mcp_teardown_timeout_consumes_late_owner_exception():
     finally:
         loop.set_exception_handler(prev_handler)
         mgr.reset_transport_factory()
+
+
+@pytest.mark.anyio
+async def test_plan307_streamable_http_unpacks_mcp2_two_tuple_transport_streams():
+    """Positive (Plan 307 Phase 4): the streamable_http branch must enter the mcp>=2.0
+    streamable_http_client context as the 2-tuple TransportStreams (read_stream, write_stream)
+    and initialize ClientSession(read_stream, write_stream) without ValueError.
+
+    Uses the manager's DI hooks only (zero monkeypatch): a permissive SSRF validator override
+    plus a streamable_http client factory override backed by the MCP SDK's own in-memory
+    client/server transport, so a real initialize handshake completes fully offline.
+    """
+    from mcp.client._memory import InMemoryTransport
+    from mcp.server import Server
+
+    server = Server("izvor-plan307-test", version="1.0.0")
+    transport = InMemoryTransport(server)
+    factory_calls: list[tuple[str, object]] = []
+
+    @asynccontextmanager
+    async def fake_streamable_http_client(url, *, http_client=None):
+        factory_calls.append((url, http_client))
+        async with transport as streams:
+            # mcp>=2.0 yields TransportStreams = (read_stream, write_stream) — exactly 2 items;
+            # the legacy 3-tuple unpack raised ValueError here on every connection.
+            assert len(streams) == 2
+            yield streams
+
+    configure_url_security_validator(lambda url: (True, url, None, "93.184.216.34"))
+    mgr = McpClientManager()
+    mgr.configure_streamable_http_client_factory(fake_streamable_http_client)
+    try:
+        cfg = McpServerConfig(
+            enabled=True,
+            transport="streamable_http",
+            url="https://mcp.example.com/mcp",
+            timeout_seconds=5.0,
+        )
+        async with mgr._create_client_session("plan307_srv", cfg) as session:
+            init_result = await session.initialize()
+            assert init_result.server_info.name == "izvor-plan307-test"
+
+        # Non-hollow: the factory was invoked exactly once with the SSRF-validated URL and
+        # the pinned httpx2 client the manager built for the transport.
+        assert len(factory_calls) == 1
+        called_url, called_http_client = factory_calls[0]
+        assert called_url == "https://mcp.example.com/mcp"
+        assert called_http_client is not None
+    finally:
+        mgr.reset_transport_factory()
+        reset_url_security_validator()
+
+
+@pytest.mark.anyio
+async def test_plan307_streamable_http_missing_url_raises_valueerror():
+    """Negative (Plan 307 Phase 4): streamable_http transport with a missing/empty url must
+    raise ValueError cleanly from the transport branch's own guard, before any HTTP client
+    is built or any network I/O is attempted.
+
+    A permissive SSRF validator override is DI'd so the branch guard itself is exercised
+    deterministically offline (the real validator also fails closed on an empty URL, raising
+    ValueError earlier during SSRF validation).
+    """
+    configure_url_security_validator(lambda url: (True, url, None, "93.184.216.34"))
+    mgr = McpClientManager()
+    try:
+        cfg = McpServerConfig(enabled=True, transport="streamable_http", url="")
+        with pytest.raises(ValueError, match="no 'url' configured"):
+            async with mgr._create_client_session("plan307_srv", cfg):
+                pass
+    finally:
+        reset_url_security_validator()
