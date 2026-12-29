@@ -331,6 +331,7 @@ class ToolLoopRunner:
         initial_response_message: Any | None = None,
         allow_503_immediate: bool = False,
         on_status_update: Any = None,
+        on_before_checkpoint: Any = None,
     ) -> dict[str, Any] | None:
         """Runs the iterative tool execution loop until completion, HITL pause, budget halt, or timeout."""
         skill_registry = self.skill_registry
@@ -603,6 +604,13 @@ class ToolLoopRunner:
                                             )
                                             responded_ids.add(sibling_id)
 
+                                    # Plan 304: settle any in-flight intermediate status post
+                                    # BEFORE opening the DB transaction so the checkpoint
+                                    # persists the real intermediate_msg_ts (never None mid-post).
+                                    # Always outside the SQLite transaction: no DB lock is held
+                                    # across network I/O.
+                                    if on_before_checkpoint is not None:
+                                        await on_before_checkpoint()
                                     with get_db_transaction(immediate=True):
                                         req = register_hitl_request(
                                             channel_id=ctx.input.channel_id,
@@ -852,6 +860,10 @@ class ToolLoopRunner:
                         )
                     except (OSError, RuntimeError, ValueError, TypeError) as audit_err:
                         logger.debug(f"[CIRCUIT BREAKER] Failed logging mid-turn CB audit event: {audit_err}")
+                    # Plan 304: settle any in-flight intermediate status post before the
+                    # circuit-breaker checkpoint reads ctx.intermediate_msg_ts.
+                    if on_before_checkpoint is not None:
+                        await on_before_checkpoint()
                     self.save_execution_checkpoint(
                         ctx=ctx,
                         pause_reason="circuit_breaker",

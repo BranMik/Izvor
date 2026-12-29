@@ -256,6 +256,7 @@ class PipelineDeps:
     max_tool_iterations: int | None = None
     timeout_secs: float | None = None
     intermediate_delay_secs: float | None = None
+    intermediate_post_settle_timeout_secs: float | None = None
     skill_registry: Any = None
     spend_governance: Any = None
 
@@ -367,6 +368,9 @@ def resolve_pipeline_deps(
         _get("TOOL_INTERMEDIATE_UPDATE_DELAY_SECONDS"),
         _get("intermediate_delay_seconds"),
     )
+    intermediate_post_settle_timeout_s = _first_not_none(
+        _get("intermediate_post_settle_timeout_secs"),
+    )
 
     skill_reg = _get("skill_registry")
     if skill_reg is None:
@@ -405,6 +409,7 @@ def resolve_pipeline_deps(
         max_tool_iterations=max_tool_iters,
         timeout_secs=timeout_s,
         intermediate_delay_secs=intermediate_delay_s,
+        intermediate_post_settle_timeout_secs=intermediate_post_settle_timeout_s,
         skill_registry=skill_reg,
         spend_governance=spend_gov,
     )
