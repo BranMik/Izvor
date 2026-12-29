@@ -535,3 +535,77 @@ def test_t1_2_allowed_agents_acl_survives_file_context_clear():
     assert store.get_evidence(
         channel_id, thread_ts, "document_reader", {"file": "m_and_a_secret.pdf"}, agent_key="agent-10002"
     ) is not None
+
+
+# --- Plan 307 Phase 1 (Complaint #2): add_evidence debug logging on early returns ---
+
+
+def test_add_evidence_debug_logging_on_early_returns(caplog):
+    """Plan 307 Phase 1: add_evidence emits a specific logger.debug for each skip path:
+    non-cacheable tool, empty/blank result, and error payload."""
+    import logging
+
+    from orchestration.state.evidence_store import RoundEvidenceStore
+
+    store = RoundEvidenceStore()
+    channel_id = "C_DEBUG_LOG"
+    thread_ts = "900.0"
+
+    with caplog.at_level(logging.DEBUG, logger="orchestration.state.evidence_store"):
+        # 1. Non-cacheable tool -> debug log + None
+        caplog.clear()
+        result = store.add_evidence(
+            channel_id, thread_ts, "read_file", {"path": "x.txt"}, "some content", "agent-1"
+        )
+        assert result is None
+        skip_logs = [r for r in caplog.records if "Skipping add_evidence" in r.getMessage()]
+        assert len(skip_logs) == 1, f"expected exactly 1 skip log, got: {[r.getMessage() for r in caplog.records]}"
+        assert "not in READ_ONLY_CACHEABLE_TOOLS" in skip_logs[0].getMessage()
+        assert "read_file" in skip_logs[0].getMessage()
+
+        # 2. Empty/blank result -> debug log + None
+        caplog.clear()
+        result = store.add_evidence(
+            channel_id, thread_ts, "web_search", {"q": "test"}, "   ", "agent-1"
+        )
+        assert result is None
+        skip_logs = [r for r in caplog.records if "Skipping add_evidence" in r.getMessage()]
+        assert len(skip_logs) == 1, f"expected exactly 1 skip log, got: {[r.getMessage() for r in caplog.records]}"
+        assert "empty or blank result" in skip_logs[0].getMessage()
+        assert "web_search" in skip_logs[0].getMessage()
+
+        # 3. Error payload -> debug log + None
+        caplog.clear()
+        result = store.add_evidence(
+            channel_id, thread_ts, "web_search", {"q": "test"}, "Error: timeout", "agent-1"
+        )
+        assert result is None
+        skip_logs = [r for r in caplog.records if "Skipping add_evidence" in r.getMessage()]
+        assert len(skip_logs) == 1, f"expected exactly 1 skip log, got: {[r.getMessage() for r in caplog.records]}"
+        assert "tool error payload" in skip_logs[0].getMessage()
+        assert "web_search" in skip_logs[0].getMessage()
+
+
+
+def test_add_evidence_valid_result_no_skip_log(caplog):
+    """Plan 307 Phase 1 negative: a valid cacheable add_evidence returns an EvidenceItem
+    and emits NO skip debug log."""
+    import logging
+
+    from orchestration.state.evidence_store import EvidenceItem, RoundEvidenceStore
+
+    store = RoundEvidenceStore()
+    channel_id = "C_DEBUG_NEG"
+    thread_ts = "901.0"
+
+    with caplog.at_level(logging.DEBUG, logger="orchestration.state.evidence_store"):
+        caplog.clear()
+        result = store.add_evidence(
+            channel_id, thread_ts, "web_search", {"q": "quantum"}, "Quantum computing info...", "agent-1"
+        )
+        assert result is not None
+        assert isinstance(result, EvidenceItem)
+        assert result.tool_name == "web_search"
+        assert result.result == "Quantum computing info..."
+        skip_logs = [r for r in caplog.records if "Skipping add_evidence" in r.getMessage()]
+        assert skip_logs == [], f"unexpected skip logs for valid evidence: {[r.getMessage() for r in skip_logs]}"

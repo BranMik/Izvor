@@ -935,17 +935,35 @@ async def noop_intent_extractor(*args, **kwargs):
 
 
 @pytest.fixture(autouse=True)
-def guard_unmocked_llm_calls_for_tests():
+def guard_unmocked_llm_calls_for_tests(request):
     """
     Fail-closed guard preventing unmocked live LLM API calls during unit/integration tests.
     Records hits so silent exception fallbacks (e.g. IntentExtractor / LanguageDetector)
     cannot mask accidental live API calls. Shared implementation lives in
     tests/_llm_guard_helper.py so tests/e2e/conftest.py can reuse it under --mock (DEEP-416).
+    Hits are stashed on the test item so the pytest_runtest_call hookwrapper can surface
+    them as a call-phase FAILED (Plan 307 Phase 1) instead of a teardown ERROR.
     """
-    from tests._llm_guard_helper import fail_closed_llm_guard_scope
+    from tests._llm_guard_helper import UNMOCKED_LLM_HITS_KEY, fail_closed_llm_guard_scope
 
     with fail_closed_llm_guard_scope() as unmocked_hits:
-        yield unmocked_hits
+        request.node.stash[UNMOCKED_LLM_HITS_KEY] = unmocked_hits
+        try:
+            yield unmocked_hits
+        finally:
+            request.node.stash[UNMOCKED_LLM_HITS_KEY] = []
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item: pytest.Item):
+    """Plan 307 Phase 1: after the call phase, surface any recorded unmocked LLM hits
+    as a clean FAILED (when the test body swallowed the RuntimeError) or as a report
+    section (when the test already failed), clearing the stash to prevent a duplicate
+    teardown ERROR from the fixture's finally-block assert."""
+    from tests._llm_guard_helper import report_unmocked_llm_hits_after_call
+
+    outcome = yield
+    report_unmocked_llm_hits_after_call(item, outcome)
 
 
 @pytest.fixture(autouse=True)

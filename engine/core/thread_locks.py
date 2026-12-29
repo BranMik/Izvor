@@ -93,7 +93,8 @@ def _is_rlock_unheld(lk: threading.RLock) -> bool:
     worker thread holds the lock — using it as an eviction probe could evict an actively held
     lock at capacity. acquire(blocking=False) detects cross-thread holders: it fails when
     another thread holds the lock and succeeds otherwise (releasing immediately)."""
-    if lk._is_owned():  # noqa: SLF001
+    is_owned = getattr(lk, "_is_owned", None)
+    if callable(is_owned) and bool(is_owned()):
         return False
     acquired = lk.acquire(blocking=False)
     if not acquired:

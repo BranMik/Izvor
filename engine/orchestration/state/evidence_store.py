@@ -142,13 +142,25 @@ class RoundEvidenceStore:
         allowed_agents: Iterable[str] | None = None,
     ) -> EvidenceItem | None:
         if not self.is_cacheable_tool(tool_name):
+            logger.debug(
+                "[EVIDENCE_STORE] Skipping add_evidence: tool '%s' is not in READ_ONLY_CACHEABLE_TOOLS",
+                tool_name,
+            )
             return None
         if not result or not str(result).strip():
+            logger.debug(
+                "[EVIDENCE_STORE] Skipping add_evidence for tool '%s': empty or blank result",
+                tool_name,
+            )
             return None
 
         from core.security_utils import is_tool_error_payload
 
         if is_tool_error_payload(result):
+            logger.debug(
+                "[EVIDENCE_STORE] Skipping add_evidence for tool '%s': result matches tool error payload",
+                tool_name,
+            )
             return None
 
         with self._lock:

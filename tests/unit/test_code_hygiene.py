@@ -1,5 +1,6 @@
 import ast
 import functools
+import json
 import re
 import subprocess
 import sys
@@ -993,6 +994,393 @@ def test_version_sync_helper_detects_mismatches_and_missing_markers(tmp_path):
     )
     violations = _check_version_sync(tmp_path)
     assert any("overview.md" in v and "missing" in v and "v0.12.0" in v for v in violations), violations
+
+
+# --- Plan 307 Phase 1 (Complaint #5): model config-to-backup & config-to-docs sync guard ---
+
+_MODEL_SYNC_BACKUP_PAIRS: tuple[tuple[str, str], ...] = (
+    ("config/settings/agent_settings.json", "data/backups/agent_settings_backup.json"),
+    ("engine/settings/system_agent_settings.json", "data/backups/system_agent_settings_backup.json"),
+    ("config/settings/system_settings.json", "data/backups/system_settings_backup.json"),
+)
+
+_PERSONAS_CATALOG_REL = "docs/agents-and-skills/personas-catalog.md"
+_ARCH_DOC_REL = "docs/architecture/Izvor_System_Architecture_Comprehensive.md"
+_INSTALLATION_REL = "docs/getting-started/installation.md"
+_OVERVIEW_REL = "docs/getting-started/overview.md"
+
+
+def _load_json_file(root_dir: Path, rel_path: str, violations: list[str]) -> dict | None:
+    """Fail-closed JSON loader: records a violation and returns None on missing/invalid files."""
+    path = root_dir / rel_path
+    if not path.is_file():
+        violations.append(f"{rel_path}: file missing — cannot verify model config sync")
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        violations.append(f"{rel_path}: JSON parse error — {exc}")
+        return None
+    if not isinstance(data, dict):
+        violations.append(f"{rel_path}: expected a JSON object at top level")
+        return None
+    return data
+
+
+def _read_doc_file(root_dir: Path, rel_path: str, violations: list[str]) -> str | None:
+    """Fail-closed doc reader: records a violation and returns None on missing files."""
+    path = root_dir / rel_path
+    if not path.is_file():
+        violations.append(f"{rel_path}: file missing — cannot verify model doc sync")
+        return None
+    return path.read_text(encoding="utf-8")
+
+
+def _doc_table_row_contains(doc_content: str, *backtick_tokens: str) -> bool:
+    """True when some Markdown table row (line starting with '|') contains every
+    backtick-wrapped token (e.g. `agent-10001` and `gemini/gemini-helium`)."""
+    for line in doc_content.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            continue
+        if all(f"`{token}`" in stripped for token in backtick_tokens):
+            return True
+    return False
+
+
+def _check_model_config_and_doc_sync(root_dir: Path) -> list[str]:
+    """Plan 307 Phase 1 (Complaint #5): fail-closed guard verifying that model assignments
+    stay synchronized across config JSON files, their data/backups/ counterparts, and the
+    canonical documentation tables. Returns a list of human-readable violation strings;
+    an empty list means full sync."""
+    violations: list[str] = []
+
+    # --- 1. Backup JSON parity ---
+    for settings_rel, backup_rel in _MODEL_SYNC_BACKUP_PAIRS:
+        settings_data = _load_json_file(root_dir, settings_rel, violations)
+        backup_data = _load_json_file(root_dir, backup_rel, violations)
+        if settings_data is not None and backup_data is not None and settings_data != backup_data:
+            violations.append(
+                f"{settings_rel} and {backup_rel} differ — backup is stale "
+                f"(re-run the manager's save to regenerate the backup)"
+            )
+
+    # Load the three settings files for the doc-sync checks below.
+    agent_settings = _load_json_file(root_dir, "config/settings/agent_settings.json", violations)
+    sys_agent_settings = _load_json_file(root_dir, "engine/settings/system_agent_settings.json", violations)
+    sys_settings = _load_json_file(root_dir, "config/settings/system_settings.json", violations)
+
+    personas_catalog = _read_doc_file(root_dir, _PERSONAS_CATALOG_REL, violations)
+    arch_doc = _read_doc_file(root_dir, _ARCH_DOC_REL, violations)
+    installation_doc = _read_doc_file(root_dir, _INSTALLATION_REL, violations)
+    overview_doc = _read_doc_file(root_dir, _OVERVIEW_REL, violations)
+
+    # --- 2. Debate agent roster doc sync ---
+    if agent_settings is not None:
+        agents = agent_settings.get("agents")
+        if not isinstance(agents, dict) or not agents:
+            violations.append("config/settings/agent_settings.json: missing or empty 'agents' object")
+        else:
+            for agent_id, cfg in agents.items():
+                model = cfg.get("model") if isinstance(cfg, dict) else None
+                if not isinstance(model, str) or not model:
+                    violations.append(
+                        f"config/settings/agent_settings.json: agent '{agent_id}' has no valid 'model'"
+                    )
+                    continue
+                for doc_rel, doc_content in (
+                    (_PERSONAS_CATALOG_REL, personas_catalog),
+                    (_ARCH_DOC_REL, arch_doc),
+                ):
+                    if doc_content is None:
+                        continue  # missing-file violation already recorded
+                    if not _doc_table_row_contains(doc_content, agent_id, model):
+                        violations.append(
+                            f"{doc_rel}: no Markdown table row for `{agent_id}` listing model `{model}`"
+                        )
+
+    # --- 3. System/orchestrator defaults sync ---
+    if sys_settings is not None and sys_agent_settings is not None:
+        default_fast = sys_settings.get("default_fast_model")
+        default_reasoning = sys_settings.get("default_reasoning_model")
+        orchestrator = sys_agent_settings.get("orchestrator")
+        if not isinstance(orchestrator, dict):
+            violations.append("engine/settings/system_agent_settings.json: missing 'orchestrator' object")
+            orchestrator = {}
+        orch_fast = orchestrator.get("fast_model")
+        orch_reasoning = orchestrator.get("reasoning_model")
+
+        if default_fast != orch_fast:
+            violations.append(
+                f"default_fast_model mismatch: system_settings.json='{default_fast}' "
+                f"vs system_agent_settings.json orchestrator.fast_model='{orch_fast}'"
+            )
+        if default_reasoning != orch_reasoning:
+            violations.append(
+                f"default_reasoning_model mismatch: system_settings.json='{default_reasoning}' "
+                f"vs system_agent_settings.json orchestrator.reasoning_model='{orch_reasoning}'"
+            )
+
+        # installation.md table rows for default_fast_model / default_reasoning_model
+        if installation_doc is not None:
+            for key, expected in (
+                ("default_fast_model", default_fast),
+                ("default_reasoning_model", default_reasoning),
+            ):
+                if not isinstance(expected, str) or not expected:
+                    violations.append(
+                        f"config/settings/system_settings.json: '{key}' is missing or not a string"
+                    )
+                    continue
+                row_found = False
+                for line in installation_doc.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("|") and f"`{key}`" in stripped and f'"{expected}"' in stripped:
+                        row_found = True
+                        break
+                if not row_found:
+                    violations.append(
+                        f"{_INSTALLATION_REL}: no table row for `{key}` with value \"{expected}\""
+                    )
+
+        # orchestrator.fast_model must appear in personas-catalog.md and the architecture doc
+        if isinstance(orch_fast, str) and orch_fast:
+            for doc_rel, doc_content in (
+                (_PERSONAS_CATALOG_REL, personas_catalog),
+                (_ARCH_DOC_REL, arch_doc),
+            ):
+                if doc_content is not None and f"`{orch_fast}`" not in doc_content:
+                    violations.append(
+                        f"{doc_rel}: orchestrator.fast_model `{orch_fast}` not found in document"
+                    )
+
+        # InternalRevisor.model must appear in the architecture doc and overview.md
+        system_agents = sys_agent_settings.get("system_agents")
+        ir_model = None
+        if isinstance(system_agents, dict):
+            ir_entry = system_agents.get("InternalRevisor")
+            if isinstance(ir_entry, dict):
+                ir_model = ir_entry.get("model")
+        if not isinstance(ir_model, str) or not ir_model:
+            violations.append(
+                "engine/settings/system_agent_settings.json: "
+                "system_agents.InternalRevisor.model is missing or not a string"
+            )
+        else:
+            for doc_rel, doc_content in (
+                (_ARCH_DOC_REL, arch_doc),
+                (_OVERVIEW_REL, overview_doc),
+            ):
+                if doc_content is not None and f"`{ir_model}`" not in doc_content:
+                    violations.append(
+                        f"{doc_rel}: InternalRevisor.model `{ir_model}` not found in document"
+                    )
+
+    return violations
+
+
+def test_model_configs_backups_and_docs_synced():
+    """Live repository: config JSON files, their data/backups/ counterparts, and the
+    canonical documentation model tables must all be in sync (Plan 307 Phase 1, #5)."""
+    root_dir = Path(__file__).resolve().parents[2]
+    violations = _check_model_config_and_doc_sync(root_dir)
+    assert violations == [], (
+        "Model config drift detected between settings files, backups, and docs:\n"
+        + "\n".join(violations)
+    )
+
+
+def _write_synthetic_model_repo(root: Path) -> None:
+    """Builds a minimal synthetic repo with fully synced model configs, backups, and docs
+    for exercising _check_model_config_and_doc_sync via pure dependency injection."""
+    agent_settings = {
+        "agents": {
+            "agent-10001": {"model": "gemini/gemini-helium", "username": "Visionary"},
+            "agent-10002": {"model": "anthropic/claude-opus-5-6", "username": "Innovator"},
+        }
+    }
+    sys_agent_settings = {
+        "system_agents": {
+            "InternalRevisor": {"model": "anthropic/claude-haiku-5-5"},
+        },
+        "orchestrator": {
+            "fast_model": "gemini/gemini-helium",
+            "reasoning_model": "mistral/mistral-large-latest",
+        },
+    }
+    sys_settings = {
+        "default_fast_model": "gemini/gemini-helium",
+        "default_reasoning_model": "mistral/mistral-large-latest",
+    }
+
+    (root / "config" / "settings").mkdir(parents=True, exist_ok=True)
+    (root / "engine" / "settings").mkdir(parents=True, exist_ok=True)
+    (root / "data" / "backups").mkdir(parents=True, exist_ok=True)
+
+    for rel_path, data in (
+        ("config/settings/agent_settings.json", agent_settings),
+        ("data/backups/agent_settings_backup.json", agent_settings),
+        ("engine/settings/system_agent_settings.json", sys_agent_settings),
+        ("data/backups/system_agent_settings_backup.json", sys_agent_settings),
+        ("config/settings/system_settings.json", sys_settings),
+        ("data/backups/system_settings_backup.json", sys_settings),
+    ):
+        (root / rel_path).write_text(json.dumps(data, indent=2), encoding="utf-8")
+
+    personas_dir = root / "docs" / "agents-and-skills"
+    personas_dir.mkdir(parents=True, exist_ok=True)
+    (personas_dir / "personas-catalog.md").write_text(
+        "# Personas Catalog\n\n"
+        "| Agent ID | Display Name | Username Tag | Default LLM Model | Skills | Style |\n"
+        "|---|---|---|---|---|---|\n"
+        "| `agent-10001` | **Visionary** | `Visionary` | `gemini/gemini-helium` | None | Full |\n"
+        "| `agent-10002` | **Innovator** | `Innovator` | `anthropic/claude-opus-5-6` | None | Full |\n"
+        "\n"
+        "### 1. The Orchestrator\n"
+        "- **Models**: Configured with a fast model (`gemini/gemini-helium`) for routing "
+        "and an advanced reasoning model (`mistral/mistral-large-latest`) for planning.\n",
+        encoding="utf-8",
+    )
+
+    arch_dir = root / "docs" / "architecture"
+    arch_dir.mkdir(parents=True, exist_ok=True)
+    (arch_dir / "Izvor_System_Architecture_Comprehensive.md").write_text(
+        "# Izvor Architecture\n\n"
+        "| Agent ID | Username | Display Name | Default Model | Short | Skills |\n"
+        "|---|---|---|---|---|---|\n"
+        "| `agent-10001` | `Visionary` | Visionary | `gemini/gemini-helium` | No | *(None)* |\n"
+        "| `agent-10002` | `Innovator` | Innovator | `anthropic/claude-opus-5-6` | No | *(None)* |\n"
+        "\n"
+        "3. **`InternalRevisor`** (*Internal Revisor*, `anthropic/claude-haiku-5-5`): "
+        "Post-turn fact-checker.\n"
+        "5. **Auxiliary NLP**: driven by `orchestrator.fast_model` (`gemini/gemini-helium`) "
+        "and `orchestrator.reasoning_model` (`mistral/mistral-large-latest`).\n",
+        encoding="utf-8",
+    )
+
+    gs_dir = root / "docs" / "getting-started"
+    gs_dir.mkdir(parents=True, exist_ok=True)
+    (gs_dir / "installation.md").write_text(
+        "# Installation\n\n"
+        "| Setting Key | Shipped Value | Description |\n"
+        "|---|---|---|\n"
+        "| `default_fast_model` | `\"gemini/gemini-helium\"` | Fast routing fallback. |\n"
+        "| `default_reasoning_model` | `\"mistral/mistral-large-latest\"` | Reasoning fallback. |\n",
+        encoding="utf-8",
+    )
+    (gs_dir / "overview.md").write_text(
+        "# Overview\n\n"
+        "- **Two-Stage `InternalRevisor`**: screens claims using a fast model "
+        "(`anthropic/claude-haiku-5-5`) and confirms with a reasoning model "
+        "(`mistral/mistral-large-latest`).\n",
+        encoding="utf-8",
+    )
+
+
+def test_model_config_and_doc_sync_detects_drift(tmp_path):
+    """Plan 307 Phase 1 (#5): positive (clean synthetic repo -> []) and negative (each drift
+    scenario flagged fail-closed) checks for _check_model_config_and_doc_sync, using pure
+    dependency injection via tmp_path (zero monkeypatch)."""
+    # Positive: fully synced synthetic repo produces zero violations.
+    _write_synthetic_model_repo(tmp_path)
+    assert _check_model_config_and_doc_sync(tmp_path) == []
+
+    # Negative 1: mutated backup JSON (agent_settings backup drifts from settings).
+    _write_synthetic_model_repo(tmp_path)
+    backup_path = tmp_path / "data" / "backups" / "agent_settings_backup.json"
+    drifted = json.loads(backup_path.read_text(encoding="utf-8"))
+    drifted["agents"]["agent-10001"]["model"] = "openai/gpt-6.1-terra"
+    backup_path.write_text(json.dumps(drifted, indent=2), encoding="utf-8")
+    violations = _check_model_config_and_doc_sync(tmp_path)
+    assert any(
+        "agent_settings.json" in v and "agent_settings_backup.json" in v and "differ" in v
+        for v in violations
+    ), violations
+
+    # Negative 2: stale agent model in personas-catalog.md.
+    _write_synthetic_model_repo(tmp_path)
+    catalog = tmp_path / "docs" / "agents-and-skills" / "personas-catalog.md"
+    catalog.write_text(
+        catalog.read_text(encoding="utf-8").replace(
+            "`agent-10001` | **Visionary** | `Visionary` | `gemini/gemini-helium`",
+            "`agent-10001` | **Visionary** | `Visionary` | `openai/gpt-6.1-terra`",
+        ),
+        encoding="utf-8",
+    )
+    violations = _check_model_config_and_doc_sync(tmp_path)
+    assert any(
+        "personas-catalog.md" in v and "agent-10001" in v and "gemini/gemini-helium" in v
+        for v in violations
+    ), violations
+
+    # Negative 3: stale agent model in Izvor_System_Architecture_Comprehensive.md.
+    _write_synthetic_model_repo(tmp_path)
+    arch = tmp_path / "docs" / "architecture" / "Izvor_System_Architecture_Comprehensive.md"
+    arch.write_text(
+        arch.read_text(encoding="utf-8").replace(
+            "`agent-10002` | `Innovator` | Innovator | `anthropic/claude-opus-5-6`",
+            "`agent-10002` | `Innovator` | Innovator | `openai/gpt-6.1-terra`",
+        ),
+        encoding="utf-8",
+    )
+    violations = _check_model_config_and_doc_sync(tmp_path)
+    assert any(
+        "Izvor_System_Architecture_Comprehensive.md" in v and "agent-10002" in v
+        for v in violations
+    ), violations
+
+    # Negative 4: stale default_fast_model in installation.md.
+    _write_synthetic_model_repo(tmp_path)
+    installation = tmp_path / "docs" / "getting-started" / "installation.md"
+    installation.write_text(
+        installation.read_text(encoding="utf-8").replace(
+            '`default_fast_model` | `"gemini/gemini-helium"`',
+            '`default_fast_model` | `"openai/gpt-6.1-terra"`',
+        ),
+        encoding="utf-8",
+    )
+    violations = _check_model_config_and_doc_sync(tmp_path)
+    assert any(
+        "installation.md" in v and "default_fast_model" in v for v in violations
+    ), violations
+
+    # Negative 5: stale InternalRevisor model in overview.md.
+    _write_synthetic_model_repo(tmp_path)
+    overview = tmp_path / "docs" / "getting-started" / "overview.md"
+    overview.write_text(
+        overview.read_text(encoding="utf-8").replace(
+            "(`anthropic/claude-haiku-5-5`)", "(`openai/gpt-6.1-terra`)"
+        ),
+        encoding="utf-8",
+    )
+    violations = _check_model_config_and_doc_sync(tmp_path)
+    assert any(
+        "overview.md" in v and "InternalRevisor" in v and "claude-haiku-5-5" in v
+        for v in violations
+    ), violations
+
+    # Negative 6: system_settings.json default_fast_model drifts from orchestrator.fast_model.
+    _write_synthetic_model_repo(tmp_path)
+    sys_settings_path = tmp_path / "config" / "settings" / "system_settings.json"
+    drifted_sys = json.loads(sys_settings_path.read_text(encoding="utf-8"))
+    drifted_sys["default_fast_model"] = "openai/gpt-6.1-terra"
+    sys_settings_path.write_text(json.dumps(drifted_sys, indent=2), encoding="utf-8")
+    # Also sync the backup so only the orchestrator mismatch is flagged (not backup parity).
+    (tmp_path / "data" / "backups" / "system_settings_backup.json").write_text(
+        json.dumps(drifted_sys, indent=2), encoding="utf-8"
+    )
+    violations = _check_model_config_and_doc_sync(tmp_path)
+    assert any(
+        "default_fast_model" in v and "mismatch" in v for v in violations
+    ), violations
+
+    # Boundary: missing settings file fails closed.
+    _write_synthetic_model_repo(tmp_path)
+    (tmp_path / "config" / "settings" / "agent_settings.json").unlink()
+    violations = _check_model_config_and_doc_sync(tmp_path)
+    assert any(
+        "agent_settings.json" in v and "missing" in v for v in violations
+    ), violations
 
 
 
