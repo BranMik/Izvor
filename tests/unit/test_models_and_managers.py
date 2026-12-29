@@ -490,7 +490,7 @@ def test_pricing_service_class():
         cache_file = Path(tmp_dir) / "test_pricing_cache.json"
         ps = PricingService(cache_file=cache_file)
 
-        pricing = ps.get_pricing("gemini/gemini-4-hydrogen")
+        pricing = ps.get_pricing("gemini/gemini-helium")
         assert pricing["input_price_per_1m"] == 1.50
         assert pricing["output_price_per_1m"] == 7.50
 

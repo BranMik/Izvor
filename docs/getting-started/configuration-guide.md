@@ -86,7 +86,7 @@ Paired with Markdown persona prompts in [`config/personas/`](file:///config/pers
 |---|---|---|---|
 | `username` | `string` | **Yes** | Short handle without spaces (e.g., `"DataEngineer"`). Used for Slack `/[DataEngineer]` tags, `/include`, `/exclude`, `/first`, peer `nominate_next_speaker` calls, and Slack message author overrides. Duplicate usernames emit a startup warning. |
 | `displayname` | `string` | **Yes** | Human-readable display name shown in Slack message headers (e.g., `"Data Engineer"`). Resolved inside `/[...]` bracketed tags alongside `username` (unbracketed slash commands require exact `username`, and internal `agent-XXXXX` IDs are never accepted externally; `/list_skills` displays `username`s or `All Debate Agents (<N>)` when all debate agents hold a skill). |
-| `model` | `string` | **Yes** | LiteLLM `provider/model` string (e.g., `"gemini/gemini-3.8-flash"`, `"anthropic/claude-opus-5"`, `"mistral/mistral-large-latest"`, `"openai/gpt-5.6-terra"`). Missing `/` logs a warning. If the provider's API key is missing from `.env`, Izvor automatically falls back to `default_reasoning_model` (if configured) or the first available key in `.env` and appends a fallback note in Slack. |
+| `model` | `string` | **Yes** | LiteLLM `provider/model` string (e.g., `"gemini/gemini-helium"`, `"anthropic/claude-opus-5-6"`, `"mistral/mistral-large-latest"`, `"openai/gpt-6.1-terra"`). Missing `/` logs a warning. If the provider's API key is missing from `.env`, Izvor automatically falls back to `default_reasoning_model` (if configured) or the first available key in `.env` and appends a fallback note in Slack. |
 | `icon_url` | `string` | **Yes** | Relative path served from the `/avatars` static mount (e.g., `"avatars/image_43.png"`). FastAPI searches `config/avatars/` first, then built-in avatars, and Slack fetches `${BASE_AVATAR_URL}${icon_url}`. |
 | `is_short_output` | `bool` | No (`false`) | Controls prompt word-limit ceiling from `output_constraints` in [`config/settings/system_settings.json`](file:///config/settings/system_settings.json): `true` applies `short_max_words` (shipped `70`, fallback `100`) and concise formatting instructions; `false` applies `default_max_words` (shipped `150`, fallback `200`). |
 | `skills` | `list[string]` | No (`[]`) | Baseline skill names from `config/skills/` (or global skills) permanently authorized for this agent (e.g., `["knowledge_base_rag", "document_reader"]`). Combined at runtime with any thread-level `/grant_skill` grants. |
@@ -131,7 +131,7 @@ Paired with Markdown persona prompts in [`config/personas/`](file:///config/pers
      "agents": {
        "agent-20000": {
          "username": "DataEngineer",
-         "model": "gemini/gemini-3.8-flash",
+         "model": "gemini/gemini-helium",
          "displayname": "Data Engineer",
          "icon_url": "avatars/data_engineer.png",
          "is_short_output": false,

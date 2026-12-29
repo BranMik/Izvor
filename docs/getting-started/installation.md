@@ -171,7 +171,7 @@ System operational parameters, security guardrails, and timeouts are managed by 
 
 | Setting Key | Shipped Value (`system_settings.json`) | Description |
 |---|---|---|
-| `default_fast_model` | `"gemini/gemini-3.8-flash"` | System-level fallback model for fast routing/parsing tasks. |
+| `default_fast_model` | `"gemini/gemini-helium"` | System-level fallback model for fast routing/parsing tasks. |
 | `default_reasoning_model` | `"mistral/mistral-large-latest"` | System-level fallback model for deep deliberation and Stage 2 revisor confirmation. |
 | `log_level` | `"INFO"` | Application log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 | `strict_privacy_mode_enabled` | `true` | Enforces two-way Presidio + regex PII masking on outbound LLM prompts **and gates inbound MCP result PII masking** (when `false`, inbound MCP results still get unconditional secret scanning but are not irreversibly masked with `<PERSON_0>`-style placeholders). When `false`, outbound MCP arguments also restrict scrubbing to deterministic secrets via `PIIMasker.mask_secrets_only()` with a call-local mapping (never seeded from or propagated back to the turn's `token_mapping`), and `TurnFinalizer` skips unmasking placeholders back to plaintext. |

@@ -1,6 +1,6 @@
 # Izvor Platform Overview
 
-**Izvor** (`v0.14.0`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation & Slack Orchestration Platform** that connects Slack workspaces to specialized LLM personas using [LiteLLM](https://github.com/BerriAI/litellm), standard-library SQLite (`WAL` mode) persistence, LanceDB + Tantivy BM25 hybrid RAG, Microsoft Presidio privacy filters, and [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) tools.
+**Izvor** (`v0.14.1`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation & Slack Orchestration Platform** that connects Slack workspaces to specialized LLM personas using [LiteLLM](https://github.com/BerriAI/litellm), standard-library SQLite (`WAL` mode) persistence, LanceDB + Tantivy BM25 hybrid RAG, Microsoft Presidio privacy filters, and [Model Context Protocol (MCP)](https://modelcontextprotocol.io/) tools.
 
 ---
 
@@ -64,7 +64,7 @@ Managed by [`WorkflowManager`](file:///engine/config_store/workflow_manager.py) 
 
 ### 2. 3-Tier Context Memory, Epistemic Integrity & Hybrid RAG
 - **3-Tier Thread Memory**: Combines (1) *Episodic Summaries* (`<episodic_thread_summary>`) maintained by [`DiscussionScribe`](file:///engine/pipeline/discussion_scribe/scribe.py), (2) *Shared Round Evidence* (`<shared_round_evidence>`) deduplicating read-only tool outputs across turns in [`RoundEvidenceStore`](file:///engine/orchestration/state/evidence_store.py), and (3) *Sliding-Window History* normalized by [`message_builder.py`](file:///engine/nlp/message_builder.py).
-- **Two-Stage `InternalRevisor`**: After every turn, [`revisor_service.py`](file:///engine/orchestration/revisor_service.py) screens the agent's claims strictly against isolated ground truth (`<initial_user_prompt>` and `<retrieved_evidence>`) using a fast model (`mistral/mistral-small-latest`) and confirms any flagged hallucination with a stronger reasoning model (`mistral/mistral-large-latest`) before posting a warning.
+- **Two-Stage `InternalRevisor`**: After every turn, [`revisor_service.py`](file:///engine/orchestration/revisor_service.py) screens the agent's claims strictly against isolated ground truth (`<initial_user_prompt>` and `<retrieved_evidence>`) using a fast model (`anthropic/claude-haiku-5-5`) and confirms any flagged hallucination with a stronger reasoning model (`mistral/mistral-large-latest`) before posting a warning.
 - **Hybrid Local RAG**: Combines dense vector embeddings in LanceDB with Tantivy BM25 full-text search using Reciprocal Rank Fusion ([`services/rag/service.py`](file:///engine/services/rag/service.py)), incrementally synchronized via SHA-256 manifest scanning over [`config/rag_knowledge/`](file:///config/rag_knowledge) ([`services/rag/sync_engine.py`](file:///engine/services/rag/sync_engine.py)) with retrieval-time PII masking and structured citations.
 
 ### 3. Declarative Skills, Progressive Disclosure & Non-Blocking Slack UX

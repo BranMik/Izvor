@@ -43,7 +43,7 @@ To introduce or customize a debate panel persona:
 3. **Roster Registration**: Register the agent entry in [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json) under `"agents"` (and optionally add its ID to `"enabled_agents"`):
    - `username`: Canonical identifier (e.g. `DataScientist`).
    - `displayname`: Formatted title (e.g. `Data Scientist`).
-   - `model`: Default LLM router string (e.g. `gemini/gemini-3.8-flash`).
+   - `model`: Default LLM router string (e.g. `gemini/gemini-helium`).
    - `icon_url`: Relative avatar path (e.g. `avatars/image_18.png`).
    - `is_short_output`: Boolean controlling concise output mode (`false` or `true`).
    - `skills`: Initial tool permissions (e.g. `["knowledge_base_rag", "web_research"]`).

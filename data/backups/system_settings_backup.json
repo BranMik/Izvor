@@ -1,5 +1,5 @@
 {
-  "default_fast_model": "gemini/gemini-3.8-flash",
+  "default_fast_model": "gemini/gemini-helium",
   "default_reasoning_model": "mistral/mistral-large-latest",
   "max_file_size_mb": 50.0,
   "rag": {
@@ -16,6 +16,10 @@
   "_comment_workspace_write_blacklist_additional": "Automatic hardcoded protection blocks writes to .env, .git, config/settings/agent_settings.json, config/settings/agent_settings_custom.json, data/state/agent_state.json, data/state/app_settings.json, and config/settings/system_settings.json. Add any additional relative workspace paths or file patterns here to prevent unauthorized modifications.",
   "workspace_write_blacklist_additional": [],
   "strict_privacy_mode_enabled": true,
+  "_comment_pii_ner_models": "List of installed spaCy NER models used by Presidio. If you change this value, also update the spaCy model wheel in pyproject.toml (and requirements.txt) and install the model.",
+  "pii_ner_models": [
+    "en_core_web_md"
+  ],
   "log_level": "INFO",
   "internal_revisor_enabled": true,
   "shared_evidence_max_chars": 40000,
@@ -80,6 +84,7 @@
   "retention_downloads_hours": 24,
   "retention_flat_histories_days": 0,
   "retention_audit_anchors_compact_enabled": true,
+  "retention_invalid_settings_days": 30,
   "retention_prune_interval_seconds": 86400.0,
   "mcp_servers": {}
 }

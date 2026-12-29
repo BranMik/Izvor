@@ -84,8 +84,8 @@ def _seed_base_env(tmp_path: Path) -> dict[str, Path]:
         json.dumps(
             {
                 "orchestrator": {
-                    "fast_model": "gemini/gemini-4-hydrogen",
-                    "reasoning_model": "gemini/gemini-4-hydrogen",
+                    "fast_model": "gemini/gemini-helium",
+                    "reasoning_model": "gemini/gemini-helium",
                     "username": "Orchestrator",
                     "icon_url": "avatars/image_99.png",
                 },
@@ -93,7 +93,7 @@ def _seed_base_env(tmp_path: Path) -> dict[str, Path]:
                     sys_id: {
                         "username": sys_id,
                         "displayname": sys_id,
-                        "model": "gemini/gemini-4-hydrogen",
+                        "model": "gemini/gemini-helium",
                         "icon_url": "avatars/image_99.png",
                     }
                     for sys_id in (
@@ -116,7 +116,7 @@ def _seed_base_env(tmp_path: Path) -> dict[str, Path]:
             "agent-10001": {
                 "username": "Visionary",
                 "displayname": "Visionary",
-                "model": "gemini/gemini-4-hydrogen",
+                "model": "gemini/gemini-helium",
                 "icon_url": "avatars/av1.png",
                 "is_short_output": False,
                 "skills": ["web_research", "document_reader"],
@@ -124,7 +124,7 @@ def _seed_base_env(tmp_path: Path) -> dict[str, Path]:
             "agent-10002": {
                 "username": "Innovator",
                 "displayname": "Innovator",
-                "model": "anthropic/claude-opus-5-5",
+                "model": "anthropic/claude-opus-5-6",
                 "icon_url": "avatars/av1.png",
                 "is_short_output": False,
                 "skills": ["document_reader"],
@@ -200,7 +200,7 @@ def test_custom_overlay_patch_and_add_custom_agent(tmp_path: Path):
             "agent-20001": {
                 "username": "DomainArchitect",
                 "displayname": "Domain Architect",
-                "model": "anthropic/claude-opus-5-5",
+                "model": "anthropic/claude-opus-5-6",
                 "icon_url": "avatars/av1.png",
                 "is_short_output": True,
                 "skills": ["web_research"],
@@ -270,7 +270,7 @@ def test_new_upstream_oob_agents_auto_enable_with_existing_agent_state(tmp_path:
     base_data["agents"]["agent-10004"] = {
         "username": "NewDefaultOn",
         "displayname": "New Default On",
-        "model": "gemini/gemini-4-hydrogen",
+        "model": "gemini/gemini-helium",
         "icon_url": "avatars/av1.png",
         "is_short_output": False,
         "skills": [],
@@ -278,7 +278,7 @@ def test_new_upstream_oob_agents_auto_enable_with_existing_agent_state(tmp_path:
     base_data["agents"]["agent-10005"] = {
         "username": "NewOptIn",
         "displayname": "New Opt In",
-        "model": "gemini/gemini-4-hydrogen",
+        "model": "gemini/gemini-helium",
         "icon_url": "avatars/av1.png",
         "is_short_output": False,
         "enabled_by_default": False,
@@ -306,7 +306,7 @@ def test_base_is_immutable_ui_model_skills_write_custom_and_prune_and_state_hold
                     "agent-20001": {
                         "username": "DomainArchitect",
                         "displayname": "Domain Architect",
-                        "model": "anthropic/claude-opus-5-5",
+                        "model": "anthropic/claude-opus-5-6",
                         "icon_url": "avatars/av1.png",
                         "is_short_output": True,
                         "skills": ["web_research"],
@@ -330,12 +330,12 @@ def test_base_is_immutable_ui_model_skills_write_custom_and_prune_and_state_hold
     assert p["custom_file"].read_bytes() == custom_bytes_before
 
     # Model & skill mutations write directly to agent_settings_custom.json
-    mgr.set_agent_model("agent-10002", "openai/gpt-6.2-astra", save=True)
+    mgr.set_agent_model("agent-10002", "openai/gpt-6.3-astra", save=True)
     mgr.set_agent_skills("agent-10003", ["web_research"], save=True)
     mgr.set_agent_model("agent-20001", "openai/gpt-6-luna", save=True)
 
     custom_mid = json.loads(p["custom_file"].read_text(encoding="utf-8"))
-    assert custom_mid["agents"]["agent-10002"] == {"model": "openai/gpt-6.2-astra"}
+    assert custom_mid["agents"]["agent-10002"] == {"model": "openai/gpt-6.3-astra"}
     assert custom_mid["agents"]["agent-10003"] == {"skills": ["web_research"]}
     assert custom_mid["agents"]["agent-20001"]["model"] == "openai/gpt-6-luna"
     assert mgr.get_agent_sources()["agent-10002"] == "custom_override"
@@ -343,7 +343,7 @@ def test_base_is_immutable_ui_model_skills_write_custom_and_prune_and_state_hold
     assert mgr.get_agent_sources()["agent-20001"] == "custom"
 
     # Revert OOB model and skills back to base catalog values -> keys & empty OOB entries prune
-    mgr.set_agent_model("agent-10002", "anthropic/claude-opus-5-5", save=True)
+    mgr.set_agent_model("agent-10002", "anthropic/claude-opus-5-6", save=True)
     mgr.set_agent_skills("agent-10003", [], save=True)
     custom_after = json.loads(p["custom_file"].read_text(encoding="utf-8"))
     assert "agent-10002" not in custom_after["agents"]
@@ -364,7 +364,7 @@ def test_base_is_immutable_ui_model_skills_write_custom_and_prune_and_state_hold
 def test_sync_if_modified_handles_create_modify_and_delete(tmp_path: Path):
     p = _seed_base_env(tmp_path)
     mgr = _make_manager(p)
-    assert mgr.agents_config["agent-10001"]["model"] == "gemini/gemini-4-hydrogen"
+    assert mgr.agents_config["agent-10001"]["model"] == "gemini/gemini-helium"
 
     # 1. Create custom overlay after startup
     p["custom_file"].write_text(
@@ -380,7 +380,7 @@ def test_sync_if_modified_handles_create_modify_and_delete(tmp_path: Path):
     # 2. Delete custom overlay -> reverts to base cleanly
     p["custom_file"].unlink()
     assert mgr.sync_if_modified() is True
-    assert mgr.agents_config["agent-10001"]["model"] == "gemini/gemini-4-hydrogen"
+    assert mgr.agents_config["agent-10001"]["model"] == "gemini/gemini-helium"
     assert "agent-10003" in mgr.agents_config
 
     # 3. Create & modify state file externally

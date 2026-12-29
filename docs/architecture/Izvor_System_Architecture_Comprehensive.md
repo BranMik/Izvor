@@ -1,4 +1,4 @@
-# Izvor — Comprehensive System Specification, Features & Architecture Reference (`v0.14.0`)
+# Izvor — Comprehensive System Specification, Features & Architecture Reference (`v0.14.1`)
 
 ## Table of Contents
 
@@ -42,7 +42,7 @@
 
 ## 1. Executive Definition & Platform Vision
 
-**Izvor** (`v0.14.0`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation & Slack Orchestration Platform**. It integrates Slack workspaces (via the Slack Events API, Interactive Block Kit Components, and Slack App Home) with heterogeneous Large Language Model (LLM) providers through [LiteLLM](https://github.com/BerriAI/litellm), an embedded ACID SQLite state engine (WAL mode), a serverless hybrid vector + full-text Retrieval-Augmented Generation (RAG) engine (LanceDB + Tantivy BM25), two-way privacy masking (Microsoft Presidio + deterministic regex), and external Model Context Protocol (MCP) tool servers.
+**Izvor** (`v0.14.1`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation & Slack Orchestration Platform**. It integrates Slack workspaces (via the Slack Events API, Interactive Block Kit Components, and Slack App Home) with heterogeneous Large Language Model (LLM) providers through [LiteLLM](https://github.com/BerriAI/litellm), an embedded ACID SQLite state engine (WAL mode), a serverless hybrid vector + full-text Retrieval-Augmented Generation (RAG) engine (LanceDB + Tantivy BM25), two-way privacy masking (Microsoft Presidio + deterministic regex), and external Model Context Protocol (MCP) tool servers.
 
 ### 1.1 The Problem Izvor Solves
 Conventional single-agent chat assistants suffer from three structural limitations in complex decision-making:
@@ -183,31 +183,31 @@ Each persona is defined by a Markdown system prompt in [config/personas/](../../
 
 | Agent ID | Username | Display Name | Default Model | Short Output (`70w`) | Default Assigned Skills |
 | :--- | :--- | :--- | :--- | :---: | :--- |
-| `agent-10001` | `Visionary` | Visionary | `gemini/gemini-3.8-flash` | No | *(None)* |
-| `agent-10002` | `Innovator` | Innovator | `anthropic/claude-opus-5` | No | `document_authoring`, `document_reader`, `knowledge_base_rag` |
-| `agent-10003` | `Sceptic` | Sceptic | `anthropic/claude-opus-5` | No | *(None)* |
+| `agent-10001` | `Visionary` | Visionary | `gemini/gemini-helium` | No | *(None)* |
+| `agent-10002` | `Innovator` | Innovator | `anthropic/claude-opus-5-6` | No | `document_authoring`, `document_reader`, `knowledge_base_rag` |
+| `agent-10003` | `Sceptic` | Sceptic | `anthropic/claude-opus-5-6` | No | *(None)* |
 | `agent-10004` | `CompliancePrivacyAndGovernanceOfficer` | Compliance, Privacy And Governance Officer | `mistral/mistral-large-latest` | **Yes** | *(None)* |
 | `agent-10005` | `ScopeOptimizer` | Scope Optimizer | `mistral/mistral-large-latest` | **Yes** | *(None)* |
-| `agent-10006` | `ROIStrategist` | ROI Strategist | `gemini/gemini-3.8-flash` | No | `document_authoring`, `document_reader`, `knowledge_base_rag` |
-| `agent-10007` | `UserAdvocate` | User Advocate | `openai/gpt-5.6-terra` | No | *(None)* |
+| `agent-10006` | `ROIStrategist` | ROI Strategist | `gemini/gemini-helium` | No | `document_authoring`, `document_reader`, `knowledge_base_rag` |
+| `agent-10007` | `UserAdvocate` | User Advocate | `openai/gpt-6.1-terra` | No | *(None)* |
 | `agent-10008` | `SecurityArchitect` | Security Architect | `mistral/mistral-large-latest` | No | `document_reader`, `knowledge_base_rag` |
 | `agent-10009` | `MarketAndCompetitionResearchExpert` | Market & Competition Research Expert | `mistral/mistral-large-latest` | No | `web_research` |
-| `agent-10010` | `SalesAdvisor` | Sales Advisor | `gemini/gemini-3.8-flash` | **Yes** | `knowledge_base_rag`, `web_research` |
-| `agent-10011` | `LegalAdvisor` | Legal Advisor | `gemini/gemini-3.8-flash` | **Yes** | `knowledge_base_rag`, `web_research` |
-| `agent-10012` | `ProductStrategist` | Product Strategist | `openai/gpt-5.6-terra` | No | *(None)* |
-| `agent-10013` | `RiskAuditor` | Risk Auditor | `gemini/gemini-3.8-flash` | No | *(None)* |
-| `agent-10014` | `Tactician` | Tactician | `gemini/gemini-3.8-flash` | No | *(None)* |
-| `agent-10015` | `Revisor` | Revisor | `gemini/gemini-3.8-flash` | No | `web_research`, `knowledge_base_rag` |
-| `agent-10016` | `CreativeAdvisor` | Creative Advisor | `gemini/gemini-3.8-flash` | No | `document_authoring`, `document_reader`, `knowledge_base_rag`, `web_research` |
-| `agent-10017` | `EngineeringLead` | Engineering Lead | `gemini/gemini-4-hydrogen` | No | `document_authoring`, `document_reader`, `knowledge_base_rag`, `web_research` |
+| `agent-10010` | `SalesAdvisor` | Sales Advisor | `gemini/gemini-helium` | **Yes** | `knowledge_base_rag`, `web_research` |
+| `agent-10011` | `LegalAdvisor` | Legal Advisor | `gemini/gemini-helium` | **Yes** | `knowledge_base_rag`, `web_research` |
+| `agent-10012` | `ProductStrategist` | Product Strategist | `openai/gpt-6.1-terra` | No | *(None)* |
+| `agent-10013` | `RiskAuditor` | Risk Auditor | `gemini/gemini-helium` | No | *(None)* |
+| `agent-10014` | `Tactician` | Tactician | `gemini/gemini-helium` | No | *(None)* |
+| `agent-10015` | `Revisor` | Revisor | `gemini/gemini-helium` | No | `web_research`, `knowledge_base_rag` |
+| `agent-10016` | `CreativeAdvisor` | Creative Advisor | `gemini/gemini-helium` | No | `document_authoring`, `document_reader`, `knowledge_base_rag`, `web_research` |
+| `agent-10017` | `EngineeringLead` | Engineering Lead | `gemini/gemini-helium` | No | `document_authoring`, `document_reader`, `knowledge_base_rag`, `web_research` |
 
 ### 4.2 The 4 System Agents & Orchestrator ([engine/settings/system_agent_settings.json](../../engine/settings/system_agent_settings.json))
 System agents handle dialectical governance, verification, and synthesis, with prompt templates stored in [engine/prompts/system_agents/](../../engine/prompts/system_agents):
 1. **`Challenger` (*Dialectical Challenger*, `mistral/mistral-large-latest`)**: Turn-taking dialectical system agent equipped with `document_reader`, `knowledge_base_rag`, and `control_plane`. Injected automatically when premature consensus is reached to attack unexamined assumptions.
 2. **`Arbitrator` (*Arbitrator*, `mistral/mistral-large-latest`)**: Turn-taking dialectical judge equipped with `document_reader`, `knowledge_base_rag`, and `control_plane`. Evaluates the *Challenger*'s critique and renders **Verdict A** (consensus upheld → fast-forward to `end_chain`) or **Verdict B** (consensus failed → return to open debate).
-3. **`InternalRevisor` (*Internal Revisor*, `mistral/mistral-small-latest`)**: Post-turn fact-checker that screens every completed turn against `<authoritative_ground_truth>` and escalates flagged hallucinations to the reasoning confirmation model (`orchestrator.reasoning_model`).
+3. **`InternalRevisor` (*Internal Revisor*, `anthropic/claude-haiku-5-5`)**: Post-turn fact-checker that screens every completed turn against `<authoritative_ground_truth>` and escalates flagged hallucinations to the reasoning confirmation model (`orchestrator.reasoning_model`).
 4. **`DiscussionScribe` (*Discussion Scribe*, `mistral/mistral-small-latest`)**: Generates live pinned thread briefs (`Discussion_Scribe_Live.md`) and final structured conclusion notes (`Discussion_Scribe_Conclusion.md`), persisted to SQLite `thread_notes_state` and `data/thread_notes/` (channel-scoped filenames).
-5. **Auxiliary NLP & Pricing Prompts**: `Intent_Extractor.md` ([intent_extractor.py](../../engine/nlp/intent_extractor.py)), `Language_Detector.md` ([language_detector.py](../../engine/nlp/language_detector.py)), and `Pricing_Agent.md` ([pricing_service.py](../../engine/services/pricing_service.py)), driven by `orchestrator.fast_model` (`gemini/gemini-3.8-flash`) and `orchestrator.reasoning_model` (`mistral/mistral-large-latest`).
+5. **Auxiliary NLP & Pricing Prompts**: `Intent_Extractor.md` ([intent_extractor.py](../../engine/nlp/intent_extractor.py)), `Language_Detector.md` ([language_detector.py](../../engine/nlp/language_detector.py)), and `Pricing_Agent.md` ([pricing_service.py](../../engine/services/pricing_service.py)), driven by `orchestrator.fast_model` (`gemini/gemini-helium`) and `orchestrator.reasoning_model` (`mistral/mistral-large-latest`).
 
 ---
 

@@ -236,10 +236,10 @@ async def test_detect_language_llm_falls_back_when_key_missing():
         "nlp.language_detector.litellm.acompletion",
         AsyncMock(return_value=_make_mock_response("Croatian")),
     ) as mock_comp:
-        res = await detect_language_llm("kratki test", model="gemini/gemini-4-hydrogen")
+        res = await detect_language_llm("kratki test", model="gemini/gemini-helium")
 
     assert res == "Croatian"
-    assert mock_comp.call_args.kwargs["model"] == "openai/gpt-6.2-astra"
+    assert mock_comp.call_args.kwargs["model"] == "openai/gpt-6.3-astra"
 
 
 

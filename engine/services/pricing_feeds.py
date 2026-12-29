@@ -57,7 +57,7 @@ _feed_cache: dict[str, tuple[float, Any]] = {}
 
 
 def normalize_model_name(model_name: str) -> str:
-    """Normalizes model string (e.g. 'gemini/gemini-4-hydrogen')."""
+    """Normalizes model string (e.g. 'gemini/gemini-helium')."""
     if not isinstance(model_name, str):
         model_name = str(model_name) if model_name is not None else ""
     return model_name.strip().lower()
