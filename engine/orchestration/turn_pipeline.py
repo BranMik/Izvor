@@ -136,7 +136,7 @@ class TurnContext:
     thread_key: tuple[str, str]
     start_time: float
     my_generation: int
-    current_task: asyncio.Task | None
+    current_task: asyncio.Task[Any] | None
 
     # Directives & Skills
     actions: list[ActionDirective]
@@ -182,7 +182,7 @@ class TurnContext:
 
     # Observability & Evidence
     episodic_summary: str | None
-    shared_round_evidence: str
+    shared_round_evidence: str | None
     shared_evidence_source_agents: list[str]
     authorized_skills: list[str]
     token_recorder: Any
@@ -261,7 +261,7 @@ class TurnContext:
         self.thread_key = (self.input.channel_id, self.input.thread_ts)
         self.start_time = self.input.start_time
         self.my_generation = self.input.my_generation
-        self.current_task: asyncio.Task | None = kwargs.get("current_task")
+        self.current_task: asyncio.Task[Any] | None = kwargs.get("current_task")
 
         # Directives & Skills
         self.actions: list[ActionDirective] = list(kwargs.get("actions", []))
@@ -314,7 +314,7 @@ class TurnContext:
         # Explicitly declared typed fields previously monkeypatched (C13)
         self.icon_url: str | None = kwargs.get("icon_url", self.input.icon_url)
         self.episodic_summary: str | None = kwargs.get("episodic_summary")
-        self.shared_round_evidence: str = kwargs.get("shared_round_evidence", "")
+        self.shared_round_evidence: str | None = kwargs.get("shared_round_evidence", "")
         self.shared_evidence_source_agents: list[str] = list(kwargs.get("shared_evidence_source_agents", []))
         self.authorized_skills: list[str] = list(kwargs.get("authorized_skills", []))
         self.token_recorder: Any = kwargs.get("token_recorder")
@@ -334,7 +334,7 @@ class TurnContext:
             self.current_task and self.current_task.cancelled()
         )
 
-    def add_usage(self, resp: Any):
+    def add_usage(self, resp: Any) -> None:
         """Accumulates prompt and completion token counts and records per-call usage delta."""
         if not resp:
             return
@@ -474,7 +474,7 @@ class TurnPipeline:
         self.deps = dataclasses.replace(self.deps, workspace_adapter=value)
         self._propagate_deps()
 
-    async def _sleep(self, seconds: float):
+    async def _sleep(self, seconds: float) -> None:
         """Asynchronous sleep respecting injected sleep_fn."""
         if seconds > 0:
             sleep_func = self.deps.sleep_fn or asyncio.sleep
@@ -906,13 +906,13 @@ class TurnPipeline:
                 or thread_state_manager.is_stopped(ctx.input.channel_id, ctx.input.thread_ts)
             )
             wf_snap = thread_state_manager.get_workflow_snapshot(ctx.input.channel_id, ctx.input.thread_ts)
-            mode = wf_snap.get("mode") if wf_snap else settings_manager.get_orchestration_mode()
+            mode = (wf_snap.get("mode") if wf_snap else None) or settings_manager.get_orchestration_mode()
             ctx.next_designated_agent = None
             ctx.eligible_remaining_agents = list(ctx.remaining)
             if not ctx.force_termination and ctx.remaining:
                 standby_set = {k for k in (get_challenger_agent(), get_arbitrator_agent()) if k}
-                sandwich_cfg = wf_snap.get("sandwich_config") if wf_snap else settings_manager.get_sandwich_config()
-                fixed_cfg = wf_snap.get("fixed_config") if wf_snap else settings_manager.get_fixed_config()
+                sandwich_cfg = (wf_snap.get("sandwich_config") if wf_snap else settings_manager.get_sandwich_config()) or {}
+                fixed_cfg = (wf_snap.get("fixed_config") if wf_snap else settings_manager.get_fixed_config()) or {}
                 orchestrator = SandwichOrchestrator(
                     mode=mode,
                     start_chain=sandwich_cfg.get("start_chain", []),

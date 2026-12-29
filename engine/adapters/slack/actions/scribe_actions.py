@@ -104,9 +104,12 @@ async def _handle_download_scribe_notes(
     action_id = action.get("action_id", "")
     val = action.get("value", "")
 
-    channel_obj = payload.get("channel") if isinstance(payload.get("channel"), dict) else {}
-    container_obj = payload.get("container") if isinstance(payload.get("container"), dict) else {}
-    message_obj = payload.get("message") if isinstance(payload.get("message"), dict) else {}
+    channel_raw = payload.get("channel")
+    channel_obj = channel_raw if isinstance(channel_raw, dict) else {}
+    container_raw = payload.get("container")
+    container_obj = container_raw if isinstance(container_raw, dict) else {}
+    message_raw = payload.get("message")
+    message_obj = message_raw if isinstance(message_raw, dict) else {}
 
     event_channel_id = str(channel_obj.get("id") or container_obj.get("channel_id") or "").strip()
 

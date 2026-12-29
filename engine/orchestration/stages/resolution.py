@@ -93,7 +93,7 @@ class ResolutionStage:
                 wf_snap = thread_state_manager.get_workflow_snapshot(ctx.input.channel_id, ctx.input.thread_ts)
                 mode = wf_snap.get("mode") if wf_snap else settings_manager.get_orchestration_mode()
                 if mode in (OrchestrationMode.SANDWICH, OrchestrationMode.SANDWICH.value):
-                    sw_cfg = wf_snap.get("sandwich_config") if wf_snap else settings_manager.get_sandwich_config()
+                    sw_cfg = (wf_snap.get("sandwich_config") if wf_snap else settings_manager.get_sandwich_config()) or {}
                     end_chain = [
                         k
                         for k in sw_cfg.get(
@@ -226,7 +226,7 @@ class ResolutionStage:
                     initiator_user_id=ctx.input.user_id,
                     intermediate_msg_ts=getattr(ctx, "intermediate_msg_ts", None),
                     messages=ctx.messages or [],
-                    accumulated_history=ctx.input.in_memory_history or [],
+                    accumulated_history=list(ctx.input.in_memory_history or ()),
                     prompt_tokens=ctx.output.total_prompt_tokens,
                     completion_tokens=ctx.output.total_completion_tokens,
                     isolated_branch=bool(getattr(ctx.input, "isolated_branch", False)),

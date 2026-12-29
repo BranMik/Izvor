@@ -1,7 +1,7 @@
 from collections.abc import Callable
 import json
 import logging
-from typing import Any, TypeVar
+from typing import Any, TypeVar, overload
 
 from core.database import get_connection, get_db_transaction
 from core.models import FileContext, HistoryLimitConfig
@@ -41,13 +41,30 @@ class ThreadContextStore:
             logger.debug(f"[CONTEXT STORE] Failed to read context from DB for ({channel_id}, {thread_ts}): {e}")
             return None
 
+    @overload
     def _mutate_fields(
         self,
         channel_id: str,
         thread_ts: str,
         mutator: Callable[[dict[str, Any]], tuple[dict[str, Any], _T]],
-        default_result: _T = None,
-    ) -> _T:
+    ) -> _T | None: ...
+
+    @overload
+    def _mutate_fields(
+        self,
+        channel_id: str,
+        thread_ts: str,
+        mutator: Callable[[dict[str, Any]], tuple[dict[str, Any], _T]],
+        default_result: _T,
+    ) -> _T: ...
+
+    def _mutate_fields(
+        self,
+        channel_id: str,
+        thread_ts: str,
+        mutator: Callable[[dict[str, Any]], tuple[dict[str, Any], _T]],
+        default_result: _T | None = None,
+    ) -> _T | None:
         try:
             with get_db_transaction(immediate=True) as conn:
                 cursor = conn.cursor()
@@ -147,9 +164,10 @@ class ThreadContextStore:
         row = self._get_row(channel_id, thread_ts)
         if row and row.get("history_limit_config"):
             try:
-                return json.loads(row["history_limit_config"])
+                limit = json.loads(row["history_limit_config"])
             except (json.JSONDecodeError, TypeError):
                 return None
+            return limit if isinstance(limit, dict) else None
         return None
 
     def set_history_limit(self, channel_id: str, thread_ts: str, limit: int, prior_cutoff_index: int) -> None:
@@ -388,11 +406,13 @@ class ThreadContextStore:
         if row and row.get("file_context"):
             try:
                 fc_data = json.loads(row["file_context"])
-                if isinstance(fc_data, dict) and isinstance(fc_data.get("authorized_agents"), list):
-                    fc_data["authorized_agents"] = set(fc_data["authorized_agents"])
-                return fc_data
             except (json.JSONDecodeError, TypeError):
                 return None
+            if not isinstance(fc_data, dict):
+                return None
+            if isinstance(fc_data.get("authorized_agents"), list):
+                fc_data["authorized_agents"] = set(fc_data["authorized_agents"])
+            return fc_data
         return None
 
     def set_file_context(self, channel_id: str, thread_ts: str, file_context: dict[str, Any] | FileContext) -> None:

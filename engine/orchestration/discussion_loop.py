@@ -95,7 +95,7 @@ class DiscussionLoop:
         active_mode = wf_snap.get("mode") if wf_snap else get_orchestration_mode()
         if active_mode not in (OrchestrationMode.SCATTER_GATHER, "scatter_gather"):
             return None
-        sandwich_cfg = wf_snap.get("sandwich_config") if wf_snap else get_sandwich_config()
+        sandwich_cfg = (wf_snap.get("sandwich_config") if wf_snap else get_sandwich_config()) or {}
         end_chain = sandwich_cfg.get("end_chain", [])
         remaining = thread_state_manager.get_remaining_agents(channel_id, thread_ts)
         if not remaining:
@@ -160,7 +160,7 @@ class DiscussionLoop:
                     )
                 try:
                     branch_history = copy.deepcopy(accumulated_history)
-                    branch_kwargs = {
+                    branch_kwargs: dict[str, Any] = {
                         "channel_id": channel_id,
                         "thread_ts": thread_ts,
                         "raw_text": effective_prompt,

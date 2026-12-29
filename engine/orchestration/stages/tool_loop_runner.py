@@ -282,10 +282,12 @@ class ToolLoopRunner:
                 if mapping
                 else copy.deepcopy(list(ctx.messages or []))
             )
+            safe_pending: dict[str, Any] | None
             if mapping and isinstance(pending_tool_call, dict):
-                safe_pending: dict[str, Any] | None = copy.deepcopy(pending_tool_call)
-                if "args" in safe_pending:
-                    safe_pending["args"] = _remask_with_mapping(safe_pending["args"], mapping)
+                remasked_pending = copy.deepcopy(pending_tool_call)
+                if "args" in remasked_pending:
+                    remasked_pending["args"] = _remask_with_mapping(remasked_pending["args"], mapping)
+                safe_pending = remasked_pending
             else:
                 safe_pending = pending_tool_call
             chk = TurnCheckpoint(
@@ -305,7 +307,7 @@ class ToolLoopRunner:
                 active_tools=active_tools or [],
                 skills_used=ctx.output.skills_used or [],
                 token_mapping=mapping,
-                accumulated_history=ctx.input.in_memory_history or [],
+                accumulated_history=list(ctx.input.in_memory_history or ()),
                 prompt_tokens=ctx.output.total_prompt_tokens,
                 completion_tokens=ctx.output.total_completion_tokens,
                 isolated_branch=bool(getattr(ctx.input, "isolated_branch", False)),
@@ -403,11 +405,10 @@ class ToolLoopRunner:
                     substantive_iteration += 1
                 if on_status_update is not None:
                     await on_status_update(list(tool_calls))
-                dumped_msg = (
-                    response_message.model_dump()
-                    if hasattr(response_message, "model_dump")
-                    else {"role": "assistant", "content": getattr(response_message, "content", "") or ""}
-                )
+                if response_message is not None and hasattr(response_message, "model_dump"):
+                    dumped_msg = response_message.model_dump()
+                else:
+                    dumped_msg = {"role": "assistant", "content": getattr(response_message, "content", "") or ""}
                 ctx.messages.append(dumped_msg)
 
                 for tool_call in tool_calls:
@@ -438,7 +439,7 @@ class ToolLoopRunner:
                         # R3-3 / DEEP-323: keep raw_args consistent with fn_args so the None
                         # never propagates into hitl_args / pending_tool_call downstream.
                         raw_args = {}
-                        fn_args = {}
+                        fn_args: dict[str, Any] = {}
                     elif not isinstance(raw_args, dict):
                         logger.warning(f"[TOOL CALL] Non-object JSON arguments for {fn_name}: {raw_args!r}")
                         tool_result_str = (

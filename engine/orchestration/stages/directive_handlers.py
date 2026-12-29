@@ -41,7 +41,7 @@ async def _execute_registered_action(
                     f"[VALIDATION] Refusing to execute privileged action '{act.name}' because origin is '{getattr(act, 'origin', 'unknown')}'"
                 )
                 return None
-            act_res = await sk.action_handler(ctx, act.params)
+            act_res: dict[str, Any] | None = await sk.action_handler(ctx, act.params)
             is_admin_act = bool(getattr(sk, "requires_admin", False))
             act_ok = not (isinstance(act_res, dict) and act_res.get("ok") is False)
             if is_admin_act:
@@ -71,7 +71,7 @@ def get_example_agent_display(default: str = "AgentName") -> str:
         if isinstance(cfg, dict):
             name = cfg.get("username") or cfg.get("displayname")
             if name:
-                return name
+                return str(name)
     return default
 
 

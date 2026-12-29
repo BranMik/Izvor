@@ -149,7 +149,8 @@ class EventDeduplicationCache:
         """
         event_id = self._format_key(key)
         try:
-            return await run_db_write(lambda conn: self.claim_event(key, thread_ts=thread_ts))
+            claimed: bool | None = await run_db_write(lambda conn: self.claim_event(key, thread_ts=thread_ts))
+            return claimed
         except Exception as e:  # noqa: BLE001
             self._handle_claim_db_error(event_id, e)
             return None

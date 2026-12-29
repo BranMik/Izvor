@@ -147,9 +147,10 @@ class ContextPrepStage:
         active_agent_skills = thread_skills_manager.get_active_agent_skills(ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key)
         extra_skills = list(dict.fromkeys(global_skills + active_thread_skills + active_agent_skills))
 
+        agent_skills_cfg = ctx.agent_cfg.get("skills")
         base_skills = list(
-            ctx.agent_cfg.get("skills")
-            if ctx.agent_cfg.get("skills") is not None
+            agent_skills_cfg
+            if agent_skills_cfg is not None
             else (settings_manager.get_agent_skills(ctx.agent_key) or [])
         )
         thread_granted = set(active_thread_skills) | set(active_agent_skills)
@@ -249,7 +250,7 @@ class ContextPrepStage:
             )
 
         wf_snap = thread_state_manager.get_workflow_snapshot(ctx.input.channel_id, ctx.input.thread_ts)
-        mode = wf_snap.get("mode") if wf_snap else get_orchestration_mode()
+        mode = (wf_snap.get("mode") if wf_snap else None) or get_orchestration_mode()
         ctx.next_designated_agent = None
         ctx.eligible_remaining_agents = list(ctx.remaining)
         if ctx.input.isolated_branch:
@@ -261,8 +262,8 @@ class ContextPrepStage:
             arbitrator_agent_key = get_arbitrator_agent()
             standby_set = {k for k in (challenger_agent_key, arbitrator_agent_key) if k}
 
-            sandwich_cfg = wf_snap.get("sandwich_config") if wf_snap else get_sandwich_config()
-            fixed_cfg = wf_snap.get("fixed_config") if wf_snap else settings_manager.get_fixed_config()
+            sandwich_cfg = (wf_snap.get("sandwich_config") if wf_snap else get_sandwich_config()) or {}
+            fixed_cfg = (wf_snap.get("fixed_config") if wf_snap else settings_manager.get_fixed_config()) or {}
             orchestrator = SandwichOrchestrator(
                 mode=mode,
                 start_chain=sandwich_cfg.get("start_chain", []),
@@ -376,7 +377,7 @@ class ContextPrepStage:
             is_agent_auth = (
                 auth_agents is None
                 or ctx.agent_key in auth_agents
-                or canon_agent_key in canon_auth_agents
+                or (canon_auth_agents is not None and canon_agent_key in canon_auth_agents)
             )
             file_name_for_ctx = ctx.file_context.get("file_name", "unknown")
             file_req_skill = ctx.file_context.get("required_skill")
@@ -514,8 +515,9 @@ class ContextPrepStage:
                     active_prompt = stored_prompt
             elif ctx.effective_history:
                 for h_msg in reversed(ctx.effective_history):
-                    if h_msg.get("role") == "user" and h_msg.get("content"):
-                        active_prompt = h_msg.get("content")
+                    h_content = h_msg.get("content")
+                    if h_msg.get("role") == "user" and h_content:
+                        active_prompt = h_content
                         break
 
         ctx.messages = build_llm_messages(

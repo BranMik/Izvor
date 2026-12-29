@@ -6,7 +6,7 @@ import random
 import sqlite3
 import threading
 import time
-from typing import Any, TypeVar
+from typing import Any, TypeVar, overload
 
 from core.database import get_connection, get_db_transaction
 from orchestration.state.context_store import _safe_json
@@ -24,7 +24,7 @@ class DiscussionStateStore:
     """Manages active discussion tasks, remaining agent queues, custom flow tags, and stop requests per Slack thread using pure SQLite state."""
 
     def __init__(self) -> None:
-        self.active_thread_tasks: dict[tuple[str, str], asyncio.Task] = {}
+        self.active_thread_tasks: dict[tuple[str, str], asyncio.Task[Any]] = {}
         # Plan 293: thread-safe in-memory tracking of agents currently executing a turn
         # (in-flight) and scatter-branch agents that already completed, so a user-initiated
         # /stop can capture the interrupted speaker(s) first in the resumable stop_snapshot.
@@ -49,13 +49,30 @@ class DiscussionStateStore:
             logger.debug(f"[DISCUSSION STORE] Failed to read session from DB for ({channel_id}, {thread_ts}): {e}")
             return None
 
+    @overload
     def _mutate_fields(
         self,
         channel_id: str,
         thread_ts: str,
         mutator: Callable[[dict[str, Any]], tuple[dict[str, Any], _T]],
-        default_result: _T = None,
-    ) -> _T:
+    ) -> _T | None: ...
+
+    @overload
+    def _mutate_fields(
+        self,
+        channel_id: str,
+        thread_ts: str,
+        mutator: Callable[[dict[str, Any]], tuple[dict[str, Any], _T]],
+        default_result: _T,
+    ) -> _T: ...
+
+    def _mutate_fields(
+        self,
+        channel_id: str,
+        thread_ts: str,
+        mutator: Callable[[dict[str, Any]], tuple[dict[str, Any], _T]],
+        default_result: _T | None = None,
+    ) -> _T | None:
         now = time.time()
         try:
             with get_db_transaction(immediate=True) as conn:
@@ -331,12 +348,12 @@ class DiscussionStateStore:
 
     def get_active_task(
         self, channel_id: str, thread_ts: str
-    ) -> asyncio.Task | None:
+    ) -> asyncio.Task[Any] | None:
         """Gets active asyncio Task for this thread."""
         return self.active_thread_tasks.get((channel_id, thread_ts))
 
     def set_active_task(
-        self, channel_id: str, thread_ts: str, task: asyncio.Task
+        self, channel_id: str, thread_ts: str, task: asyncio.Task[Any]
     ) -> None:
         """Associates an active asyncio Task with this thread, cancelling any prior live task."""
         from core.task_utils import safe_cancel_task
@@ -349,7 +366,7 @@ class DiscussionStateStore:
 
     def pop_active_task(
         self, channel_id: str, thread_ts: str
-    ) -> asyncio.Task | None:
+    ) -> asyncio.Task[Any] | None:
         """Removes and returns active asyncio Task for this thread."""
         return self.active_thread_tasks.pop((channel_id, thread_ts), None)
 
@@ -357,7 +374,7 @@ class DiscussionStateStore:
         self,
         channel_id: str,
         thread_ts: str,
-        task: asyncio.Task | None = None,
+        task: asyncio.Task[Any] | None = None,
     ) -> None:
         """Clears active task for this thread, optionally only if it matches current task."""
         thread_key = (channel_id, thread_ts)
@@ -370,7 +387,7 @@ class DiscussionStateStore:
         thread_ts: str,
         *,
         skip_task: asyncio.Task[Any] | None = None,
-    ) -> asyncio.Task | None:
+    ) -> asyncio.Task[Any] | None:
         """Cancels and pops active task if running and not the current/skipped asyncio task."""
         from core.task_utils import safe_cancel_task
 
@@ -600,9 +617,10 @@ class DiscussionStateStore:
         row = self._get_row(channel_id, thread_ts)
         if row and row.get("workflow_snapshot"):
             try:
-                return json.loads(row["workflow_snapshot"])
+                snapshot = json.loads(row["workflow_snapshot"])
             except (json.JSONDecodeError, TypeError):
                 return None
+            return snapshot if isinstance(snapshot, dict) else None
         return None
 
     def set_workflow_snapshot(self, channel_id: str, thread_ts: str, snapshot: dict[str, Any]) -> None:

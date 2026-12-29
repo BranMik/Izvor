@@ -63,7 +63,7 @@ def _extract_selected_preset_id(view_state: dict[str, Any]) -> str | None:
             if isinstance(block_val, dict) and "select_workflow_preset" in block_val:
                 sel_opt = block_val["select_workflow_preset"].get("selected_option") or {}
                 val = sel_opt.get("value", "")
-                if val.startswith("wf:"):
+                if isinstance(val, str) and val.startswith("wf:"):
                     return val.split(":", 1)[1]
     return get_active_workflow_id()
 

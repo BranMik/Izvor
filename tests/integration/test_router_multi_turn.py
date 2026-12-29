@@ -806,7 +806,7 @@ async def test_da229_bot_trigger_excluded_fallback_removed_from_remaining_agents
 
 @pytest.mark.anyio
 async def test_da229_all_remaining_excluded_halts_cleanly():
-    """Boundary: when every remaining agent is excluded, ctx.agent_key becomes None and the
+    """Boundary: when every remaining agent is excluded, ctx.agent_key becomes empty and the
     turn halts cleanly (no error, no crash)."""
     from conftest import noop_intent_extractor
     from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
@@ -830,7 +830,7 @@ async def test_da229_all_remaining_excluded_halts_cleanly():
         ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="/[agent-10002]", user_id="U_BOT", is_bot_trigger=True)
         ctx.my_generation = thread_state_manager.get_generation(ch, ts)
         res = await pipeline.validation_stage.stage_validate_and_parse(ctx)
-        assert ctx.agent_key is None  # no eligible fallback
+        assert ctx.agent_key == ""  # no eligible fallback (Plan 307: agent_key is always str; "" marks no agent)
         assert res is not None and res.get("halted") is True  # halts cleanly, no exception
         assert res.get("reason") == "no_agents_available"
     finally:
@@ -954,7 +954,7 @@ async def test_t31_excluded_alias_override_blocked_on_isolated_branch():
         )
         ctx.my_generation = thread_state_manager.get_generation(ch, ts)
         res = await pipeline.validation_stage.stage_validate_and_parse(ctx)
-        assert ctx.agent_key is None  # excluded override NOT executed
+        assert ctx.agent_key == ""  # excluded override NOT executed (Plan 307: "" marks no agent)
         assert res is not None and res.get("halted") is True
         assert res.get("reason") == "no_agents_available"
 

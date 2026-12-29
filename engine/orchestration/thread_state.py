@@ -4,6 +4,7 @@ import logging
 import os
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 from core.database import get_connection, get_db_transaction
@@ -74,7 +75,7 @@ class ThreadStateManager:
 
         self._max_tracked_threads_override: int | None = None
         self._ttl_seconds_override: float | None = None
-        self._task_dispatcher_override: Any = None
+        self._task_dispatcher_override: Callable[[str, str, Any], None] | None = None
 
     def configure_capacity(
         self,
@@ -88,7 +89,7 @@ class ThreadStateManager:
         self._max_tracked_threads_override = None
         self._ttl_seconds_override = None
 
-    def configure_task_dispatcher(self, fn: Any) -> None:
+    def configure_task_dispatcher(self, fn: Callable[[str, str, Any], None]) -> None:
         self._task_dispatcher_override = fn
 
     def reset_task_dispatcher(self) -> None:
@@ -380,17 +381,17 @@ class ThreadStateManager:
     def clear_remaining_agents(self, channel_id: str, thread_ts: str) -> None:
         self.discussion.clear_remaining_agents(channel_id, thread_ts)
 
-    def get_active_task(self, channel_id: str, thread_ts: str) -> asyncio.Task | None:
+    def get_active_task(self, channel_id: str, thread_ts: str) -> asyncio.Task[Any] | None:
         return self.discussion.get_active_task(channel_id, thread_ts)
 
-    def set_active_task(self, channel_id: str, thread_ts: str, task: asyncio.Task) -> None:
+    def set_active_task(self, channel_id: str, thread_ts: str, task: asyncio.Task[Any]) -> None:
         self._touch(channel_id, thread_ts)
         self.discussion.set_active_task(channel_id, thread_ts, task)
 
-    def pop_active_task(self, channel_id: str, thread_ts: str) -> asyncio.Task | None:
+    def pop_active_task(self, channel_id: str, thread_ts: str) -> asyncio.Task[Any] | None:
         return self.discussion.pop_active_task(channel_id, thread_ts)
 
-    def clear_active_task(self, channel_id: str, thread_ts: str, task: asyncio.Task | None = None) -> None:
+    def clear_active_task(self, channel_id: str, thread_ts: str, task: asyncio.Task[Any] | None = None) -> None:
         self.discussion.clear_active_task(channel_id, thread_ts, task)
 
     def dispatch_discussion_task(self, channel_id: str, thread_ts: str, coro: Any) -> None:
@@ -515,9 +516,10 @@ class ThreadStateManager:
         from core.database import run_db_write
 
         self._touch(channel_id, thread_ts, sync_db=False)
-        return await run_db_write(
+        result: float | None = await run_db_write(
             lambda _conn: self.discussion.record_user_event_ts_if_newer(channel_id, thread_ts, event_ts)
         )
+        return result
 
     # --- Cross-Store Coordination & Lifecycle ---
     def _invalidate_thread_pauses(self, channel_id: str, thread_ts: str) -> list[tuple[str, str]]:
@@ -532,7 +534,7 @@ class ThreadStateManager:
             from services.hitl import expire_thread_requests
             from services.turn_checkpoint_store import turn_checkpoint_store
 
-            orphaned_msgs = turn_checkpoint_store.list_hitl_intermediate_msgs(channel_id, thread_ts)
+            orphaned_msgs: list[tuple[str, str]] = turn_checkpoint_store.list_hitl_intermediate_msgs(channel_id, thread_ts)
             turn_checkpoint_store.abandon_thread_checkpoints(channel_id, thread_ts)
             expire_thread_requests(channel_id, thread_ts)
             return orphaned_msgs

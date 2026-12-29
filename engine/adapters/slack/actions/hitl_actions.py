@@ -337,7 +337,7 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
 
         if chk and claim_held:
 
-            async def _run_resumption():
+            async def _run_resumption() -> None:
                 # DA1-08 (DEEP-212) + Plan 299 (T-2.4): the per-thread sibling-resume lock wraps
                 # ONLY the checkpoint resume and the resulting state checks — never the Slack
                 # compensation posts or the multi-turn continue_discussion_from_turn_result below —
@@ -470,7 +470,7 @@ async def _resume_hitl_denial(req: Any, user_id: str) -> None:
 
     if chk and chk.status in ("ACTIVE", "PENDING"):
 
-        async def _run_denial_resumption():
+        async def _run_denial_resumption() -> None:
             # DA1-08 (DEEP-212) + Plan 299 (T-2.4): the sibling-resume lock wraps ONLY the
             # checkpoint resume and the resulting state checks — never the multi-turn
             # continue_discussion_from_turn_result below — so a GDPR erasure never blocks
@@ -518,7 +518,7 @@ async def _resume_hitl_denial(req: Any, user_id: str) -> None:
             target_agent_override=agent_name,
         )
 
-        async def _run_denial_fallback():
+        async def _run_denial_fallback() -> None:
             turn_res = await pipeline.run(ctx)
             await continue_discussion_from_turn_result(
                 channel_id=channel_id,

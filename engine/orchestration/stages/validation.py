@@ -333,7 +333,7 @@ class ValidationStage:
                 agent_key, prompt, was_explicit_target = parse_agent_and_prompt(
                     ctx.raw_text_cleaned, ctx.input.channel_id, ctx.input.thread_ts
                 )
-            ctx.agent_key = agent_key
+            ctx.agent_key = agent_key or ""
             ctx.prompt = prompt
             ctx.was_explicit_target = was_explicit_target
             _track_in_flight(ctx.agent_key)
@@ -474,9 +474,10 @@ class ValidationStage:
                     thread_state_manager.clear_custom_flow(ctx.input.channel_id, ctx.input.thread_ts)
                     thread_state_manager.set_open_debate(ctx.input.channel_id, ctx.input.thread_ts, False)
                 ctx.is_open_debate = False
-                if ctx.input.isolated_branch and getattr(ctx, "branch_remaining", None) is not None:
+                branch_remaining = getattr(ctx, "branch_remaining", None)
+                if ctx.input.isolated_branch and branch_remaining is not None:
                     # Scatter branch: compute from the branch-local pre-scatter snapshot, never write back (DA-204)
-                    curr_remaining = list(ctx.branch_remaining)
+                    curr_remaining = list(branch_remaining)
                 else:
                     curr_remaining = thread_state_manager.get_remaining_agents(
                         ctx.input.channel_id, ctx.input.thread_ts, default=get_initial_agents(ctx.input.channel_id, ctx.input.thread_ts)
@@ -603,7 +604,7 @@ class ValidationStage:
                     from config_store.agent_settings import get_arbitrator_agent, get_challenger_agent
 
                     wf_snap = thread_state_manager.get_workflow_snapshot(ctx.input.channel_id, ctx.input.thread_ts)
-                    mode = wf_snap.get("mode") if wf_snap else settings_manager.get_orchestration_mode()
+                    mode = (wf_snap.get("mode") if wf_snap else None) or settings_manager.get_orchestration_mode()
                     mode_val = mode.value if isinstance(mode, OrchestrationMode) else str(mode)
                     sandwich_cfg = (wf_snap.get("sandwich_config") if wf_snap else None) or settings_manager.get_sandwich_config() or {}
                     fixed_cfg = (wf_snap.get("fixed_config") if wf_snap else None) or settings_manager.get_fixed_config() or {}
@@ -955,7 +956,7 @@ class ValidationStage:
                 # Plan 299 (T-3.1): an excluded override must NOT run on an isolated
                 # branch either — halt cleanly with no agent instead of executing it.
                 if resolved_override and resolved_override in excluded_canon:
-                    ctx.agent_key = None
+                    ctx.agent_key = ""
                     ctx.prompt = ctx.input.raw_text
                     ctx.was_explicit_target = False
                     _track_in_flight(None)
@@ -965,7 +966,7 @@ class ValidationStage:
                         if target_override
                         else None
                     )
-                    ctx.agent_key = resolved_fallback
+                    ctx.agent_key = resolved_fallback or ""
                     ctx.prompt = ctx.input.raw_text
                     ctx.was_explicit_target = bool(resolved_fallback)
                     _track_in_flight(ctx.agent_key)
@@ -1001,7 +1002,7 @@ class ValidationStage:
                         # so downstream consumers — in-flight tracking, HITL, audits —
                         # never observe a display-name spelling as the active speaker.
                         agent_key = canon_selected
-                ctx.agent_key = agent_key
+                ctx.agent_key = agent_key or ""
                 ctx.prompt = prompt
                 ctx.was_explicit_target = was_explicit_target
                 _track_in_flight(ctx.agent_key)

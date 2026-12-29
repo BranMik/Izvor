@@ -1,5 +1,6 @@
 import json
 import logging
+import sqlite3
 import time
 
 from core.database import get_connection, get_db_transaction
@@ -27,7 +28,7 @@ class TurnRetryStateStore:
     operations run inside an IMMEDIATE transaction so concurrent turns cannot lose updates.
     """
 
-    def _load_state(self, conn, channel_id: str, thread_ts: str) -> dict[str, list[str]]:
+    def _load_state(self, conn: sqlite3.Connection, channel_id: str, thread_ts: str) -> dict[str, list[str]]:
         row = conn.execute(
             """
             SELECT retry_queue_json, already_retried_json, errored_503_json
@@ -46,7 +47,7 @@ class TurnRetryStateStore:
 
     def _save_state(
         self,
-        conn,
+        conn: sqlite3.Connection,
         channel_id: str,
         thread_ts: str,
         queue: list[str],

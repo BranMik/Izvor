@@ -309,7 +309,9 @@ def _collect_ground_truth_evidence(ctx: TurnContext) -> tuple[str, bool]:
                 else None
             )
             is_file_allowed = (
-                norm_auth is None or ctx.agent_key in auth_agents or canon_agent in norm_auth
+                norm_auth is None
+                or (auth_agents is not None and ctx.agent_key in auth_agents)
+                or canon_agent in norm_auth
             )
             # Plan 299 (T-1.1): a fail-closed screening result replaced the raw file content
             # with FAIL_CLOSED_TOOL_OUTPUT_PLACEHOLDER — it is NOT verified DOCUMENT/RAG
@@ -694,7 +696,7 @@ async def _verify_single_candidate(
     )
 
 
-async def run_internal_revisor(ctx: TurnContext):
+async def run_internal_revisor(ctx: TurnContext) -> str | None:
     """
     Background task to run the InternalRevisor.
     Verifies recent agent turn(s) independently against the initial user prompt and verified evidence,

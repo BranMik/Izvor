@@ -93,8 +93,9 @@ class SlackWorkspaceAdapter:
             kwargs["blocks"] = blocks
         res = fn(**kwargs)
         if inspect.isawaitable(res):
-            return await res
-        return res
+            res = await res
+        result: dict[str, Any] = res
+        return result
 
     async def update_agent_turn(
         self,
@@ -114,8 +115,9 @@ class SlackWorkspaceAdapter:
             kwargs["blocks"] = blocks
         res = fn(**kwargs)
         if inspect.isawaitable(res):
-            return await res
-        return res
+            res = await res
+        result: dict[str, Any] = res
+        return result
 
     async def post_system_notice(
         self,
@@ -135,8 +137,9 @@ class SlackWorkspaceAdapter:
             icon_url=icon_url,
         )
         if inspect.isawaitable(res):
-            return await res
-        return res
+            res = await res
+        result: dict[str, Any] = res
+        return result
 
 
 set_default_workspace_adapter_factory(SlackWorkspaceAdapter)

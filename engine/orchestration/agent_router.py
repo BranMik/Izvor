@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import litellm
 
@@ -31,6 +31,9 @@ from services.slack import (
 
 from .protocols import PipelineDeps, resolve_pipeline_deps
 from .turn_pipeline import TurnContext, TurnPipeline
+
+if TYPE_CHECKING:
+    from orchestration.discussion_loop import DiscussionLoop
 
 __all__ = [
     "_apply_convergence_stress_test_or_fast_forward",
@@ -146,7 +149,11 @@ def _apply_convergence_stress_test_or_fast_forward(
 
     raw_arbitrator = settings_manager.get_arbitrator_agent()
     arbitrator_key = raw_arbitrator if raw_arbitrator and raw_arbitrator not in excluded else None
-    arbitrator_name = (settings_manager.get_agent(arbitrator_key) or {}).get("displayname") or "Arbitrator"
+    arbitrator_name = (
+        (settings_manager.get_agent(arbitrator_key) or {}).get("displayname")
+        if arbitrator_key
+        else None
+    ) or "Arbitrator"
     threshold = get_convergence_consecutive_threshold()
     wf_snap = thread_state_manager.get_workflow_snapshot(channel_id, thread_ts)
     sandwich_cfg = (wf_snap.get("sandwich_config") if wf_snap else None) or get_sandwich_config() or {}
@@ -454,7 +461,7 @@ async def process_and_respond(
         return await pipeline.run(ctx)
 
 
-def _build_discussion_loop(sleep_fn: Any = None, deps: PipelineDeps | None = None) -> Any:
+def _build_discussion_loop(sleep_fn: Any = None, deps: PipelineDeps | None = None) -> "DiscussionLoop":
     from orchestration.discussion_loop import DiscussionLoop
 
     active_deps = deps
