@@ -753,6 +753,23 @@ class ToolLoopRunner:
                         if s_name not in ctx.output.skills_used:
                             ctx.output.skills_used.append(s_name)
 
+                    if (
+                        fn_name == "write_document"
+                        and not getattr(ctx.output, "halted", False)
+                        and not _is_tool_error(tool_result)
+                    ):
+                        # Plan 316 Phase 3: a successful write_document invalidates stale
+                        # cached document evidence (and a matching file_context) so later
+                        # read_document/list_documents calls see the post-write disk state.
+                        written_rel_path = (
+                            str(fn_args.get("rel_path", "") or "") if isinstance(fn_args, dict) else ""
+                        )
+                        thread_state_manager.invalidate_document_evidence(
+                            ctx.input.channel_id,
+                            ctx.input.thread_ts,
+                            rel_path=written_rel_path or None,
+                        )
+
                     from core.security_utils import is_tool_error_payload, wrap_untrusted_content
                     from services.security.guardrail import guardrail_service
 

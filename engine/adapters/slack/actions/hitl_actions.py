@@ -5,7 +5,7 @@ from fastapi import BackgroundTasks, Response
 
 from core.config import is_slack_admin
 from core.registry import active_thread_scope
-from core.security_utils import wrap_untrusted_content
+from core.security_utils import is_tool_error_payload, wrap_untrusted_content
 from core.thread_locks import (
     _SIBLING_RESUME_LOCKS as _SIBLING_RESUME_LOCKS,
     _SIBLING_RESUME_LOCKS_MAX as _SIBLING_RESUME_LOCKS_MAX,
@@ -262,6 +262,16 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
                 token_mapping=active_token_mapping,
                 authorized_agents=doc_authorized_agents,
             )
+            if fn_name == "write_document" and not is_tool_error_payload(tool_result):
+                # Plan 316 Phase 3: a successful HITL-approved write_document invalidates
+                # stale cached document evidence (and a matching file_context). Failed
+                # writes (error payloads or exceptions) must NOT invalidate valid cache.
+                written_rel_path = (
+                    str(exec_fn_args.get("rel_path", "") or "") if isinstance(exec_fn_args, dict) else ""
+                )
+                thread_state_manager.invalidate_document_evidence(
+                    channel_id, thread_ts, rel_path=written_rel_path or None
+                )
         except Exception as e:  # noqa: BLE001 - Resilient tool execution error capture
             logger.error(f"[HITL] Error executing tool '{fn_name}': {e}", exc_info=True)
             tool_result = f"Error executing tool '{fn_name}': {e}"

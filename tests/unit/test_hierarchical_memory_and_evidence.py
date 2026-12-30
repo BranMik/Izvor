@@ -609,3 +609,385 @@ def test_add_evidence_valid_result_no_skip_log(caplog):
         assert result.result == "Quantum computing info..."
         skip_logs = [r for r in caplog.records if "Skipping add_evidence" in r.getMessage()]
         assert skip_logs == [], f"unexpected skip logs for valid evidence: {[r.getMessage() for r in skip_logs]}"
+
+
+# --- Plan 316 Phase 3: invalidate stale document evidence on write_document ---
+
+
+def _p316_seed_pre_write_snapshot(store: RoundEvidenceStore, channel_id: str, thread_ts: str) -> None:
+    """Seeds the stale pre-write evidence snapshot from the live incident: read_document of
+    the target file across path-normalization variants, a matching document_reader entry,
+    a list_documents listing, plus unrelated entries that must survive invalidation."""
+    # Stale: read_document of the written file across normalization variants.
+    for variant in (
+        "Agents_Testing_review.md",
+        "./Agents_Testing_review.md",
+        "agents_resources/Agents_Testing_review.md",
+        "AGENTS_TESTING_REVIEW.MD",
+        "agents_resources\\Agents_Testing_review.md",
+    ):
+        item = store.add_evidence(
+            channel_id, thread_ts, "read_document",
+            {"rel_path": variant}, f"snapshot of {variant}", "agent-10003",
+        )
+        assert item is not None
+    # Stale: matching document_reader entry.
+    assert store.add_evidence(
+        channel_id, thread_ts, "document_reader",
+        {"file": "Agents_Testing_review.md"}, "reader snapshot", "agent-10003",
+    ) is not None
+    # Stale: directory listing (file creation/size change invalidates listings).
+    assert store.add_evidence(
+        channel_id, thread_ts, "list_documents", {}, "listing without zone 7", "agent-10003"
+    ) is not None
+    # Kept: unrelated document evidence.
+    assert store.add_evidence(
+        channel_id, thread_ts, "read_document",
+        {"rel_path": "01_AI_Maturity_Assessment.pdf"}, "pdf content", "agent-10003",
+    ) is not None
+    assert store.add_evidence(
+        channel_id, thread_ts, "document_reader",
+        {"file": "01_AI_Maturity_Assessment.pdf"}, "pdf reader content", "agent-10003",
+    ) is not None
+    # Kept: non-document tools.
+    assert store.add_evidence(
+        channel_id, thread_ts, "web_search", {"query": "roi benchmarks"}, "web results", "agent-10003"
+    ) is not None
+    assert store.add_evidence(
+        channel_id, thread_ts, "search_knowledge_rag", {"query": "maturity model"}, "rag results", "agent-10003"
+    ) is not None
+
+
+def test_plan316_invalidate_document_evidence_evicts_matching_entries():
+    """Plan 316 Phase 3 positive: invalidate_document_evidence evicts every cached
+    read_document entry for the written file across path-normalization variants
+    ('./x', 'agents_resources/x', case and backslash variants), the matching
+    document_reader entry, and the list_documents listing — from both the args-hash
+    cache (get_evidence) and the per-thread item list (get_round_evidence)."""
+    store = RoundEvidenceStore()
+    channel_id = "C_P316_INV"
+    thread_ts = "616.1"
+    _p316_seed_pre_write_snapshot(store, channel_id, thread_ts)
+
+    removed = store.invalidate_document_evidence(channel_id, thread_ts, rel_path="Agents_Testing_review.md")
+
+    # 5 read_document variants + 1 document_reader + 1 list_documents = 7 distinct entries.
+    assert removed == 7
+
+    # Args-hash cache no longer serves any stale entry.
+    for variant in (
+        "Agents_Testing_review.md",
+        "./Agents_Testing_review.md",
+        "agents_resources/Agents_Testing_review.md",
+        "AGENTS_TESTING_REVIEW.MD",
+        "agents_resources\\Agents_Testing_review.md",
+    ):
+        assert store.get_evidence(channel_id, thread_ts, "read_document", {"rel_path": variant}) is None
+    assert store.get_evidence(
+        channel_id, thread_ts, "document_reader", {"file": "Agents_Testing_review.md"}
+    ) is None
+    assert store.get_evidence(channel_id, thread_ts, "list_documents", {}) is None
+
+    # Per-thread item list no longer contains any stale entry either.
+    remaining = store.get_round_evidence(channel_id, thread_ts)
+    remaining_keys = {(i.tool_name, json.dumps(i.arguments, sort_keys=True)) for i in remaining}
+    assert len(remaining) == 4
+    for variant in (
+        "Agents_Testing_review.md",
+        "./Agents_Testing_review.md",
+        "agents_resources/Agents_Testing_review.md",
+        "AGENTS_TESTING_REVIEW.MD",
+        "agents_resources\\Agents_Testing_review.md",
+    ):
+        assert ("read_document", json.dumps({"rel_path": variant}, sort_keys=True)) not in remaining_keys
+    assert ("document_reader", json.dumps({"file": "Agents_Testing_review.md"}, sort_keys=True)) not in remaining_keys
+    assert ("list_documents", "{}") not in remaining_keys
+
+    # Invalidating again is a no-op (idempotent, returns 0).
+    assert store.invalidate_document_evidence(channel_id, thread_ts, rel_path="Agents_Testing_review.md") == 0
+
+
+def test_plan316_invalidate_document_evidence_preserves_unrelated_entries():
+    """Plan 316 Phase 3 negative: invalidation leaves unrelated documents
+    (01_AI_Maturity_Assessment.pdf), non-document tools (web_search,
+    search_knowledge_rag), and other threads' cached entries fully intact."""
+    store = RoundEvidenceStore()
+    channel_id = "C_P316_INV_NEG"
+    thread_ts = "616.2"
+    other_thread_ts = "616.3"
+    _p316_seed_pre_write_snapshot(store, channel_id, thread_ts)
+    # Another thread caching the SAME file must not be affected.
+    assert store.add_evidence(
+        channel_id, other_thread_ts, "read_document",
+        {"rel_path": "Agents_Testing_review.md"}, "other thread snapshot", "agent-10003",
+    ) is not None
+    assert store.add_evidence(
+        channel_id, other_thread_ts, "list_documents", {}, "other thread listing", "agent-10003"
+    ) is not None
+
+    removed = store.invalidate_document_evidence(channel_id, thread_ts, rel_path="Agents_Testing_review.md")
+    assert removed == 7
+
+    # Unrelated document evidence in the target thread survives in both cache and item list.
+    pdf_read = store.get_evidence(
+        channel_id, thread_ts, "read_document", {"rel_path": "01_AI_Maturity_Assessment.pdf"}
+    )
+    assert pdf_read is not None and pdf_read.result == "pdf content"
+    pdf_reader = store.get_evidence(
+        channel_id, thread_ts, "document_reader", {"file": "01_AI_Maturity_Assessment.pdf"}
+    )
+    assert pdf_reader is not None and pdf_reader.result == "pdf reader content"
+    # Non-document tools survive (search_knowledge_rag is agent-scoped).
+    web = store.get_evidence(channel_id, thread_ts, "web_search", {"query": "roi benchmarks"})
+    assert web is not None and web.result == "web results"
+    rag = store.get_evidence(
+        channel_id, thread_ts, "search_knowledge_rag", {"query": "maturity model"}, agent_key="agent-10003"
+    )
+    assert rag is not None and rag.result == "rag results"
+    remaining_tools = sorted(i.tool_name for i in store.get_round_evidence(channel_id, thread_ts))
+    assert remaining_tools == ["document_reader", "read_document", "search_knowledge_rag", "web_search"]
+
+    # The other thread's entries for the same file are untouched.
+    other_read = store.get_evidence(
+        channel_id, other_thread_ts, "read_document", {"rel_path": "Agents_Testing_review.md"}
+    )
+    assert other_read is not None and other_read.result == "other thread snapshot"
+    other_listing = store.get_evidence(channel_id, other_thread_ts, "list_documents", {})
+    assert other_listing is not None and other_listing.result == "other thread listing"
+    assert len(store.get_round_evidence(channel_id, other_thread_ts)) == 2
+
+
+def test_plan316_thread_state_invalidate_clears_matching_file_context_only():
+    """Plan 316 Phase 3 positive + negative: the ThreadStateManager facade clears the
+    active thread file_context only when it references the written file (matched across
+    normalization variants), and leaves a non-matching file_context untouched."""
+    channel_id = "C_P316_FCTX"
+    thread_ts = "616.4"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    try:
+        # Matching file_context is cleared alongside the stale evidence.
+        thread_state_manager.set_file_context(channel_id, thread_ts, {
+            "file_name": "Agents_Testing_review.md",
+            "rel_path": "Agents_Testing_review.md",
+            "content": "stale pre-write snapshot",
+        })
+        thread_state_manager.add_round_evidence(
+            channel_id, thread_ts, "read_document",
+            {"rel_path": "Agents_Testing_review.md"}, "6 zones snapshot", "agent-10003",
+        )
+        thread_state_manager.add_round_evidence(
+            channel_id, thread_ts, "list_documents", {}, "listing without zone 7", "agent-10003"
+        )
+
+        removed = thread_state_manager.invalidate_document_evidence(
+            channel_id, thread_ts, rel_path="agents_resources/Agents_Testing_review.md"
+        )
+        assert removed == 2
+        assert thread_state_manager.get_file_context(channel_id, thread_ts) is None
+        assert thread_state_manager.evidence.get_evidence(
+            channel_id, thread_ts, "read_document", {"rel_path": "Agents_Testing_review.md"}
+        ) is None
+        assert thread_state_manager.evidence.get_evidence(channel_id, thread_ts, "list_documents", {}) is None
+
+        # Non-matching file_context (a different file) is left untouched.
+        thread_state_manager.set_file_context(channel_id, thread_ts, {
+            "file_name": "01_AI_Maturity_Assessment.pdf",
+            "rel_path": "01_AI_Maturity_Assessment.pdf",
+            "content": "pdf snapshot",
+        })
+        thread_state_manager.add_round_evidence(
+            channel_id, thread_ts, "read_document",
+            {"rel_path": "Agents_Testing_review.md"}, "7 zones post-write", "agent-10003",
+        )
+
+        removed_again = thread_state_manager.invalidate_document_evidence(
+            channel_id, thread_ts, rel_path="Agents_Testing_review.md"
+        )
+        assert removed_again == 1
+        file_ctx = thread_state_manager.get_file_context(channel_id, thread_ts)
+        assert file_ctx is not None
+        assert file_ctx.get("file_name") == "01_AI_Maturity_Assessment.pdf"
+        assert file_ctx.get("content") == "pdf snapshot"
+        assert thread_state_manager.evidence.get_evidence(
+            channel_id, thread_ts, "read_document", {"rel_path": "Agents_Testing_review.md"}
+        ) is None
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+def _p316_write_document_runner(execute_result: str, thread_ts: str):
+    """Builds a ToolLoopRunner whose single turn is one direct (non-HITL) write_document
+    tool call followed by one follow-up LLM call returning final text. The mock skill
+    registry authorizes write_document via the document_authoring skill with
+    requires_human_ITL=False so execution takes the direct path."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from orchestration.protocols import PipelineDeps
+    from orchestration.stages.tool_loop_runner import ToolLoopRunner
+    from orchestration.turn_pipeline import TurnContext
+
+    async def mock_exec(func, kwargs, **rest):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Done.", tool_calls=None))],
+            usage=None,
+        )
+
+    skill_def = SimpleNamespace(
+        name="document_authoring",
+        tools=["write_document"],
+        custom_tool_schemas=[],
+        is_global=False,
+        requires_admin=False,
+        mcp_server="",
+        requires_human_ITL=False,
+    )
+    mock_reg = SimpleNamespace(
+        find_skill_for_tool=lambda fn: "document_authoring",
+        get=lambda name: skill_def if name == "document_authoring" else None,
+        list_skills=lambda: [],
+        execute_tool_async=AsyncMock(return_value=execute_result),
+    )
+
+    write_schema = {
+        "type": "function",
+        "function": {"name": "write_document", "parameters": {"type": "object", "properties": {}}},
+    }
+    write_tc = SimpleNamespace(
+        id="call_w1",
+        function=SimpleNamespace(
+            name="write_document",
+            arguments=json.dumps({"rel_path": "Agents_Testing_review.md", "content": "Zone 7 content"}),
+        ),
+    )
+    initial_msg = SimpleNamespace(
+        content=None,
+        tool_calls=[write_tc],
+        model_dump=lambda: {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {
+                    "id": "call_w1",
+                    "type": "function",
+                    "function": {
+                        "name": "write_document",
+                        "arguments": json.dumps({"rel_path": "Agents_Testing_review.md", "content": "Zone 7 content"}),
+                    },
+                }
+            ],
+        },
+    )
+
+    ctx = TurnContext(channel_id="C_P316_WD", thread_ts=thread_ts, raw_text="Append zone 7")
+    ctx.agent_key = "agent-10006"
+    ctx.agent_cfg = {"model": "anthropic/claude-sonnet-4", "skills": ["document_authoring"]}
+    ctx.messages = [{"role": "user", "content": "Append zone 7"}]
+    ctx.turn_token_mapping = {}
+
+    runner = ToolLoopRunner(
+        PipelineDeps(llm_executor=mock_exec, skill_registry=mock_reg, max_tool_iterations=5)
+    )
+    return runner, ctx, initial_msg, [write_schema], mock_reg
+
+
+def _p316_seed_thread_evidence(channel_id: str, thread_ts: str) -> None:
+    """Seeds the global thread_state_manager evidence store with the pre-write snapshot."""
+    thread_state_manager.add_round_evidence(
+        channel_id, thread_ts, "read_document",
+        {"rel_path": "Agents_Testing_review.md"}, "6 zones snapshot", "agent-10006",
+    )
+    thread_state_manager.add_round_evidence(
+        channel_id, thread_ts, "list_documents", {}, "listing without zone 7", "agent-10006"
+    )
+    thread_state_manager.add_round_evidence(
+        channel_id, thread_ts, "read_document",
+        {"rel_path": "01_AI_Maturity_Assessment.pdf"}, "pdf content", "agent-10006",
+    )
+
+
+@pytest.mark.anyio
+async def test_plan316_tool_loop_write_document_invalidates_stale_evidence():
+    """Plan 316 Phase 3 positive: a successful direct (non-HITL) write_document executed
+    by ToolLoopRunner invalidates the matching cached read_document and list_documents
+    entries for the thread while preserving unrelated document evidence."""
+    channel_id = "C_P316_WD"
+    thread_ts = "616.5"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    _p316_seed_thread_evidence(channel_id, thread_ts)
+    runner, ctx, initial_msg, active_tools, mock_reg = _p316_write_document_runner(
+        json.dumps({"success": True, "document": "Agents_Testing_review.md", "mode": "overwrite", "bytes_written": 15}),
+        thread_ts,
+    )
+    try:
+        await runner.run(
+            ctx,
+            active_tools=active_tools,
+            agent_skills=["document_authoring"],
+            expired_thread_skills=[],
+            thread_ttl_hours=1.0,
+            initial_response_message=initial_msg,
+        )
+
+        # The write executed directly (no HITL pause) and produced a tool result message.
+        assert getattr(ctx.output, "waiting_hitl", False) is False
+        mock_reg.execute_tool_async.assert_awaited_once()
+        tool_msgs = [m for m in ctx.messages if m.get("role") == "tool" and m.get("name") == "write_document"]
+        assert len(tool_msgs) == 1
+        assert '"success": true' in tool_msgs[0]["content"]
+
+        # Stale evidence for the written file and the directory listing is invalidated.
+        assert thread_state_manager.evidence.get_evidence(
+            channel_id, thread_ts, "read_document", {"rel_path": "Agents_Testing_review.md"}
+        ) is None
+        assert thread_state_manager.evidence.get_evidence(channel_id, thread_ts, "list_documents", {}) is None
+        # Unrelated document evidence survives.
+        pdf = thread_state_manager.evidence.get_evidence(
+            channel_id, thread_ts, "read_document", {"rel_path": "01_AI_Maturity_Assessment.pdf"}
+        )
+        assert pdf is not None and pdf.result == "pdf content"
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_plan316_tool_loop_write_document_error_preserves_evidence():
+    """Plan 316 Phase 3 negative: an errored direct write_document
+    ({"error": "Permission denied"}) does NOT invalidate the cached document evidence."""
+    channel_id = "C_P316_WD"
+    thread_ts = "616.6"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    _p316_seed_thread_evidence(channel_id, thread_ts)
+    runner, ctx, initial_msg, active_tools, mock_reg = _p316_write_document_runner(
+        json.dumps({"error": "Permission denied: read-only filesystem"}),
+        thread_ts,
+    )
+    try:
+        await runner.run(
+            ctx,
+            active_tools=active_tools,
+            agent_skills=["document_authoring"],
+            expired_thread_skills=[],
+            thread_ttl_hours=1.0,
+            initial_response_message=initial_msg,
+        )
+
+        # The failed write still produced a tool result message carrying the error.
+        tool_msgs = [m for m in ctx.messages if m.get("role") == "tool" and m.get("name") == "write_document"]
+        assert len(tool_msgs) == 1
+        assert "Permission denied" in tool_msgs[0]["content"]
+
+        # All pre-write evidence remains cached and servable.
+        read_back = thread_state_manager.evidence.get_evidence(
+            channel_id, thread_ts, "read_document", {"rel_path": "Agents_Testing_review.md"}
+        )
+        assert read_back is not None and read_back.result == "6 zones snapshot"
+        listing = thread_state_manager.evidence.get_evidence(channel_id, thread_ts, "list_documents", {})
+        assert listing is not None and listing.result == "listing without zone 7"
+        pdf = thread_state_manager.evidence.get_evidence(
+            channel_id, thread_ts, "read_document", {"rel_path": "01_AI_Maturity_Assessment.pdf"}
+        )
+        assert pdf is not None and pdf.result == "pdf content"
+        assert len(thread_state_manager.evidence.get_round_evidence(channel_id, thread_ts)) == 3
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)

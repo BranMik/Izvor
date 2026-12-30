@@ -382,6 +382,64 @@ class RoundEvidenceStore:
             for k in keys_to_remove:
                 self._cache.pop(k, None)
 
+    def invalidate_document_evidence(
+        self, channel_id: str, thread_ts: str, rel_path: str | None = None
+    ) -> int:
+        """Evicts stale cached document evidence for a thread after ``write_document``
+        modifies or creates a file on disk.
+
+        Removes ``read_document``/``document_reader`` entries whose file reference matches
+        the written path (across normalization variants) and every ``list_documents``
+        entry (file creation or size/mtime change invalidates directory listings) from
+        both the args-hash cache and the per-thread item list, keeping the two strictly
+        consistent. Unrelated documents and non-document tools stay cached. Returns the
+        number of distinct entries removed.
+        """
+        target_ref = self._normalize_evidence_file_ref(rel_path or "")
+
+        def _is_stale(item: EvidenceItem) -> bool:
+            if item.tool_name == "list_documents":
+                return True
+            if item.tool_name in ("read_document", "document_reader"):
+                if not target_ref:
+                    # Defensive fallback when the written path is unknown.
+                    return True
+                return self._normalize_evidence_file_ref(self._item_file_name(item) or "") == target_ref
+            return False
+
+        with self._lock:
+            thread_key = (channel_id, thread_ts)
+            removed_ids: set[int] = set()
+
+            items = self._thread_items.get(thread_key)
+            if items:
+                stale_items = [item for item in items if _is_stale(item)]
+                if stale_items:
+                    stale_ids = {id(item) for item in stale_items}
+                    removed_ids.update(stale_ids)
+                    kept = [item for item in items if id(item) not in stale_ids]
+                    if kept:
+                        self._thread_items[thread_key] = kept
+                    else:
+                        self._thread_items.pop(thread_key, None)
+
+            stale_cache_keys = [
+                key
+                for key, item in self._cache.items()
+                if key[0] == channel_id and key[1] == thread_ts and _is_stale(item)
+            ]
+            for key in stale_cache_keys:
+                removed_ids.add(id(self._cache[key]))
+                self._cache.pop(key, None)
+
+            removed = len(removed_ids)
+            if removed > 0:
+                logger.info(
+                    f"[EVIDENCE STORE] Invalidated {removed} stale document evidence entr(y/ies) "
+                    f"for thread {thread_key} after write to '{rel_path}'"
+                )
+            return removed
+
     def reset_all(self) -> None:
         with self._lock:
             self._cache.clear()

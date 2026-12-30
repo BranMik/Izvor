@@ -1214,6 +1214,28 @@ class ThreadStateManager:
             allowed_agents=allowed_agents,
         )
 
+    def invalidate_document_evidence(
+        self, channel_id: str, thread_ts: str, rel_path: str | None = None
+    ) -> int:
+        """Invalidates stale cached document evidence after ``write_document`` modifies or
+        creates a file, and clears the active thread ``file_context`` when it references
+        the written file so ``context_prep`` cannot re-inject the stale pre-write snapshot
+        on the next turn. Non-matching file contexts stay untouched. Returns the number
+        of distinct evidence entries removed."""
+        removed = self.evidence.invalidate_document_evidence(channel_id, thread_ts, rel_path=rel_path)
+        if rel_path:
+            file_ctx = self.context.get_file_context(channel_id, thread_ts)
+            if isinstance(file_ctx, dict):
+                target_ref = RoundEvidenceStore._normalize_evidence_file_ref(rel_path)
+                ctx_refs = {
+                    RoundEvidenceStore._normalize_evidence_file_ref(str(file_ctx.get(key) or ""))
+                    for key in ("rel_path", "file_name")
+                }
+                ctx_refs.discard("")
+                if target_ref and target_ref in ctx_refs:
+                    self.context.clear_file_context(channel_id, thread_ts)
+        return removed
+
 
     def cleanup_expired_threads(self, ttl_seconds: float | None = None) -> int:
         """Evicts in-memory thread tracking entries inactive beyond ``ttl_seconds``.

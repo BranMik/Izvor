@@ -1506,3 +1506,109 @@ async def test_plan316_resume_preserves_thinking_blocks_when_tools_unchanged():
         assert sent_assistant["tool_calls"][0]["provider_specific_fields"]["thought_signature"] == "tc-thought-sig"
     finally:
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_plan316_hitl_write_document_invalidates_stale_document_evidence(tmp_path):
+    """Plan 316 Phase 3 positive: HITL auto-execution of an approved write_document
+    invalidates the stale cached read_document and list_documents evidence for the
+    written file (and clears the matching file_context) while preserving the unrelated
+    document_reader evidence for 01_AI_Maturity_Assessment.pdf.
+
+    Drives the real handler end-to-end with zero monkeypatching: a real registered +
+    approved HITL request, a real thread skill grant, the real skill registry
+    authorization chain, and a real write_document execution into a configure_paths()
+    isolated resources directory. Only the outbound Slack post boundary is mocked."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    from adapters.slack.actions.hitl_actions import _execute_and_resume_hitl_approval
+    from services.hitl import approve_hitl_request, register_hitl_request
+    from services.local_tools import configure_paths, reset_paths
+    from services.thread_skills_store import ThreadSkillsManager
+
+    channel_id = "C_P316_HITL_WD"
+    thread_ts = "779.003"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    configure_paths(agents_resources_dir=tmp_path)
+    dispatched: list = []
+    fn_args = {"rel_path": "Agents_Testing_review.md", "content": "Zone 7 content", "mode": "overwrite"}
+
+    try:
+        # Pre-write cached evidence snapshot (the stale state from the live incident).
+        thread_state_manager.add_round_evidence(
+            channel_id, thread_ts, "read_document",
+            {"rel_path": "Agents_Testing_review.md"}, "6 zones snapshot", "agent-10001",
+        )
+        thread_state_manager.add_round_evidence(
+            channel_id, thread_ts, "list_documents", {}, "listing without zone 7", "agent-10001"
+        )
+        thread_state_manager.add_round_evidence(
+            channel_id, thread_ts, "document_reader",
+            {"file": "01_AI_Maturity_Assessment.pdf"}, "pdf content", "agent-10001",
+        )
+        thread_state_manager.set_file_context(channel_id, thread_ts, {
+            "file_name": "Agents_Testing_review.md",
+            "rel_path": "Agents_Testing_review.md",
+            "content": "6 zones snapshot",
+        })
+
+        # Real thread-skill grant so the real skill registry authorizes write_document.
+        ThreadSkillsManager().grant_skills(channel_id, thread_ts, ["document_authoring"])
+
+        # Real HITL request lifecycle: register -> approve -> handler consumes.
+        req_row = register_hitl_request(
+            channel_id=channel_id,
+            thread_ts=thread_ts,
+            fn_name="write_document",
+            fn_args=fn_args,
+            agent_name="agent-10001",
+            skill_name="document_authoring",
+        )
+        approved = approve_hitl_request(req_row.request_id)
+        assert approved is not None and approved.status == "APPROVED"
+
+        req = SimpleNamespace(
+            request_id=req_row.request_id,
+            channel_id=channel_id,
+            thread_ts=thread_ts,
+            agent_name="agent-10001",
+            fn_name="write_document",
+            fn_args=fn_args,
+        )
+
+        # Capture the post-execution resumption turn instead of running a real LLM loop.
+        thread_state_manager.configure_task_dispatcher(lambda cid, ts, coro: dispatched.append(coro))
+
+        with patch(
+            "adapters.slack.actions.hitl_actions.post_message_to_slack",
+            AsyncMock(return_value={"ok": True, "ts": "1"}),
+        ):
+            await _execute_and_resume_hitl_approval(req, user_id="U_ADMIN")
+
+        # The approved write really executed against the configured resources directory.
+        written = tmp_path / "Agents_Testing_review.md"
+        assert written.exists()
+        assert "Zone 7 content" in written.read_text(encoding="utf-8")
+
+        # Stale evidence for the written file and the directory listing is invalidated.
+        assert thread_state_manager.evidence.get_evidence(
+            channel_id, thread_ts, "read_document", {"rel_path": "Agents_Testing_review.md"}
+        ) is None
+        assert thread_state_manager.evidence.get_evidence(channel_id, thread_ts, "list_documents", {}) is None
+        # The unrelated PDF evidence survives untouched.
+        pdf = thread_state_manager.evidence.get_evidence(
+            channel_id, thread_ts, "document_reader", {"file": "01_AI_Maturity_Assessment.pdf"}
+        )
+        assert pdf is not None and pdf.result == "pdf content"
+        # The matching file_context was cleared so context_prep cannot re-inject the
+        # stale pre-write snapshot on the next turn.
+        assert thread_state_manager.get_file_context(channel_id, thread_ts) is None
+        # The resumption turn was handed off to the dispatcher exactly once.
+        assert len(dispatched) == 1
+    finally:
+        for coro in dispatched:
+            coro.close()
+        thread_state_manager.reset_task_dispatcher()
+        reset_paths()
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
