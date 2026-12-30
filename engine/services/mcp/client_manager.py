@@ -188,6 +188,7 @@ class McpClientManager:
         self._lock_loop: asyncio.AbstractEventLoop | None = None
         self._sessions: dict[str, _ManagedServerSession] = {}
         self._server_connect_locks: dict[str, tuple[asyncio.AbstractEventLoop | None, asyncio.Lock]] = {}
+        self._orphaned_owner_tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def _async_lock(self) -> asyncio.Lock:
@@ -239,6 +240,10 @@ class McpClientManager:
             entry.stop_event.set()
             if entry.owner_task is not None and not entry.owner_task.done():
                 entry.owner_task.cancel()
+        for orphan in list(self._orphaned_owner_tasks):
+            if not orphan.done():
+                orphan.cancel()
+        self._orphaned_owner_tasks.clear()
         self._sessions.clear()
         self._server_connect_locks.clear()
         self._discovered_tools.clear()
@@ -411,21 +416,36 @@ class McpClientManager:
                 # Mark a concurrently-set exception as retrieved to avoid
                 # "Future exception was never retrieved" warnings on the orphaned future.
                 ready_fut.exception()
+            def _consume_orphaned_owner(task: asyncio.Task[Any]) -> None:
+                self._orphaned_owner_tasks.discard(task)
+                if not task.cancelled():
+                    task.exception()
+
             try:
-                # Shielded + bounded so a re-raised cancellation of THIS caller task cannot
-                # interrupt the owner teardown mid-unwind; all teardown errors are suppressed
-                # so the original caller BaseException always re-raises cleanly below.
-                await asyncio.wait_for(asyncio.shield(owner_task), timeout=5.0)
-            except (asyncio.CancelledError, TimeoutError, Exception):  # noqa: BLE001
+                # Bounded wait without shield(): asyncio.wait() never cancels owner_task on
+                # timeout or caller re-cancellation, and avoids Python 3.14's spurious
+                # "exception in shielded future" loop-handler log on abandoned shields.
+                done, _pending = await asyncio.wait({owner_task}, timeout=5.0)
+                if owner_task in done and not owner_task.cancelled():
+                    exc = owner_task.exception()
+                    if exc is not None:
+                        logger.debug(
+                            f"[MCP_CLIENT] Owner task teardown after caller cancellation for '{server_name}' "
+                            f"completed with a suppressed error: {exc}"
+                        )
+            except asyncio.CancelledError:
                 logger.debug(
-                    f"[MCP_CLIENT] Owner task teardown after caller cancellation for '{server_name}' "
-                    "completed with a suppressed error."
+                    f"[MCP_CLIENT] Owner task teardown wait after caller cancellation for '{server_name}' "
+                    "was interrupted by another cancellation."
                 )
             if not owner_task.done():
-                # Plan 299 (T-3.4): the shielded teardown outlived the 5s cancel timeout —
-                # attach a done-callback that consumes any late exception so asyncio never
-                # logs "Task exception was never retrieved" for the orphaned owner task.
-                owner_task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+                # Plan 299 (T-3.4) / Plan 311: teardown outlived the 5s wait — retain a strong
+                # reference until completion and consume any late exception so asyncio never
+                # logs "Task exception was never retrieved" across Python 3.11–3.14.
+                self._orphaned_owner_tasks.add(owner_task)
+                owner_task.add_done_callback(_consume_orphaned_owner)
+            elif not owner_task.cancelled():
+                owner_task.exception()
             raise
         return _ManagedServerSession(
             server_name=server_name,
@@ -757,6 +777,10 @@ class McpClientManager:
         """Cleanly closes all managed sessions and cached state."""
         for server_name in list(self._sessions.keys()):
             await self._close_server_session(server_name)
+        for orphan in list(self._orphaned_owner_tasks):
+            if not orphan.done():
+                orphan.cancel()
+        self._orphaned_owner_tasks.clear()
         self._server_connect_locks.clear()
         self._discovered_tools.clear()
         self._mutating_tools.clear()

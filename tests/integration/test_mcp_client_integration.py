@@ -803,13 +803,11 @@ async def test_deep223_subsequent_connect_after_cancelled_initialize_succeeds():
 
 @pytest.mark.anyio
 async def test_t34_mcp_teardown_timeout_consumes_late_owner_exception():
-    """Plan 299 (T-3.4) boundary: when a cancelled caller's shielded owner-task teardown
-    outlives the 5s cancel timeout and THEN raises, the late exception must be consumed —
-    zero 'Task exception was never retrieved' warnings. The test installs its own loop
-    exception handler (not chaining to anyio's collector, which re-raises any logged
-    context after the test) and asserts both that the late exception really fired
-    (non-hollow: a 'shielded future' context was captured) and that no
-    'never retrieved' warning was emitted."""
+    """Plan 299 (T-3.4) / Plan 311 boundary: when a cancelled caller's owner-task teardown
+    outlives the 5s bounded wait and THEN raises, the late exception must be consumed with
+    zero loop exception-handler logs across Python 3.11–3.14 (neither 'Task exception was
+    never retrieved' nor Python 3.14's 'exception in shielded future'). Verifies non-hollow
+    delivery directly via the real owner_task's stored RuntimeError and orphaned-task tracking."""
     import gc
     import time
     from contextlib import asynccontextmanager
@@ -844,7 +842,7 @@ async def test_t34_mcp_teardown_timeout_consumes_late_owner_exception():
         try:
             yield session
         finally:
-            # Teardown outlives the 5s shielded cancel timeout, then raises late.
+            # Teardown outlives the 5s bounded wait, then raises late.
             await asyncio.sleep(6.0)
             teardown_finished.set()
             raise RuntimeError("late teardown boom")
@@ -857,10 +855,6 @@ async def test_t34_mcp_teardown_timeout_consumes_late_owner_exception():
     prev_handler = loop.get_exception_handler()
 
     def _capture_handler(lop, context):
-        # Deliberately does NOT chain to the previous (anyio) handler: anyio's TestRunner
-        # re-raises every logged exception context after the test, and asyncio's standard
-        # 'exception in shielded future' log for an abandoned shield would fail the test
-        # regardless of the fix under test. This handler only records messages.
         captured.append(str(context.get("message", "")))
 
     loop.set_exception_handler(_capture_handler)
@@ -868,11 +862,19 @@ async def test_t34_mcp_teardown_timeout_consumes_late_owner_exception():
         start = time.monotonic()
         caller = asyncio.create_task(mgr.discover_server_tools(server_name))
         await asyncio.sleep(0.3)  # owner task spawned; initialize() hanging
+
+        matching = [t for t in asyncio.all_tasks() if t.get_name() == f"mcp-session:{server_name}"]
+        assert len(matching) == 1
+        owner_task = matching[0]
+        assert not owner_task.done()
+
         caller.cancel()
         with pytest.raises(asyncio.CancelledError):
-            await caller  # bounded by the 5s shielded wait, then re-raised
+            await caller  # bounded by the 5s wait, then re-raised
         elapsed = time.monotonic() - start
-        assert 4.0 < elapsed < 5.5  # the shielded wait respected its 5s bound
+        assert 4.0 < elapsed < 5.5  # the wait respected its 5s bound
+        assert not owner_task.done()  # teardown continues unwinding undisturbed
+        assert owner_task in mgr._orphaned_owner_tasks
 
         # The owner teardown finishes ~1s after the 5s timeout and raises late.
         deadline = time.monotonic() + 15.0
@@ -883,10 +885,97 @@ async def test_t34_mcp_teardown_timeout_consumes_late_owner_exception():
         gc.collect()
         await asyncio.sleep(0.1)
 
-        # Non-hollow: the late exception really fired (abandoned-shield log captured)...
-        assert any("shielded future" in m for m in captured)
-        # ...but no 'Task exception was never retrieved' warning was ever emitted.
-        assert not any("never retrieved" in m for m in captured)
+        # Non-hollow: the late exception really fired on the real owner task and tracking cleared.
+        assert owner_task.done()
+        assert not owner_task.cancelled()
+        exc = owner_task.exception()
+        assert isinstance(exc, RuntimeError) and "late teardown boom" in str(exc)
+        assert owner_task not in mgr._orphaned_owner_tasks
+        # Zero loop exception-handler logs across Python 3.11–3.14 (neither
+        # 'Task exception was never retrieved' nor 'exception in shielded future').
+        assert captured == []
+    finally:
+        loop.set_exception_handler(prev_handler)
+        mgr.reset_transport_factory()
+
+
+@pytest.mark.anyio
+async def test_mcp_fast_teardown_exception_consumed_within_timeout():
+    """Plan 311 fast-path boundary: when a cancelled caller's owner-task teardown raises
+    within the 5s asyncio.wait bound, the exception is retrieved and suppressed cleanly
+    with zero 'Task exception was never retrieved' warnings and no orphaned-task entry."""
+    import gc
+    import time
+    from contextlib import asynccontextmanager
+
+    from config_store.system_settings import set_mcp_servers
+    from services.mcp.client_manager import get_mcp_client_manager
+
+    server_name = "p311fastteardownsrv"
+    set_mcp_servers(
+        {
+            server_name: {
+                "enabled": True,
+                "transport": "stdio",
+                "command": "npx",
+                "args": [],
+                "timeout_seconds": 120.0,
+            }
+        },
+        save=False,
+    )
+
+    @asynccontextmanager
+    async def fast_teardown_transport(srv_name, srv_cfg):
+        session = MagicMock()
+
+        async def _hang_initialize():
+            await asyncio.sleep(3600.0)
+
+        session.initialize = _hang_initialize
+        try:
+            yield session
+        finally:
+            await asyncio.sleep(0.1)
+            raise RuntimeError("fast teardown boom")
+
+    mgr = get_mcp_client_manager()
+    mgr.configure_transport_factory(fast_teardown_transport)
+
+    loop = asyncio.get_running_loop()
+    captured: list[str] = []
+    prev_handler = loop.get_exception_handler()
+
+    def _capture_handler(lop, context):
+        captured.append(str(context.get("message", "")))
+
+    loop.set_exception_handler(_capture_handler)
+    try:
+        start = time.monotonic()
+        caller = asyncio.create_task(mgr.discover_server_tools(server_name))
+        await asyncio.sleep(0.3)
+
+        matching = [t for t in asyncio.all_tasks() if t.get_name() == f"mcp-session:{server_name}"]
+        assert len(matching) == 1
+        owner_task = matching[0]
+        assert not owner_task.done()
+
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        elapsed = time.monotonic() - start
+        assert elapsed < 2.0
+
+        await asyncio.sleep(0.1)
+        gc.collect()
+        await asyncio.sleep(0.1)
+
+        assert owner_task.done()
+        assert not owner_task.cancelled()
+        exc = owner_task.exception()
+        assert isinstance(exc, RuntimeError) and "fast teardown boom" in str(exc)
+        assert owner_task not in mgr._orphaned_owner_tasks
+        assert captured == []
     finally:
         loop.set_exception_handler(prev_handler)
         mgr.reset_transport_factory()
