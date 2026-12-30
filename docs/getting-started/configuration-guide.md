@@ -7,7 +7,7 @@ This guide is the complete implementer reference for customizing **Izvor** — c
 - [1. Configuration Boundary & Reload Matrix](#1-configuration-boundary--reload-matrix)
   - [Quick-Reference Configuration Matrix](#quick-reference-configuration-matrix)
 - [2. Adding & Modifying Debate Agents](#2-adding--modifying-debate-agents)
-  - [2.1 `config/settings/agent_settings.json` Schema & Field Impact](#21-configsettingsagent_settingsjson-schema--field-impact)
+  - [2.1 `agent_settings.json`, `agent_settings_custom.json` & `agent_state.json` Schemas](#21-agent_settingsjson-agent_settings_customjson--agent_statejson-schemas)
   - [2.2 Example: Adding a New Debate Persona (`agent-20000`)](#22-example-adding-a-new-debate-persona-agent-20000)
 - [3. Adding & Modifying Configurable Skills (`config/skills/`)](#3-adding--modifying-configurable-skills-configskills)
   - [3.1 Complete `SKILL.md` YAML Frontmatter Specification](#31-complete-skillmd-yaml-frontmatter-specification)
@@ -27,6 +27,7 @@ This guide is the complete implementer reference for customizing **Izvor** — c
 - [7. Managing Agent Workspace Resources (`agents_resources/`)](#7-managing-agent-workspace-resources-agents_resources)
   - [7.1 `agents_resources/` vs. `config/rag_knowledge/`](#71-agents_resources-vs-configrag_knowledge)
   - [7.2 Adding Files & Security Constraints](#72-adding-files--security-constraints)
+- [8. Startup Configuration Validation & Diagnostics](#8-startup-configuration-validation--diagnostics)
 
 ---
 

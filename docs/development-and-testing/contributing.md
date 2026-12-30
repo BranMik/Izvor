@@ -87,7 +87,9 @@ To implement a new skill:
   - `cmd /c .venv\Scripts\python.exe -m ruff check .` (also enforced automatically in [`test_code_hygiene.py`](file:///tests/unit/test_code_hygiene.py))
   - `cmd /c .venv\Scripts\python.exe -m mypy engine` (full-engine type checking; strict typing on Tier 1 core & protocols)
   - `cmd /c .venv\Scripts\python.exe -m pip_audit` and `cmd /c uv lock --check`
-  - `cmd /c .venv\Scripts\python.exe -u -m pytest -n auto --dist loadscope` (adhering to fail-closed LLM/Slack test guards and `@pytest.mark.presidio` scoping for real spaCy/Presidio NER tests)
+  - `cmd /c .venv\Scripts\python.exe -u -m pytest -n <workers> --dist loadscope` (adhering to fail-closed LLM/Slack test guards and `@pytest.mark.presidio` scoping for real spaCy/Presidio NER tests)
+
+**Memory-Aware pytest-xdist Worker Sizing:** the `test` stage does not unconditionally use `-n auto`. [`scripts/ci_checks.py`](file:///scripts/ci_checks.py) (`resolve_pytest_workers()`) sizes the `-n` value from Linux `/proc/meminfo` so memory-constrained hosts (e.g. a 3.7 GiB WSL2 VM) do not spawn enough xdist workers to trip the OOM killer while loading spaCy/Presidio/LanceDB/pyarrow simultaneously: **<6 GiB → `-n 2`**, **6–10 GiB → `-n 4`**, **≥10 GiB or non-Linux (MemTotal unavailable) → `-n auto`**. Override the sizing explicitly with `cmd /c .venv\Scripts\python.exe scripts/ci_checks.py --stage all --pytest-workers <N|auto>` (or the `IZVOR_PYTEST_WORKERS` environment variable), and skip the optional dependency audit with `--skip-audit` (same as `SKIP_PIP_AUDIT=1`). The same memory-aware sizing applies inside the clean-Linux pre-push hook below — override it per push with `IZVOR_PYTEST_WORKERS=<N|auto> git push`.
 
 ---
 
@@ -106,3 +108,4 @@ git config --local core.hooksPath .githooks
 - Bypass the pre-push hook once: `git push --no-verify`
 - Bypass the pre-commit hook once: `git commit --no-verify`
 - Skip the dependency audit: `SKIP_PIP_AUDIT=1 git push`
+- Override pytest-xdist worker sizing: `IZVOR_PYTEST_WORKERS=<N|auto> git push` (default: memory-aware sizing)

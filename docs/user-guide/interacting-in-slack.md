@@ -29,7 +29,7 @@ Once mentioned:
   ```
   @Izvor /[Security Architect] What are the encryption requirements for storing PII under GDPR?
   ```
-- **Multi-Agent Ad-Hoc Chain (`custom_flow`)**: Tagging multiple personas in order runs a custom sequential flow across strictly those tagged specialists ([`orchestration/stages/validation.py`](file:///engine/orchestration/stages/validation.py#L276-L290)):
+- **Multi-Agent Ad-Hoc Chain (`custom_flow`)**: Tagging multiple personas in order runs a custom sequential flow across strictly those tagged specialists ([`orchestration/stages/validation.py`](file:///engine/orchestration/stages/validation.py#L438-L453)):
   ```
   @Izvor /[Visionary] /[SecurityArchitect] /[LegalAdvisor] Evaluate this cross-region data replication design.
   ```
