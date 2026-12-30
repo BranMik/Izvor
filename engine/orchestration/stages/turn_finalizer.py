@@ -82,6 +82,52 @@ def ensure_all_tool_calls_responded(ctx: TurnContext) -> None:
             responded_ids.add(tc_id)
 
 
+def strip_tool_bound_thinking_blocks(messages: list[dict[str, Any]]) -> int:
+    """Strips provider signed thinking/reasoning blocks from assistant messages in place.
+
+    Providers that cryptographically bind signed thinking blocks to the conversation
+    prefix (including the ``tools`` list) reject follow-up requests when the tool list
+    changes while earlier assistant messages retain those blocks. This helper removes
+    every tool-bound thinking artifact so the sanitized messages are valid for any
+    subsequent tool-list mutation. It is fully model- and provider-agnostic: Gemini
+    ``thought_signature`` values (message-level and per-tool-call) and all other
+    provider-specific fields are preserved untouched.
+
+    Returns the number of assistant messages that were sanitized.
+    """
+    count = 0
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        stripped = False
+        if "thinking_blocks" in msg:
+            val = msg.pop("thinking_blocks", None)
+            if val:
+                stripped = True
+        psf = msg.get("provider_specific_fields")
+        if isinstance(psf, dict) and "thinking_blocks" in psf:
+            psf_val = psf.pop("thinking_blocks", None)
+            if psf_val:
+                stripped = True
+        content = msg.get("content")
+        if isinstance(content, list):
+            remaining = [
+                part
+                for part in content
+                if not (isinstance(part, dict) and part.get("type") in ("thinking", "redacted_thinking"))
+            ]
+            if len(remaining) != len(content):
+                stripped = True
+                if remaining:
+                    msg["content"] = remaining
+                else:
+                    msg["content"] = None if msg.get("tool_calls") else ""
+        if stripped:
+            msg.pop("reasoning_content", None)
+            count += 1
+    return count
+
+
 class TurnFinalizer:
     """Handles post-loop final text assignment and forced tool-free synthesis fallback."""
 
@@ -94,9 +140,15 @@ class TurnFinalizer:
         final_text = content or ctx.output.final_text or ""
         mapping = getattr(ctx, "turn_token_mapping", None)
         if final_text and mapping:
+            # Plan 299 (T-1.2): unmask only in strict privacy mode (matching
+            # hitl_actions.py). In non-strict mode, secret placeholders minted by
+            # outbound MCP mask_secrets_only must never be restored to plaintext
+            # in agent-facing Slack messages.
+            from config_store.system_settings import system_settings_manager
             from services.security.pii_masker import pii_masker
 
-            final_text = pii_masker.unmask(final_text, mapping)
+            if system_settings_manager.is_strict_privacy_mode_enabled():
+                final_text = pii_masker.unmask(final_text, mapping)
         ctx.output.final_text = final_text
 
     def resolve_synthesis_timeout(self) -> float:
@@ -147,6 +199,9 @@ class TurnFinalizer:
                 ),
             }
         )
+        # Tool-free synthesis drops `tools` to None; strip signed thinking blocks that were
+        # bound to the previous tools list so providers do not reject the follow-up request.
+        strip_tool_bound_thinking_blocks(ctx.messages)
         synthesis_kwargs = build_completion_kwargs(
             model=ctx.agent_cfg.get("model", ""),
             messages=ctx.messages,

@@ -22,9 +22,11 @@ import logging
 import os
 import sys
 import threading
+import time
+from collections.abc import Coroutine, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from core.paths import AUDIT_DIR
 
@@ -45,7 +47,7 @@ AUDIT_HMAC_SECRET = os.getenv("AUDIT_HMAC_SECRET", "").encode("utf-8")
 
 
 @contextmanager
-def _cross_process_file_lock(lock_path: Path):
+def _cross_process_file_lock(lock_path: Path) -> Iterator[BinaryIO]:
     """
     Cross-process file lock using msvcrt on Windows and fcntl on POSIX.
     Ensures safe serialization across multiple processes or CLI tools.
@@ -271,6 +273,15 @@ def get_hmac_key_for_id(key_id: str | None) -> bytes:
 
 _main_event_loop: Any = None
 _background_audit_tasks: set[Any] = set()
+# Plan 299 (T-3.4): _background_audit_tasks is mutated from event-loop and worker
+# threads concurrently — every add/discard/snapshot must hold this lock.
+_background_audit_tasks_lock = threading.Lock()
+
+
+def _discard_background_audit_task(task_or_fut: Any) -> None:
+    """Thread-safe done-callback removing a completed background audit task/future."""
+    with _background_audit_tasks_lock:
+        _background_audit_tasks.discard(task_or_fut)
 
 
 def set_main_event_loop(loop: Any) -> None:
@@ -342,7 +353,7 @@ def _dispatch_security_alert(record: AuditRecord | dict[str, Any]) -> None:
 
         sev = str(rec.get("severity") or "CRITICAL").upper()
 
-        def _make_coro():
+        def _make_coro() -> Coroutine[Any, Any, bool]:
             return send_admin_audit_alert(
                 title=f"Security Alert: {rec.get('event_type')}",
                 message=f"Action '{rec.get('action')}' on target '{rec.get('target')}' recorded with status '{rec.get('status')}'.",
@@ -357,16 +368,97 @@ def _dispatch_security_alert(record: AuditRecord | dict[str, Any]) -> None:
 
         if current_loop and current_loop.is_running():
             task = current_loop.create_task(_make_coro())
-            _background_audit_tasks.add(task)
-            task.add_done_callback(_background_audit_tasks.discard)
+            with _background_audit_tasks_lock:
+                _background_audit_tasks.add(task)
+            task.add_done_callback(_discard_background_audit_task)
         elif _main_event_loop and _main_event_loop.is_running():
             fut = asyncio.run_coroutine_threadsafe(_make_coro(), _main_event_loop)
-            _background_audit_tasks.add(fut)
-            fut.add_done_callback(_background_audit_tasks.discard)
+            with _background_audit_tasks_lock:
+                _background_audit_tasks.add(fut)
+            fut.add_done_callback(_discard_background_audit_task)
         else:
             logger.debug("[AUDIT] No running event loop available to dispatch security alert.")
     except Exception as e:  # noqa: BLE001
         logger.warning(f"[AUDIT] Failed to dispatch background security alert: {e}")
+
+
+async def drain_background_audit_tasks(timeout: float = 2.0) -> int:
+    """Drains in-flight background audit alert tasks on shutdown (DEEP-231 / T-3.8).
+
+    `_background_audit_tasks` holds both `asyncio.Task` (dispatched on the running loop) and
+    `concurrent.futures.Future` (from `asyncio.run_coroutine_threadsafe` on a worker thread).
+    Each `concurrent.futures.Future` is wrapped with `asyncio.wrap_future` so both kinds can
+    be awaited together. Returns the number of awaited tasks; bounded by `timeout`.
+
+    Plan 299 (T-3.4): snapshots are taken under `_background_audit_tasks_lock` (worker
+    threads add tasks concurrently), the drain loops against a shared monotonic deadline
+    until no pending tasks remain, and `asyncio.Task`s bound to a foreign event loop are
+    skipped with a debug log instead of raising `RuntimeError: attached to a different loop`.
+    """
+    import asyncio
+    import concurrent.futures
+
+    running_loop = asyncio.get_running_loop()
+    deadline = time.monotonic() + timeout
+    drained = 0
+    while True:
+        with _background_audit_tasks_lock:
+            pending = [t for t in list(_background_audit_tasks) if not t.done()]
+        if not pending:
+            return drained
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            logger.warning(
+                f"[AUDIT] Timed out draining {len(pending)} background audit task(s) after {timeout}s"
+            )
+            return drained
+        awaitables: list[Any] = []
+        for t in pending:
+            if isinstance(t, concurrent.futures.Future):
+                awaitables.append(asyncio.wrap_future(t))
+            elif isinstance(t, asyncio.Task) and t.get_loop() is not running_loop:
+                logger.debug(
+                    "[AUDIT] Skipping background audit task attached to a different event loop during drain."
+                )
+                continue
+            else:
+                awaitables.append(t)
+        if not awaitables:
+            # Only foreign-loop tasks remain pending — nothing safe to await on this loop.
+            return drained
+        drained += len(awaitables)
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*awaitables, return_exceptions=True),
+                timeout=remaining,
+            )
+        except TimeoutError:
+            logger.warning(
+                f"[AUDIT] Timed out draining {len(awaitables)} background audit task(s) after {timeout}s"
+            )
+            return drained
+
+
+def reset_background_audit_tasks() -> None:
+    """Cancels and clears any stray background audit alert tasks (test-teardown helper).
+
+    Plan 299 (T-4.3): called from tests/conftest.py teardown so an alert task leaked by one
+    test never drains into the next. The set is snapshotted and cleared under
+    `_background_audit_tasks_lock` first (done-callback discards become no-ops), then each
+    stray task/future is cancelled best-effort outside the lock — cancellation from a foreign
+    or closed loop raises, which is swallowed at debug level.
+    """
+    with _background_audit_tasks_lock:
+        stray = list(_background_audit_tasks)
+        _background_audit_tasks.clear()
+    for task_or_fut in stray:
+        try:
+            task_or_fut.cancel()
+        except Exception:  # noqa: BLE001
+            logger.debug(
+                "[AUDIT] Failed to cancel stray background audit task during reset.",
+                exc_info=True,
+            )
 
 
 def compute_entry_hash(prev_hash: str, canonical_json: str, secret_key: bytes | None = None) -> str:
@@ -386,6 +478,9 @@ class AuditLogger:
 
     _instance: AuditLogger | None = None
     _instance_lock = threading.Lock()
+    _cached_last_state: tuple[int, str] | None
+    _cached_file_size: int
+    _cached_file_path: Path | None
 
     def __new__(cls, audit_dir: Path | None = None) -> AuditLogger:
         with cls._instance_lock:
@@ -454,9 +549,9 @@ class AuditLogger:
             return
 
         self._write_lock = threading.RLock()
-        self._cached_last_state: tuple[int, str] | None = None
-        self._cached_file_size: int = 0
-        self._cached_file_path: Path | None = None
+        self._cached_last_state = None
+        self._cached_file_size = 0
+        self._cached_file_path = None
         self.audit_dir = audit_dir or DEFAULT_AUDIT_DIR
         self._initialized = True
 
@@ -1306,12 +1401,12 @@ def verify_audit_log_integrity(
                         m = str(row["month"])
                         anchored_sizes[m] = max(anchored_sizes.get(m, 0), int(fs))
                 for m, expected_size in anchored_sizes.items():
-                    f = base_dir / f"audit_{m}.jsonl"
-                    if f.exists():
-                        actual_size = f.stat().st_size
+                    audit_file = base_dir / f"audit_{m}.jsonl"
+                    if audit_file.exists():
+                        actual_size = audit_file.stat().st_size
                         if actual_size < expected_size:
                             errors.append(
-                                f"Tail truncation detected: file '{f.name}' is {actual_size} bytes "
+                                f"Tail truncation detected: file '{audit_file.name}' is {actual_size} bytes "
                                 f"but the anchored head expects >= {expected_size} bytes."
                             )
         except Exception as e:  # noqa: BLE001

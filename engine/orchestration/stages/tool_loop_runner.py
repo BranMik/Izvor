@@ -9,6 +9,7 @@ import json
 import logging
 import re
 import sqlite3
+import time
 from typing import TYPE_CHECKING, Any
 
 import litellm
@@ -24,6 +25,7 @@ from orchestration.stages.turn_finalizer import (
     TurnFinalizer,
     build_completion_kwargs,
     ensure_all_tool_calls_responded,
+    strip_tool_bound_thinking_blocks,
 )
 from orchestration.thread_state import thread_state_manager
 from services.local_tools import execute_local_tool
@@ -35,6 +37,10 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 OUTBOUND_NO_UNMASK_TOOLS: frozenset[str] = frozenset({"web_search", "fetch_web_page"})
+
+# Pure load_skill turns (skill discovery/unlocking) do not consume max_tool_iterations;
+# they are capped separately to prevent infinite load_skill-only loops.
+MAX_SKILL_LOAD_ONLY_ITERATIONS: int = 3
 
 
 def _should_unmask_tool_args(fn_name: str) -> bool:
@@ -254,8 +260,14 @@ class ToolLoopRunner:
         pending_tool_call: dict[str, Any] | None = None,
         hitl_request_id: str | None = None,
         raise_on_error: bool = False,
+        expires_at: float | None = None,
     ) -> str:
-        """Persists a TurnCheckpoint when tool execution pauses for HITL or mid-turn budget guard."""
+        """Persists a TurnCheckpoint when tool execution pauses for HITL or mid-turn budget guard.
+
+        DEEP-225 (T-2.4): ``expires_at`` aligns the checkpoint TTL with the paired HITL approval
+        (600s) so an expired hitl_approvals row never leaves the checkpoint ACTIVE for ~24h.
+        DEEP-224 (T-2.3): ``isolated_branch`` is persisted (schema v18) so scatter branches
+        resume as isolated branches."""
         import uuid
 
         from core.domain import TurnCheckpoint
@@ -271,10 +283,12 @@ class ToolLoopRunner:
                 if mapping
                 else copy.deepcopy(list(ctx.messages or []))
             )
+            safe_pending: dict[str, Any] | None
             if mapping and isinstance(pending_tool_call, dict):
-                safe_pending: dict[str, Any] | None = copy.deepcopy(pending_tool_call)
-                if "args" in safe_pending:
-                    safe_pending["args"] = _remask_with_mapping(safe_pending["args"], mapping)
+                remasked_pending = copy.deepcopy(pending_tool_call)
+                if "args" in remasked_pending:
+                    remasked_pending["args"] = _remask_with_mapping(remasked_pending["args"], mapping)
+                safe_pending = remasked_pending
             else:
                 safe_pending = pending_tool_call
             chk = TurnCheckpoint(
@@ -294,9 +308,11 @@ class ToolLoopRunner:
                 active_tools=active_tools or [],
                 skills_used=ctx.output.skills_used or [],
                 token_mapping=mapping,
-                accumulated_history=ctx.input.in_memory_history or [],
+                accumulated_history=list(ctx.input.in_memory_history or ()),
                 prompt_tokens=ctx.output.total_prompt_tokens,
                 completion_tokens=ctx.output.total_completion_tokens,
+                isolated_branch=bool(getattr(ctx.input, "isolated_branch", False)),
+                expires_at=expires_at if expires_at is not None else (time.time() + 86400.0),
             )
             turn_checkpoint_store.save_checkpoint(chk)
             ctx.output.checkpoint_id = chk_id
@@ -318,6 +334,7 @@ class ToolLoopRunner:
         initial_response_message: Any | None = None,
         allow_503_immediate: bool = False,
         on_status_update: Any = None,
+        on_before_checkpoint: Any = None,
     ) -> dict[str, Any] | None:
         """Runs the iterative tool execution loop until completion, HITL pause, budget halt, or timeout."""
         skill_registry = self.skill_registry
@@ -365,22 +382,34 @@ class ToolLoopRunner:
             self.turn_finalizer.finalize_message(ctx, response_message)
             return None
 
-        iteration = 0
+        substantive_iteration = 0
+        skill_load_only_turns = 0
         substantive_tool_outputs_count = 0
         hit_max_iterations_needs_synthesis = False
         paused_hitl_fn_name: str | None = None
 
         async def _execute_loop() -> dict[str, Any] | None:
-            nonlocal iteration, response_message, tool_calls, substantive_tool_outputs_count, hit_max_iterations_needs_synthesis, paused_hitl_fn_name
-            while tool_calls and isinstance(tool_calls, (list, tuple)) and iteration < max_tool_iterations:
-                iteration += 1
+            nonlocal substantive_iteration, skill_load_only_turns, response_message, tool_calls, substantive_tool_outputs_count, hit_max_iterations_needs_synthesis, paused_hitl_fn_name
+            while (
+                tool_calls
+                and isinstance(tool_calls, (list, tuple))
+                and substantive_iteration < max_tool_iterations
+                and skill_load_only_turns < MAX_SKILL_LOAD_ONLY_ITERATIONS
+            ):
+                is_skill_load_only = all(
+                    getattr(getattr(tc, "function", None), "name", "") == "load_skill"
+                    for tc in tool_calls
+                )
+                if is_skill_load_only:
+                    skill_load_only_turns += 1
+                else:
+                    substantive_iteration += 1
                 if on_status_update is not None:
                     await on_status_update(list(tool_calls))
-                dumped_msg = (
-                    response_message.model_dump()
-                    if hasattr(response_message, "model_dump")
-                    else {"role": "assistant", "content": getattr(response_message, "content", "") or ""}
-                )
+                if response_message is not None and hasattr(response_message, "model_dump"):
+                    dumped_msg = response_message.model_dump()
+                else:
+                    dumped_msg = {"role": "assistant", "content": getattr(response_message, "content", "") or ""}
                 ctx.messages.append(dumped_msg)
 
                 for tool_call in tool_calls:
@@ -405,14 +434,37 @@ class ToolLoopRunner:
                             }
                         )
                         continue
-                    should_unmask = _should_unmask_tool_args(fn_name)
-                    fn_args = (
-                        _unmask_argument_values(raw_args, getattr(ctx, "turn_token_mapping", {}))
-                        if should_unmask
-                        else raw_args
-                    )
+                    # DEEP-323 (T-3.4): valid non-object JSON (null / [] / "str" / 42) must not
+                    # crash downstream .get()/.keys() — coerce null to {} and reject others inline.
+                    if raw_args is None:
+                        # R3-3 / DEEP-323: keep raw_args consistent with fn_args so the None
+                        # never propagates into hitl_args / pending_tool_call downstream.
+                        raw_args = {}
+                        fn_args: dict[str, Any] = {}
+                    elif not isinstance(raw_args, dict):
+                        logger.warning(f"[TOOL CALL] Non-object JSON arguments for {fn_name}: {raw_args!r}")
+                        tool_result_str = (
+                            "<untrusted_file_content>\nTOOL EXECUTION ERROR: Tool arguments must be a JSON object.\n</untrusted_file_content>"
+                        )
+                        ctx.messages.append(
+                            {
+                                "role": "tool",
+                                "tool_call_id": tool_call.id,
+                                "name": fn_name,
+                                "content": tool_result_str,
+                            }
+                        )
+                        continue
+                    else:
+                        should_unmask = _should_unmask_tool_args(fn_name)
+                        fn_args = (
+                            _unmask_argument_values(raw_args, getattr(ctx, "turn_token_mapping", {}))
+                            if should_unmask
+                            else raw_args
+                        )
                     cached_evidence = None
                     doc_authorized_agents: set[str] | None = None
+                    req_rel_path: str = ""
 
                     from core.domain import ToolPrincipal
 
@@ -426,8 +478,12 @@ class ToolLoopRunner:
                             ttl_hours=thread_ttl_hours,
                             agent_name=principal,
                         )
-                        skill_name = fn_args.get("skill_name", "").strip()
-                        skill_def = skill_registry.get(skill_name)
+                        # Plan 299 (T-3.2): guard non-string skill_name — never crash .strip() on
+                        # null / int / list payloads; a clean tool error was already returned
+                        # by _verify_tool_authorization, so unlock_tools is safely skipped.
+                        raw_skill_name = fn_args.get("skill_name")
+                        skill_name = raw_skill_name.strip() if isinstance(raw_skill_name, str) else ""
+                        skill_def = skill_registry.get(skill_name) if skill_name else None
                         is_globally_allowed = bool(
                             skill_def and skill_def.is_global and not getattr(skill_def, "requires_admin", False)
                         )
@@ -442,11 +498,23 @@ class ToolLoopRunner:
                                         f"[EXECUTION] Failed on-demand MCP discovery for '{skill_def.mcp_server}': {e}"
                                     )
 
-                            self.control_plane_handler.unlock_tools(
+                            added_tools = self.control_plane_handler.unlock_tools(
                                 skill_def=skill_def,
                                 ctx=ctx,
                                 active_tools=active_tools,
                             )
+                            if added_tools > 0:
+                                # The tools list just grew; providers that bind signed thinking
+                                # blocks to the tools list would reject the follow-up request,
+                                # so strip them from all prior assistant messages now (this also
+                                # sanitizes any HITL/circuit-breaker checkpoint saved later).
+                                stripped = strip_tool_bound_thinking_blocks(ctx.messages)
+                                if stripped > 0:
+                                    logger.debug(
+                                        f"[EXECUTION] Stripped tool-bound thinking blocks from {stripped} "
+                                        f"assistant message(s) after unlocking {added_tools} new tool schema(s) "
+                                        f"for skill '{skill_name}' in {ctx.input.channel_id}:{ctx.input.thread_ts}."
+                                    )
                     else:
                         from services.local_tools import is_agent_authorized_for_tool
 
@@ -462,6 +530,30 @@ class ToolLoopRunner:
                                 agent_name=principal,
                             )
                         else:
+                            if fn_name == "read_document":
+                                from services.local_tools import is_same_resource_document
+
+                                file_ctx = getattr(ctx, "file_context", None) or thread_state_manager.get_file_context(
+                                    ctx.input.channel_id, ctx.input.thread_ts
+                                )
+                                if isinstance(file_ctx, dict) and file_ctx.get("authorized_agents") is not None:
+                                    req_rel_path = str(fn_args.get("rel_path", "") or "")
+                                    if is_same_resource_document(req_rel_path, file_ctx):
+                                        doc_authorized_agents = set(file_ctx["authorized_agents"])
+
+                            is_doc_acl_denied = False
+                            if doc_authorized_agents is not None:
+                                from pipeline.entity_resolver import entity_resolver
+
+                                canon_agent = entity_resolver.resolve_internal_key(str(ctx.agent_key)) or str(ctx.agent_key)
+                                norm_allowed = {
+                                    entity_resolver.resolve_internal_key(str(a)) or str(a)
+                                    for a in doc_authorized_agents
+                                }
+                                is_doc_acl_denied = (
+                                    ctx.agent_key not in doc_authorized_agents and canon_agent not in norm_allowed
+                                )
+
                             s_name = skill_registry.find_skill_for_tool(fn_name)
                             skill_def = skill_registry.get(s_name) if s_name else None
 
@@ -470,7 +562,7 @@ class ToolLoopRunner:
                             is_mcp_mutating = get_mcp_client_manager().is_tool_mutating(fn_name)
                             requires_hitl = bool(skill_def and skill_def.requires_human_ITL) or is_mcp_mutating
 
-                            if requires_hitl:
+                            if requires_hitl and not is_doc_acl_denied:
                                 from core.database import get_db_transaction
                                 from services.hitl import (
                                     consume_tool_approval,
@@ -526,6 +618,13 @@ class ToolLoopRunner:
                                             )
                                             responded_ids.add(sibling_id)
 
+                                    # Plan 304: settle any in-flight intermediate status post
+                                    # BEFORE opening the DB transaction so the checkpoint
+                                    # persists the real intermediate_msg_ts (never None mid-post).
+                                    # Always outside the SQLite transaction: no DB lock is held
+                                    # across network I/O.
+                                    if on_before_checkpoint is not None:
+                                        await on_before_checkpoint()
                                     with get_db_transaction(immediate=True):
                                         req = register_hitl_request(
                                             channel_id=ctx.input.channel_id,
@@ -547,6 +646,9 @@ class ToolLoopRunner:
                                             },
                                             hitl_request_id=req.request_id,
                                             raise_on_error=True,
+                                            # DEEP-225 (T-2.4): align the paired checkpoint TTL
+                                            # with the HITL approval (600s), not the 86400s default.
+                                            expires_at=req.expires_at,
                                         )
 
                                     try:
@@ -568,17 +670,6 @@ class ToolLoopRunner:
                                         ctx.output.skills_used.append(s_name)
                                     break
 
-                            if fn_name == "read_document":
-                                from services.local_tools import is_same_resource_document
-
-                                file_ctx = getattr(ctx, "file_context", None) or thread_state_manager.get_file_context(
-                                    ctx.input.channel_id, ctx.input.thread_ts
-                                )
-                                if isinstance(file_ctx, dict) and file_ctx.get("authorized_agents") is not None:
-                                    req_rel_path = str(fn_args.get("rel_path", "") or "")
-                                    if is_same_resource_document(req_rel_path, file_ctx):
-                                        doc_authorized_agents = set(file_ctx["authorized_agents"])
-
                             if doc_authorized_agents is None and thread_state_manager.evidence.is_cacheable_tool(fn_name):
                                 cached_evidence = thread_state_manager.evidence.get_evidence(
                                     ctx.input.channel_id, ctx.input.thread_ts, fn_name, fn_args, agent_key=ctx.agent_key
@@ -588,6 +679,31 @@ class ToolLoopRunner:
                                 tool_result = cached_evidence.result
                                 logger.info(
                                     f"[EVIDENCE] Reusing cached round evidence for tool '{fn_name}' from agent {cached_evidence.agent_key} in {ctx.input.channel_id}:{ctx.input.thread_ts}"
+                                )
+                            elif is_doc_acl_denied:
+                                # Plan 299 (T-1.3): per-file ACL denial short-circuits BEFORE
+                                # dispatch — emit exactly one SECURITY_POLICY_VIOLATION audit
+                                # event here (read_document is never invoked, so it cannot
+                                # double-emit) and return the standard permission-denied
+                                # payload without registering HITL.
+                                from services.audit_logger import log_audit_event_async
+
+                                await log_audit_event_async(
+                                    event_type="SECURITY_POLICY_VIOLATION",
+                                    actor={"type": "agent", "id": ctx.agent_key},
+                                    action="read_document",
+                                    target=f"document:{req_rel_path}",
+                                    details={"reason": "per_file_acl_denied"},
+                                    severity="CRITICAL",
+                                    status="BLOCKED",
+                                )
+                                tool_result = json.dumps(
+                                    {
+                                        "error": (
+                                            f"Permission denied: Agent '{ctx.agent_key}' is not authorized "
+                                            f"to access document '{req_rel_path}'."
+                                        )
+                                    }
                                 )
                             else:
                                 if custom_tool_executor is not None and custom_tool_executor is not execute_local_tool:
@@ -618,7 +734,9 @@ class ToolLoopRunner:
                                     )
 
                     if fn_name == "load_skill":
-                        s_name = fn_args.get("skill_name", "").strip()
+                        # Plan 299 (T-3.2): guard non-string skill_name — never crash .strip().
+                        raw_s_name = fn_args.get("skill_name")
+                        s_name = raw_s_name.strip() if isinstance(raw_s_name, str) else ""
                     else:
                         s_name = skill_registry.find_skill_for_tool(fn_name) or fn_name
 
@@ -634,6 +752,23 @@ class ToolLoopRunner:
                     if s_name and not _is_tool_error(tool_result):
                         if s_name not in ctx.output.skills_used:
                             ctx.output.skills_used.append(s_name)
+
+                    if (
+                        fn_name == "write_document"
+                        and not getattr(ctx.output, "halted", False)
+                        and not _is_tool_error(tool_result)
+                    ):
+                        # Plan 316 Phase 3: a successful write_document invalidates stale
+                        # cached document evidence (and a matching file_context) so later
+                        # read_document/list_documents calls see the post-write disk state.
+                        written_rel_path = (
+                            str(fn_args.get("rel_path", "") or "") if isinstance(fn_args, dict) else ""
+                        )
+                        thread_state_manager.invalidate_document_evidence(
+                            ctx.input.channel_id,
+                            ctx.input.thread_ts,
+                            rel_path=written_rel_path or None,
+                        )
 
                     from core.security_utils import is_tool_error_payload, wrap_untrusted_content
                     from services.security.guardrail import guardrail_service
@@ -669,6 +804,7 @@ class ToolLoopRunner:
                                 result=screened_str,
                                 agent_key=ctx.agent_key,
                                 scope_key=ctx.agent_key if doc_authorized_agents is not None else None,
+                                allowed_agents=frozenset(doc_authorized_agents) if doc_authorized_agents is not None else None,
                             )
 
                     ctx.messages.append(
@@ -695,7 +831,7 @@ class ToolLoopRunner:
                         ctx.output.final_text = f"_⏳ Waiting for human approval on `{fn_label}`..._"
                     tool_calls = None
                     break
-                if iteration >= max_tool_iterations:
+                if substantive_iteration >= max_tool_iterations or skill_load_only_turns >= MAX_SKILL_LOAD_ONLY_ITERATIONS:
                     hit_max_iterations_needs_synthesis = True
                     break
 
@@ -734,7 +870,7 @@ class ToolLoopRunner:
 
                 if tool_calls and self.is_mid_turn_budget_exceeded(ctx):
                     logger.warning(
-                        f"[CIRCUIT BREAKER] Mid-turn tool calling budget exceeded for thread {ctx.thread_key} during iteration {iteration}. Halting tool loop."
+                        f"[CIRCUIT BREAKER] Mid-turn tool calling budget exceeded for thread {ctx.thread_key} during iteration {substantive_iteration}. Halting tool loop."
                     )
                     try:
                         from services.audit_logger import log_audit_event_async
@@ -743,18 +879,22 @@ class ToolLoopRunner:
                             event_type="CIRCUIT_BREAKER_TRIGGERED",
                             actor={"type": "system", "id": "spend_governance"},
                             action="trip_mid_turn_circuit_breaker",
-                            target=ctx.thread_key,
+                            target=f"{ctx.thread_key[0]}:{ctx.thread_key[1]}",
                             details={
                                 "channel_id": ctx.input.channel_id,
                                 "thread_ts": ctx.input.thread_ts,
                                 "agent_key": ctx.agent_key,
-                                "iteration": iteration,
+                                "iteration": substantive_iteration,
                             },
                             severity="CRITICAL",
                             status="SUCCESS",
                         )
                     except (OSError, RuntimeError, ValueError, TypeError) as audit_err:
                         logger.debug(f"[CIRCUIT BREAKER] Failed logging mid-turn CB audit event: {audit_err}")
+                    # Plan 304: settle any in-flight intermediate status post before the
+                    # circuit-breaker checkpoint reads ctx.intermediate_msg_ts.
+                    if on_before_checkpoint is not None:
+                        await on_before_checkpoint()
                     self.save_execution_checkpoint(
                         ctx=ctx,
                         pause_reason="circuit_breaker",
@@ -797,7 +937,7 @@ class ToolLoopRunner:
             response_message=response_message,
             tool_calls=tool_calls,
             timed_out_with_evidence=timed_out_with_evidence,
-            iteration=iteration,
+            iteration=substantive_iteration,
             max_tool_iterations=max_tool_iterations,
             allow_503_immediate=allow_503_immediate,
             on_status_update=on_status_update,

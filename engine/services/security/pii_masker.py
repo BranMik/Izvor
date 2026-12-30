@@ -1,5 +1,6 @@
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 import re
@@ -15,7 +16,7 @@ from services.rag.config import get_pii_masking_mode
 logger = logging.getLogger(__name__)
 
 # Precompiled regex patterns for deterministic secret and PII detection
-_SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
+_SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Private Key blocks
     (
         re.compile(
@@ -100,7 +101,7 @@ _SECRET_PATTERNS: list[tuple[re.Pattern, str]] = [
 # block the following token.
 _WS_SEP: str = r"(?:[ \t]*(?:\r\n|\r|\n)[ \t]*|[ \t]+)"
 
-_PII_PATTERNS: list[tuple[re.Pattern, str]] = [
+_PII_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # Email addresses
     (
         re.compile(r"\b[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+\b"),
@@ -434,7 +435,7 @@ _SKILL_STOPWORDS: frozenset[str] = frozenset({
 
 MAX_SKILL_KEYWORDS: int = 5
 
-_PROTECTED_SPAN_PATTERNS: list[re.Pattern] = [
+_PROTECTED_SPAN_PATTERNS: list[re.Pattern[str]] = [
     # Already-tokenized placeholders (e.g. <EMAIL_0>, <REDACTED_SECRET_1>)
     re.compile(r"<[A-Z][A-Z0-9_]*_\d+>"),
     # Slack user/channel/subteam mentions (<@U...>, <!subteam^...>, <#C...>)
@@ -917,21 +918,11 @@ class PIIMasker:
         """True if any masking is configured."""
         return self.mode in {"AT_INGESTION", "AT_RETRIEVAL"}
 
-    def mask(
-        self,
+    @staticmethod
+    def _init_mask_state(
         text: str,
         existing_mapping: dict[str, str] | None = None,
-    ) -> tuple[str, dict[str, str]]:
-        """
-        Masks secrets, credentials, and PII in the given text.
-        Applies deterministic pattern scrubbers first, followed by Presidio NER (if installed).
-        Returns a tuple of (masked_text, token_mapping).
-        Accepts optional existing_mapping to continue indexing without token collisions.
-        """
-        if not text or not isinstance(text, str):
-            return text or "", dict(existing_mapping or {})
-
-        masked_text = text
+    ) -> tuple[dict[str, str], dict[str, int]]:
         token_mapping: dict[str, str] = dict(existing_mapping or {})
         counts: dict[str, int] = {}
 
@@ -947,11 +938,19 @@ class PIIMasker:
                 if m:
                     base_type, idx_str = m.group(1), m.group(2)
                     counts[base_type] = max(counts.get(base_type, 0), int(idx_str) + 1)
+        return token_mapping, counts
 
-        def get_replacer(base_token: str):
+    @staticmethod
+    def _apply_regex_patterns(
+        text: str,
+        patterns: list[tuple[re.Pattern[str], str]],
+        token_mapping: dict[str, str],
+        counts: dict[str, int],
+    ) -> str:
+        def get_replacer(base_token: str) -> Callable[[re.Match[str]], str]:
             base_token_bare = base_token.strip("<>")
 
-            def replacer(match: re.Match) -> str:
+            def replacer(match: re.Match[str]) -> str:
                 original = match.group(0)
 
                 if base_token in (r"\1\2 <REDACTED_SECRET>", r"\1\2 <TOKEN_HASH>") and len(match.groups()) == 3:
@@ -968,13 +967,43 @@ class PIIMasker:
 
             return replacer
 
-        # 1. Mask deterministic secrets and credentials
-        for pattern, replacement in _SECRET_PATTERNS:
+        masked_text = text
+        for pattern, replacement in patterns:
             masked_text = pattern.sub(get_replacer(replacement), masked_text)
+        return masked_text
 
+    def mask_secrets_only(
+        self,
+        text: str,
+        existing_mapping: dict[str, str] | None = None,
+    ) -> tuple[str, dict[str, str]]:
+        """Masks deterministic credentials/secrets (_SECRET_PATTERNS only) without PII/NER tokenization."""
+        if not text or not isinstance(text, str):
+            return text or "", dict(existing_mapping or {})
+
+        token_mapping, counts = self._init_mask_state(text, existing_mapping)
+        masked_text = self._apply_regex_patterns(text, _SECRET_PATTERNS, token_mapping, counts)
+        return masked_text, token_mapping
+
+    def mask(
+        self,
+        text: str,
+        existing_mapping: dict[str, str] | None = None,
+    ) -> tuple[str, dict[str, str]]:
+        """
+        Masks secrets, credentials, and PII in the given text.
+        Applies deterministic pattern scrubbers first, followed by Presidio NER (if installed).
+        Returns a tuple of (masked_text, token_mapping).
+        Accepts optional existing_mapping to continue indexing without token collisions.
+        """
+        if not text or not isinstance(text, str):
+            return text or "", dict(existing_mapping or {})
+
+        token_mapping, counts = self._init_mask_state(text, existing_mapping)
+        # 1. Mask deterministic secrets and credentials
+        masked_text = self._apply_regex_patterns(text, _SECRET_PATTERNS, token_mapping, counts)
         # 2. Mask deterministic PII (emails, phones, SSNs, credit cards, IPs)
-        for pattern, replacement in _PII_PATTERNS:
-            masked_text = pattern.sub(get_replacer(replacement), masked_text)
+        masked_text = self._apply_regex_patterns(masked_text, _PII_PATTERNS, token_mapping, counts)
 
         # 3. Presidio enhancement (for NER: PERSON, LOCATION, ORGANIZATION)
         if self._ner_enabled:
@@ -1212,14 +1241,17 @@ class PIIMasker:
             for m in p_pat.finditer(text):
                 protected_intervals.append((m.start(), m.end()))
 
-        def _sub(m: re.Match) -> str:
+        def _sub(m: re.Match[str]) -> str:
             s, e = m.start(), m.end()
             if any(s < p_end and e > p_start for p_start, p_end in protected_intervals):
                 return m.group(0)
             clean_norm = re.sub(r"\s+", " ", m.group(0).strip(_SPAN_EDGE_TRIM_CHARS)).lower()
             if clean_norm in self._sentence_start_allowlist and _is_at_sentence_or_clause_start(text, s):
                 return m.group(0)
-            return group_tokens[m.lastindex - 1]
+            lastindex = m.lastindex
+            if lastindex is None:
+                return m.group(0)
+            return group_tokens[lastindex - 1]
 
         return pattern.sub(_sub, text)
 

@@ -32,6 +32,23 @@ _STANDALONE_EXCLUSIVE_ACTIONS = frozenset({
     "create_workflow_fixed",
 })
 
+_FILE_READ_ACTION_NAMES: frozenset[str] = frozenset({"document_reader", "read_file", "file"})
+
+
+def _is_file_read_action(action: ActionDirective, skill_registry: Any | None = None) -> bool:
+    """Returns True only for actions that read attached/local files (excludes document_authoring)."""
+    if action.name in _FILE_READ_ACTION_NAMES:
+        return True
+    if action.name in ("document_authoring", "knowledge_base_rag"):
+        return False
+    if skill_registry is None:
+        from core.registry import get_skill_registry
+
+        skill_registry = get_skill_registry()
+    skill_def = skill_registry.get(action.name) if skill_registry is not None else None
+    return bool(skill_def and getattr(skill_def, "handles_files", False))
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -45,7 +62,22 @@ def is_stop_command(raw_text: str) -> bool:
 
     skill_registry = get_skill_registry()
 
-    return skill_registry.is_stop_command(raw_text)
+    is_stop: bool = skill_registry.is_stop_command(raw_text)
+    return is_stop
+
+
+def is_continue_command(raw_text: str) -> bool:
+    """
+    Detects if raw_text contains an explicit continue/resume slash command configured on the `continue_discussion` skill.
+    """
+    if not raw_text:
+        return False
+    from core.registry import get_skill_registry
+
+    skill_registry = get_skill_registry()
+
+    is_continue: bool = skill_registry.is_continue_command(raw_text)
+    return is_continue
 
 
 _CONTROL_AND_ANGLE_RE = re.compile(r"[\r\n\x00-\x1f\x7f<>]")
@@ -183,24 +215,36 @@ class ParsedDirectives:
 
     @property
     def is_file_req(self) -> bool:
-        return any(
-            a.name in ("document_reader", "read_file", "file") or "target_file" in a.params for a in self.actions
-        ) or bool(self.modifiers.get("file_use"))
+        return any(_is_file_read_action(a) for a in self.actions) or bool(self.modifiers.get("file_use"))
 
     @property
     def target_filename(self) -> str | None:
+        # File-reading actions always take priority over non-reading actions
+        # (prevents document_authoring(out.md) from shadowing document_reader(spec.pdf)).
+        for a in self.actions:
+            if _is_file_read_action(a):
+                tf = a.params.get("target_file")
+                if tf is not None and str(tf).strip().lower() not in ("", "none", "null"):
+                    return str(tf).strip()
+        tf = self.modifiers.get("target_file")
+        if tf is not None and str(tf).strip().lower() not in ("", "none", "null"):
+            return str(tf).strip()
+        # Final fallback: any remaining action with a valid target_file.
         for a in self.actions:
             tf = a.params.get("target_file")
             if tf is not None and str(tf).strip().lower() not in ("", "none", "null"):
                 return str(tf).strip()
-        tf = self.modifiers.get("target_file")
-        if tf is not None and str(tf).strip().lower() not in ("", "none", "null"):
-            return str(tf).strip()
         return None
 
     @property
     def is_stop(self) -> bool:
         return any(a.name == "stop_discussion" for a in self.actions)
+
+    @property
+    def is_continue(self) -> bool:
+        return any(
+            a.name == "continue_discussion" and getattr(a, "origin", "slash") == "slash" for a in self.actions
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -224,6 +268,7 @@ class ParsedDirectives:
             "is_file_req": self.is_file_req,
             "target_filename": self.target_filename,
             "is_stop": self.is_stop,
+            "is_continue": self.is_continue,
         }
 
 
@@ -333,15 +378,15 @@ class DirectiveParser:
                     )
                     if matched:
                         p_name = param_name or "first_agent"
-                        params_dict: dict[str, Any] = {}
+                        token_params: dict[str, Any] = {}
                         if agent_target:
-                            params_dict[p_name] = agent_target
+                            token_params[p_name] = agent_target
                             if not is_resolved:
-                                params_dict["unresolved"] = True
+                                token_params["unresolved"] = True
                         actions.append(
                             ActionDirective(
                                 name=skill_def.name,
-                                params=params_dict,
+                                params=token_params,
                             )
                         )
 
@@ -500,6 +545,9 @@ class DirectiveParser:
         def _is_exclusive_action(a_name: str) -> bool:
             if a_name in _STANDALONE_EXCLUSIVE_ACTIONS:
                 return True
+            if a_name == "continue_discussion":
+                # Bare /continue or /resume (no substantive prompt left) skips micro-LLM extraction
+                return not has_substantive_prompt(text_cleaned)
             try:
                 sk = (
                     skill_registry.resolve_skill(a_name)
@@ -539,12 +587,31 @@ class DirectiveParser:
                 modifiers["history"] = intent_history
 
             intent_file_target = intent.modifiers.get("target_file")
-            has_file_action = any("target_file" in a.params for a in actions)
-            if not has_file_action and (intent.modifiers.get("file_use") or intent_file_target):
-                from core.registry import get_skill_registry
+            from core.registry import get_skill_registry
 
-                skill_registry = get_skill_registry()
+            skill_registry = get_skill_registry()
 
+            _all_action_names: set[str] = {a.name for a in actions}
+            for _ia in intent.actions or []:
+                _ia_name = (
+                    _ia.get("name") if isinstance(_ia, dict) else getattr(_ia, "name", None)
+                )
+                if _ia_name:
+                    _all_action_names.add(str(_ia_name))
+            has_file_read_action = any(_is_file_read_action(a, skill_registry) for a in actions)
+            has_target_file_param = any("target_file" in a.params for a in actions)
+            has_non_read_file_owner = any(
+                name in ("document_authoring", "knowledge_base_rag") for name in _all_action_names
+            )
+            should_synthesize_file_skill = (
+                bool(intent.modifiers.get("file_use")) and not has_file_read_action
+            ) or (
+                bool(intent_file_target)
+                and not has_target_file_param
+                and not has_file_read_action
+                and not has_non_read_file_owner
+            )
+            if should_synthesize_file_skill:
                 file_skill = skill_registry.get_file_handler_skill()
                 if (
                     file_skill
@@ -631,7 +698,7 @@ class DirectiveParser:
                 )
                 if (
                     act_name
-                    and act_name not in ("stop_discussion", "exclude_agents", "include_agents")
+                    and act_name not in ("stop_discussion", "continue_discussion", "exclude_agents", "include_agents")
                     and not any(a.name == act_name for a in actions)
                 ):
                     actions.append(ActionDirective(name=act_name, params=act_params, origin=act_origin))

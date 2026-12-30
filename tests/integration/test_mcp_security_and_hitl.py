@@ -513,3 +513,167 @@ async def test_da1_04_mcp_inbound_privacy_toggle_gates_pii_masking_not_secret_sc
         assert json.loads(ares_secret_on).get("isError") is True
     finally:
         system_settings_manager.set_strict_privacy_mode_enabled(orig_strict, save=False)
+
+
+@pytest.mark.anyio
+async def test_t1_4_outbound_mcp_propagates_token_mapping_and_gates_pii_on_strict_mode():
+    """T-1.4 (DEEP-322): Outbound MCP masking propagates newly minted mappings back into
+    existing_mapping (preventing <EMAIL_0> collision with inbound responses) under strict=True,
+    and scrubs secrets-only (preserving non-secret emails) when strict_privacy_mode_enabled=False."""
+    from config_store.system_settings import system_settings_manager
+    from services.mcp.security_bridge import (
+        async_sanitize_inbound_mcp_result,
+        async_sanitize_outbound_mcp_arguments,
+        sanitize_outbound_mcp_arguments,
+    )
+    from services.security.pii_masker import pii_masker
+
+    orig_strict = system_settings_manager.is_strict_privacy_mode_enabled()
+    try:
+        # 1. Strict ON (async + sync): outbound updates mapping in-place; inbound gets <EMAIL_1>, zero collision
+        system_settings_manager.set_strict_privacy_mode_enabled(True, save=False)
+        shared_map: dict[str, str] = {}
+        out_args = await async_sanitize_outbound_mcp_arguments(
+            {"email": "alice@corp.com"},
+            mask_enabled=True,
+            existing_mapping=shared_map,
+        )
+        assert out_args["email"] == "<EMAIL_0>"
+        assert shared_map.get("<EMAIL_0>") == "alice@corp.com"
+
+        in_res = await async_sanitize_inbound_mcp_result(
+            "Reply from bob@corp.com",
+            token_mapping=shared_map,
+        )
+        assert "<EMAIL_1>" in in_res
+        assert shared_map.get("<EMAIL_1>") == "bob@corp.com"
+        assert pii_masker.unmask(out_args["email"], shared_map) == "alice@corp.com"
+        assert pii_masker.unmask(in_res, shared_map) == "Reply from bob@corp.com"
+
+        sync_map: dict[str, str] = {}
+        sync_out = sanitize_outbound_mcp_arguments(
+            {"email": "alice@corp.com"},
+            mask_enabled=True,
+            existing_mapping=sync_map,
+        )
+        assert sync_out["email"] == "<EMAIL_0>"
+        assert sync_map.get("<EMAIL_0>") == "alice@corp.com"
+
+        # 2. Strict OFF (async + sync): email preserved unmasked; Slack secret token STILL redacted
+        system_settings_manager.set_strict_privacy_mode_enabled(False, save=False)
+        off_map: dict[str, str] = {}
+        raw_secret = "xoxb-123456789012-123456789012-abcdefghijklmnopqrstuvwx"
+        off_args = await async_sanitize_outbound_mcp_arguments(
+            {"email": "alice@corp.com", "raw_note": f"key {raw_secret}"},
+            mask_enabled=True,
+            existing_mapping=off_map,
+        )
+        assert off_args["email"] == "alice@corp.com"
+        assert raw_secret not in off_args["raw_note"]
+        assert "<SLACK_TOKEN_0>" in off_args["raw_note"]
+
+        off_sync_args = sanitize_outbound_mcp_arguments(
+            {"email": "alice@corp.com", "raw_note": f"key {raw_secret}"},
+            mask_enabled=True,
+            existing_mapping={},
+        )
+        assert off_sync_args["email"] == "alice@corp.com"
+        assert raw_secret not in off_sync_args["raw_note"]
+        assert "<SLACK_TOKEN_0>" in off_sync_args["raw_note"]
+    finally:
+        system_settings_manager.set_strict_privacy_mode_enabled(orig_strict, save=False)
+
+
+@pytest.mark.anyio
+async def test_t1_2_nonstrict_outbound_mapping_isolation_and_finalizer_gate():
+    """Plan 299 (T-1.2): in non-strict privacy mode, outbound MCP mask_secrets_only placeholders
+    must stay call-local — never seeded from / propagated into existing_mapping — and
+    TurnFinalizer must never unmask them back to plaintext in agent-facing Slack messages.
+    Strict mode keeps the full round-trip (propagate + non-colliding inbound + clean unmask)."""
+    from types import SimpleNamespace
+
+    from config_store.system_settings import system_settings_manager
+    from orchestration.protocols import PipelineDeps
+    from orchestration.stages.turn_finalizer import TurnFinalizer
+    from orchestration.turn_pipeline import TurnContext
+    from services.mcp.security_bridge import (
+        async_sanitize_inbound_mcp_result,
+        async_sanitize_outbound_mcp_arguments,
+        sanitize_outbound_mcp_arguments,
+    )
+
+    orig_strict = system_settings_manager.is_strict_privacy_mode_enabled()
+    try:
+        # --- Negative: non-strict mode never contaminates existing_mapping (sync + async) ---
+        system_settings_manager.set_strict_privacy_mode_enabled(False, save=False)
+        for sanitize_fn in (sanitize_outbound_mcp_arguments, async_sanitize_outbound_mcp_arguments):
+            off_map: dict[str, str] = {}
+            if sanitize_fn is sanitize_outbound_mcp_arguments:
+                out_args = sanitize_fn(
+                    {"note": "password=MyProdPassword123", "email": "alice@corp.com"},
+                    mask_enabled=True,
+                    existing_mapping=off_map,
+                )
+            else:
+                out_args = await sanitize_fn(
+                    {"note": "password=MyProdPassword123", "email": "alice@corp.com"},
+                    mask_enabled=True,
+                    existing_mapping=off_map,
+                )
+            assert "MyProdPassword123" not in out_args["note"]
+            assert "<REDACTED_SECRET_0>" in out_args["note"]
+            assert out_args["email"] == "alice@corp.com"  # non-secret PII passes intact
+            assert off_map == {}, f"{sanitize_fn.__name__} leaked mappings into existing_mapping: {off_map}"
+
+        # --- Negative: TurnFinalizer never unmasks in non-strict mode, even if the mapping
+        # somehow contains the secret entry (defense in depth against the old contamination). ---
+        finalizer = TurnFinalizer(PipelineDeps())
+        ctx = TurnContext(
+            channel_id="C_T1_2_FINALIZER",
+            thread_ts="1700002400.0001",
+            raw_text="save",
+            is_bot_trigger=True,
+            turn_token_mapping={"<REDACTED_SECRET_0>": "MyProdPassword123"},
+        )
+        finalizer.finalize_message(ctx, SimpleNamespace(content="Saved <REDACTED_SECRET_0>"))
+        assert "MyProdPassword123" not in ctx.output.final_text
+        assert "<REDACTED_SECRET_0>" in ctx.output.final_text
+
+        # --- Boundary: non-strict with a pre-populated mapping still sends plaintext through
+        # (no _remask_nested_strings leakage of existing entries into outbound args). ---
+        pre_map: dict[str, str] = {"<EMAIL_0>": "alice@corp.com"}
+        out_pre = sanitize_outbound_mcp_arguments(
+            {"note": "contact alice@corp.com", "email": "alice@corp.com"},
+            mask_enabled=True,
+            existing_mapping=pre_map,
+        )
+        assert out_pre["note"] == "contact alice@corp.com"
+        assert out_pre["email"] == "alice@corp.com"
+        assert pre_map == {"<EMAIL_0>": "alice@corp.com"}
+
+        # --- Positive: strict mode round-trip preserved (propagate + non-colliding + unmask). ---
+        system_settings_manager.set_strict_privacy_mode_enabled(True, save=False)
+        shared_map: dict[str, str] = {}
+        out_strict = await async_sanitize_outbound_mcp_arguments(
+            {"email": "alice@corp.com"},
+            mask_enabled=True,
+            existing_mapping=shared_map,
+        )
+        assert out_strict["email"] == "<EMAIL_0>"
+        assert shared_map.get("<EMAIL_0>") == "alice@corp.com"
+
+        in_res = await async_sanitize_inbound_mcp_result("Reply from bob@corp.com", token_mapping=shared_map)
+        assert "<EMAIL_1>" in in_res  # non-colliding index
+        assert shared_map.get("<EMAIL_1>") == "bob@corp.com"
+
+        ctx_strict = TurnContext(
+            channel_id="C_T1_2_FINALIZER",
+            thread_ts="1700002400.0002",
+            raw_text="save",
+            is_bot_trigger=True,
+            turn_token_mapping=dict(shared_map),
+        )
+        finalizer.finalize_message(ctx_strict, SimpleNamespace(content="Contact <EMAIL_0> or <EMAIL_1>"))
+        assert ctx_strict.output.final_text == "Contact alice@corp.com or bob@corp.com"
+    finally:
+        system_settings_manager.set_strict_privacy_mode_enabled(orig_strict, save=False)

@@ -7,7 +7,7 @@ This guide is the complete implementer reference for customizing **Izvor** — c
 - [1. Configuration Boundary & Reload Matrix](#1-configuration-boundary--reload-matrix)
   - [Quick-Reference Configuration Matrix](#quick-reference-configuration-matrix)
 - [2. Adding & Modifying Debate Agents](#2-adding--modifying-debate-agents)
-  - [2.1 `config/settings/agent_settings.json` Schema & Field Impact](#21-configsettingsagent_settingsjson-schema--field-impact)
+  - [2.1 `agent_settings.json`, `agent_settings_custom.json` & `agent_state.json` Schemas](#21-agent_settingsjson-agent_settings_customjson--agent_statejson-schemas)
   - [2.2 Example: Adding a New Debate Persona (`agent-20000`)](#22-example-adding-a-new-debate-persona-agent-20000)
 - [3. Adding & Modifying Configurable Skills (`config/skills/`)](#3-adding--modifying-configurable-skills-configskills)
   - [3.1 Complete `SKILL.md` YAML Frontmatter Specification](#31-complete-skillmd-yaml-frontmatter-specification)
@@ -27,6 +27,7 @@ This guide is the complete implementer reference for customizing **Izvor** — c
 - [7. Managing Agent Workspace Resources (`agents_resources/`)](#7-managing-agent-workspace-resources-agents_resources)
   - [7.1 `agents_resources/` vs. `config/rag_knowledge/`](#71-agents_resources-vs-configrag_knowledge)
   - [7.2 Adding Files & Security Constraints](#72-adding-files--security-constraints)
+- [8. Startup Configuration Validation & Diagnostics](#8-startup-configuration-validation--diagnostics)
 
 ---
 
@@ -86,7 +87,7 @@ Paired with Markdown persona prompts in [`config/personas/`](file:///config/pers
 |---|---|---|---|
 | `username` | `string` | **Yes** | Short handle without spaces (e.g., `"DataEngineer"`). Used for Slack `/[DataEngineer]` tags, `/include`, `/exclude`, `/first`, peer `nominate_next_speaker` calls, and Slack message author overrides. Duplicate usernames emit a startup warning. |
 | `displayname` | `string` | **Yes** | Human-readable display name shown in Slack message headers (e.g., `"Data Engineer"`). Resolved inside `/[...]` bracketed tags alongside `username` (unbracketed slash commands require exact `username`, and internal `agent-XXXXX` IDs are never accepted externally; `/list_skills` displays `username`s or `All Debate Agents (<N>)` when all debate agents hold a skill). |
-| `model` | `string` | **Yes** | LiteLLM `provider/model` string (e.g., `"gemini/gemini-3.8-flash"`, `"anthropic/claude-opus-5"`, `"mistral/mistral-large-latest"`, `"openai/gpt-5.6-terra"`). Missing `/` logs a warning. If the provider's API key is missing from `.env`, Izvor automatically falls back to `default_reasoning_model` (if configured) or the first available key in `.env` and appends a fallback note in Slack. |
+| `model` | `string` | **Yes** | LiteLLM `provider/model` string (e.g., `"gemini/gemini-helium"`, `"anthropic/claude-opus-5-6"`, `"mistral/mistral-large-latest"`, `"openai/gpt-6.1-terra"`). Missing `/` logs a warning. If the provider's API key is missing from `.env`, Izvor automatically falls back to `default_reasoning_model` (if configured) or the first available key in `.env` and appends a fallback note in Slack. |
 | `icon_url` | `string` | **Yes** | Relative path served from the `/avatars` static mount (e.g., `"avatars/image_43.png"`). FastAPI searches `config/avatars/` first, then built-in avatars, and Slack fetches `${BASE_AVATAR_URL}${icon_url}`. |
 | `is_short_output` | `bool` | No (`false`) | Controls prompt word-limit ceiling from `output_constraints` in [`config/settings/system_settings.json`](file:///config/settings/system_settings.json): `true` applies `short_max_words` (shipped `70`, fallback `100`) and concise formatting instructions; `false` applies `default_max_words` (shipped `150`, fallback `200`). |
 | `skills` | `list[string]` | No (`[]`) | Baseline skill names from `config/skills/` (or global skills) permanently authorized for this agent (e.g., `["knowledge_base_rag", "document_reader"]`). Combined at runtime with any thread-level `/grant_skill` grants. |
@@ -131,7 +132,7 @@ Paired with Markdown persona prompts in [`config/personas/`](file:///config/pers
      "agents": {
        "agent-20000": {
          "username": "DataEngineer",
-         "model": "gemini/gemini-3.8-flash",
+         "model": "gemini/gemini-helium",
          "displayname": "Data Engineer",
          "icon_url": "avatars/data_engineer.png",
          "is_short_output": false,
@@ -291,7 +292,7 @@ Everything below the closing `---` is stored as `SkillDefinition.instructions`. 
    }
    ```
 
-3. **Authorize the skill** by adding `"jira_lookup"` to an agent's `"skills"` list in [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json) (or via **Slack App Home → Agents Tab**, or per-thread via `@Izvor /grant_skill jira_lookup /[Tactician]`).
+3. **Authorize the skill** by adding `"jira_lookup"` to an agent's `"skills"` list in `config/settings/agent_settings_custom.json` (patching OOB agents or custom entries; or via **Slack App Home → Agents Tab**, or per-thread via `@Izvor /grant_skill jira_lookup /[Tactician]`).
 
 ### 3.3 Example B: Modifying an Existing Skill (`config/skills/`)
 
@@ -400,7 +401,7 @@ requires_admin: false
 *(Tip: Use `mcp_tools: ["*"]` if you want the skill to expose every tool advertised by the MCP server, and set `requires_admin: true` if only Slack admins should be able to trigger it without an explicit `/grant_skill`.)*
 
 **Step 4 — Assign & Restart:**
-1. Add `"github_ops"` to an agent's `"skills"` array in [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json) (or assign it in **Slack App Home → Agents Tab**).
+1. Add `"github_ops"` to an agent's `"skills"` array in `config/settings/agent_settings_custom.json` (or assign it in **Slack App Home → Agents Tab**).
 2. Restart Izvor (`uvicorn main:app --host 0.0.0.0 --port 8000 --reload`) so startup runs `mcp_client_manager.discover_all_enabled_servers()`.
 3. Verify discovered tools via `GET /api/skills` or `@Izvor /list_skills` in Slack.
 
@@ -418,7 +419,7 @@ Custom deliberation workflows live as JSON files in [`config/workflows/`](file:/
 
 | Field | Type | Required | Impact |
 |---|---|---|---|
-| `id` | `string` | Yes | Unique slug identifier (also used as `<id>.json` filename and in `agent_settings.json` `"workflow_config"`). Lowercase letters, digits, and underscores. |
+| `id` | `string` | Yes | Unique slug identifier (also used as `<id>.json` filename and in `data/state/agent_state.json` `"workflow_config"`). Lowercase letters, digits, and underscores. |
 | `name` | `string` | Yes | Human-readable preset name shown in **Slack App Home → Workflows Tab**. |
 | `mode` | `string` | Yes | Orchestration topology:<br>• `"fixed"`: Executes `fixed_config.chain` strictly in sequence.<br>• `"sandwich"`: Runs `sandwich_config.start_chain` → open **Middle Pool** (all other enabled agents via peer nominations and Challenger/Arbitrator convergence checks) → `sandwich_config.end_chain`.<br>• `"scatter_gather"`: Runs Turn 1 from `sandwich_config.start_chain`, fans out remaining enabled agents concurrently in isolated branches via `asyncio.TaskGroup`, then gathers all outputs into `sandwich_config.end_chain`. |
 | `description` | `string` | No (`""`) | Short summary of when to use the preset. |
@@ -475,7 +476,7 @@ Custom deliberation workflows live as JSON files in [`config/workflows/`](file:/
 
 ### 5.3 Activating & Editing Workflows
 
-- **Via Config File:** Set `"workflow_config": "security_release_gate"` in [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json). Changes to the active workflow JSON file are detected automatically by `sync_settings_if_modified()`.
+- **Via Config File:** Set `"workflow_config": "security_release_gate"` in `data/state/agent_state.json` (managed by Slack App Home). Changes to the active workflow JSON file are detected automatically by `sync_settings_if_modified()`.
 - **Via Slack App Home:** Open **App Home → Workflows Tab** to select/load presets, edit chains, and save/delete custom presets (**Slack Admin only** — `select_workflow_preset` and `load_workflow_preset_button` enforce `admin_required=True`). Note that each Slack thread freezes a workflow snapshot at Turn 1 so switching presets mid-flight never disrupts running threads.
 
 ---

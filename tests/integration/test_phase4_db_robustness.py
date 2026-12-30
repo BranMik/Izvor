@@ -61,6 +61,7 @@ def test_da208_nested_savepoint_base_exception_rolls_back_to_savepoint():
 def test_da207_empty_session_becomes_tombstone_and_pruner_removes_context_too():
     from orchestration.state.context_store import ThreadContextStore
     from orchestration.state.discussion_store import DiscussionStateStore
+    from services.retention_service import prune_expired_records
 
     ch, ts = "C_DA207", "1700006000.0001"
     ds = DiscussionStateStore()
@@ -76,8 +77,32 @@ def test_da207_empty_session_becomes_tombstone_and_pruner_removes_context_too():
         ).fetchone()
     assert row is not None and row[0] == "completed"
 
-    # The TTL pruner discovers the thread via the tombstone and removes thread_context too
+    # Plan 305: the TTL cleanup is RAM-only — the tombstoned thread_sessions row and its
+    # thread_context row SURVIVE cleanup_expired_threads (no SQLite DELETE on the 1h cutoff).
     thread_state_manager.cleanup_expired_threads(ttl_seconds=0)
+    with get_connection() as conn:
+        assert (
+            conn.execute(
+                "SELECT 1 FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?", (ch, ts)
+            ).fetchone()
+            is not None
+        )
+        assert (
+            conn.execute(
+                "SELECT 1 FROM thread_context WHERE channel_id = ? AND thread_ts = ?", (ch, ts)
+            ).fetchone()
+            is not None
+        )
+
+    # Multi-day retention removes tombstoned thread_sessions and thread_context together once
+    # last_activity is aged past retention_thread_sessions_days.
+    aged = time.time() - (2 * 86400.0)
+    with get_db_transaction(immediate=True) as conn:
+        conn.execute(
+            "UPDATE thread_sessions SET last_activity = ? WHERE channel_id = ? AND thread_ts = ?",
+            (aged, ch, ts),
+        )
+    counts = prune_expired_records(retention_thread_sessions_days=1)
     with get_connection() as conn:
         assert (
             conn.execute(
@@ -91,6 +116,7 @@ def test_da207_empty_session_becomes_tombstone_and_pruner_removes_context_too():
             ).fetchone()
             is None
         )
+    assert counts.get("thread_sessions", 0) >= 1
 
 
 # ---------- DA-206 ----------

@@ -128,13 +128,15 @@ The App Home dashboard omits Block Kit `divider` blocks and instead uses inline 
 
 ### 3. Governance, Scribe & Dialectical Controls (`governance_tab.py`)
 
-- **Consensus Convergence Fast-Forward (`fast_forward_on_convergence`)**: Toggle (`🟢 ON` / `🔴 OFF`) whether consecutive `signal_consensus_convergence` calls trigger the Challenger + Arbitrator stress-test gate to fast-forward to `end_chain`.
+- **Consensus Convergence Fast-Forward (`convergence_fast_forward_enabled`)**: Toggle (`🟢 ON` / `🔴 OFF`) whether consecutive `signal_consensus_convergence` calls trigger the Challenger + Arbitrator stress-test gate to fast-forward to `end_chain`.
 
-- **Live Discussion Scribe (`scribe_Consolidation_enabled`)**: Toggle automated live and final Scribe synthesis notes (`ThreadNotesAgent`).
+- **Live Discussion Scribe (`scribe_enabled`)**: Toggle automated live and final Scribe synthesis notes (`ThreadNotesAgent`).
 
 - **Weekly Model Pricing Update (`weekly_pricing_update_enabled`)**: Toggle automatic 7-day background pricing refreshes.
 
-- **Thread Skill Expiration (`skill_expiration_hours`)**: Configure the default TTL in hours for dynamic `/grant_skill` grants.
+- **Thread Skill Expiration (`thread_skill_expiration_time`)**: Configure the default TTL in hours for dynamic `/grant_skill` grants.
+
+- **Unauthorized Skill-Agent Filtering (`filter_unauthorized_skill_agents_enabled`)**: Toggle filtering of agents lacking required skills from pure-skill task routing.
 
 - **Workspace Baseline Context**: Edit the global organization/workspace context injected into deliberations.
 

@@ -43,19 +43,34 @@ def sanitize_outbound_mcp_arguments(
     """
     Recursively scans and masks PII/secrets from arguments before passing them
     to an external MCP server process or network endpoint.
-    A shared outbound mapping is maintained across all sibling fields, and a final
-    back-pass remasks every nested string so all fields use one token vocabulary.
+    When strict_privacy_mode_enabled is False, restricts scrubbing to deterministic
+    secrets only so non-secret entity arguments pass intact without irreversible
+    <EMAIL_0>/<PERSON_0> placeholders. In strict mode, propagates newly minted
+    mappings back into existing_mapping in-place to prevent token-index collisions.
     """
+    # Plan 299 (T-3.2): fail closed on non-dict arguments from direct callers
+    # instead of crashing on .items() downstream.
+    if not isinstance(arguments, dict):
+        return {}
     if not mask_enabled or not arguments:
         return copy.deepcopy(arguments) if arguments else {}
 
+    from config_store.system_settings import system_settings_manager
     from services.security.pii_masker import pii_masker
 
-    outbound_mapping: dict[str, str] = dict(existing_mapping or {})
+    strict_privacy = system_settings_manager.is_strict_privacy_mode_enabled()
+    # Plan 299 (T-1.2): in non-strict mode, secret placeholders minted by
+    # mask_secrets_only live in a call-local mapping only — never seeded from
+    # existing_mapping, never remasked against it, and never propagated back into
+    # it — so TurnFinalizer cannot unmask them to plaintext in Slack messages.
+    outbound_mapping: dict[str, str] = dict(existing_mapping or {}) if strict_privacy else {}
 
     def _sanitize(val: Any) -> Any:
         if isinstance(val, str):
-            masked, new_map = pii_masker.mask(val, existing_mapping=outbound_mapping)
+            if strict_privacy:
+                masked, new_map = pii_masker.mask(val, existing_mapping=outbound_mapping)
+            else:
+                masked, new_map = pii_masker.mask_secrets_only(val, existing_mapping=outbound_mapping)
             if new_map:
                 outbound_mapping.update(new_map)
             return masked
@@ -66,8 +81,10 @@ def sanitize_outbound_mcp_arguments(
         return val
 
     sanitized = {k: _sanitize(v) for k, v in arguments.items()}
-    if outbound_mapping:
+    if strict_privacy and outbound_mapping:
         sanitized = _remask_nested_strings(sanitized, outbound_mapping)
+        if existing_mapping is not None:
+            existing_mapping.update(outbound_mapping)
     return sanitized
 
 
@@ -115,18 +132,30 @@ async def async_sanitize_outbound_mcp_arguments(
     existing_mapping: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Asynchronously masks PII/secrets in outbound MCP arguments off the event loop.
-    Shares one outbound mapping across all sibling fields and back-masks every
-    nested string afterwards so all fields use one consistent token vocabulary."""
+    When strict_privacy_mode_enabled is False, restricts scrubbing to deterministic
+    secrets only. In strict mode, propagates newly minted mappings back into
+    existing_mapping in-place to prevent token-index collisions across inbound
+    responses; in non-strict mode the secret mapping stays call-local (Plan 299 T-1.2).
+    """
+    # Plan 299 (T-3.2): fail closed on non-dict arguments from direct callers
+    # instead of crashing on .items() downstream.
+    if not isinstance(arguments, dict):
+        return {}
     if not mask_enabled or not arguments:
         return copy.deepcopy(arguments) if arguments else {}
 
+    from config_store.system_settings import system_settings_manager
     from services.security.pii_masker import pii_masker
 
-    outbound_mapping: dict[str, str] = dict(existing_mapping or {})
+    strict_privacy = system_settings_manager.is_strict_privacy_mode_enabled()
+    outbound_mapping: dict[str, str] = dict(existing_mapping or {}) if strict_privacy else {}
 
     async def _sanitize(val: Any) -> Any:
         if isinstance(val, str):
-            masked, new_map = await pii_masker.async_mask(val, existing_mapping=outbound_mapping)
+            if strict_privacy:
+                masked, new_map = await pii_masker.async_mask(val, existing_mapping=outbound_mapping)
+            else:
+                masked, new_map = pii_masker.mask_secrets_only(val, existing_mapping=outbound_mapping)
             if new_map:
                 outbound_mapping.update(new_map)
             return masked
@@ -137,8 +166,10 @@ async def async_sanitize_outbound_mcp_arguments(
         return val
 
     sanitized = {k: await _sanitize(v) for k, v in arguments.items()}
-    if outbound_mapping:
+    if strict_privacy and outbound_mapping:
         sanitized = _remask_nested_strings(sanitized, outbound_mapping)
+        if existing_mapping is not None:
+            existing_mapping.update(outbound_mapping)
     return sanitized
 
 
@@ -186,6 +217,11 @@ async def execute_external_mcp_tool(
     Executes an external MCP tool via McpClientManager, strictly enforcing
     ToolPrincipal authorization, argument sanitization, audit logging, and response safety.
     """
+    # DEEP-323 (T-3.4): fail closed on non-object tool arguments before any .get()/.keys() access.
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        return "TOOL EXECUTION ERROR: Tool arguments must be a JSON object."
     parsed = parse_mcp_tool_name(namespaced_tool_name)
     if not parsed:
         return json.dumps({
@@ -195,11 +231,15 @@ async def execute_external_mcp_tool(
     from services.audit_logger import log_audit_event_async
 
     server_name, raw_tool_name = parsed
-    raw_args = arguments or {}
+    raw_args = arguments
     args_hash = hashlib.sha256(json.dumps(raw_args, sort_keys=True, default=str).encode("utf-8")).hexdigest()
 
-    actor_id = agent_name.id if hasattr(agent_name, "id") else str(agent_name or "unknown")
-    actor_kind = getattr(agent_name, "kind", "agent")
+    if isinstance(agent_name, ToolPrincipal):
+        actor_id = agent_name.id
+        actor_kind: str = agent_name.kind
+    else:
+        actor_id = str(agent_name or "unknown")
+        actor_kind = "agent"
 
     logger.info(
         f"[MCP Tool Call] Executing '{namespaced_tool_name}' ({server_name}.{raw_tool_name}) "

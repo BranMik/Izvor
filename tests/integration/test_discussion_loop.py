@@ -294,3 +294,295 @@ async def test_da1_09_loop_stop_exit_preserves_stop_generation_override_and_modi
         assert thread_state_manager.get_max_words(ch, ts) == 50
     finally:
         thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_deep224_gather_phase_stop_continue_resumes_synth_then_round2_opener():
+    """Positive (DEEP-224 / T-2.3): interrupting Synth1 in a 2-round SCATTER_GATHER workflow and
+    running /continue resumes Synth1 with the scatter_gather_synthesis_prompt (plus deferred
+    round decrement), runs the remaining Synth2, and starts Round 2 sequentially with
+    start_chain[0] before scattering the middle specialists (start_chain[0] is never scattered)."""
+    from unittest.mock import AsyncMock, patch
+
+    from config_store.agent_settings import (
+        get_orchestration_mode,
+        get_sandwich_config,
+        get_workflow_snapshot,
+        set_orchestration_mode,
+        set_sandwich_config,
+    )
+    from core.models import ExtractedIntent
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+    from orchestration.turn_pipeline import TurnContext, TurnPipeline
+
+    ch = "C_DEEP224_GATHER"
+    ts = "2000.0001"
+    orig_mode = get_orchestration_mode()
+    orig_sandwich = get_sandwich_config()
+    thread_state_manager.cleanup_thread(ch, ts)
+    try:
+        set_orchestration_mode("scatter_gather", save=False)
+        set_sandwich_config(["agent-10001"], ["agent-10006", "agent-10007"], save=False)
+        # Mid-Gather state: scatter waves done, Synth1 (agent-10006) in flight, Synth2 queued
+        thread_state_manager.set_remaining_agents(ch, ts, ["agent-10006", "agent-10007"])
+        thread_state_manager.set_rounds(ch, ts, 2)
+        thread_state_manager.set_round_sequence(
+            ch, ts, ["agent-10001", "agent-10002", "agent-10003", "agent-10006", "agent-10007"]
+        )
+        thread_state_manager.set_initial_prompt(ch, ts, "Topic")
+        thread_state_manager.set_active_prompt(ch, ts, "Topic")
+        thread_state_manager.set_workflow_snapshot(ch, ts, get_workflow_snapshot())
+        thread_state_manager.mark_agent_in_flight(ch, ts, "agent-10006")
+
+        # /stop captures the resumable snapshot with the Gather speakers queued
+        thread_state_manager.request_stop(ch, ts)
+        snapshot = thread_state_manager.get_stop_snapshot(ch, ts)
+        assert snapshot is not None
+        assert snapshot["remaining_agents"] == ["agent-10006", "agent-10007"]
+        assert snapshot["rounds"] == 2
+
+        # /continue through the real ValidationStage
+        pipeline = TurnPipeline(files_fetcher=AsyncMock(return_value=[]), history_fetcher=AsyncMock(return_value=[]))
+        pipeline.post_system_message_fn = AsyncMock()
+        configure_intent_extractor(lambda text, **kwargs: ExtractedIntent())
+        try:
+            ctx = TurnContext(channel_id=ch, thread_ts=ts, raw_text="<@U_BOT> /continue", user_id="U_USER")
+            ctx.my_generation = thread_state_manager.get_generation(ch, ts)
+            res = await pipeline.validation_stage.stage_validate_and_parse(ctx)
+        finally:
+            reset_intent_extractor()
+        assert res is None
+        assert ctx.resumed_from_stop is True
+        assert ctx.agent_key == "agent-10006"
+        # DEEP-224: a Gather-phase /continue resume gets the synthesis prompt + deferred round decrement
+        assert ctx.input.defer_round_decrement is True
+        assert ctx.prompt.startswith("Synthesize the parallel specialist perspectives")
+        assert thread_state_manager.get_remaining_agents(ch, ts) == ["agent-10007"]
+        assert thread_state_manager.get_rounds(ch, ts) == 2
+
+        # The resumed Synth1 turn completes; continue the loop from its result (resume path of run())
+        turn_res = {
+            "ok": True,
+            "agent_key": "agent-10006",
+            "displayname": "Synth1",
+            "final_text": "Synth1 conclusion",
+            "resumed_from_stop": True,
+        }
+        calls: list[dict] = []
+
+        async def _exec(**kwargs):
+            target = kwargs.get("target_agent_override")
+            if target is None:
+                # Mimic ValidationStage: the queue head speaks on a fresh turn
+                rem = thread_state_manager.get_remaining_agents(ch, ts)
+                target = rem[0] if rem else "agent-10001"
+                thread_state_manager.pop_remaining_agent(ch, ts)
+            calls.append(
+                {
+                    "target": target,
+                    "raw_text": kwargs.get("raw_text"),
+                    "isolated": bool(kwargs.get("isolated_branch", False)),
+                }
+            )
+            return {"ok": True, "agent_key": target, "displayname": target, "final_text": f"Out from {target}"}
+
+        loop = DiscussionLoop(turn_executor=_exec)
+        with patch("orchestration.discussion_loop.fetch_thread_history", AsyncMock(return_value=[])):
+            await loop.run(
+                channel_id=ch,
+                thread_ts=ts,
+                initial_turn_res=turn_res,
+                accumulated_history=[{"role": "user", "content": "Topic"}],
+                max_turns=20,
+            )
+        targets = [c["target"] for c in calls]
+        # Remaining Gather speaker Synth2 ran with the synthesis prompt
+        assert "agent-10007" in targets
+        synth2_call = next(c for c in calls if c["target"] == "agent-10007")
+        assert "Synthesize the parallel specialist perspectives" in (synth2_call["raw_text"] or "")
+        # Round 2 started sequentially with start_chain[0] (agent-10001) right after the Gather ...
+        assert targets[0] == "agent-10007"  # resumed Gather phase first
+        assert targets[1] == "agent-10001"  # Round 2 opener is sequential
+        # ... and start_chain[0] was never scattered as a parallel branch
+        scattered = [c["target"] for c in calls if c["isolated"]]
+        assert "agent-10001" not in scattered
+        assert set(scattered) == {"agent-10002", "agent-10003"}
+    finally:
+        set_orchestration_mode(orig_mode, save=False)
+        if orig_sandwich:
+            set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False)
+        thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_r1_single_agent_end_chain_stop_continue_crosses_two_rounds():
+    """Positive (R-1 / DEEP-224 follow-up): a 2-round SCATTER_GATHER with a 1-agent
+    end_chain, /stop-interrupted at the Gather speaker, leaves remaining_agents=[] after
+    /continue pops it. The scatter-gather driver must NOT bail to the sequential main loop:
+    it runs flat-history sync, decrements rounds (2 -> 1) with single authority, and
+    recurses so Round 2 starts sequentially with start_chain[0], scatters the specialists
+    in parallel, and re-runs the Gather speaker with the synthesis prompt."""
+    from unittest.mock import AsyncMock, patch
+
+    from config_store.agent_settings import (
+        get_orchestration_mode,
+        get_sandwich_config,
+        get_workflow_snapshot,
+        set_orchestration_mode,
+        set_sandwich_config,
+    )
+
+    ch = "C_R1_GATHER_EMPTY"
+    ts = "3000.0001"
+    orig_mode = get_orchestration_mode()
+    orig_sandwich = get_sandwich_config()
+    thread_state_manager.cleanup_thread(ch, ts)
+    try:
+        set_orchestration_mode("scatter_gather", save=False)
+        set_sandwich_config(["agent-10001"], ["agent-10006"], save=False)
+        round_seq = ["agent-10001", "agent-10002", "agent-10003", "agent-10006"]
+        # Mid-Gather state: scatter waves done, the single Gather speaker in flight
+        thread_state_manager.set_remaining_agents(ch, ts, ["agent-10006"])
+        thread_state_manager.set_rounds(ch, ts, 2)
+        thread_state_manager.set_round_sequence(ch, ts, round_seq)
+        thread_state_manager.set_initial_prompt(ch, ts, "Topic")
+        thread_state_manager.set_active_prompt(ch, ts, "Topic")
+        thread_state_manager.set_workflow_snapshot(ch, ts, get_workflow_snapshot())
+        thread_state_manager.mark_agent_in_flight(ch, ts, "agent-10006")
+
+        # /stop captures the resumable snapshot with the Gather speaker queued
+        thread_state_manager.request_stop(ch, ts)
+        snapshot = thread_state_manager.get_stop_snapshot(ch, ts)
+        assert snapshot is not None
+        assert snapshot["remaining_agents"] == ["agent-10006"]
+        assert snapshot["rounds"] == 2
+
+        # /continue restores the snapshot and pops the resumed Gather speaker (remaining=[])
+        first_agent, remaining_after = thread_state_manager.restore_stop_snapshot(
+            ch,
+            ts,
+            snapshot=snapshot,
+            resume_remaining=list(snapshot["remaining_agents"]),
+            restored_prompt="Topic",
+            restored_rounds=int(snapshot["rounds"]),
+        )
+        assert first_agent == "agent-10006"
+        assert remaining_after == []
+        thread_state_manager.clear_stop(ch, ts)
+        assert thread_state_manager.get_remaining_agents(ch, ts) == []
+        assert thread_state_manager.get_rounds(ch, ts) == 2
+
+        # The resumed Gather turn completes; the loop continues from its result (resume path)
+        turn_res = {
+            "ok": True,
+            "agent_key": "agent-10006",
+            "displayname": "Synth",
+            "final_text": "Round 1 synthesis",
+        }
+        calls: list[dict] = []
+
+        async def _exec(**kwargs):
+            target = kwargs.get("target_agent_override")
+            if target is None:
+                rem = thread_state_manager.get_remaining_agents(ch, ts)
+                target = rem[0] if rem else "agent-10001"
+                thread_state_manager.pop_remaining_agent(ch, ts)
+            calls.append(
+                {
+                    "target": target,
+                    "raw_text": kwargs.get("raw_text"),
+                    "isolated": bool(kwargs.get("isolated_branch", False)),
+                    "rounds": thread_state_manager.get_rounds(ch, ts),
+                }
+            )
+            return {"ok": True, "agent_key": target, "displayname": target, "final_text": f"Out from {target}"}
+
+        loop = DiscussionLoop(turn_executor=_exec)
+        with patch("orchestration.discussion_loop.fetch_thread_history", AsyncMock(return_value=[])):
+            res = await loop.run(
+                channel_id=ch,
+                thread_ts=ts,
+                initial_turn_res=turn_res,
+                accumulated_history=[{"role": "user", "content": "Topic"}],
+                max_turns=20,
+            )
+
+        targets = [c["target"] for c in calls]
+        # Round 2 opener start_chain[0] ran sequentially FIRST (never scattered)...
+        assert targets[0] == "agent-10001"
+        assert calls[0]["isolated"] is False
+        # ...with rounds already decremented 2 -> 1 by the driver (single authority)...
+        assert calls[0]["rounds"] == 1
+        # ...then the specialists were scattered in parallel as isolated branches...
+        scattered = [c["target"] for c in calls if c["isolated"]]
+        assert scattered == ["agent-10002", "agent-10003"]
+        assert "agent-10001" not in scattered
+        # ...and the Gather speaker ran again with the synthesis prompt, last
+        assert targets[-1] == "agent-10006"
+        gather_call = calls[-1]
+        assert "Synthesize the parallel specialist perspectives" in (gather_call["raw_text"] or "")
+        assert gather_call["isolated"] is False
+        # The driver returned the terminal Gather result and rounds drained to 0
+        assert res.get("agent_key") == "agent-10006"
+        assert thread_state_manager.get_rounds(ch, ts) == 0
+    finally:
+        set_orchestration_mode(orig_mode, save=False)
+        if orig_sandwich:
+            set_sandwich_config(orig_sandwich.get("start_chain", []), orig_sandwich.get("end_chain", []), save=False)
+        thread_state_manager.cleanup_thread(ch, ts)
+
+
+@pytest.mark.anyio
+async def test_r1_save_execution_checkpoint_persists_isolated_branch_flag():
+    """Positive (R-1): ToolLoopRunner.save_execution_checkpoint must persist
+    isolated_branch=True in SQLite when ctx.input.isolated_branch=True (a real pipeline
+    TurnContext, not a manually instantiated TurnCheckpoint)."""
+    from core.database import get_db_transaction
+    from orchestration.protocols import PipelineDeps
+    from orchestration.stages.tool_loop_runner import ToolLoopRunner
+    from orchestration.turn_pipeline import TurnContext
+    from services.turn_checkpoint_store import turn_checkpoint_store
+
+    ch, ts = "C_R1_CHK", "4000.0001"
+    thread_state_manager.cleanup_thread(ch, ts)
+    with get_db_transaction(immediate=True) as conn:
+        conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch,))
+    try:
+        runner = ToolLoopRunner(PipelineDeps())
+
+        ctx = TurnContext(
+            channel_id=ch, thread_ts=ts, raw_text="do work", user_id="U1", isolated_branch=True
+        )
+        ctx.agent_key = "agent-10002"
+        ctx.messages = [{"role": "user", "content": "do work"}]
+        chk_id = runner.save_execution_checkpoint(ctx, pause_reason="hitl", hitl_request_id="req_r1")
+
+        chk = turn_checkpoint_store.get_checkpoint(chk_id)
+        assert chk is not None
+        assert chk.isolated_branch is True
+        with get_db_transaction() as conn:
+            row = conn.execute(
+                "SELECT isolated_branch FROM turn_checkpoints WHERE checkpoint_id = ?;",
+                (chk_id,),
+            ).fetchone()
+            assert row is not None
+            assert row["isolated_branch"] == 1
+
+        # Negative control: a non-isolated turn persists the flag as 0
+        ctx2 = TurnContext(channel_id=ch, thread_ts=ts, raw_text="do work", user_id="U1")
+        ctx2.agent_key = "agent-10003"
+        chk_id2 = runner.save_execution_checkpoint(ctx2, pause_reason="hitl")
+        chk2 = turn_checkpoint_store.get_checkpoint(chk_id2)
+        assert chk2 is not None
+        assert chk2.isolated_branch is False
+        with get_db_transaction() as conn:
+            row2 = conn.execute(
+                "SELECT isolated_branch FROM turn_checkpoints WHERE checkpoint_id = ?;",
+                (chk_id2,),
+            ).fetchone()
+            assert row2 is not None
+            assert row2["isolated_branch"] == 0
+    finally:
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch,))
+        thread_state_manager.cleanup_thread(ch, ts)

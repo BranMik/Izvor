@@ -299,25 +299,42 @@ def _collect_ground_truth_evidence(ctx: TurnContext) -> tuple[str, bool]:
     file_ctx = ctx.file_context or thread_state_manager.get_file_context(
         ctx.input.channel_id, ctx.input.thread_ts
     )
+    canon_agent = entity_resolver.resolve_internal_key(str(ctx.agent_key)) or str(ctx.agent_key)
     if file_ctx:
         if isinstance(file_ctx, dict):
-            f_name = (
-                file_ctx.get("file_name")
-                or file_ctx.get("filename")
-                or file_ctx.get("name")
-                or "Document"
+            auth_agents = file_ctx.get("authorized_agents")
+            norm_auth = (
+                {entity_resolver.resolve_internal_key(str(a)) or str(a) for a in auth_agents}
+                if auth_agents is not None
+                else None
             )
-            f_body = (
-                file_ctx.get("content")
-                or file_ctx.get("text")
-                or json.dumps(file_ctx, indent=2)
+            is_file_allowed = (
+                norm_auth is None
+                or (auth_agents is not None and ctx.agent_key in auth_agents)
+                or canon_agent in norm_auth
             )
-            if str(f_body).strip():
-                retrieved_parts.append(
-                    _format_bounded_evidence(
-                        f"DOCUMENT/RAG CONTEXT ({f_name}):", str(f_body), max_chars
-                    )
+            # Plan 299 (T-1.1): a fail-closed screening result replaced the raw file content
+            # with FAIL_CLOSED_TOOL_OUTPUT_PLACEHOLDER — it is NOT verified DOCUMENT/RAG
+            # evidence and must never be injected as ground truth.
+            is_fail_closed_placeholder = file_ctx.get("screening_method") == "fail_closed"
+            if is_file_allowed and not is_fail_closed_placeholder:
+                f_name = (
+                    file_ctx.get("file_name")
+                    or file_ctx.get("filename")
+                    or file_ctx.get("name")
+                    or "Document"
                 )
+                f_body = (
+                    file_ctx.get("content")
+                    or file_ctx.get("text")
+                    or json.dumps(file_ctx, indent=2)
+                )
+                if str(f_body).strip():
+                    retrieved_parts.append(
+                        _format_bounded_evidence(
+                            f"DOCUMENT/RAG CONTEXT ({f_name}):", str(f_body), max_chars
+                        )
+                    )
         elif str(file_ctx).strip():
             retrieved_parts.append(
                 _format_bounded_evidence(
@@ -343,6 +360,11 @@ def _collect_ground_truth_evidence(ctx: TurnContext) -> tuple[str, bool]:
     )
     seen_evidence: set[tuple[str, str, str]] = set()
     for ev in evidence_items:
+        ev_allowed = getattr(ev, "allowed_agents", None)
+        if ev_allowed is not None:
+            norm_ev_allowed = {entity_resolver.resolve_internal_key(str(a)) or str(a) for a in ev_allowed}
+            if ctx.agent_key not in ev_allowed and canon_agent not in norm_ev_allowed:
+                continue
         if ev.scope_key in ("*", ctx.agent_key) and ev.tool_name in READ_ONLY_CACHEABLE_TOOLS:
             ev_key = (ev.tool_name, ev.scope_key, getattr(ev, "args_hash", ""))
             if ev_key in seen_evidence:
@@ -674,7 +696,7 @@ async def _verify_single_candidate(
     )
 
 
-async def run_internal_revisor(ctx: TurnContext):
+async def run_internal_revisor(ctx: TurnContext) -> str | None:
     """
     Background task to run the InternalRevisor.
     Verifies recent agent turn(s) independently against the initial user prompt and verified evidence,

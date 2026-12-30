@@ -327,3 +327,36 @@ async def test_update_slack_message_uses_slack_log_tag(caplog):
     assert "[SLACK NOTE]" not in caplog.text
 
 
+@pytest.mark.anyio
+async def test_plan302_fetch_thread_history_filters_black_square_for_stop_shortcode():
+    """Plan 302 T-3: fetch_thread_history filters '_:black_square_for_stop:' alongside other stop shortcodes."""
+    raw_messages = [
+        {"user": "U_USER1", "text": "What about the roadmap?", "subtype": None},
+        {"user": "U_BOT", "text": "_⏹️ Stopped._", "subtype": "bot_message"},
+        {"user": "U_BOT", "text": "_:stop_button: Stopped._", "subtype": "bot_message"},
+        {"user": "U_BOT", "text": "_:black_square_for_stop: Stopped._", "subtype": "bot_message"},
+        {"user": "U_BOT", "text": "_:black_square_for_stop: Superseded by a newer message._", "subtype": "bot_message"},
+        {"user": "U_BOT", "text": "Here is my analysis.", "username": "agent-10001", "subtype": "bot_message"},
+    ]
+
+    mock_client = AsyncMock()
+    mock_client.conversations_replies.return_value = {"ok": True, "messages": raw_messages}
+    configure_slack_async_client(mock_client)
+    try:
+        history = await slack_client.fetch_thread_history(
+            channel_id="C_TEST",
+            thread_ts="1234567890.123456",
+            bot_user_id="U_BOT_APP_ID",
+        )
+    finally:
+        reset_slack_async_client()
+
+    contents = [m["content"] for m in history]
+    assert not any("Stopped" in c for c in contents)
+    assert not any("Superseded" in c for c in contents)
+    assert not any("black_square" in c for c in contents)
+    assert len(history) == 2
+    assert history[0] == {"role": "user", "content": "What about the roadmap?"}
+    assert history[1]["content"] == "[agent-10001]: Here is my analysis."
+
+

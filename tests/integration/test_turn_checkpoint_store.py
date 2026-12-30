@@ -342,3 +342,95 @@ def test_da1_13_list_hitl_intermediate_msgs(checkpoint_store):
     assert checkpoint_store.abandon_thread_checkpoints("C_MID", "t.1") == 2
     # The other thread's checkpoint is untouched
     assert checkpoint_store.get_checkpoint("chk_mid_3").status == "ACTIVE"
+
+
+def test_deep224_isolated_branch_round_trip(checkpoint_store):
+    """Plan 295 T-2.3 (DEEP-224, schema v18): isolated_branch persists through
+    save_checkpoint (INSERT + ON CONFLICT DO UPDATE) and hydrates on read as a bool."""
+    chk_branch = TurnCheckpoint(
+        checkpoint_id="chk_iso_1",
+        session_id="C_ISO:t.1",
+        channel_id="C_ISO",
+        thread_ts="t.1",
+        agent_key="agent-10002",
+        pause_reason="hitl",
+        isolated_branch=True,
+        expires_at=time.time() + 3600.0,
+    )
+    checkpoint_store.save_checkpoint(chk_branch)
+    loaded = checkpoint_store.get_checkpoint("chk_iso_1")
+    assert loaded is not None
+    assert loaded.isolated_branch is True
+    assert loaded.to_dict()["isolated_branch"] is True
+
+    chk_main = TurnCheckpoint(
+        checkpoint_id="chk_iso_2",
+        session_id="C_ISO:t.2",
+        channel_id="C_ISO",
+        thread_ts="t.2",
+        agent_key="agent-10001",
+        pause_reason="circuit_breaker",
+        isolated_branch=False,
+        expires_at=time.time() + 3600.0,
+    )
+    checkpoint_store.save_checkpoint(chk_main)
+    loaded_main = checkpoint_store.get_checkpoint("chk_iso_2")
+    assert loaded_main.isolated_branch is False
+
+    # ON CONFLICT DO UPDATE flips the flag on re-save
+    chk_branch.isolated_branch = False
+    checkpoint_store.save_checkpoint(chk_branch)
+    assert checkpoint_store.get_checkpoint("chk_iso_1").isolated_branch is False
+
+
+def test_deep225_abandon_checkpoints_for_hitl_requests(checkpoint_store):
+    """Plan 295 T-2.4 (DEEP-225): abandon_checkpoints_for_hitl_requests marks only the
+    PENDING/ACTIVE checkpoints tied to the given hitl request ids as ABANDONED with redacted
+    payloads; RESUMING/RESOLVED rows and other requests are untouched."""
+    from core.database import get_connection
+
+    def _mk(chk_id: str, hitl_id: str | None, status: str) -> None:
+        chk = TurnCheckpoint(
+            checkpoint_id=chk_id,
+            session_id=f"C_AB:{chk_id}",
+            channel_id="C_AB",
+            thread_ts="t.1",
+            agent_key="agent-10002",
+            pause_reason="hitl" if hitl_id else "circuit_breaker",
+            hitl_request_id=hitl_id,
+            messages=[{"role": "user", "content": "secret"}],
+            status=status,
+            expires_at=time.time() + 3600.0,
+        )
+        checkpoint_store.save_checkpoint(chk)
+
+    _mk("chk_ab_1", "req_a", "ACTIVE")
+    _mk("chk_ab_2", "req_a", "PENDING")
+    _mk("chk_ab_3", "req_b", "ACTIVE")
+    _mk("chk_ab_4", "req_a", "RESUMING")
+    _mk("chk_ab_5", None, "ACTIVE")
+
+    abandoned = checkpoint_store.abandon_checkpoints_for_hitl_requests(["req_a"])
+    assert abandoned == 2  # only the ACTIVE + PENDING rows of req_a
+
+    assert checkpoint_store.get_checkpoint("chk_ab_1").status == "ABANDONED"
+    assert checkpoint_store.get_checkpoint("chk_ab_2").status == "ABANDONED"
+    # Payload redacted on abandonment
+    assert checkpoint_store.get_checkpoint("chk_ab_1").messages == []
+    # Other request / RESUMING / non-hitl rows untouched
+    assert checkpoint_store.get_checkpoint("chk_ab_3").status == "ACTIVE"
+    assert checkpoint_store.get_checkpoint("chk_ab_4").status == "RESUMING"
+    assert checkpoint_store.get_checkpoint("chk_ab_5").status == "ACTIVE"
+
+    # include_expired lookup finds an expired-but-still-ACTIVE paired checkpoint
+    with get_connection() as conn:
+        conn.execute(
+            "UPDATE turn_checkpoints SET expires_at = ? WHERE checkpoint_id = 'chk_ab_3';",
+            (time.time() - 10.0,),
+        )
+    assert checkpoint_store.get_checkpoint_by_hitl_request("req_b") is None  # expired filtered out
+    found = checkpoint_store.get_checkpoint_by_hitl_request("req_b", include_expired=True)
+    assert found is not None and found.checkpoint_id == "chk_ab_3"
+
+    # Empty input is a no-op
+    assert checkpoint_store.abandon_checkpoints_for_hitl_requests([]) == 0

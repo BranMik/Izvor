@@ -742,3 +742,440 @@ async def test_tool_loop_runner_read_document_acl_and_cache_isolation(tmp_path):
         thread_state_manager.evidence.clear_thread_evidence(channel_id, thread_ts)
         thread_state_manager.clear_file_context(channel_id, thread_ts)
         reset_paths()
+
+
+@pytest.mark.anyio
+async def test_t1_2_hitl_read_document_acl_enforced_before_card_and_on_resume():
+    """T-1.2 (DEEP-320): Unauthorized agent invoking a HITL-gated read_document on a restricted file
+    is denied BEFORE register_hitl_request creates a HITL row; direct HITL execution passes
+    authorized_agents to skill_registry.execute_tool_async and denies access."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, patch
+    from core.llm_utils import configure_llm_completion_fn, reset_llm_completion_fn
+    from orchestration.protocols import PipelineDeps
+    from orchestration.stages.tool_loop_runner import ToolLoopRunner
+    from orchestration.thread_state import thread_state_manager
+    from orchestration.turn_pipeline import TurnContext
+    from services.hitl import has_pending_request_for_thread, register_hitl_request
+    from services.local_tools import configure_paths, reset_paths
+    from skills.registry import SkillDefinition, skill_registry
+    from adapters.slack.actions.hitl_actions import _execute_and_resume_hitl_approval_in_scope
+    import tempfile
+    from pathlib import Path
+
+    channel_id = "C_T1_2_HITL_ACL"
+    thread_ts = "1700001200.0001"
+    test_skill = "t1_2_hitl_doc_reader"
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        res_dir = Path(tmpdir) / "agents_resources"
+        res_dir.mkdir()
+        (res_dir / "restricted_ma.txt").write_text("CONFIDENTIAL ACQUISITION TERMS", encoding="utf-8")
+        configure_paths(workspace_dir=Path(tmpdir), agents_resources_dir=res_dir)
+
+        skill_registry.register_skill_definition_for_tests(
+            SkillDefinition(
+                name=test_skill,
+                display_name="HITL Doc Reader",
+                description="test",
+                tools=["read_document"],
+                requires_human_ITL=True,
+            )
+        )
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+        thread_state_manager.set_file_context(
+            channel_id,
+            thread_ts,
+            {
+                "file_name": "restricted_ma.txt",
+                "rel_path": "restricted_ma.txt",
+                "content": "CONFIDENTIAL ACQUISITION TERMS",
+                "size": 30,
+                "authorized_agents": {"agent-10001"},
+                "required_skill": test_skill,
+            },
+        )
+        try:
+            # 1. ToolLoopRunner denies unauthorized agent-10003 BEFORE creating a HITL request
+            async def _fake_llm(*args, **kwargs):
+                return SimpleNamespace(
+                    choices=[SimpleNamespace(message=SimpleNamespace(content="Denied.", tool_calls=None))],
+                    usage=None,
+                )
+
+            configure_llm_completion_fn(_fake_llm)
+            runner = ToolLoopRunner(
+                PipelineDeps(llm_executor=_fake_llm, skill_registry=skill_registry, max_tool_iterations=1),
+                control_plane_handler=MagicMock(),
+            )
+            ctx = TurnContext(channel_id=channel_id, thread_ts=thread_ts, raw_text="read it", user_id="U_TEST")
+            ctx.agent_key = "agent-10003"
+            ctx.agent_cfg = {"username": "Sceptic", "skills": [test_skill], "model": "gpt-4o"}
+            ctx.messages = [{"role": "user", "content": "read it"}]
+            init_msg = SimpleNamespace(
+                content="",
+                tool_calls=[
+                    SimpleNamespace(
+                        id="call_hitl_acl_1",
+                        function=SimpleNamespace(
+                            name="read_document",
+                            arguments=json.dumps({"rel_path": "restricted_ma.txt"}),
+                        ),
+                    )
+                ],
+            )
+            with patch("services.audit_logger.log_audit_event_async", new_callable=AsyncMock) as mock_audit_async:
+                await runner.run(
+                    ctx,
+                    active_tools=[],
+                    agent_skills=[test_skill],
+                    expired_thread_skills=[],
+                    thread_ttl_hours=1.0,
+                    initial_response_message=init_msg,
+                )
+
+            assert ctx.output.waiting_hitl is False
+            assert has_pending_request_for_thread(channel_id, thread_ts) is False
+            tool_msgs = [m for m in ctx.messages if m.get("role") == "tool"]
+            assert len(tool_msgs) == 1
+            assert "CONFIDENTIAL ACQUISITION TERMS" not in tool_msgs[0]["content"]
+            assert "Permission denied" in tool_msgs[0]["content"]
+
+            # Plan 299 (T-1.3): the ToolLoopRunner ACL denial emits exactly one
+            # SECURITY_POLICY_VIOLATION audit event (read_document is never invoked on this
+            # path, so there is no double-emit) and zero HITL rows are created.
+            violations = [
+                c.kwargs
+                for c in mock_audit_async.call_args_list
+                if c.kwargs.get("event_type") == "SECURITY_POLICY_VIOLATION"
+            ]
+            assert len(violations) == 1
+            assert violations[0]["action"] == "read_document"
+            assert "restricted_ma.txt" in violations[0]["target"]
+            assert violations[0]["severity"] == "CRITICAL"
+            assert violations[0]["status"] == "BLOCKED"
+
+            # 2. Direct HITL execution path also enforces authorized_agents on read_document.
+            # Grant the test skill to agent-10003 for this thread so the registry-level tool
+            # authorization passes and the per-file ACL inside read_document is what denies.
+            from services.thread_skills_store import thread_skills_manager
+
+            thread_skills_manager.grant_agent_skills(
+                channel_id, thread_ts, test_skill, ["agent-10003"], actor_user_id="U_TEST"
+            )
+            req = register_hitl_request(
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                fn_name="read_document",
+                fn_args={"rel_path": "restricted_ma.txt"},
+                agent_name="agent-10003",
+                skill_name=test_skill,
+                initiator_user_id="U_TEST",
+            )
+            from services.hitl import approve_hitl_request
+            approved = approve_hitl_request(req.request_id)
+            assert approved is not None
+
+            captured_posted: list[str] = []
+
+            async def _capture_post(**kwargs):
+                captured_posted.append(str(kwargs.get("text", "")))
+
+            with (
+                patch("adapters.slack.actions.hitl_actions.post_message_to_slack", side_effect=_capture_post),
+                patch("services.audit_logger.log_audit_event_async", new_callable=AsyncMock),
+                patch("services.audit_logger.log_audit_event") as mock_audit_sync,
+            ):
+                await _execute_and_resume_hitl_approval_in_scope(approved, "U_ADMIN")
+                active_task = thread_state_manager.get_active_task(channel_id, thread_ts)
+                if active_task is not None:
+                    await active_task
+
+            combined = "\n".join(captured_posted)
+            assert "CONFIDENTIAL ACQUISITION TERMS" not in combined
+            assert "Permission denied" in combined
+
+            # Plan 299 (T-1.3): the direct HITL-resumed read_document denial emits exactly one
+            # SECURITY_POLICY_VIOLATION via read_document's synchronous audit logger.
+            sync_violations = [
+                c.kwargs
+                for c in mock_audit_sync.call_args_list
+                if c.kwargs.get("event_type") == "SECURITY_POLICY_VIOLATION"
+            ]
+            assert len(sync_violations) == 1
+            assert sync_violations[0]["action"] == "read_document"
+            assert "restricted_ma.txt" in sync_violations[0]["target"]
+            assert sync_violations[0]["severity"] == "CRITICAL"
+            assert sync_violations[0]["status"] == "BLOCKED"
+        finally:
+            reset_llm_completion_fn()
+            skill_registry.remove_skill_definition_for_tests(test_skill)
+            from services.thread_skills_store import thread_skills_manager
+
+            thread_skills_manager.clear_thread(channel_id, thread_ts)
+            thread_state_manager.cleanup_thread(channel_id, thread_ts)
+            reset_paths()
+
+
+# ---------- DEEP-323 (T-3.4): non-object JSON tool arguments fail closed ----------
+
+
+@pytest.mark.anyio
+async def test_da323_execute_local_tool_null_args_coerced_to_empty_dict_and_executes():
+    """arguments=None coerces to {} so a 0-arg tool (list_documents) executes successfully."""
+    from services.local_tools import execute_local_tool
+
+    res = await execute_local_tool("list_documents", None, agent_name=SYSTEM_PRINCIPAL)
+    parsed = json.loads(res)
+    # Succeeded: no arguments-error, and a real listing payload is present.
+    assert parsed.get("error") is None or "arguments must be a JSON object" not in str(parsed.get("error"))
+    assert "contents" in parsed
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("bad", [[], ["x"], "report.pdf", 42, 3.14, True])
+async def test_da323_execute_local_tool_non_object_args_rejected_inline(bad):
+    """Non-object JSON arguments ([], "str", 42, ...) return the inline error, no AttributeError."""
+    from services.local_tools import execute_local_tool
+
+    res = await execute_local_tool("list_documents", bad, agent_name=SYSTEM_PRINCIPAL)
+    assert res == "TOOL EXECUTION ERROR: Tool arguments must be a JSON object."
+
+
+def test_da323_read_document_bad_max_chars_returns_error_instead_of_raising():
+    """read_document with a non-int max_chars returns a clean error string, not ValueError."""
+    res = read_document("doc.txt", principal=SYSTEM_PRINCIPAL, max_chars="not_an_int")
+    parsed = json.loads(res)
+    assert "error" in parsed
+    assert "invalid max_chars" in parsed["error"]
+
+
+@pytest.mark.parametrize("bad_max_chars", [True, False, None, float("inf"), float("-inf")])
+def test_r3_3_read_document_bool_none_inf_max_chars_return_error(tmp_path, bad_max_chars):
+    """R3-3 / DEEP-323 boundary: bool (True/False subclass int), None, and float('inf'/'-inf')
+    max_chars all return a clean JSON error payload — never crash, never silently clamp True to 500."""
+    from services.local_tools import configure_paths, reset_paths, write_document
+
+    configure_paths(agents_resources_dir=tmp_path)
+    try:
+        write_document("doc.txt", "x" * 100, principal=SYSTEM_PRINCIPAL)
+        res = read_document("doc.txt", principal=SYSTEM_PRINCIPAL, max_chars=bad_max_chars)
+        parsed = json.loads(res)
+        assert "error" in parsed
+        assert "invalid max_chars" in parsed["error"]
+        # The file content must NOT be returned (no silent clamp of True to 500).
+        assert "content" not in parsed
+    finally:
+        reset_paths()
+
+
+def test_r3_3_read_document_valid_max_chars_still_works(tmp_path):
+    """Positive control: a valid int max_chars still returns/truncates content normally."""
+    from services.local_tools import configure_paths, reset_paths, write_document
+
+    configure_paths(agents_resources_dir=tmp_path)
+    try:
+        write_document("doc.txt", "y" * 1000, principal=SYSTEM_PRINCIPAL)
+        res = read_document("doc.txt", principal=SYSTEM_PRINCIPAL, max_chars=600)
+        parsed = json.loads(res)
+        assert "error" not in parsed
+        assert "content" in parsed  # valid max_chars -> content returned (truncated to 600)
+    finally:
+        reset_paths()
+
+
+@pytest.mark.anyio
+async def test_t1_3_direct_read_document_denial_emits_security_policy_violation(tmp_path):
+    """Plan 299 (T-1.3) negative: a direct skill_registry.execute_tool_async read_document call
+    denied by the per-file ACL returns permission denied AND emits exactly one
+    SECURITY_POLICY_VIOLATION audit event (CRITICAL / BLOCKED, target contains the document
+    path). An authorized call returns content and emits no violation (positive control)."""
+    from unittest.mock import patch
+
+    from core.domain import ToolPrincipal
+    from core.registry import get_skill_registry
+    from services.local_tools import configure_paths, reset_paths
+
+    configure_paths(agents_resources_dir=tmp_path)
+    try:
+        (tmp_path / "direct_secret.txt").write_text("DIRECT SECRET", encoding="utf-8")
+        registry = get_skill_registry()
+        skills = ["document_reader"]
+
+        with patch("services.audit_logger.log_audit_event") as mock_audit:
+            denied = await registry.execute_tool_async(
+                "read_document",
+                {"rel_path": "direct_secret.txt"},
+                authorized_skills=skills,
+                agent_name=ToolPrincipal(kind="agent", id="agent-10003"),
+                authorized_agents={"agent-10001"},
+            )
+            assert "Permission denied" in json.loads(denied)["error"]
+            assert "DIRECT SECRET" not in denied
+
+            violations = [
+                c.kwargs
+                for c in mock_audit.call_args_list
+                if c.kwargs.get("event_type") == "SECURITY_POLICY_VIOLATION"
+            ]
+            assert len(violations) == 1
+            v = violations[0]
+            assert v["action"] == "read_document"
+            assert "direct_secret.txt" in v["target"]
+            assert v["severity"] == "CRITICAL"
+            assert v["status"] == "BLOCKED"
+            assert v["details"]["reason"] == "per_file_acl_denied"
+
+            # Positive control: the authorized agent reads the document, zero violations.
+            mock_audit.reset_mock()
+            allowed = await registry.execute_tool_async(
+                "read_document",
+                {"rel_path": "direct_secret.txt"},
+                authorized_skills=skills,
+                agent_name=ToolPrincipal(kind="agent", id="agent-10001"),
+                authorized_agents={"agent-10001"},
+            )
+            assert json.loads(allowed).get("content") == "DIRECT SECRET"
+            violations_after = [
+                c.kwargs
+                for c in mock_audit.call_args_list
+                if c.kwargs.get("event_type") == "SECURITY_POLICY_VIOLATION"
+            ]
+            assert violations_after == []
+    finally:
+        reset_paths()
+
+
+def test_t1_3_display_name_alias_canonicalized_in_file_context(tmp_path):
+    """Plan 299 (T-1.3) boundary: authorized_agents stored with a display-name alias
+    ("Visionary") canonicalizes to the internal key ("agent-10001") at set_file_context time,
+    so read_document and build_llm_messages agree on the same ACL regardless of whether the
+    caller presents the alias or the internal key."""
+    from unittest.mock import patch
+
+    from core.domain import ToolPrincipal
+    from nlp.message_builder import build_llm_messages
+    from orchestration.thread_state import thread_state_manager
+    from services.local_tools import configure_paths, reset_paths
+
+    channel_id = "C_T1_3_ALIAS"
+    thread_ts = "1700002500.0001"
+    configure_paths(agents_resources_dir=tmp_path)
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    try:
+        (tmp_path / "alias_doc.txt").write_text("ALIAS DOC CONTENT", encoding="utf-8")
+
+        # Storage-time canonicalization: display-name alias -> internal key.
+        thread_state_manager.set_file_context(
+            channel_id,
+            thread_ts,
+            {
+                "file_name": "alias_doc.txt",
+                "rel_path": "alias_doc.txt",
+                "content": "ALIAS DOC CONTENT",
+                "size": 17,
+                "authorized_agents": {"Visionary"},
+                "required_skill": "document_reader",
+            },
+        )
+        stored = thread_state_manager.get_file_context(channel_id, thread_ts)
+        assert stored is not None
+        assert stored["authorized_agents"] == {"agent-10001"}
+
+        # read_document agrees on the stored (canonical) ACL: insider allowed, outsider denied+audited.
+        with patch("services.audit_logger.log_audit_event") as mock_audit:
+            allowed = read_document(
+                "alias_doc.txt",
+                principal=ToolPrincipal(kind="agent", id="agent-10001"),
+                authorized_skills=["document_reader"],
+                authorized_agents=set(stored["authorized_agents"]),
+            )
+            assert json.loads(allowed).get("content") == "ALIAS DOC CONTENT"
+
+            denied = read_document(
+                "alias_doc.txt",
+                principal=ToolPrincipal(kind="agent", id="agent-10003"),
+                authorized_skills=["document_reader"],
+                authorized_agents=set(stored["authorized_agents"]),
+            )
+            assert "Permission denied" in json.loads(denied)["error"]
+            violations = [
+                c.kwargs
+                for c in mock_audit.call_args_list
+                if c.kwargs.get("event_type") == "SECURITY_POLICY_VIOLATION"
+            ]
+            assert len(violations) == 1
+
+        # read_document also canonicalizes both sides itself: a raw alias set passed directly
+        # (bypassing storage) still matches the canonical principal id.
+        direct_alias = read_document(
+            "alias_doc.txt",
+            principal=ToolPrincipal(kind="agent", id="agent-10001"),
+            authorized_skills=["document_reader"],
+            authorized_agents={"Visionary"},
+        )
+        assert json.loads(direct_alias).get("content") == "ALIAS DOC CONTENT"
+
+        # build_llm_messages agrees: an alias agent_key matches the canonical stored ACL and
+        # the file content is injected (no access-denied notice).
+        messages = build_llm_messages(
+            system_prompt="sys",
+            effective_history=[{"role": "user", "content": "hi"}],
+            prompt="summarize the doc",
+            is_bot_trigger=True,
+            agent_key="Visionary",
+            agent_cfg={"username": "Visionary", "skills": ["document_reader"]},
+            file_context=stored,
+            channel_id=channel_id,
+            thread_ts=thread_ts,
+        )
+        joined = "\n".join(str(m.get("content", "")) for m in messages)
+        assert "ALIAS DOC CONTENT" in joined
+        assert "not authorized" not in joined.lower()
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+        reset_paths()
+
+
+# ---------- Plan 299 (T-3.2): direct-call tool parameter guards ----------
+
+
+def test_t32_write_document_rejects_non_string_content_cleanly():
+    """Plan 299 (T-3.2) boundary: write_document with non-str content (None) returns a clean
+    JSON error instead of crashing downstream on .encode()/.write()."""
+    res = json.loads(write_document("a.txt", content=None, principal=SYSTEM_PRINCIPAL))
+    assert "error" in res
+    assert "content" in res["error"]
+
+
+@pytest.mark.anyio
+async def test_t32_web_search_inner_rejects_non_string_query_cleanly():
+    """Plan 299 (T-3.2) boundary: _web_search_inner(123) returns a clean JSON error instead
+    of raising AttributeError on .strip()."""
+    from services.web_tools import _web_search_inner
+
+    res = json.loads(await _web_search_inner(123))
+    assert "error" in res
+    assert "query" in res["error"].lower()
+
+
+@pytest.mark.anyio
+async def test_t32_fetch_web_page_inner_rejects_bool_max_chars_without_consuming_budget():
+    """Plan 299 (T-3.2) boundary: _fetch_web_page_inner with max_chars=True (bool) returns a
+    clean JSON error BEFORE check_and_increment_web_budget() — the web budget is not consumed
+    (pre-fix int(True) silently passed and the budget was incremented)."""
+    from services.web_tools import (
+        _fetch_web_page_inner,
+        get_turn_web_fetch_count,
+        reset_turn_web_budget,
+    )
+
+    reset_turn_web_budget()
+    try:
+        res = json.loads(await _fetch_web_page_inner("https://example.com", max_chars=True))
+        assert "error" in res
+        assert "max_chars" in res["error"]
+        # The invalid call never reached the budget check.
+        assert get_turn_web_fetch_count() == 0
+    finally:
+        reset_turn_web_budget()

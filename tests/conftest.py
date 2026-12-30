@@ -20,12 +20,10 @@ from config_store.agent_settings import (
 )
 from config_store.startup_diagnostics import startup_diagnostics
 from core.llm_utils import (
-    configure_default_llm_guard,
     configure_llm_settings_file,
     get_llm_settings_file_override,
     llm_providers_are_set,
     llm_settings_file_is_overridden,
-    reset_default_llm_guard,
     reset_llm_completion_fn,
     reset_llm_settings_file,
     reset_llm_sleep_fn,
@@ -100,8 +98,28 @@ def _lazy_cleanup_thread_state(channel_id: str, thread_ts: str, *, skip_task=Non
     return thread_state_manager.cleanup_thread(channel_id, thread_ts, skip_task=skip_task)
 
 
+def _lazy_drain_thread_state(channel_id: str, thread_ts: str, caller_task=None):
+    from orchestration.thread_state import thread_state_manager
+
+    return thread_state_manager.drain_thread_task(channel_id, thread_ts, caller_task)
+
+
+def _lazy_drain_thread_note(channel_id: str, thread_ts: str, caller_task=None):
+    from agents.thread_notes_agent import drain_thread_note_task
+
+    return drain_thread_note_task(channel_id, thread_ts, caller_task)
+
+
+def _lazy_drain_thread_usage(channel_id: str, thread_ts: str, caller_task=None):
+    from agents.usage_agent import usage_tracker
+
+    return usage_tracker.drain_thread_usage_task(channel_id, thread_ts, caller_task)
+
+
 def _wire_default_ioc_hooks() -> None:
     """Wires default IoC hooks for tests without eagerly importing heavy runtime modules."""
+    from services.retention_service import register_thread_drain_hook
+
     set_audit_logger_hook(log_audit_event)
     set_secret_scanner_hook(scan_output_for_secrets)
     set_pii_masker_instance(pii_masker)
@@ -114,6 +132,11 @@ def _wire_default_ioc_hooks() -> None:
     register_thread_purge_hook("usage_tracker", _lazy_cleanup_thread_usage)
     register_thread_purge_hook("thread_notes", _lazy_clear_thread_note)
     register_thread_purge_hook("thread_state", _lazy_cleanup_thread_state)
+    # DEEP-230 (T-2.6): causal drain order mirroring main.py — thread_state (10) before
+    # thread_notes (20) before usage_tracker (30).
+    register_thread_drain_hook("thread_state", _lazy_drain_thread_state, order=10)
+    register_thread_drain_hook("thread_notes", _lazy_drain_thread_note, order=20)
+    register_thread_drain_hook("usage_tracker", _lazy_drain_thread_usage, order=30)
     skill_registry.ensure_loaded()
 
 
@@ -682,12 +705,14 @@ def assert_llm_settings_reads_stay_isolated():
         assert llm_providers_are_set() or (
             llm_settings_file_is_overridden()
             and override_path is not None
+            and override_path.exists()
             and override_path.resolve() != REAL_SYS_SETTINGS_FILE.resolve()
         ), (
             "DA-406 guard tripped: system_settings_manager is isolated to a temp file but "
             "core.llm_utils fallback reads would use the tracked production "
             "config/settings/system_settings.json. Register the DI providers or call "
-            "configure_llm_settings_file() in the test/fixture that unsets them."
+            "configure_llm_settings_file() in the test/fixture that unsets them. "
+            "DEEP-415 (T-4.1): an override pointing at a deleted temp path also trips this guard."
         )
 
 
@@ -910,30 +935,35 @@ async def noop_intent_extractor(*args, **kwargs):
 
 
 @pytest.fixture(autouse=True)
-def guard_unmocked_llm_calls_for_tests():
+def guard_unmocked_llm_calls_for_tests(request):
     """
     Fail-closed guard preventing unmocked live LLM API calls during unit/integration tests.
     Records hits so silent exception fallbacks (e.g. IntentExtractor / LanguageDetector)
-    cannot mask accidental live API calls.
+    cannot mask accidental live API calls. Shared implementation lives in
+    tests/_llm_guard_helper.py so tests/e2e/conftest.py can reuse it under --mock (DEEP-416).
+    Hits are stashed on the test item so the pytest_runtest_call hookwrapper can surface
+    them as a call-phase FAILED (Plan 307 Phase 1) instead of a teardown ERROR.
     """
-    unmocked_hits: list[str] = []
+    from tests._llm_guard_helper import UNMOCKED_LLM_HITS_KEY, fail_closed_llm_guard_scope
 
-    def _fail_closed_llm_guard(*, agent_key: str = "unknown", kwargs: dict | None = None) -> None:
-        model = (kwargs or {}).get("model", "<unspecified>")
-        unmocked_hits.append(f"{agent_key}(model={model})")
-        raise RuntimeError(
-            f"Real LLM API call blocked during pytest run (agent={agent_key}, model={model}): "
-            "mock litellm.acompletion, configure_llm_completion_fn(...), or configure_intent_extractor(...) first."
-        )
+    with fail_closed_llm_guard_scope() as unmocked_hits:
+        request.node.stash[UNMOCKED_LLM_HITS_KEY] = unmocked_hits
+        try:
+            yield unmocked_hits
+        finally:
+            request.node.stash[UNMOCKED_LLM_HITS_KEY] = []
 
-    configure_default_llm_guard(_fail_closed_llm_guard)
-    try:
-        yield unmocked_hits
-    finally:
-        reset_default_llm_guard()
-        assert not unmocked_hits, (
-            f"Test attempted {len(unmocked_hits)} unmocked live LLM call(s): {unmocked_hits}"
-        )
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_call(item: pytest.Item):
+    """Plan 307 Phase 1: after the call phase, surface any recorded unmocked LLM hits
+    as a clean FAILED (when the test body swallowed the RuntimeError) or as a report
+    section (when the test already failed), clearing the stash to prevent a duplicate
+    teardown ERROR from the fixture's finally-block assert."""
+    from tests._llm_guard_helper import report_unmocked_llm_hits_after_call
+
+    outcome = yield
+    report_unmocked_llm_hits_after_call(item, outcome)
 
 
 @pytest.fixture(autouse=True)
@@ -1019,10 +1049,31 @@ def reset_router_and_llm_di_for_tests(_session_skill_registry_baseline):
     clear_feed_cache()
     ip_rate_limiter.reset()
 
-    if "adapters.slack.events" in sys.modules:
-        sys.modules["adapters.slack.events"].reset_thread_ingress_locks()
+    # DEEP-420 (T-4.6): clear the remaining cross-test singletons via public reset helpers —
+    # ingress + sibling-resume + thread-IO locks (core.thread_locks, T-2.6; ingress locks moved
+    # out of adapters.slack.events, so reset unconditionally rather than gating on the module
+    # being imported), live checkpoint claims, and the CSRF burst tracker (api.dependencies, T-1.3).
+    from core.thread_locks import (
+        reset_sibling_resume_locks,
+        reset_thread_ingress_locks,
+        reset_thread_io_locks,
+    )
+
+    reset_sibling_resume_locks()
+    reset_thread_ingress_locks()
+    reset_thread_io_locks()
+    if "services.turn_checkpoint_store" in sys.modules:
+        sys.modules["services.turn_checkpoint_store"].turn_checkpoint_store.reset_live_claims()
+    if "api.dependencies" in sys.modules:
+        sys.modules["api.dependencies"].reset_csrf_audit_tracker()
+    if "services.hitl" in sys.modules:
+        # Plan 299 (T-4.3): reset the HITL prune throttle so one test's prune timestamp never
+        # suppresses another test's deterministic prune.
+        sys.modules["services.hitl"].reset_hitl_prune_throttle()
     if "services.audit_logger" in sys.modules:
         sys.modules["services.audit_logger"].set_main_event_loop(None)
+        # Plan 299 (T-4.3): cancel/clear stray background audit alert tasks between tests.
+        sys.modules["services.audit_logger"].reset_background_audit_tasks()
     skill_registry.restore_skills_for_tests(_session_skill_registry_baseline)
     if "orchestration.agent_router" in sys.modules:
         router_mod = sys.modules["orchestration.agent_router"]

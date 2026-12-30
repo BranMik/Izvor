@@ -1,5 +1,3 @@
-import asyncio
-from collections import OrderedDict
 import logging
 from typing import Any
 
@@ -7,7 +5,13 @@ from fastapi import BackgroundTasks, Response
 
 from core.config import is_slack_admin
 from core.registry import active_thread_scope
-from core.security_utils import wrap_untrusted_content
+from core.security_utils import is_tool_error_payload, wrap_untrusted_content
+from core.thread_locks import (
+    _SIBLING_RESUME_LOCKS as _SIBLING_RESUME_LOCKS,
+    _SIBLING_RESUME_LOCKS_MAX as _SIBLING_RESUME_LOCKS_MAX,
+    get_sibling_resume_lock,
+    reset_sibling_resume_locks as reset_sibling_resume_locks,
+)
 from services.audit_logger import log_audit_event_async
 from services.hitl import compute_args_hash
 from services.slack import (
@@ -20,24 +24,8 @@ logger = logging.getLogger("IzvorBackend.SlackInteractivity.HITL")
 
 # DA1-08 (DEEP-212): per-thread locks serialize sibling checkpoint resumptions so clicking
 # Approve on two scatter-gather branch cards simultaneously never cancels a running sibling.
-_SIBLING_RESUME_LOCKS: "OrderedDict[tuple[str, str], asyncio.Lock]" = OrderedDict()
-_SIBLING_RESUME_LOCKS_MAX = 1024
-
-
-def _get_sibling_resume_lock(channel_id: str, thread_ts: str) -> "asyncio.Lock":
-    key = (channel_id, thread_ts)
-    lock = _SIBLING_RESUME_LOCKS.get(key)
-    if lock is not None:
-        _SIBLING_RESUME_LOCKS.move_to_end(key)
-        return lock
-    while len(_SIBLING_RESUME_LOCKS) >= _SIBLING_RESUME_LOCKS_MAX:
-        # Prefer evicting the oldest UNLOCKED entry; fall back to the oldest overall if all held.
-        oldest_unlocked = next((k for k, lk in _SIBLING_RESUME_LOCKS.items() if not lk.locked()), None)
-        evict_key = oldest_unlocked if oldest_unlocked is not None else next(iter(_SIBLING_RESUME_LOCKS))
-        _SIBLING_RESUME_LOCKS.pop(evict_key, None)
-    lock = asyncio.Lock()
-    _SIBLING_RESUME_LOCKS[key] = lock
-    return lock
+# DEEP-230 (T-2.6): the registry now lives in L1 core.thread_locks (single source of truth);
+# the names above are re-exported here for existing callers/tests.
 
 
 async def _update_orphaned_hitl_message(chk: Any, text: str) -> None:
@@ -71,6 +59,35 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
     agent_name = req.agent_name
     fn_name = req.fn_name
     fn_args = req.fn_args
+    # DEEP-323 (T-3.4): fail closed on non-object tool arguments before any .get()/.keys() access.
+    if fn_args is None:
+        fn_args = {}
+    if not isinstance(fn_args, dict):
+        logger.error(
+            f"[HITL] Non-object tool arguments for '{fn_name}' ({type(fn_args).__name__}); aborting approved tool execution."
+        )
+        # R3-3 / DEEP-323: abandon the paired ACTIVE TurnCheckpoint so it is not stranded
+        # until the 600s TTL instead of being cleaned up immediately.
+        try:
+            from services.turn_checkpoint_store import turn_checkpoint_store
+
+            bad_chk = turn_checkpoint_store.get_checkpoint_by_hitl_request(
+                req.request_id, include_expired=True
+            )
+            if bad_chk is not None:
+                turn_checkpoint_store.mark_abandoned(bad_chk.checkpoint_id)
+                # Plan 299 (T-3.2): update the orphaned Slack intermediate message so the
+                # paused HITL card is not left stranded after the invalid-arguments abort.
+                await _update_orphaned_hitl_message(
+                    bad_chk, "_⚠️ Tool execution aborted (invalid arguments)._"
+                )
+        except Exception as chk_err:  # noqa: BLE001
+            logger.error(f"[HITL] Failed abandoning paired checkpoint for non-object fn_args: {chk_err}")
+        # Plan 299 (T-2.2): close the APPROVED row so it never locks out Continue Sequence.
+        from services.hitl import expire_hitl_request
+
+        expire_hitl_request(req.request_id)
+        return
 
     logger.info(
         f"[HITL] Auto-executing approved tool '{fn_name}' for agent '{agent_name}' in {(channel_id, thread_ts)}"
@@ -90,7 +107,14 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
     global_skills = skill_registry.get_global_skills()
     thread_skills = thread_skills_manager.get_active_skills(channel_id, thread_ts)
     active_agent_skills = thread_skills_manager.get_active_agent_skills(channel_id, thread_ts, agent_name)
-    expired_skills = thread_skills_manager.get_expired_skills(channel_id, thread_ts)
+    # Plan 299 (T-3.3): include per-agent expired skills so an expired /grant_skill
+    # emits WARNING SKILL_EXPIRED instead of CRITICAL SECURITY_POLICY_VIOLATION.
+    expired_skills = list(
+        dict.fromkeys(
+            list(thread_skills_manager.get_expired_skills(channel_id, thread_ts))
+            + list(thread_skills_manager.get_expired_agent_skills(channel_id, thread_ts, agent_name))
+        )
+    )
     ttl_hours = thread_skills_manager.get_ttl_seconds() / 3600.0
     candidate_skills = list(dict.fromkeys(agent_skills + global_skills + thread_skills + active_agent_skills))
     effective_skills = skill_registry.filter_skills_for_caller(
@@ -115,6 +139,16 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
                 f"[HITL] Checkpoint '{chk.checkpoint_id}' already claimed by another handler; "
                 f"skipping approved tool '{fn_name}' execution."
             )
+            # Plan 299 (T-2.2): a losing duplicate-click handler must NEVER invalidate a live
+            # winning handler's APPROVED row — expire only when no live RESUMING checkpoint
+            # holds the claim (checkpoint missing or in a non-RESUMING status).
+            from services.hitl import expire_hitl_request
+
+            latest_chk = turn_checkpoint_store.get_checkpoint_by_hitl_request(
+                req.request_id, include_expired=True, include_resuming=True
+            )
+            if latest_chk is None or latest_chk.status != "RESUMING":
+                expire_hitl_request(req.request_id)
             return
         claim_held = True
     claim_handed_off = False
@@ -130,6 +164,11 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
                 turn_checkpoint_store.mark_abandoned(chk.checkpoint_id)
                 await _update_orphaned_hitl_message(chk, "_⏹️ Request cancelled (thread stopped)._")
                 claim_handed_off = True
+            # Plan 299 (T-2.2): close the APPROVED row so the aborted approval never locks out
+            # Continue Sequence (Schema v18: DENIED + expires_at in the past).
+            from services.hitl import expire_hitl_request
+
+            expire_hitl_request(req.request_id)
             return
         if chk is not None:
             current_gen = thread_state_manager.get_generation(channel_id, thread_ts)
@@ -142,6 +181,10 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
                 turn_checkpoint_store.mark_abandoned(chk.checkpoint_id)
                 await _update_orphaned_hitl_message(chk, "_⏹️ Superseded by a newer message._")
                 claim_handed_off = True
+                # Plan 299 (T-2.2): close the APPROVED row on supersession as well.
+                from services.hitl import expire_hitl_request
+
+                expire_hitl_request(req.request_id)
                 return
 
         active_token_mapping: dict[str, str] = dict(chk.token_mapping or {}) if chk else {}
@@ -193,6 +236,22 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
                 if (active_token_mapping and _should_unmask_tool_args(fn_name))
                 else fn_args
             )
+            doc_authorized_agents: set[str] | None = None
+            if fn_name == "read_document":
+                from services.local_tools import is_same_resource_document
+
+                file_ctx = thread_state_manager.get_file_context(channel_id, thread_ts)
+                if isinstance(file_ctx, dict) and file_ctx.get("authorized_agents") is not None:
+                    req_rel_path = str(exec_fn_args.get("rel_path", "") or "") if isinstance(exec_fn_args, dict) else ""
+                    if is_same_resource_document(req_rel_path, file_ctx):
+                        # Plan 299 (T-1.3): canonicalize at ingress so the per-file ACL
+                        # comparison in read_document is like-for-like internal keys.
+                        from pipeline.entity_resolver import entity_resolver
+
+                        doc_authorized_agents = {
+                            entity_resolver.resolve_internal_key(str(a)) or str(a)
+                            for a in file_ctx["authorized_agents"]
+                        }
             tool_result = await skill_registry.execute_tool_async(
                 fn_name,
                 exec_fn_args,
@@ -201,7 +260,18 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
                 ttl_hours=ttl_hours,
                 agent_name=principal,
                 token_mapping=active_token_mapping,
+                authorized_agents=doc_authorized_agents,
             )
+            if fn_name == "write_document" and not is_tool_error_payload(tool_result):
+                # Plan 316 Phase 3: a successful HITL-approved write_document invalidates
+                # stale cached document evidence (and a matching file_context). Failed
+                # writes (error payloads or exceptions) must NOT invalidate valid cache.
+                written_rel_path = (
+                    str(exec_fn_args.get("rel_path", "") or "") if isinstance(exec_fn_args, dict) else ""
+                )
+                thread_state_manager.invalidate_document_evidence(
+                    channel_id, thread_ts, rel_path=written_rel_path or None
+                )
         except Exception as e:  # noqa: BLE001 - Resilient tool execution error capture
             logger.error(f"[HITL] Error executing tool '{fn_name}': {e}", exc_info=True)
             tool_result = f"Error executing tool '{fn_name}': {e}"
@@ -277,10 +347,12 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
 
         if chk and claim_held:
 
-            async def _run_resumption():
-                # DA1-08 (DEEP-212): serialize sibling checkpoint resumptions per thread so two
-                # simultaneous Approve clicks on scatter-gather branch cards never cancel each other.
-                async with _get_sibling_resume_lock(channel_id, thread_ts):
+            async def _run_resumption() -> None:
+                # DA1-08 (DEEP-212) + Plan 299 (T-2.4): the per-thread sibling-resume lock wraps
+                # ONLY the checkpoint resume and the resulting state checks — never the Slack
+                # compensation posts or the multi-turn continue_discussion_from_turn_result below —
+                # so execute_gdpr_thread_erasure never blocks indefinitely behind a live discussion.
+                async with get_sibling_resume_lock(channel_id, thread_ts):
                     turn_res = await pipeline.resume_from_checkpoint(
                         checkpoint=chk,
                         tool_result=screened_tool_result,
@@ -291,67 +363,72 @@ async def _execute_and_resume_hitl_approval_in_scope(req: Any, user_id: str) -> 
                     if not isinstance(turn_res, dict) or turn_res.get("reason") == "checkpoint_already_claimed":
                         return
                     reason = turn_res.get("reason")
-                    if turn_res.get("cancelled") and reason in ("superseded", "stopped"):
-                        # DA-201 / DAR-05 compensation: approval was consumed and the tool executed,
-                        # but a concurrent interrupt/supersede abandoned the checkpoint during resume.
-                        await log_audit_event_async(
-                            event_type="HITL_TOOL_EXECUTED_CHECKPOINT_ABANDONED",
-                            actor={"type": "slack_user", "id": user_id or "unknown"},
-                            action="execute_approved_tool",
-                            target=f"{channel_id}:{thread_ts}:{fn_name}",
-                            details={
-                                "request_id": getattr(req, "request_id", None),
-                                "agent": agent_name,
-                                "checkpoint_id": chk.checkpoint_id,
-                                "reason": reason,
-                            },
-                            severity="CRITICAL",
-                            status="DEGRADED",
-                        )
-                        if reason == "stopped":
-                            try:
-                                await post_message_to_slack(
-                                    channel_id=channel_id,
-                                    thread_ts=thread_ts,
-                                    text=(
-                                        f"⚠️ Tool `{fn_name}` was executed following approval, but the thread was "
-                                        "stopped before the turn could resume. No follow-up agent turn will run."
-                                    ),
-                                )
-                            except Exception as post_err:  # noqa: BLE001
-                                logger.error(f"[HITL] Failed posting stopped-resume compensation notice: {post_err}")
-                            return
+                    needs_compensation = bool(turn_res.get("cancelled")) and reason in ("superseded", "stopped")
+                    is_terminal = bool(
+                        turn_res.get("is_completed") or turn_res.get("halted") or turn_res.get("cancelled")
+                    )
+                    # DA1-08 (DEEP-212): while sibling branches are still paused, wait for their
+                    # cards to resolve — the last sibling advances the remaining chain itself.
+                    siblings_paused = bool(turn_res.get("waiting_sibling_checkpoints"))
+                if needs_compensation:
+                    # DA-201 / DAR-05 compensation: approval was consumed and the tool executed,
+                    # but a concurrent interrupt/supersede abandoned the checkpoint during resume.
+                    await log_audit_event_async(
+                        event_type="HITL_TOOL_EXECUTED_CHECKPOINT_ABANDONED",
+                        actor={"type": "slack_user", "id": user_id or "unknown"},
+                        action="execute_approved_tool",
+                        target=f"{channel_id}:{thread_ts}:{fn_name}",
+                        details={
+                            "request_id": getattr(req, "request_id", None),
+                            "agent": agent_name,
+                            "checkpoint_id": chk.checkpoint_id,
+                            "reason": reason,
+                        },
+                        severity="CRITICAL",
+                        status="DEGRADED",
+                    )
+                    if reason == "stopped":
                         try:
                             await post_message_to_slack(
                                 channel_id=channel_id,
                                 thread_ts=thread_ts,
                                 text=(
                                     f"⚠️ Tool `{fn_name}` was executed following approval, but the thread was "
-                                    f"interrupted/superseded before the turn could resume ({reason}). "
-                                    "Re-injecting the tool result in a fresh turn."
+                                    "stopped before the turn could resume. No follow-up agent turn will run."
                                 ),
                             )
                         except Exception as post_err:  # noqa: BLE001
-                            logger.error(f"[HITL] Failed posting superseded-resume compensation notice: {post_err}")
-                        await _run_fallback()
+                            logger.error(f"[HITL] Failed posting stopped-resume compensation notice: {post_err}")
                         return
-                    if turn_res.get("is_completed") or turn_res.get("halted") or turn_res.get("cancelled"):
-                        return
-                    # DA1-08 (DEEP-212): while sibling branches are still paused, wait for their
-                    # cards to resolve — the last sibling advances the remaining chain itself.
-                    if turn_res.get("waiting_sibling_checkpoints"):
-                        logger.info(
-                            f"[HITL] Turn for {agent_name} in {(channel_id, thread_ts)} finished but sibling "
-                            "checkpoints are still paused; not continuing the discussion yet."
+                    try:
+                        await post_message_to_slack(
+                            channel_id=channel_id,
+                            thread_ts=thread_ts,
+                            text=(
+                                f"⚠️ Tool `{fn_name}` was executed following approval, but the thread was "
+                                f"interrupted/superseded before the turn could resume ({reason}). "
+                                "Re-injecting the tool result in a fresh turn."
+                            ),
                         )
-                        return
-                    await continue_discussion_from_turn_result(
-                        channel_id=channel_id,
-                        thread_ts=thread_ts,
-                        turn_res=turn_res,
-                        user_id=principal_user_id,
-                        accumulated_history=chk.accumulated_history,
+                    except Exception as post_err:  # noqa: BLE001
+                        logger.error(f"[HITL] Failed posting superseded-resume compensation notice: {post_err}")
+                    await _run_fallback()
+                    return
+                if is_terminal:
+                    return
+                if siblings_paused:
+                    logger.info(
+                        f"[HITL] Turn for {agent_name} in {(channel_id, thread_ts)} finished but sibling "
+                        "checkpoints are still paused; not continuing the discussion yet."
                     )
+                    return
+                await continue_discussion_from_turn_result(
+                    channel_id=channel_id,
+                    thread_ts=thread_ts,
+                    turn_res=turn_res,
+                    user_id=principal_user_id,
+                    accumulated_history=chk.accumulated_history,
+                )
 
             thread_state_manager.dispatch_discussion_task(channel_id, thread_ts, _run_resumption())
             claim_handed_off = True
@@ -403,8 +480,12 @@ async def _resume_hitl_denial(req: Any, user_id: str) -> None:
 
     if chk and chk.status in ("ACTIVE", "PENDING"):
 
-        async def _run_denial_resumption():
-            async with _get_sibling_resume_lock(channel_id, thread_ts):
+        async def _run_denial_resumption() -> None:
+            # DA1-08 (DEEP-212) + Plan 299 (T-2.4): the sibling-resume lock wraps ONLY the
+            # checkpoint resume and the resulting state checks — never the multi-turn
+            # continue_discussion_from_turn_result below — so a GDPR erasure never blocks
+            # indefinitely behind a running discussion.
+            async with get_sibling_resume_lock(channel_id, thread_ts):
                 turn_res = await pipeline.resume_from_checkpoint(
                     checkpoint=chk,
                     tool_result=denial_result,
@@ -412,18 +493,22 @@ async def _resume_hitl_denial(req: Any, user_id: str) -> None:
                 )
                 if not isinstance(turn_res, dict) or turn_res.get("reason") == "checkpoint_already_claimed":
                     return
-                if turn_res.get("is_completed") or turn_res.get("halted") or turn_res.get("cancelled"):
-                    return
-                # DA1-08 (DEEP-212): wait for sibling branch cards while any checkpoint is still paused.
-                if turn_res.get("waiting_sibling_checkpoints"):
-                    return
-                await continue_discussion_from_turn_result(
-                    channel_id=channel_id,
-                    thread_ts=thread_ts,
-                    turn_res=turn_res,
-                    user_id=principal_user_id,
-                    accumulated_history=chk.accumulated_history,
+                is_terminal = bool(
+                    turn_res.get("is_completed") or turn_res.get("halted") or turn_res.get("cancelled")
                 )
+                # DA1-08 (DEEP-212): wait for sibling branch cards while any checkpoint is still paused.
+                siblings_paused = bool(turn_res.get("waiting_sibling_checkpoints"))
+            if is_terminal:
+                return
+            if siblings_paused:
+                return
+            await continue_discussion_from_turn_result(
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                turn_res=turn_res,
+                user_id=principal_user_id,
+                accumulated_history=chk.accumulated_history,
+            )
 
         thread_state_manager.dispatch_discussion_task(channel_id, thread_ts, _run_denial_resumption())
     else:
@@ -443,7 +528,7 @@ async def _resume_hitl_denial(req: Any, user_id: str) -> None:
             target_agent_override=agent_name,
         )
 
-        async def _run_denial_fallback():
+        async def _run_denial_fallback() -> None:
             turn_res = await pipeline.run(ctx)
             await continue_discussion_from_turn_result(
                 channel_id=channel_id,
@@ -498,7 +583,10 @@ async def _handle_hitl_approve_tool(
                     "agent": approved_req.agent_name,
                     "skill": approved_req.skill_name,
                     # DA-308: never log raw tool args in audit records — hash + keys only
-                    "args_keys": list((approved_req.fn_args or {}).keys()),
+                    # R3-3: guard .keys() so a non-dict fn_args cannot raise AttributeError.
+                    "args_keys": (
+                        list(approved_req.fn_args.keys()) if isinstance(approved_req.fn_args, dict) else []
+                    ),
                     "args_sha256": compute_args_hash(approved_req.fn_args),
                 },
                 severity="WARNING",
@@ -527,6 +615,31 @@ async def _handle_hitl_approve_tool(
                     text="⚠️ *Request Expired or Handled:* This approval request is either invalid, already processed, or has expired.",
                 )
     else:
+        # DEEP-225 (T-2.4) + R-2: the hitl_approvals row is gone/expired. ONLY when the request
+        # is genuinely expired/missing (not APPROVED/DENIED/CONSUMED — those belong to a live
+        # in-flight execution whose checkpoint a double-click/unauthorized click must never
+        # sabotage) may we abandon the paired checkpoint and update orphaned messages.
+        from services.hitl import get_hitl_request_status
+        from services.turn_checkpoint_store import turn_checkpoint_store
+
+        req_status = get_hitl_request_status(val)
+        if req_status not in ("APPROVED", "DENIED", "CONSUMED"):
+            orphan_chk = turn_checkpoint_store.get_checkpoint_by_hitl_request(
+                val, include_expired=True, include_abandoned=True
+            )
+            if orphan_chk is not None:
+                if orphan_chk.status in ("PENDING", "ACTIVE"):
+                    turn_checkpoint_store.mark_abandoned(orphan_chk.checkpoint_id)
+                await _update_orphaned_hitl_message(orphan_chk, "_⏹️ Approval request expired; paused turn abandoned._")
+                msg_ts = (payload.get("message") or {}).get("ts")
+                if msg_ts:
+                    background_tasks.add_task(
+                        update_slack_message,
+                        channel_id=orphan_chk.channel_id,
+                        ts=msg_ts,
+                        text="_⏹️ Approval request expired; paused turn abandoned._",
+                        blocks=[],
+                    )
         channel_id = payload.get("channel", {}).get("id") or ""
         if channel_id and user_id:
             background_tasks.add_task(
@@ -581,7 +694,10 @@ async def _handle_hitl_deny_tool(
                     "agent": denied_req.agent_name,
                     "skill": denied_req.skill_name,
                     # DA-308: never log raw tool args in audit records — hash + keys only
-                    "args_keys": list((denied_req.fn_args or {}).keys()),
+                    # R3-3: guard .keys() so a non-dict fn_args cannot raise AttributeError.
+                    "args_keys": (
+                        list(denied_req.fn_args.keys()) if isinstance(denied_req.fn_args, dict) else []
+                    ),
                     "args_sha256": compute_args_hash(denied_req.fn_args),
                 },
                 severity="WARNING",
@@ -610,6 +726,31 @@ async def _handle_hitl_deny_tool(
                     text="⚠️ *Request Expired or Handled:* This denial request is either invalid, already processed, or has expired.",
                 )
     else:
+        # DEEP-225 (T-2.4) + R-2: the hitl_approvals row is gone/expired. ONLY when the request
+        # is genuinely expired/missing (not APPROVED/DENIED/CONSUMED — those belong to a live
+        # in-flight execution whose checkpoint a double-click/unauthorized click must never
+        # sabotage) may we abandon the paired checkpoint and update orphaned messages.
+        from services.hitl import get_hitl_request_status
+        from services.turn_checkpoint_store import turn_checkpoint_store
+
+        req_status = get_hitl_request_status(val)
+        if req_status not in ("APPROVED", "DENIED", "CONSUMED"):
+            orphan_chk = turn_checkpoint_store.get_checkpoint_by_hitl_request(
+                val, include_expired=True, include_abandoned=True
+            )
+            if orphan_chk is not None:
+                if orphan_chk.status in ("PENDING", "ACTIVE"):
+                    turn_checkpoint_store.mark_abandoned(orphan_chk.checkpoint_id)
+                await _update_orphaned_hitl_message(orphan_chk, "_⏹️ Denial request expired; paused turn abandoned._")
+                msg_ts = (payload.get("message") or {}).get("ts")
+                if msg_ts:
+                    background_tasks.add_task(
+                        update_slack_message,
+                        channel_id=orphan_chk.channel_id,
+                        ts=msg_ts,
+                        text="_⏹️ Denial request expired; paused turn abandoned._",
+                        blocks=[],
+                    )
         channel_id = payload.get("channel", {}).get("id") or ""
         if channel_id and user_id:
             background_tasks.add_task(

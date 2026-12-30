@@ -74,11 +74,12 @@ class RAGService:
             else max(1, int(get_rag_setting("default_top_k", DEFAULT_TOP_K)))
         )
 
-        clean_agent_name = (
+        raw_agent_name = (
             getattr(agent_name, "id", None)
             if hasattr(agent_name, "id")
             else (str(agent_name) if agent_name is not None else "")
         )
+        clean_agent_name = raw_agent_name if isinstance(raw_agent_name, str) else ""
 
         # Generate query vector
         query_vector = None

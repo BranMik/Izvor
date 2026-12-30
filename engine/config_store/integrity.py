@@ -101,7 +101,7 @@ class ConfigIntegrityValidator:
     @classmethod
     def run_all_checks(
         cls,
-        payload: dict,
+        payload: dict[str, Any],
         *,
         personas_dir: Path | None = None,
         workflows_dir: Path | None = None,
@@ -115,7 +115,7 @@ class ConfigIntegrityValidator:
         agent_sources: dict[str, str] | None = None,
         active_workflow_id: str | None = None,
         max_discussion_turns: int | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         p_dir = personas_dir or _DEFAULT_PERSONAS_DIR
         w_dir = workflows_dir or _DEFAULT_WORKFLOWS_DIR
         b_dir = backups_dir or _DEFAULT_WORKFLOWS_BACKUP_DIR
@@ -155,7 +155,7 @@ class ConfigIntegrityValidator:
         return payload
 
     @classmethod
-    def check_legacy_base_keys(cls, payload: dict) -> None:
+    def check_legacy_base_keys(cls, payload: dict[str, Any]) -> None:
         if not isinstance(payload, dict):
             return
         for legacy_key in ("workflow_config", "enabled_agents"):
@@ -170,10 +170,10 @@ class ConfigIntegrityValidator:
     @classmethod
     def check_required_settings_keys(
         cls,
-        payload: dict,
+        payload: dict[str, Any],
         *,
         agent_sources: dict[str, str] | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         if not isinstance(payload, dict):
             cls._warn("agent_settings", "Agent settings payload is not a dictionary.", source="agent_settings.json")
             return payload
@@ -208,7 +208,7 @@ class ConfigIntegrityValidator:
         cls,
         custom_data: Any,
         base_agent_ids: set[str],
-    ) -> dict:
+    ) -> dict[str, Any]:
         if not isinstance(custom_data, dict):
             cls._warn(
                 "agent_settings_custom",
@@ -299,7 +299,7 @@ class ConfigIntegrityValidator:
         removed_default_agents: set[str] | None = None,
         workflows_dir: Path | None = None,
         engine_workflows_dir: Path | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         if not isinstance(state_data, dict):
             cls._warn(
                 "agent_state",
@@ -373,12 +373,12 @@ class ConfigIntegrityValidator:
     @classmethod
     def check_system_agent_settings_integrity(
         cls,
-        payload: dict,
+        payload: dict[str, Any],
         *,
         system_agents_dir: Path | None = None,
         avatars_dir: Path | None = None,
         engine_avatars_dir: Path | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         if not isinstance(payload, dict):
             cls._warn(
                 "system_agent_settings",
@@ -487,10 +487,10 @@ class ConfigIntegrityValidator:
     @classmethod
     def check_agent_id_format(
         cls,
-        payload: dict,
+        payload: dict[str, Any],
         *,
         agent_sources: dict[str, str] | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         if "agents" not in payload or not isinstance(payload.get("agents"), dict):
             return payload
 
@@ -511,11 +511,11 @@ class ConfigIntegrityValidator:
     @classmethod
     def check_duplicate_agent_names(
         cls,
-        payload: dict,
+        payload: dict[str, Any],
         *,
         system_agents_config: dict[str, Any] | None = None,
         agent_sources: dict[str, str] | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         if "agents" not in payload or not isinstance(payload.get("agents"), dict):
             return payload
 
@@ -584,11 +584,11 @@ class ConfigIntegrityValidator:
     @classmethod
     def check_missing_prompt_files(
         cls,
-        payload: dict,
+        payload: dict[str, Any],
         personas_dir: Path,
         *,
         agent_sources: dict[str, str] | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         if "agents" not in payload or not isinstance(payload.get("agents"), dict):
             return payload
 
@@ -611,12 +611,12 @@ class ConfigIntegrityValidator:
     @classmethod
     def check_avatar_files(
         cls,
-        payload: dict,
+        payload: dict[str, Any],
         *,
         avatars_dir: Path | None = None,
         engine_avatars_dir: Path | None = None,
         agent_sources: dict[str, str] | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         if "agents" not in payload or not isinstance(payload.get("agents"), dict):
             return payload
 
@@ -643,13 +643,13 @@ class ConfigIntegrityValidator:
     @classmethod
     def check_workflow_references(
         cls,
-        payload: dict,
+        payload: dict[str, Any],
         workflows_dir: Path,
         engine_workflows_dir: Path | None = None,
         *,
         removed_default_agents: set[str] | None = None,
         active_workflow_id: str | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         if "agents" not in payload or not isinstance(payload.get("agents"), dict):
             return payload
 
@@ -814,11 +814,11 @@ class ConfigIntegrityValidator:
     @classmethod
     def check_default_workflows_integrity(
         cls,
-        payload: dict,
+        payload: dict[str, Any],
         workflows_dir: Path,
         backups_dir: Path | None = None,
         engine_workflows_dir: Path | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         from config_store.workflow_manager import WorkflowManager
 
         if not workflows_dir.exists():
@@ -847,7 +847,7 @@ class ConfigIntegrityValidator:
         return payload
 
     @classmethod
-    def check_system_settings_integrity(cls, data: dict) -> dict:
+    def check_system_settings_integrity(cls, data: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(data, dict):
             cls._warn(
                 "system_settings",
@@ -941,12 +941,12 @@ class ConfigIntegrityValidator:
     @classmethod
     def check_active_workflow_exists(
         cls,
-        payload: dict,
+        payload: dict[str, Any],
         workflows_dir: Path,
         engine_workflows_dir: Path | None = None,
         *,
         active_workflow_id: str | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         active_wf_id = active_workflow_id if active_workflow_id is not None else payload.get("workflow_config")
         if not active_wf_id:
             return payload
@@ -968,11 +968,11 @@ class ConfigIntegrityValidator:
     @classmethod
     def check_orphaned_persona_files(
         cls,
-        payload: dict,
+        payload: dict[str, Any],
         personas_dir: Path,
         *,
         removed_default_agents: set[str] | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         if "agents" not in payload or not isinstance(payload.get("agents"), dict):
             return payload
 
@@ -1002,11 +1002,11 @@ class ConfigIntegrityValidator:
     @classmethod
     def check_rag_knowledge_folders(
         cls,
-        payload: dict,
+        payload: dict[str, Any],
         rag_knowledge_dir: Path | None = None,
         *,
         removed_default_agents: set[str] | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         if "agents" not in payload or not isinstance(payload.get("agents"), dict):
             return payload
 
@@ -1033,10 +1033,10 @@ class ConfigIntegrityValidator:
     @classmethod
     def check_model_strings(
         cls,
-        payload: dict,
+        payload: dict[str, Any],
         *,
         agent_sources: dict[str, str] | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         if "agents" not in payload or not isinstance(payload.get("agents"), dict):
             return payload
 
@@ -1063,10 +1063,10 @@ class ConfigIntegrityValidator:
     @classmethod
     def check_agent_count_vs_max_turns(
         cls,
-        payload: dict,
+        payload: dict[str, Any],
         *,
         max_discussion_turns: int | None = None,
-    ) -> dict:
+    ) -> dict[str, Any]:
         if not isinstance(payload, dict):
             return payload
         agents = payload.get("agents")
@@ -1099,7 +1099,7 @@ class ConfigIntegrityValidator:
     ) -> list[str]:
         duplicates: list[str] = []
 
-        def _detect_dupes(pairs: list[tuple[str, Any]]) -> dict:
+        def _detect_dupes(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
             seen: set[str] = set()
             result: dict[str, Any] = {}
             for key, value in pairs:

@@ -67,17 +67,42 @@ _PRUNE_INTERVAL_SECONDS = 30.0
 _last_prune_ts: float = 0.0
 
 
+def reset_hitl_prune_throttle() -> None:
+    """Resets the prune throttle timestamp so tests can force a prune deterministically."""
+    global _last_prune_ts
+    _last_prune_ts = 0.0
+
+
 def _prune_expired() -> None:
     """Deletes expired PENDING hitl_approvals. DA-206: throttled to at most one DELETE
-    write per _PRUNE_INTERVAL_SECONDS instead of on every read."""
+    write per _PRUNE_INTERVAL_SECONDS instead of on every read.
+
+    DEEP-225 (T-2.4): inside the same transaction, paired PENDING/ACTIVE turn_checkpoints
+    of the expired requests are marked ABANDONED so an expired hitl_approvals row never
+    leaves a checkpoint ACTIVE for ~24h (which would deadlock scatter sibling resumption
+    and lock out Circuit-Breaker Continue Sequence)."""
     global _last_prune_ts
     now = time.time()
     if now - _last_prune_ts < _PRUNE_INTERVAL_SECONDS:
         return
     _last_prune_ts = now
     try:
+        from services.turn_checkpoint_store import turn_checkpoint_store
+
         with get_db_transaction(immediate=True) as conn:
+            rows = conn.execute(
+                "SELECT request_id FROM hitl_approvals WHERE status = 'PENDING' AND expires_at < ?;",
+                (now,),
+            ).fetchall()
+            expired_ids = [str(row["request_id"]) for row in rows]
             conn.execute("DELETE FROM hitl_approvals WHERE status = 'PENDING' AND expires_at < ?;", (now,))
+            if expired_ids:
+                abandoned = turn_checkpoint_store.abandon_checkpoints_for_hitl_requests(expired_ids, conn=conn)
+                if abandoned:
+                    logger.info(
+                        f"[HITL] Pruned {len(expired_ids)} expired request(s) and abandoned "
+                        f"{abandoned} paired turn_checkpoint(s)."
+                    )
     except Exception as e:  # noqa: BLE001
         logger.debug(f"[HITL] Prune expired SQLite failed: {e}")
 
@@ -102,8 +127,67 @@ def has_pending_request_for_thread(channel_id: str, thread_ts: str) -> bool:
         return False
 
 
+def get_hitl_request_status(request_id: str) -> str | None:
+    """DEEP-225 (R-2): returns the current status of a hitl_approvals row WITHOUT pruning,
+    or None when the row was deleted (fully expired). Lets button handlers distinguish a
+    genuinely expired request from one already APPROVED/DENIED/CONSUMED by a live execution."""
+    try:
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT status FROM hitl_approvals WHERE request_id = ?;",
+                (request_id,),
+            ).fetchone()
+            if row:
+                return str(row["status"])
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"[HITL] SQLite get_hitl_request_status failed: {e}")
+    return None
+
+
+def has_live_or_in_flight_hitl_request_for_thread(channel_id: str, thread_ts: str) -> bool:
+    """DEEP-225 (R-2) + Plan 299 (T-2.2): True when the thread has a live unexpired PENDING
+    request OR an unexpired APPROVED/DENIED request with a live paired checkpoint
+    (PENDING/ACTIVE/RESUMING, itself unexpired) whose background execution may still be in
+    flight. Used by Continue Sequence so it never abandons a just-approved unclaimed
+    checkpoint — and so an expired/aborted APPROVED row never locks the thread out forever."""
+    _prune_expired()
+    now = time.time()
+    try:
+        with get_connection() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM hitl_approvals ha
+                WHERE ha.channel_id = ? AND ha.thread_ts = ?
+                  AND ha.expires_at > ?
+                  AND (
+                      ha.status = 'PENDING'
+                      OR (
+                          ha.status IN ('APPROVED', 'DENIED')
+                          AND EXISTS (
+                              SELECT 1 FROM turn_checkpoints tc
+                              WHERE tc.hitl_request_id = ha.request_id
+                                AND tc.status IN ('PENDING', 'ACTIVE', 'RESUMING')
+                                AND tc.expires_at > ?
+                          )
+                      )
+                  )
+                LIMIT 1;
+                """,
+                (channel_id, thread_ts, now, now),
+            ).fetchone()
+            return row is not None
+    except Exception as e:  # noqa: BLE001
+        logger.debug(f"[HITL] SQLite has_live_or_in_flight_hitl_request_for_thread failed: {e}")
+        return False
+
+
 def expire_hitl_request(request_id: str) -> bool:
-    """Immediately invalidates a single PENDING HITL approval request by ID."""
+    """Immediately invalidates a single PENDING or APPROVED HITL approval request by ID.
+
+    Plan 299 (T-2.2, Schema v18): the row transitions to status='DENIED' with
+    expires_at = now - 1.0 (NO 'EXPIRED' status — the Schema v18 CHECK constraint only
+    allows PENDING/APPROVED/DENIED/CONSUMED). Used to close APPROVED rows whose handler
+    aborted early (thread stop, supersession, invalid args, lost claim race)."""
     now = time.time()
     try:
         with get_db_transaction(immediate=True) as conn:
@@ -111,7 +195,7 @@ def expire_hitl_request(request_id: str) -> bool:
                 """
                 UPDATE hitl_approvals
                 SET status = 'DENIED', expires_at = ?
-                WHERE request_id = ? AND status = 'PENDING';
+                WHERE request_id = ? AND status IN ('PENDING', 'APPROVED');
                 """,
                 (now - 1.0, request_id),
             )
@@ -258,14 +342,16 @@ async def approve_hitl_request_async(request_id: str) -> PendingHITLRequest | No
     """DAR-12: off-loop serialized wrapper for approve_hitl_request."""
     from core.database import run_db_write
 
-    return await run_db_write(lambda _conn: approve_hitl_request(request_id))
+    result = await run_db_write(lambda _conn: approve_hitl_request(request_id))
+    return result
 
 
 async def deny_hitl_request_async(request_id: str) -> PendingHITLRequest | None:
     """DAR-12: off-loop serialized wrapper for deny_hitl_request."""
     from core.database import run_db_write
 
-    return await run_db_write(lambda _conn: deny_hitl_request(request_id))
+    result = await run_db_write(lambda _conn: deny_hitl_request(request_id))
+    return result
 
 
 async def consume_tool_approval_async(
@@ -278,9 +364,10 @@ async def consume_tool_approval_async(
     """DAR-12: off-loop serialized wrapper for consume_tool_approval."""
     from core.database import run_db_write
 
-    return await run_db_write(
+    result = await run_db_write(
         lambda _conn: consume_tool_approval(channel_id, thread_ts, fn_name, fn_args, agent_name=agent_name)
     )
+    return result
 
 
 def register_hitl_request(
@@ -354,7 +441,7 @@ async def post_hitl_approval_card(
     agent_display = entity_resolver.get_username(req.agent_name)
     args_str = str(fn_args).replace("```", "'''")[:1000]
     initiator_note = f"\n*Initiator:* <@{req.initiator_user_id}>" if req.initiator_user_id else ""
-    blocks = [
+    blocks: list[dict[str, Any]] = [
         {
             "type": "section",
             "text": {

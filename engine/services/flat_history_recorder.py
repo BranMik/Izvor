@@ -37,6 +37,17 @@ def reset_paths() -> None:
     _configured_flat_histories_dir = None
 
 
+def snapshot_paths() -> Path | None:
+    """Returns the active configured flat histories dir override for later restore_paths()."""
+    return _configured_flat_histories_dir
+
+
+def restore_paths(snapshot: Path | None) -> None:
+    """Restores a snapshot_paths() value exactly (unlike reset_paths(), which drops to defaults)."""
+    global _configured_flat_histories_dir
+    _configured_flat_histories_dir = snapshot
+
+
 def get_flat_histories_dir() -> Path:
     """Resolves the active flat histories directory taking configured paths and IZVOR_HISTORIES_DIR into account."""
     if _configured_flat_histories_dir is not None:
@@ -171,43 +182,57 @@ def record_flat_history(
     initial_prompt: str | None = None,
     messages: list[dict[str, Any]] | None = None,
     force: bool = False,
+    expected_erasure_epoch: int | None = None,
 ) -> Path | None:
     """
     Atomically writes the full conversation history to flat-histories/<prompt10>_<thread_ts10>.md.
     Guarantees 1 thread = 1 file.
-    """
-    try:
-        target_path = get_flat_history_filepath(channel_id, thread_ts, initial_prompt)
-        effective_messages = messages or []
-        content = format_messages_to_markdown(
-            messages=effective_messages,
-            channel_id=channel_id,
-            thread_ts=thread_ts,
-            initial_prompt=initial_prompt,
-        )
 
-        tmp_fd, tmp_path = tempfile.mkstemp(
-            dir=str(target_path.parent),
-            prefix=f"{target_path.stem}_",
-            suffix=".tmp",
-        )
-        try:
-            with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
-                f.write(content)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, target_path)
-            logger.info(
-                f"[FLAT HISTORY] Saved conversation history for {thread_ts} to {target_path}"
+    DEEP-230 (T-2.6): when ``expected_erasure_epoch`` is given, the write runs under the
+    per-thread I/O lock and aborts (writing zero bytes) if a GDPR erasure bumped the epoch
+    after the caller captured it.
+    """
+    from core.thread_locks import get_thread_erasure_epoch, get_thread_io_lock
+
+    try:
+        with get_thread_io_lock(channel_id, thread_ts):
+            if expected_erasure_epoch is not None and get_thread_erasure_epoch(channel_id, thread_ts) != expected_erasure_epoch:
+                logger.warning(
+                    f"[FLAT HISTORY] Skipping write for erased thread {channel_id}:{thread_ts} "
+                    f"(erasure epoch changed)."
+                )
+                return None
+            target_path = get_flat_history_filepath(channel_id, thread_ts, initial_prompt)
+            effective_messages = messages or []
+            content = format_messages_to_markdown(
+                messages=effective_messages,
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                initial_prompt=initial_prompt,
             )
-            return target_path
-        except OSError:
-            if os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
-            raise
+
+            tmp_fd, tmp_path = tempfile.mkstemp(
+                dir=str(target_path.parent),
+                prefix=f"{target_path.stem}_",
+                suffix=".tmp",
+            )
+            try:
+                with os.fdopen(tmp_fd, "w", encoding="utf-8") as f:
+                    f.write(content)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp_path, target_path)
+                logger.info(
+                    f"[FLAT HISTORY] Saved conversation history for {thread_ts} to {target_path}"
+                )
+                return target_path
+            except OSError:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                raise
     except Exception:
         logger.exception(
             f"[FLAT HISTORY] Failed to save flat history for thread {thread_ts}"
@@ -221,8 +246,20 @@ async def async_record_flat_history(
     initial_prompt: str | None = None,
     messages: list[dict[str, Any]] | None = None,
     force: bool = False,
+    expected_erasure_epoch: int | None = None,
 ) -> Path | None:
     """Asynchronous wrapper for record_flat_history."""
+    from core.thread_locks import get_thread_erasure_epoch
+
+    # DEEP-230 (R-4): capture the erasure epoch BEFORE hopping to the worker thread, so the
+    # epoch-guarded write inside record_flat_history is protected even when the caller did
+    # not supply an explicit expected_erasure_epoch — otherwise a concurrent GDPR erasure
+    # bumping the epoch after the hop would go unnoticed and the .md file would be re-created.
+    epoch = (
+        expected_erasure_epoch
+        if expected_erasure_epoch is not None
+        else get_thread_erasure_epoch(channel_id, thread_ts)
+    )
     return await asyncio.to_thread(
         record_flat_history,
         channel_id=channel_id,
@@ -230,4 +267,5 @@ async def async_record_flat_history(
         initial_prompt=initial_prompt,
         messages=messages,
         force=force,
+        expected_erasure_epoch=epoch,
     )

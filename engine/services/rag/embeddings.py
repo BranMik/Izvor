@@ -1,5 +1,6 @@
 import inspect
 import logging
+from collections.abc import Awaitable
 from typing import Any
 
 from .config import EMBEDDING_BATCH_SIZE, EMBEDDING_MODEL, get_rag_setting
@@ -22,6 +23,11 @@ class EmbeddingService:
     @classmethod
     def reset_embeddings_fn(cls) -> None:
         cls._get_embeddings_override = None
+
+    @classmethod
+    def get_embeddings_fn(cls) -> Any:
+        """Returns the currently configured embeddings override callable (or None)."""
+        return cls._get_embeddings_override
 
     def __init__(self, model: str | None = None, embed_func: Any = None) -> None:
         self._custom_model = model
@@ -48,7 +54,7 @@ class EmbeddingService:
         Embeds a list of texts in batches and returns list of embedding float vectors.
         """
         if self._embed_func is None and EmbeddingService._get_embeddings_override is not None:
-            res = EmbeddingService._get_embeddings_override(texts)
+            res: list[list[float]] | Awaitable[list[list[float]]] = EmbeddingService._get_embeddings_override(texts)
             if inspect.isawaitable(res):
                 return await res
             return res

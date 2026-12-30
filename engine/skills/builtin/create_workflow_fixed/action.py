@@ -253,6 +253,8 @@ async def run(ctx: Any, params: dict[str, Any] | None = None) -> dict[str, Any]:
     tsm.clear_workflow_snapshot(channel_id, thread_ts)
     tsm.clear_remaining_agents(channel_id, thread_ts)
     tsm.clear_round_sequence(channel_id, thread_ts)
+    # DEEP-227 (T-3.1): creating+activating a fixed workflow resets thread topology -> drop any resumable /stop snapshot
+    tsm.clear_stop_snapshot(channel_id, thread_ts)
 
     # Audit event
     try:

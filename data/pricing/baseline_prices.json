@@ -1,7 +1,7 @@
 {
   "gemini/gemini-4-carbon": {
-    "input_price_per_1m": 2.00,
-    "output_price_per_1m": 10.00,
+    "input_price_per_1m": 4.00,
+    "output_price_per_1m": 20.00,
     "currency": "USD",
     "source": "Google AI Documentation",
     "source_url": "https://ai.google.dev/pricing"
@@ -13,16 +13,9 @@
     "source": "Google AI Documentation",
     "source_url": "https://ai.google.dev/pricing"
   },
-  "gemini/gemini-4-hydrogen": {
+  "gemini/gemini-helium": {
     "input_price_per_1m": 1.50,
     "output_price_per_1m": 7.50,
-    "currency": "USD",
-    "source": "Google AI Documentation",
-    "source_url": "https://ai.google.dev/pricing"
-  },
-  "gemini/gemini-4-argon": {
-    "input_price_per_1m": 2.00,
-    "output_price_per_1m": 10.00,
     "currency": "USD",
     "source": "Google AI Documentation",
     "source_url": "https://ai.google.dev/pricing"
@@ -34,7 +27,7 @@
     "source": "Google AI Documentation",
     "source_url": "https://ai.google.dev/pricing"
   },
-  "openai/gpt-6.2-astra": {
+  "openai/gpt-6.3-astra": {
     "input_price_per_1m": 8.00,
     "output_price_per_1m": 40.00,
     "currency": "USD",
@@ -69,14 +62,14 @@
     "source": "Anthropic Pricing",
     "source_url": "https://www.anthropic.com/pricing"
   },
-  "anthropic/claude-opus-5-5": {
+  "anthropic/claude-opus-5-6": {
     "input_price_per_1m": 4.00,
     "output_price_per_1m": 20.00,
     "currency": "USD",
     "source": "Anthropic Pricing",
     "source_url": "https://www.anthropic.com/pricing"
   },
-  "anthropic/claude-sonnet-5-5": {
+  "anthropic/claude-sonnet-5-6": {
     "input_price_per_1m": 2.00,
     "output_price_per_1m": 10.00,
     "currency": "USD",
@@ -237,7 +230,7 @@
     "source": "OpenRouter Pricing",
     "source_url": "https://openrouter.ai/models"
   },
-  "openrouter/openai/gpt-6.2-astra": {
+  "openrouter/openai/gpt-6.3-astra": {
     "input_price_per_1m": 8.00,
     "output_price_per_1m": 40.00,
     "currency": "USD",
@@ -258,14 +251,14 @@
     "source": "OpenRouter Pricing",
     "source_url": "https://openrouter.ai/models"
   },
-  "openrouter/anthropic/claude-opus-5.5": {
+  "openrouter/anthropic/claude-opus-5.6": {
     "input_price_per_1m": 4.00,
     "output_price_per_1m": 20.00,
     "currency": "USD",
     "source": "OpenRouter Pricing",
     "source_url": "https://openrouter.ai/models"
   },
-  "openrouter/google/gemini-4-hydrogen": {
+  "openrouter/google/gemini-helium": {
     "input_price_per_1m": 1.50,
     "output_price_per_1m": 7.50,
     "currency": "USD",

@@ -123,13 +123,13 @@ def get_initial_agents(channel_id: str | None = None, thread_ts: str | None = No
     Returns list of agents that should participate in the discussion flow based on active orchestration mode.
     """
     wf_snap = thread_state_manager.get_workflow_snapshot(channel_id, thread_ts) if channel_id and thread_ts else None
-    mode = wf_snap.get("mode") if wf_snap else settings_manager.get_orchestration_mode()
+    mode = (wf_snap.get("mode") if wf_snap else None) or settings_manager.get_orchestration_mode()
     agents = settings_manager.agents_config or AGENTS_CONFIG
     enabled_set = settings_manager.get_enabled_agents()
     enabled = [k for k in agents if k in enabled_set]
 
-    sandwich_cfg = wf_snap.get("sandwich_config") if wf_snap else settings_manager.get_sandwich_config()
-    fixed_cfg = wf_snap.get("fixed_config") if wf_snap else settings_manager.get_fixed_config()
+    sandwich_cfg = (wf_snap.get("sandwich_config") if wf_snap else settings_manager.get_sandwich_config()) or {}
+    fixed_cfg = (wf_snap.get("fixed_config") if wf_snap else settings_manager.get_fixed_config()) or {}
     orchestrator = SandwichOrchestrator(
         mode=mode,
         start_chain=sandwich_cfg.get("start_chain", []),
@@ -137,7 +137,8 @@ def get_initial_agents(channel_id: str | None = None, thread_ts: str | None = No
         fixed_chain=fixed_cfg.get("chain", []),
         agents_map=agents,
     )
-    return orchestrator.build_initial_sequence(enabled)
+    sequence: list[str] = orchestrator.build_initial_sequence(enabled)
+    return sequence
 
 
 def parse_agent_and_prompt(
@@ -225,7 +226,8 @@ def _strip_all_nominations_except_last_canonical(
     """Strips inline/lead-in nomination tags and ensures only one canonical trailing tag remains."""
     cleaned = strip_all_nominations(text)
     if not cleaned:
-        return format_nomination(target_agent_key)
+        nomination: str = format_nomination(target_agent_key)
+        return nomination
     return f"{cleaned}\n\n{format_nomination(target_agent_key)}"
 
 
@@ -240,7 +242,8 @@ def enforce_valid_nomination(
 ) -> str:
     """Ensures that the agent's response nominates a valid agent according to panel flow rules."""
     if force_termination:
-        return strip_all_nominations(text)
+        stripped: str = strip_all_nominations(text)
+        return stripped
 
     retries_list = list(pending_retries or [])
     canon_current = _canonical_agent_key(current_agent_key)
@@ -309,7 +312,8 @@ def enforce_valid_nomination(
             return _strip_all_nominations_except_last_canonical(text, valid_nomination)
 
         if not candidate_pool:
-            return strip_all_nominations(text)
+            stripped = strip_all_nominations(text)
+            return stripped
 
         fallback_agent = _canonical_agent_key(candidate_pool[0]) or candidate_pool[0]
         if agent_tag_matches:
@@ -350,7 +354,8 @@ def enforce_valid_nomination(
             )
         return _strip_all_nominations_except_last_canonical(text, fallback_retry)
 
-    return strip_all_nominations(text)
+    stripped = strip_all_nominations(text)
+    return stripped
 
 
 set_initial_agents_provider(get_initial_agents)

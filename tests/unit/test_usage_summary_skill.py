@@ -552,7 +552,7 @@ def test_migration_latest_and_testing_ledger_isolation(tmp_path):
     try:
         with db_manager.get_connection() as conn:
             ver = conn.execute("PRAGMA user_version;").fetchone()[0]
-            assert ver == MIGRATIONS[-1][0] == 16
+            assert ver == MIGRATIONS[-1][0] == 18  # plan 295 T-2.3 adds migration 18 (isolated_branch)
             tbl = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'test_spend_ledger';"
             ).fetchone()

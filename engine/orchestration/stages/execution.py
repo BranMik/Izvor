@@ -30,6 +30,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Maximum time stage_execute_llm waits for an already-dispatched intermediate status
+# post to return its Slack ts before cancelling it (Plan 304: in-flight post settle).
+INTERMEDIATE_POST_SETTLE_TIMEOUT_SECONDS: float = 5.0
+
 
 def should_allow_immediate_503_retry(ctx: TurnContext, *, already_503_errored: bool) -> bool:
     """True when a 502/503 should retry immediately instead of rotating to another speaker.
@@ -231,11 +235,19 @@ class ExecutionStage:
         intermediate_delay_secs = getattr(self._deps, "intermediate_delay_secs", None)
         if intermediate_delay_secs is None:
             intermediate_delay_secs = TOOL_INTERMEDIATE_UPDATE_DELAY_SECONDS
+        settle_timeout_secs = getattr(self._deps, "intermediate_post_settle_timeout_secs", None)
+        if settle_timeout_secs is None:
+            settle_timeout_secs = INTERMEDIATE_POST_SETTLE_TIMEOUT_SECONDS
 
         username = ctx.agent_cfg.get("username", ctx.agent_key) if ctx.agent_cfg else ctx.agent_key
         resolved_icon = ctx.icon_url or (ctx.agent_cfg.get("icon_url") if ctx.agent_cfg else None)
         current_status_tool_calls: list[Any] | None = None
         last_status_text: str | None = None
+        # Plan 304 race-state flags for the in-flight intermediate status post:
+        post_started = False  # flipped synchronously immediately before entering post_agent_turn
+        stage_exiting = False  # set when settling begins; blocks late timer wakeups / mid-exit updates
+        delay_settled = False  # makes _settle_delay_task() idempotent across checkpoint hook and finally
+        superseded_exit = False  # defers superseded cleanup until after the post has settled
 
         async def _update_intermediate_status_if_active(tool_calls_for_status: list[Any] | None) -> None:
             nonlocal last_status_text
@@ -265,10 +277,10 @@ class ExecutionStage:
                 logger.debug(f"[ROUTER] Failed to update intermediate status in-place: {e}")
 
         async def _delayed_intermediate_post() -> None:
-            nonlocal last_status_text
+            nonlocal last_status_text, post_started
             try:
                 await asyncio.sleep(intermediate_delay_secs)
-                if not ctx.is_superseded() and not ctx.intermediate_msg_ts:
+                if not stage_exiting and not ctx.is_superseded() and not ctx.intermediate_msg_ts:
                     status_text = _build_tool_status_text(username, current_status_tool_calls or [])
                     last_status_text = status_text
                     ws_adapter = getattr(self._deps, "workspace_adapter", None)
@@ -278,6 +290,10 @@ class ExecutionStage:
                     logger.info(
                         f"[ROUTER] Turn delay reached ({intermediate_delay_secs}s). Posting intermediate status for {username}."
                     )
+                    # Zero awaits between this flag and entering post_agent_turn: once the
+                    # HTTP dispatch begins, the stage must settle the task instead of cancelling
+                    # it, otherwise the Slack ts is dropped and the placeholder is stranded.
+                    post_started = True
                     res = await ws_adapter.post_agent_turn(
                         channel_id=ctx.input.channel_id,
                         thread_ts=ctx.input.thread_ts,
@@ -287,6 +303,10 @@ class ExecutionStage:
                     )
                     if isinstance(res, dict) and res.get("ts"):
                         ctx.intermediate_msg_ts = res["ts"]
+                        # A tool-status update that arrived while the post was in flight is
+                        # applied immediately now that the ts is known.
+                        if current_status_tool_calls and not stage_exiting and not ctx.is_superseded():
+                            await _update_intermediate_status_if_active(current_status_tool_calls)
             except asyncio.CancelledError:
                 # DA-307: never swallow cancellation inside the delay task — re-raise so the
                 # task ends in a true cancelled state (structured concurrency). The single
@@ -317,6 +337,47 @@ class ExecutionStage:
             except Exception as upd_err:  # noqa: BLE001
                 logger.debug(f"[ROUTER] Failed cleaning intermediate message on supersession: {upd_err}")
 
+        async def _settle_delay_task() -> None:
+            """Settles the delayed intermediate-post task before the stage exits or a checkpoint saves.
+
+            Plan 304: if the Slack post is already in flight (post_started), wait for it to
+            return its ts (bounded by settle_timeout_secs) instead of cancelling it, so
+            ctx.intermediate_msg_ts is never dropped mid-dispatch. If the post has not started,
+            cancel exactly like the legacy fast-turn path (DA-307 structured concurrency).
+            """
+            nonlocal stage_exiting, delay_settled
+            stage_exiting = True
+            if delay_settled:
+                return
+            delay_settled = True
+            if delay_task.done():
+                with contextlib.suppress(asyncio.CancelledError):
+                    await delay_task
+                return
+            if not post_started:
+                delay_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await delay_task
+                return
+            try:
+                await asyncio.wait_for(asyncio.shield(delay_task), timeout=settle_timeout_secs)
+            except TimeoutError:
+                logger.warning(
+                    f"[ROUTER] Intermediate status post for {username} did not settle within "
+                    f"{settle_timeout_secs}s; cancelling the in-flight post."
+                )
+                if not delay_task.done():
+                    delay_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await delay_task
+            except asyncio.CancelledError:
+                # Secondary external cancellation while settling: cancel the post, then re-raise.
+                if not delay_task.done():
+                    delay_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await delay_task
+                raise
+
         delay_task = asyncio.create_task(_delayed_intermediate_post())
 
         try:
@@ -332,7 +393,7 @@ class ExecutionStage:
             )
 
             if response is None and ctx.is_superseded():
-                await _cleanup_intermediate_on_superseded()
+                superseded_exit = True
                 return {"ok": False, "cancelled": True, "reason": "superseded"}
 
             ctx.add_usage(response)
@@ -341,7 +402,7 @@ class ExecutionStage:
 
             if ctx.is_superseded():
                 logger.info(f"[ROUTER] Thread {ctx.thread_key} turn was superseded after LLM call. Aborting.")
-                await _cleanup_intermediate_on_superseded()
+                superseded_exit = True
                 return {"ok": False, "cancelled": True, "reason": "superseded"}
 
             if not (hasattr(response, "choices") and response.choices):
@@ -366,19 +427,21 @@ class ExecutionStage:
                 initial_response_message=response_message,
                 allow_503_immediate=allow_503_immediate,
                 on_status_update=_update_intermediate_status_if_active,
+                on_before_checkpoint=_settle_delay_task,
             )
             if (
                 isinstance(tool_loop_res, dict)
                 and tool_loop_res.get("cancelled")
                 and tool_loop_res.get("reason") == "superseded"
             ):
-                await _cleanup_intermediate_on_superseded()
+                superseded_exit = True
             return tool_loop_res
         finally:
-            if not delay_task.done():
-                delay_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await delay_task
+            # Plan 304: settle the in-flight intermediate post BEFORE any superseded cleanup
+            # so the Slack ts is captured and the placeholder is updated, never stranded.
+            await _settle_delay_task()
+            if superseded_exit:
+                await _cleanup_intermediate_on_superseded()
 
     async def execute_tool_loop(
         self,
@@ -391,6 +454,7 @@ class ExecutionStage:
         initial_response_message: Any | None = None,
         allow_503_immediate: bool = False,
         on_status_update: Any = None,
+        on_before_checkpoint: Any = None,
     ) -> dict[str, Any] | None:
         """Delegates Stage-4 and checkpoint-resumed tool execution loops to ToolLoopRunner."""
         return await self.tool_loop_runner.run(
@@ -402,4 +466,5 @@ class ExecutionStage:
             initial_response_message=initial_response_message,
             allow_503_immediate=allow_503_immediate,
             on_status_update=on_status_update,
+            on_before_checkpoint=on_before_checkpoint,
         )

@@ -14,7 +14,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from agents import record_thread_tokens
@@ -27,7 +27,7 @@ __all__ = [
     "TurnPipeline",
     "apply_agent_model_fallback",
 ]
-from core.models import ActionDirective, MediaAttachment
+from core.models import ActionDirective, MediaAttachment, OrchestrationMode
 from core.registry import active_thread_scope
 from orchestration.protocols import (
     PipelineDeps,
@@ -40,6 +40,7 @@ from orchestration.stages import (
     ValidationStage,
 )
 from orchestration.stages.execution import should_allow_immediate_503_retry
+from orchestration.stages.turn_finalizer import strip_tool_bound_thinking_blocks
 from orchestration.thread_state import thread_state_manager
 
 logger = logging.getLogger(__name__)
@@ -136,7 +137,7 @@ class TurnContext:
     thread_key: tuple[str, str]
     start_time: float
     my_generation: int
-    current_task: asyncio.Task | None
+    current_task: asyncio.Task[Any] | None
 
     # Directives & Skills
     actions: list[ActionDirective]
@@ -167,6 +168,7 @@ class TurnContext:
     next_designated_agent: str | None
     target_agent_override: str | None
     has_sibling_pauses: bool  # DA1-08: another scatter-gather branch is still paused on a checkpoint
+    resumed_from_stop: bool  # Plan 293: turn resumed from a persisted /stop snapshot via /continue or /resume
 
     # LLM & Conversation Context
     effective_history: list[dict[str, Any]]
@@ -181,7 +183,7 @@ class TurnContext:
 
     # Observability & Evidence
     episodic_summary: str | None
-    shared_round_evidence: str
+    shared_round_evidence: str | None
     shared_evidence_source_agents: list[str]
     authorized_skills: list[str]
     token_recorder: Any
@@ -260,7 +262,7 @@ class TurnContext:
         self.thread_key = (self.input.channel_id, self.input.thread_ts)
         self.start_time = self.input.start_time
         self.my_generation = self.input.my_generation
-        self.current_task: asyncio.Task | None = kwargs.get("current_task")
+        self.current_task: asyncio.Task[Any] | None = kwargs.get("current_task")
 
         # Directives & Skills
         self.actions: list[ActionDirective] = list(kwargs.get("actions", []))
@@ -295,6 +297,7 @@ class TurnContext:
         self.next_designated_agent: str | None = kwargs.get("next_designated_agent")
         self.target_agent_override: str | None = kwargs.get("target_agent_override", self.input.target_agent_override)
         self.has_sibling_pauses: bool = bool(kwargs.get("has_sibling_pauses", False))
+        self.resumed_from_stop: bool = bool(kwargs.get("resumed_from_stop", False))
 
         # LLM & Conversation Context
         self.effective_history: list[dict[str, Any]] = list(kwargs.get("effective_history", []))
@@ -312,7 +315,7 @@ class TurnContext:
         # Explicitly declared typed fields previously monkeypatched (C13)
         self.icon_url: str | None = kwargs.get("icon_url", self.input.icon_url)
         self.episodic_summary: str | None = kwargs.get("episodic_summary")
-        self.shared_round_evidence: str = kwargs.get("shared_round_evidence", "")
+        self.shared_round_evidence: str | None = kwargs.get("shared_round_evidence", "")
         self.shared_evidence_source_agents: list[str] = list(kwargs.get("shared_evidence_source_agents", []))
         self.authorized_skills: list[str] = list(kwargs.get("authorized_skills", []))
         self.token_recorder: Any = kwargs.get("token_recorder")
@@ -332,7 +335,7 @@ class TurnContext:
             self.current_task and self.current_task.cancelled()
         )
 
-    def add_usage(self, resp: Any):
+    def add_usage(self, resp: Any) -> None:
         """Accumulates prompt and completion token counts and records per-call usage delta."""
         if not resp:
             return
@@ -472,7 +475,7 @@ class TurnPipeline:
         self.deps = dataclasses.replace(self.deps, workspace_adapter=value)
         self._propagate_deps()
 
-    async def _sleep(self, seconds: float):
+    async def _sleep(self, seconds: float) -> None:
         """Asynchronous sleep respecting injected sleep_fn."""
         if seconds > 0:
             sleep_func = self.deps.sleep_fn or asyncio.sleep
@@ -518,6 +521,11 @@ class TurnPipeline:
                 )
             if halt:
                 return halt
+
+            # Plan 293: track the in-flight speaker so a user /stop captures it first in the
+            # resumable stop_snapshot (pop_in_flight_agents runs before cancel_active_task).
+            if ctx.agent_key:
+                thread_state_manager.mark_agent_in_flight(ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key)
 
             # DA1-10 (DEEP-214): a bot-triggered retry of an agent that still has an unexpired
             # ACTIVE checkpoint (e.g. after a 429/503 released claim) resumes directly from the
@@ -597,6 +605,19 @@ class TurnPipeline:
             # Stage 5: Format response, enforce nominations, post to Slack, and audit
             t0 = time.time()
             slack_res = await self.post_record_stage.stage_post_and_record(ctx)
+            # Plan 293: a turn that posted cleanly is no longer in flight; an isolated scatter
+            # branch that completed is excluded from any later /stop snapshot re-queue.
+            if (
+                isinstance(slack_res, dict)
+                and not slack_res.get("cancelled")
+                and not slack_res.get("halted")
+                and not slack_res.get("waiting_hitl")
+            ):
+                thread_state_manager.clear_agent_in_flight(ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key)
+                if ctx.input.isolated_branch:
+                    thread_state_manager.mark_scatter_agent_completed(
+                        ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key
+                    )
             record_turn_trace(
                 session_id=getattr(ctx, "session_id", f"{ctx.input.channel_id}:{ctx.input.thread_ts}"),
                 channel_id=ctx.input.channel_id,
@@ -648,6 +669,9 @@ class TurnPipeline:
         except Exception as e:  # noqa: BLE001 - Pipeline error boundary catches unexpected stage errors and delegates to handle_error
             return await self.post_record_stage.handle_error(ctx, e)
         finally:
+            # Plan 293: defensive in-flight cleanup on every exit path (on /stop the agent was
+            # already captured by pop_in_flight_agents before cancel_active_task, so this is a no-op).
+            thread_state_manager.clear_agent_in_flight(ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key)
             if (
                 ctx.current_task
                 and thread_state_manager.get_active_task(ctx.input.channel_id, ctx.input.thread_ts) == ctx.current_task
@@ -806,11 +830,29 @@ class TurnPipeline:
                 user_id=effective_user_id,
                 is_bot_trigger=True,
                 in_memory_history=list(chk.accumulated_history or []),
+                # DEEP-224 (T-2.3, schema v18): scatter branches resume as isolated branches
+                # so PostRecordStage never appends nomination tags to scatter specialists.
+                isolated_branch=bool(getattr(chk, "isolated_branch", False)),
             )
+            # R-1 (DEEP-224 follow-up): a resumed final Gather (end_chain) turn of a
+            # SCATTER_GATHER workflow must defer the round decrement — the scatter-gather
+            # driver owns the single-authority decrement — otherwise PostRecordStage resets
+            # remaining_agents = round_seq prematurely and Round N+1's opener is scattered
+            # concurrently with the specialists. Plan 299 (T-2.1): the defer is applied BELOW,
+            # after ctx.remaining/active_rounds are read, and only when further turns remain.
+            _resume_wf_snap = thread_state_manager.get_workflow_snapshot(chk.channel_id, chk.thread_ts)
+            _resume_mode = _resume_wf_snap.get("mode") if _resume_wf_snap else settings_manager.get_orchestration_mode()
+            _resume_sandwich = (
+                _resume_wf_snap.get("sandwich_config") if _resume_wf_snap else settings_manager.get_sandwich_config()
+            )
+            _resume_end_chain = (_resume_sandwich or {}).get("end_chain", [])
             ctx.my_generation = thread_state_manager.get_generation(ctx.input.channel_id, ctx.input.thread_ts)
             ctx.current_task = asyncio.current_task()
             ctx.session_id = chk.session_id
             ctx.agent_key = chk.agent_key
+            # Plan 293: mirror in-flight tracking for checkpoint resumes so a /stop during a
+            # resumed HITL/circuit-breaker turn still captures the speaker first.
+            thread_state_manager.mark_agent_in_flight(chk.channel_id, chk.thread_ts, chk.agent_key)
             ctx.messages = list(chk.messages or [])
             ctx.turn_token_mapping = dict(chk.token_mapping or {})
             ctx.output.skills_used = list(chk.skills_used or [])
@@ -845,6 +887,16 @@ class TurnPipeline:
             ctx.full_history = list(chk.accumulated_history or [])
 
             active_rounds = thread_state_manager.get_rounds(ctx.input.channel_id, ctx.input.thread_ts)
+            # Plan 299 (T-2.1): defer the round decrement ONLY when the resumed Gather turn
+            # is not the final turn of the final round — otherwise PostRecordStage skips
+            # clear_rounds()/clear_round_execution_state() forever, leaving status='active'
+            # with rounds=1 and ephemeral round state permanently uncleaned.
+            if (
+                _resume_mode in (OrchestrationMode.SCATTER_GATHER, "scatter_gather")
+                and chk.agent_key in _resume_end_chain
+                and (bool(ctx.remaining) or active_rounds > 1)
+            ):
+                ctx.input = replace(ctx.input, defer_round_decrement=True)
             pending_retries = thread_state_manager.get_retry_queue(ctx.input.channel_id, ctx.input.thread_ts)
             ctx.force_termination = bool(
                 (
@@ -855,13 +907,13 @@ class TurnPipeline:
                 or thread_state_manager.is_stopped(ctx.input.channel_id, ctx.input.thread_ts)
             )
             wf_snap = thread_state_manager.get_workflow_snapshot(ctx.input.channel_id, ctx.input.thread_ts)
-            mode = wf_snap.get("mode") if wf_snap else settings_manager.get_orchestration_mode()
+            mode = (wf_snap.get("mode") if wf_snap else None) or settings_manager.get_orchestration_mode()
             ctx.next_designated_agent = None
             ctx.eligible_remaining_agents = list(ctx.remaining)
             if not ctx.force_termination and ctx.remaining:
                 standby_set = {k for k in (get_challenger_agent(), get_arbitrator_agent()) if k}
-                sandwich_cfg = wf_snap.get("sandwich_config") if wf_snap else settings_manager.get_sandwich_config()
-                fixed_cfg = wf_snap.get("fixed_config") if wf_snap else settings_manager.get_fixed_config()
+                sandwich_cfg = (wf_snap.get("sandwich_config") if wf_snap else settings_manager.get_sandwich_config()) or {}
+                fixed_cfg = (wf_snap.get("fixed_config") if wf_snap else settings_manager.get_fixed_config()) or {}
                 orchestrator = SandwichOrchestrator(
                     mode=mode,
                     start_chain=sandwich_cfg.get("start_chain", []),
@@ -916,7 +968,56 @@ class TurnPipeline:
             )
             ctx.authorized_skills = filtered if isinstance(filtered, list) else all_candidate_skills
 
-            active_tools = list(chk.active_tools or [])
+            # DEEP-325 (T-3.6): filter the checkpoint's persisted active_tools against the live
+            # authorized skill set so revoked/expired thread-skill tools are not re-advertised
+            # to the LLM on resume. get_permitted_tools_for_principal already includes global
+            # control-plane tools; load_skill stays available whenever the agent has skills.
+            from core.domain import ToolPrincipal
+            from skills.policy import get_permitted_tools_for_principal
+
+            permitted_names = get_permitted_tools_for_principal(
+                ToolPrincipal(kind="agent", id=ctx.agent_key),
+                ctx.authorized_skills,
+                skill_registry=skill_registry,
+            )
+            if ctx.authorized_skills:
+                permitted_names = set(permitted_names) | {"load_skill"}
+            # Plan 299 (T-3.3): get_permitted_tools_for_principal only collects CACHED MCP
+            # tool names, so a cold discovery cache (post-restart / skill_registry.reload)
+            # would strip legitimately authorized mcp__<server>__<tool> schemas on resume.
+            # Retain any tool whose server is still authorized via ctx.authorized_skills;
+            # revoked/expired MCP skills are still stripped (server not in the set).
+            authorized_mcp_servers = {
+                s_def.mcp_server
+                for s_name in (ctx.authorized_skills or [])
+                if (s_def := skill_registry.get(s_name)) and getattr(s_def, "mcp_server", "")
+            }
+            from services.mcp.schema_translator import parse_mcp_tool_name
+
+            def _is_retained_checkpoint_tool(t: Any) -> bool:
+                # R3-5 / T-3.6: a malformed entry with {"function": None} must not raise
+                # AttributeError on .get("name"); require both t and t["function"] to be dicts.
+                if not (isinstance(t, dict) and isinstance(t.get("function"), dict)):
+                    return False
+                fn_name = t["function"].get("name")
+                if fn_name in permitted_names:
+                    return True
+                parsed = parse_mcp_tool_name(fn_name) if isinstance(fn_name, str) else None
+                return bool(parsed and parsed[0] in authorized_mcp_servers)
+
+            active_tools = [t for t in (chk.active_tools or []) if _is_retained_checkpoint_tool(t)]
+            if len(active_tools) != len(chk.active_tools or []):
+                # Revoked/expired tools were stripped from the resumed tools list; providers
+                # that bind signed thinking blocks to the tools list would reject the resumed
+                # request, so strip them from the restored messages. When the tool list is
+                # unchanged (standard HITL resume), thinking blocks stay byte-for-byte intact.
+                stripped = strip_tool_bound_thinking_blocks(ctx.messages)
+                if stripped > 0:
+                    logger.debug(
+                        f"[CHECKPOINT] Stripped tool-bound thinking blocks from {stripped} assistant "
+                        f"message(s) on resume of '{chk.checkpoint_id}' after filtering "
+                        f"{len(chk.active_tools or []) - len(active_tools)} revoked/expired tool schema(s)."
+                    )
 
             pending_tool = chk.pending_tool_call
             if tool_result is not None and pending_tool:
@@ -1006,6 +1107,18 @@ class TurnPipeline:
             ctx.has_sibling_pauses = bool(sibling_checkpoints)
 
             slack_res = await self.post_record_stage.stage_post_and_record(ctx)
+            # Plan 293: mirror the in-flight clear / scatter-completed marking from _run_in_scope.
+            if (
+                isinstance(slack_res, dict)
+                and not slack_res.get("cancelled")
+                and not slack_res.get("halted")
+                and not slack_res.get("waiting_hitl")
+            ):
+                thread_state_manager.clear_agent_in_flight(ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key)
+                if ctx.input.isolated_branch:
+                    thread_state_manager.mark_scatter_agent_completed(
+                        ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key
+                    )
             # Revisor barrier first, ephemeral-state cleanup afterwards (same ordering as run()).
             try:
                 await self._execute_revisor_barrier(ctx, slack_res)
@@ -1055,6 +1168,10 @@ class TurnPipeline:
                 return result
             turn_checkpoint_store.mark_failed_resume(chk.checkpoint_id)
             raise
+        finally:
+            # Plan 293: defensive in-flight cleanup on every checkpoint-resume exit path.
+            if ctx is not None:
+                thread_state_manager.clear_agent_in_flight(chk.channel_id, chk.thread_ts, chk.agent_key)
 
     async def _run_claim_heartbeat(self, checkpoint_id: str, interval_secs: float = 60.0) -> None:
         """DA1-11 (DEEP-217): periodically refreshes claimed_at on a RESUMING checkpoint."""

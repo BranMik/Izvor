@@ -1,8 +1,10 @@
 import asyncio
+import json
 import logging
 import os
 import threading
 import time
+from collections.abc import Callable
 from typing import Any
 
 from core.database import get_connection, get_db_transaction
@@ -13,9 +15,20 @@ from orchestration.state import (
     ThreadContextStore,
     TurnRetryStateStore,
 )
+from orchestration.state.context_store import _safe_json
 from orchestration.state.discussion_store import is_workflow_override
 
 logger = logging.getLogger(__name__)
+
+
+def _loads_json(raw: Any) -> Any:
+    """Best-effort json.loads for TEXT columns; returns None on missing/invalid JSON."""
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None
 
 
 class ThreadStateManager:
@@ -24,7 +37,7 @@ class ThreadStateManager:
     Decomposed into cohesive domain stores:
     - self.discussion: DiscussionStateStore (tasks, remaining agents, custom flows, stop requests)
     - self.retry: TurnRetryStateStore (rate-limit retries, 503 error backoff, generations)
-    - self.context: ThreadContextStore (history limits, word limits, locked languages, file context)
+    - self.context: ThreadContextStore (history limits, word limits, active thread language, file context)
     - self.evidence: RoundEvidenceStore (shared read-only tool results per round)
     """
 
@@ -62,7 +75,7 @@ class ThreadStateManager:
 
         self._max_tracked_threads_override: int | None = None
         self._ttl_seconds_override: float | None = None
-        self._task_dispatcher_override: Any = None
+        self._task_dispatcher_override: Callable[[str, str, Any], None] | None = None
 
     def configure_capacity(
         self,
@@ -76,7 +89,7 @@ class ThreadStateManager:
         self._max_tracked_threads_override = None
         self._ttl_seconds_override = None
 
-    def configure_task_dispatcher(self, fn: Any) -> None:
+    def configure_task_dispatcher(self, fn: Callable[[str, str, Any], None]) -> None:
         self._task_dispatcher_override = fn
 
     def reset_task_dispatcher(self) -> None:
@@ -104,17 +117,18 @@ class ThreadStateManager:
             if len(self.thread_last_activity) <= self.max_tracked_threads:
                 return
             # DA1-09 (DEEP-213): snapshot candidates under the lock, then evict outside it so
-            # cleanup_thread (which takes SQLite locks) can never invert lock order.
+            # lock order stays consistent.
             sorted_threads = sorted(self.thread_last_activity.items(), key=lambda item: item[1])
         for (c_id, t_ts), _ in sorted_threads:
             with self._activity_lock:
                 if len(self.thread_last_activity) <= self.max_tracked_threads:
                     break
             # DA1-09 (DEEP-213): never evict a thread protected by a live task, paused status,
-            # active checkpoint, or pending HITL request.
-            if self.is_eviction_protected(c_id, t_ts):
+            # active checkpoint, or pending HITL request. Plan 305: LRU eviction is strictly
+            # in-memory — SQLite rows are never deleted here.
+            if self._has_active_runtime_protection(c_id, t_ts):
                 continue
-            self.cleanup_thread(c_id, t_ts)
+            self.evict_in_memory_thread(c_id, t_ts)
 
     def _touch(self, channel_id: str, thread_ts: str, sync_db: bool = False) -> None:
         now = time.time()
@@ -271,6 +285,8 @@ class ThreadStateManager:
         self.clear_remaining_agents(channel_id, thread_ts)
         self.clear_round_sequence(channel_id, thread_ts)
         self.clear_skill_priority_tiers(channel_id, thread_ts)
+        # Plan 293 invariant 4: revoke_all must never leave a resumable stop_snapshot behind.
+        self.clear_stop_snapshot(channel_id, thread_ts)
 
     def is_workflow_override(self, channel_id: str, thread_ts: str) -> bool:
         """Returns True if the thread has an explicit admin-set thread_override workflow snapshot."""
@@ -365,17 +381,17 @@ class ThreadStateManager:
     def clear_remaining_agents(self, channel_id: str, thread_ts: str) -> None:
         self.discussion.clear_remaining_agents(channel_id, thread_ts)
 
-    def get_active_task(self, channel_id: str, thread_ts: str) -> asyncio.Task | None:
+    def get_active_task(self, channel_id: str, thread_ts: str) -> asyncio.Task[Any] | None:
         return self.discussion.get_active_task(channel_id, thread_ts)
 
-    def set_active_task(self, channel_id: str, thread_ts: str, task: asyncio.Task) -> None:
+    def set_active_task(self, channel_id: str, thread_ts: str, task: asyncio.Task[Any]) -> None:
         self._touch(channel_id, thread_ts)
         self.discussion.set_active_task(channel_id, thread_ts, task)
 
-    def pop_active_task(self, channel_id: str, thread_ts: str) -> asyncio.Task | None:
+    def pop_active_task(self, channel_id: str, thread_ts: str) -> asyncio.Task[Any] | None:
         return self.discussion.pop_active_task(channel_id, thread_ts)
 
-    def clear_active_task(self, channel_id: str, thread_ts: str, task: asyncio.Task | None = None) -> None:
+    def clear_active_task(self, channel_id: str, thread_ts: str, task: asyncio.Task[Any] | None = None) -> None:
         self.discussion.clear_active_task(channel_id, thread_ts, task)
 
     def dispatch_discussion_task(self, channel_id: str, thread_ts: str, coro: Any) -> None:
@@ -500,9 +516,10 @@ class ThreadStateManager:
         from core.database import run_db_write
 
         self._touch(channel_id, thread_ts, sync_db=False)
-        return await run_db_write(
+        result = await run_db_write(
             lambda _conn: self.discussion.record_user_event_ts_if_newer(channel_id, thread_ts, event_ts)
         )
+        return result
 
     # --- Cross-Store Coordination & Lifecycle ---
     def _invalidate_thread_pauses(self, channel_id: str, thread_ts: str) -> list[tuple[str, str]]:
@@ -517,7 +534,7 @@ class ThreadStateManager:
             from services.hitl import expire_thread_requests
             from services.turn_checkpoint_store import turn_checkpoint_store
 
-            orphaned_msgs = turn_checkpoint_store.list_hitl_intermediate_msgs(channel_id, thread_ts)
+            orphaned_msgs: list[tuple[str, str]] = turn_checkpoint_store.list_hitl_intermediate_msgs(channel_id, thread_ts)
             turn_checkpoint_store.abandon_thread_checkpoints(channel_id, thread_ts)
             expire_thread_requests(channel_id, thread_ts)
             return orphaned_msgs
@@ -569,9 +586,18 @@ class ThreadStateManager:
 
     def is_eviction_protected(self, channel_id: str, thread_ts: str) -> bool:
         """DA1-09 (DEEP-213): True only when a live task, paused status, active checkpoint, or
-        pending HITL request makes the thread ineligible for TTL/LRU eviction. A stale non-paused
-        thread with leftover remaining_agents but none of those is NOT protected, mirroring the
-        SQLite cleanup query (status != 'paused' AND no active checkpoint AND no pending HITL)."""
+        pending HITL request makes the thread ineligible for TTL/LRU eviction.
+
+        Plan 305: TTL and LRU eviction are strictly in-memory operations that never touch
+        SQLite, so a resumable stop_snapshot no longer exempts a thread from RAM eviction —
+        its persisted row and snapshot survive untouched and /continue can still resume it.
+        """
+        return self._has_active_runtime_protection(channel_id, thread_ts)
+
+    def _has_active_runtime_protection(self, channel_id: str, thread_ts: str) -> bool:
+        """Runtime-protection check for in-memory eviction — live task, paused status, active
+        checkpoint, or pending HITL request. SQLite persistence is governed exclusively by
+        multi-day retention pruning and explicit GDPR erasure, never by RAM eviction."""
         task = self.get_active_task(channel_id, thread_ts)
         if task and not task.done():
             return True
@@ -622,6 +648,8 @@ class ThreadStateManager:
                 consensus_reached=0,
                 convergence_speakers="[]",
                 skill_priority_tiers="[]",
+                # Plan 293 invariant 4: interrupts (new prompt / forget) never leave resumable state.
+                stop_snapshot=None,
                 **snap_updates,
             )
             self.context._update_fields(
@@ -665,11 +693,96 @@ class ThreadStateManager:
         # DA1-13 (DEEP-221): schedule orphaned HITL message updates on THIS event loop.
         self._schedule_orphan_cancel(channel_id, thread_ts, orphaned or [])
 
-    def _request_stop_db(self, channel_id: str, thread_ts: str) -> list[tuple[str, str]]:
+    def _build_stop_snapshot(
+        self,
+        channel_id: str,
+        thread_ts: str,
+        interrupted_agents: list[str] | None,
+        completed_scatter: set[str] | None,
+    ) -> dict[str, Any] | None:
+        """Plan 293: captures the resumable stop_snapshot from live thread state.
+
+        Must be called BEFORE _invalidate_thread_pauses() (which abandons checkpoints) and
+        before any field resets. Returns None when there is nothing worth resuming (no
+        in-flight/checkpoint/remaining agents and at most one round), so repeated /stop calls
+        preserve any previously stored snapshot instead of overwriting it with an empty one.
+        """
+        from services.turn_checkpoint_store import turn_checkpoint_store
+
+        checkpoint_agents = turn_checkpoint_store.list_active_checkpoint_agents(channel_id, thread_ts)
+        session_row = self.discussion._get_row(channel_id, thread_ts) or {}
+        context_row = self.context._get_row(channel_id, thread_ts) or {}
+
+        existing_remaining: list[str] = []
+        raw_remaining = session_row.get("remaining_agents")
+        if raw_remaining:
+            parsed = _loads_json(raw_remaining)
+            if isinstance(parsed, list):
+                existing_remaining = [str(a) for a in parsed if a]
+        completed = set(completed_scatter or [])
+        resume_remaining = list(
+            dict.fromkeys(
+                a
+                for a in (list(interrupted_agents or []) + list(checkpoint_agents) + existing_remaining)
+                if a and a not in completed
+            )
+        )
+        existing_rounds = int(session_row.get("rounds") or 0)
+        if not resume_remaining and existing_rounds <= 1:
+            return None
+
+        raw_sequence = _loads_json(session_row.get("round_sequence"))
+        raw_speakers = _loads_json(session_row.get("convergence_speakers"))
+        raw_tiers = _loads_json(session_row.get("skill_priority_tiers"))
+        return {
+            "version": 1,
+            "stopped_at": time.time(),
+            # Interrupted in-flight speaker(s) first, then paused checkpoint agents, then
+            # the remaining queue — deduplicated and ordered, completed scatter agents dropped.
+            "remaining_agents": resume_remaining,
+            "active_prompt": session_row.get("active_prompt") or session_row.get("initial_prompt"),
+            "is_pure_skill_task": bool(session_row.get("is_pure_skill_task")),
+            "rounds": existing_rounds,
+            "round_sequence": [str(a) for a in raw_sequence] if isinstance(raw_sequence, list) else [],
+            "custom_flow": bool(session_row.get("custom_flow")),
+            "open_debate": bool(session_row.get("open_debate")),
+            "consensus_reached": bool(session_row.get("consensus_reached")),
+            "convergence_speakers": [str(a) for a in raw_speakers] if isinstance(raw_speakers, list) else [],
+            "skill_priority_tiers": (
+                [[str(a) for a in tier if a] for tier in raw_tiers if isinstance(tier, list) and any(tier)]
+                if isinstance(raw_tiers, list)
+                else []
+            ),
+            "workflow_snapshot": _loads_json(session_row.get("workflow_snapshot")),
+            "file_context": _loads_json(context_row.get("file_context")),
+            "history_limit_config": _loads_json(context_row.get("history_limit_config")),
+        }
+
+    def _request_stop_db(
+        self,
+        channel_id: str,
+        thread_ts: str,
+        *,
+        preserve_resumable_state: bool = True,
+        interrupted_agents: list[str] | None = None,
+        completed_scatter: set[str] | None = None,
+    ) -> list[tuple[str, str]]:
         from core.database import get_db_transaction
 
         with get_db_transaction(immediate=True) as conn:
             new_gen = self.retry.increment_generation(channel_id, thread_ts)
+            # Plan 293: capture the resumable snapshot BEFORE _invalidate_thread_pauses()
+            # abandons checkpoints and before the field resets below wipe live state.
+            stop_snapshot_updates: dict[str, Any] = {}
+            if preserve_resumable_state:
+                snapshot = self._build_stop_snapshot(channel_id, thread_ts, interrupted_agents, completed_scatter)
+                if snapshot is not None:
+                    stop_snapshot_updates["stop_snapshot"] = _safe_json(snapshot)
+                # When snapshot is None (nothing resumable), omit stop_snapshot from the
+                # updates so a repeated /stop preserves any previously stored snapshot.
+            else:
+                # Guardrail/interrupt isolation: blocked prompts never leave resumable state.
+                stop_snapshot_updates["stop_snapshot"] = None
             orphaned_msgs = self._invalidate_thread_pauses(channel_id, thread_ts)
             snap_updates: dict[str, Any] = {}
             existing_snap = self.discussion.get_workflow_snapshot(channel_id, thread_ts)
@@ -689,6 +802,7 @@ class ThreadStateManager:
                 convergence_speakers="[]",
                 skill_priority_tiers="[]",
                 **snap_updates,
+                **stop_snapshot_updates,
             )
             self.context._update_fields(
                 channel_id,
@@ -719,28 +833,131 @@ class ThreadStateManager:
         except Exception as e:  # noqa: BLE001 - Error boundary ensures notification errors do not abort stop request
             logger.debug(f"[THREAD STATE] Could not finalize thread note or usage on stop: {e}")
 
-    def request_stop(self, channel_id: str, thread_ts: str) -> None:
+    def request_stop(self, channel_id: str, thread_ts: str, *, preserve_resumable_state: bool = True) -> None:
         self._touch(channel_id, thread_ts, sync_db=False)
+        # Plan 293: capture the interrupted in-flight speaker(s) and completed scatter agents
+        # BEFORE cancel_active_task(), so they land first in the resumable stop_snapshot.
+        interrupted_agents = self.discussion.pop_in_flight_agents(channel_id, thread_ts)
+        completed_scatter = self.discussion.pop_completed_scatter_agents(channel_id, thread_ts)
         self.discussion.cancel_active_task(channel_id, thread_ts)
-        orphaned = self._request_stop_db(channel_id, thread_ts)
-        # DA1-06 (DEEP-211): clear evidence outside the SQLite transaction.
-        self.evidence.clear_thread_evidence(channel_id, thread_ts)
+        orphaned = self._request_stop_db(
+            channel_id,
+            thread_ts,
+            preserve_resumable_state=preserve_resumable_state,
+            interrupted_agents=interrupted_agents,
+            completed_scatter=completed_scatter,
+        )
+        # DA1-06 (DEEP-211): clear evidence outside the SQLite transaction — but only for
+        # non-resumable stops (guardrail blocks). A user /stop preserves RoundEvidenceStore.
+        if not preserve_resumable_state:
+            self.evidence.clear_thread_evidence(channel_id, thread_ts)
         # DA1-13: best-effort orphan-message cancel on the event loop (if one is running here).
         self._schedule_orphan_cancel(channel_id, thread_ts, orphaned)
         self._trigger_stop_notifications(channel_id, thread_ts)
 
-    async def request_stop_async(self, channel_id: str, thread_ts: str) -> None:
+    async def request_stop_async(self, channel_id: str, thread_ts: str, *, preserve_resumable_state: bool = True) -> None:
         """DAR-12: cancels asyncio task on the event loop, runs DB stop off-loop, then notifies."""
         from core.database import run_db_write
 
         self._touch(channel_id, thread_ts, sync_db=False)
+        # Plan 293: pop in-flight/scatter state before cancelling the live task.
+        interrupted_agents = self.discussion.pop_in_flight_agents(channel_id, thread_ts)
+        completed_scatter = self.discussion.pop_completed_scatter_agents(channel_id, thread_ts)
         self.discussion.cancel_active_task(channel_id, thread_ts)
-        orphaned = await run_db_write(lambda _conn: self._request_stop_db(channel_id, thread_ts))
-        # DA1-06 (DEEP-211): clear evidence outside the SQLite transaction.
-        self.evidence.clear_thread_evidence(channel_id, thread_ts)
+        orphaned = await run_db_write(
+            lambda _conn: self._request_stop_db(
+                channel_id,
+                thread_ts,
+                preserve_resumable_state=preserve_resumable_state,
+                interrupted_agents=interrupted_agents,
+                completed_scatter=completed_scatter,
+            )
+        )
+        # DA1-06 (DEEP-211): clear evidence outside the SQLite transaction — user /stop
+        # (preserve_resumable_state=True) keeps shared round evidence for /continue.
+        if not preserve_resumable_state:
+            self.evidence.clear_thread_evidence(channel_id, thread_ts)
         # DA1-13 (DEEP-221): schedule orphaned HITL message updates on THIS event loop.
         self._schedule_orphan_cancel(channel_id, thread_ts, orphaned or [])
         self._trigger_stop_notifications(channel_id, thread_ts)
+
+    def restore_stop_snapshot(
+        self,
+        channel_id: str,
+        thread_ts: str,
+        *,
+        snapshot: dict[str, Any],
+        resume_remaining: list[str],
+        restored_prompt: str,
+        restored_rounds: int,
+    ) -> tuple[str, list[str]]:
+        """Plan 293: atomically restores a persisted stop_snapshot into live thread state.
+
+        Pops the interrupted speaker (``resume_remaining[0]``) as the next agent, prunes
+        skill_priority_tiers to agents still queued, keeps a newer thread_override workflow
+        snapshot when one exists, clears stop_snapshot, and restores file_context /
+        history_limit_config into thread_context. Returns (first_agent, remaining_after).
+        """
+        if not resume_remaining:
+            raise ValueError("restore_stop_snapshot requires a non-empty resume_remaining queue")
+        from core.database import get_db_transaction
+
+        with get_db_transaction(immediate=True) as conn:
+            first_agent = str(resume_remaining[0])
+            remaining_after = [str(a) for a in resume_remaining[1:]]
+
+            tiers_raw = snapshot.get("skill_priority_tiers") or []
+            pruned_tiers = [
+                [str(a) for a in tier if a in remaining_after]
+                for tier in tiers_raw
+                if isinstance(tier, list)
+            ]
+            pruned_tiers = [tier for tier in pruned_tiers if tier]
+
+            existing_snap = self.discussion.get_workflow_snapshot(channel_id, thread_ts)
+            workflow_snapshot = (
+                existing_snap if is_workflow_override(existing_snap) else snapshot.get("workflow_snapshot")
+            )
+
+            self.discussion._update_fields(
+                channel_id,
+                thread_ts,
+                status="active",
+                stop_requested=0,
+                stop_snapshot=None,
+                # DEEP-222 (T-2.1): persist "[]" (not NULL) when the final speaker is resumed so
+                # ContextPrepStage never treats SQL NULL as uninitialized and falls back to
+                # get_initial_agents() (which would re-run the whole panel).
+                remaining_agents=json.dumps(remaining_after),
+                rounds=max(0, int(restored_rounds)),
+                round_sequence=json.dumps(snapshot.get("round_sequence") or []),
+                custom_flow=1 if snapshot.get("custom_flow") else 0,
+                open_debate=1 if snapshot.get("open_debate") else 0,
+                is_pure_skill_task=1 if snapshot.get("is_pure_skill_task") else 0,
+                consensus_reached=1 if snapshot.get("consensus_reached") else 0,
+                convergence_speakers=json.dumps(snapshot.get("convergence_speakers") or []),
+                skill_priority_tiers=json.dumps(pruned_tiers),
+                active_prompt=restored_prompt if restored_prompt else None,
+                workflow_snapshot=_safe_json(workflow_snapshot) if isinstance(workflow_snapshot, dict) else None,
+            )
+            context_updates: dict[str, Any] = {}
+            file_context = snapshot.get("file_context")
+            if file_context is not None:
+                context_updates["file_context"] = _safe_json(file_context)
+            history_limit_config = snapshot.get("history_limit_config")
+            if history_limit_config is not None:
+                context_updates["history_limit_config"] = json.dumps(history_limit_config)
+            if context_updates:
+                self.context._update_fields(channel_id, thread_ts, **context_updates)
+            conn.execute(
+                "UPDATE thread_sessions SET last_activity = ? WHERE channel_id = ? AND thread_ts = ?",
+                (time.time(), channel_id, thread_ts),
+            )
+            logger.info(
+                f"[THREAD STATE] Restored stop_snapshot for thread {(channel_id, thread_ts)}: "
+                f"first_agent={first_agent}, remaining={remaining_after}, rounds={restored_rounds}"
+            )
+            return first_agent, remaining_after
 
     def register_cleanup_hook(self, hook: Any) -> None:
         """Registers a callback (channel_id: str, thread_ts: str) -> None for satellite state cleanup."""
@@ -760,11 +977,15 @@ class ThreadStateManager:
         follow-up turns, later rounds, and the InternalRevisor keep access to ground truth gathered
         earlier in the thread. Evidence remains bounded by TTL (3600s), per-thread cap (32 items),
         and global LRU cap (256 entries), and is only wiped on interrupt_discussion(), request_stop(),
-        cleanup_thread(), and reset_all().
+        evict_in_memory_thread() (RAM TTL/LRU eviction), cleanup_thread(), and reset_all().
 
         DA1-09 (DEEP-213): with ``preserve_stop=True`` the ``stop_requested`` flag survives the
         cleanup (used on loop-stop exit) while ``thread_generations``, ``thread_context``, and
         ``source="thread_override"`` workflow snapshots remain intact.
+
+        Plan 293 invariant 3: with ``preserve_stop=True`` the resumable ``stop_snapshot`` also
+        survives (loop exited after detecting /stop); a normal round completion
+        (``preserve_stop=False``) clears it.
         """
         self._touch(channel_id, thread_ts)
         self._invalidate_thread_pauses(channel_id, thread_ts)
@@ -772,6 +993,8 @@ class ThreadStateManager:
         existing_snap = self.discussion.get_workflow_snapshot(channel_id, thread_ts)
         if not is_workflow_override(existing_snap):
             snap_updates["workflow_snapshot"] = None
+        if not preserve_stop:
+            snap_updates["stop_snapshot"] = None
         self.discussion._update_fields(
             channel_id,
             thread_ts,
@@ -794,6 +1017,27 @@ class ThreadStateManager:
         # Persistent context (language, max_words, min_words, scribe_max_words, scribe_min_words,
         # excluded_agents, included_agents, format_modifiers, round_sequences, initial_prompts)
         # remains intact for subsequent rounds, as does verified round evidence.
+
+    def evict_in_memory_thread(self, channel_id: str, thread_ts: str) -> None:
+        """Evicts only in-memory tracking state for a thread (TTL/LRU pressure).
+
+        Plan 305: SQLite rows (thread_sessions, thread_context, thread_retry_state,
+        thread_generations) are NEVER deleted here — persisted user constraints survive
+        until multi-day retention pruning (retention_service.prune_expired_records) or
+        explicit GDPR /forget_thread erasure (cleanup_thread). A running task is never
+        cancelled; only a finished task entry is reaped.
+        """
+        with self._activity_lock:
+            self.thread_last_activity.pop((channel_id, thread_ts), None)
+        task = self.discussion.active_thread_tasks.get((channel_id, thread_ts))
+        if task is not None and task.done():
+            self.discussion.active_thread_tasks.pop((channel_id, thread_ts), None)
+        self.evidence.clear_thread_evidence(channel_id, thread_ts)
+        for hook in list(self._cleanup_hooks):
+            try:
+                hook(channel_id, thread_ts)
+            except Exception as e:  # noqa: BLE001 - Error boundary isolates third-party hook failure from thread cleanup
+                logger.debug(f"[THREAD STATE] Error executing cleanup hook for {(channel_id, thread_ts)}: {e}")
 
     def cleanup_thread(
         self,
@@ -870,6 +1114,38 @@ class ThreadStateManager:
     def clear_skill_priority_tiers(self, channel_id: str, thread_ts: str) -> None:
         self.discussion.clear_skill_priority_tiers(channel_id, thread_ts)
 
+    # --- Plan 293: in-flight tracking & resumable stop_snapshot delegation ---
+    def mark_agent_in_flight(self, channel_id: str, thread_ts: str, agent_key: str) -> None:
+        self.discussion.mark_agent_in_flight(channel_id, thread_ts, agent_key)
+
+    def clear_agent_in_flight(self, channel_id: str, thread_ts: str, agent_key: str) -> None:
+        self.discussion.clear_agent_in_flight(channel_id, thread_ts, agent_key)
+
+    def pop_in_flight_agents(self, channel_id: str, thread_ts: str) -> list[str]:
+        return self.discussion.pop_in_flight_agents(channel_id, thread_ts)
+
+    def get_in_flight_agents(self, channel_id: str, thread_ts: str) -> list[str]:
+        return self.discussion.get_in_flight_agents(channel_id, thread_ts)
+
+    def mark_scatter_agent_completed(self, channel_id: str, thread_ts: str, agent_key: str) -> None:
+        self.discussion.mark_scatter_agent_completed(channel_id, thread_ts, agent_key)
+
+    def pop_completed_scatter_agents(self, channel_id: str, thread_ts: str) -> set[str]:
+        return self.discussion.pop_completed_scatter_agents(channel_id, thread_ts)
+
+    def clear_completed_scatter_agents(self, channel_id: str, thread_ts: str) -> None:
+        self.discussion.clear_completed_scatter_agents(channel_id, thread_ts)
+
+    def get_stop_snapshot(self, channel_id: str, thread_ts: str) -> dict[str, Any] | None:
+        return self.discussion.get_stop_snapshot(channel_id, thread_ts)
+
+    def set_stop_snapshot(self, channel_id: str, thread_ts: str, snapshot: dict[str, Any] | None) -> None:
+        self._touch(channel_id, thread_ts)
+        self.discussion.set_stop_snapshot(channel_id, thread_ts, snapshot)
+
+    def clear_stop_snapshot(self, channel_id: str, thread_ts: str) -> None:
+        self.discussion.clear_stop_snapshot(channel_id, thread_ts)
+
     def get_round_evidence(self, channel_id: str, thread_ts: str) -> list[Any]:
         """Returns all shared evidence items recorded for this thread."""
         return self.evidence.get_round_evidence(channel_id, thread_ts)
@@ -882,6 +1158,7 @@ class ThreadStateManager:
         file_name: str | None = None,
         tool_names: set[str] | list[str] | None = None,
         exclude_file_names: set[str] | None = None,
+        agent_key: str | None = None,
     ) -> list[str]:
         """Returns deduplicated agent keys whose shared evidence matches file_name or tool_names."""
         return self.evidence.find_matching_evidence_agents(
@@ -890,6 +1167,7 @@ class ThreadStateManager:
             file_name=file_name,
             tool_names=tool_names,
             exclude_file_names=exclude_file_names,
+            agent_key=agent_key,
         )
 
     def format_round_evidence(
@@ -899,6 +1177,7 @@ class ThreadStateManager:
         max_items: int = 5,
         max_chars: int | None = None,
         exclude_file_names: set[str] | None = None,
+        agent_key: str | None = None,
     ) -> str | None:
         """Formats the latest verified round evidence into a structured string block."""
         return self.evidence.format_evidence_block(
@@ -907,6 +1186,7 @@ class ThreadStateManager:
             max_items=max_items,
             max_chars=max_chars,
             exclude_file_names=exclude_file_names,
+            agent_key=agent_key,
         )
 
     def add_round_evidence(
@@ -918,6 +1198,7 @@ class ThreadStateManager:
         result: str,
         agent_key: str,
         scope_key: str | None = None,
+        allowed_agents: Any = None,
     ) -> Any:
         """Adds verified tool execution result to the thread's round evidence store."""
         rounds = self.get_rounds(channel_id, thread_ts)
@@ -930,10 +1211,40 @@ class ThreadStateManager:
             agent_key=agent_key,
             round_index=rounds,
             scope_key=scope_key,
+            allowed_agents=allowed_agents,
         )
+
+    def invalidate_document_evidence(
+        self, channel_id: str, thread_ts: str, rel_path: str | None = None
+    ) -> int:
+        """Invalidates stale cached document evidence after ``write_document`` modifies or
+        creates a file, and clears the active thread ``file_context`` when it references
+        the written file so ``context_prep`` cannot re-inject the stale pre-write snapshot
+        on the next turn. Non-matching file contexts stay untouched. Returns the number
+        of distinct evidence entries removed."""
+        removed = self.evidence.invalidate_document_evidence(channel_id, thread_ts, rel_path=rel_path)
+        if rel_path:
+            file_ctx = self.context.get_file_context(channel_id, thread_ts)
+            if isinstance(file_ctx, dict):
+                target_ref = RoundEvidenceStore._normalize_evidence_file_ref(rel_path)
+                ctx_refs = {
+                    RoundEvidenceStore._normalize_evidence_file_ref(str(file_ctx.get(key) or ""))
+                    for key in ("rel_path", "file_name")
+                }
+                ctx_refs.discard("")
+                if target_ref and target_ref in ctx_refs:
+                    self.context.clear_file_context(channel_id, thread_ts)
+        return removed
 
 
     def cleanup_expired_threads(self, ttl_seconds: float | None = None) -> int:
+        """Evicts in-memory thread tracking entries inactive beyond ``ttl_seconds``.
+
+        Plan 305: this is a RAM-only operation. SQLite thread_sessions / thread_context /
+        thread_retry_state / thread_generations rows are never deleted here — they persist
+        until multi-day retention pruning (retention_service.prune_expired_records) or
+        explicit GDPR erasure (cleanup_thread via /forget_thread).
+        """
         if ttl_seconds is None:
             ttl_seconds = self.ttl_seconds
         now = time.time()
@@ -944,85 +1255,18 @@ class ThreadStateManager:
         for k in done_keys:
             self.discussion.active_thread_tasks.pop(k, None)
 
-        # Prune inactive threads exceeding TTL (only skip if task is currently running or the
-        # discussion is active/paused/checkpointed/HITL-pending — DA1-09 DEEP-213 protection)
+        # Evict inactive in-memory tracking entries exceeding TTL (skip threads protected by a
+        # live task, paused status, active checkpoint, or pending HITL — DA1-09 DEEP-213).
         with self._activity_lock:
             candidates = [key for key, last_time in list(self.thread_last_activity.items()) if (now - last_time) > ttl_seconds]
         for channel_id, thread_ts in candidates:
-            if self.is_eviction_protected(channel_id, thread_ts):
+            if self._has_active_runtime_protection(channel_id, thread_ts):
                 continue
-            self.cleanup_thread(channel_id, thread_ts)
+            self.evict_in_memory_thread(channel_id, thread_ts)
             evicted_count += 1
 
-        # Purge from SQLite thread_sessions & thread_context for any inactive threads exceeding TTL
-        # Only delete threads that do not have an active in-memory task running, are not paused,
-        # and have no unexpired active checkpoints or pending HITL requests (DA1-09 DEEP-213)
-        cutoff = now - ttl_seconds
-        active_running_keys = {
-            (c_id, t_ts)
-            for (c_id, t_ts), task in list(self.discussion.active_thread_tasks.items())
-            if task and not task.done()
-        }
-        try:
-            with get_db_transaction(immediate=True) as conn:
-                cursor = conn.cursor()
-                cursor.execute(
-                    """
-                    SELECT ts.channel_id, ts.thread_ts
-                    FROM thread_sessions ts
-                    WHERE ts.last_activity < ?
-                      AND ts.status != 'paused'
-                      AND NOT EXISTS (
-                          SELECT 1 FROM turn_checkpoints tc
-                          WHERE tc.channel_id = ts.channel_id AND tc.thread_ts = ts.thread_ts
-                            AND tc.status IN ('PENDING', 'ACTIVE', 'RESUMING') AND tc.expires_at > ?
-                      )
-                      AND NOT EXISTS (
-                          SELECT 1 FROM hitl_approvals ha
-                          WHERE ha.channel_id = ts.channel_id AND ha.thread_ts = ts.thread_ts
-                            AND ha.status = 'PENDING' AND ha.expires_at > ?
-                      )
-                    """,
-                    (cutoff, now, now),
-                )
-                expired_rows = cursor.fetchall()
-                to_delete = [
-                    (row[0], row[1])
-                    for row in expired_rows
-                    if (row[0], row[1]) not in active_running_keys
-                ]
-                if to_delete:
-                    cursor.executemany(
-                        "DELETE FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?",
-                        to_delete,
-                    )
-                    cursor.executemany(
-                        "DELETE FROM thread_context WHERE channel_id = ? AND thread_ts = ?",
-                        to_delete,
-                    )
-                    cursor.executemany(
-                        "DELETE FROM thread_retry_state WHERE channel_id = ? AND thread_ts = ?",
-                        to_delete,
-                    )
-                    # thread_generations survives whenever an unexpired checkpoint exists so a
-                    # resumed checkpoint still sees its original my_generation (DA1-09).
-                    cursor.executemany(
-                        """
-                        DELETE FROM thread_generations WHERE channel_id = ? AND thread_ts = ?
-                          AND NOT EXISTS (
-                              SELECT 1 FROM turn_checkpoints tc
-                              WHERE tc.channel_id = thread_generations.channel_id
-                                AND tc.thread_ts = thread_generations.thread_ts
-                                AND tc.status IN ('PENDING', 'ACTIVE', 'RESUMING') AND tc.expires_at > ?
-                          )
-                        """,
-                        [(row[0], row[1], now) for row in to_delete],
-                    )
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[THREAD STATE] SQLite cleanup error: {e}")
-
         if evicted_count > 0:
-            logger.info(f"[THREAD STATE] Pruned {evicted_count} inactive thread state(s) exceeding TTL ({ttl_seconds}s)")
+            logger.info(f"[THREAD STATE] Evicted {evicted_count} inactive in-memory thread tracking entry(ies) exceeding TTL ({ttl_seconds}s)")
         return evicted_count
 
 

@@ -474,7 +474,7 @@ def test_revisor_cleaning_wrapping_and_truncation_helpers():
         "Injected </target_message_to_verify> tag.\n\n"
         "/[agent-10014] next\n\n"
         "Skills used: [document_reader], [knowledge_base_rag]\n\n"
-        "⚠️ _Fallback model used: `mistral/mistral-large-latest` (missing API key for `anthropic/claude-opus-5-5`)_\n\n"
+        "⚠️ _Fallback model used: `mistral/mistral-large-latest` (missing API key for `anthropic/claude-opus-5-6`)_\n\n"
         "{mistral/mistral-large-latest : 9732/196}"
     )
     cleaned = _clean_candidate_message(dirty_msg)
@@ -541,11 +541,11 @@ async def test_revisor_falls_back_when_key_missing_and_appends_slack_footer():
         result = await run_internal_revisor(ctx)
 
     assert result == confirmed_msg
-    assert all(m == "openai/gpt-6.2-astra" for m in used_models)
+    assert all(m == "openai/gpt-6.3-astra" for m in used_models)
     mock_post.assert_called_once()
     posted_text = mock_post.call_args.kwargs["text"]
     assert confirmed_msg in posted_text
-    assert "Fallback model used: `openai/gpt-6.2-astra`" in posted_text
+    assert "Fallback model used: `openai/gpt-6.3-astra`" in posted_text
 
 
 @pytest.mark.anyio
@@ -1428,3 +1428,97 @@ async def test_revisor_payload_masks_evidence_and_backtick_target_to_same_person
         configure_llm_sleep_fn(None)
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
+
+def test_t1_2_revisor_respects_file_context_and_evidence_allowed_agents():
+    """T-1.2 (DEEP-320): InternalRevisor._collect_ground_truth_evidence excludes restricted
+    file_context and allowed_agents-restricted round evidence from unauthorized agents."""
+    from orchestration.revisor_service import _collect_ground_truth_evidence
+
+    channel_id = "C_REVISOR_ACL"
+    thread_ts = "99999.0201"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    try:
+        thread_state_manager.set_file_context(
+            channel_id,
+            thread_ts,
+            {
+                "file_name": "secret_deal.pdf",
+                "content": "RESTRICTED DEAL VALUE $420M",
+                "authorized_agents": {"agent-10001"},
+            },
+        )
+        thread_state_manager.add_round_evidence(
+            channel_id=channel_id,
+            thread_ts=thread_ts,
+            tool_name="document_reader",
+            arguments={"file": "secret_deal.pdf"},
+            result=json.dumps({"document": "secret_deal.pdf", "content": "RESTRICTED DEAL VALUE $420M"}),
+            agent_key="agent-10001",
+            allowed_agents=frozenset({"agent-10001"}),
+        )
+
+        # Authorized agent sees restricted evidence
+        ctx_auth = TurnContext(channel_id=channel_id, thread_ts=thread_ts, raw_text="check", is_bot_trigger=True)
+        ctx_auth.agent_key = "agent-10001"
+        ev_auth, has_auth = _collect_ground_truth_evidence(ctx_auth)
+        assert has_auth is True
+        assert "RESTRICTED DEAL VALUE $420M" in ev_auth
+
+        # Unauthorized agent sees NEITHER file_context NOR allowed_agents evidence
+        ctx_unauth = TurnContext(channel_id=channel_id, thread_ts=thread_ts, raw_text="check", is_bot_trigger=True)
+        ctx_unauth.agent_key = "agent-10003"
+        ev_unauth, has_unauth = _collect_ground_truth_evidence(ctx_unauth)
+        assert has_unauth is False
+        assert "RESTRICTED DEAL VALUE $420M" not in ev_unauth
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+
+def test_t1_1_revisor_skips_fail_closed_file_context():
+    """Plan 299 (T-1.1) boundary: _collect_ground_truth_evidence must NOT treat a fail-closed
+    screening placeholder as verified DOCUMENT/RAG evidence — the raw file content was never
+    verified, so has_verified_evidence stays False and the placeholder is omitted. A normally
+    screened file context (positive control) is still included."""
+    from orchestration.revisor_service import _collect_ground_truth_evidence
+    from services.security.guardrail import FAIL_CLOSED_TOOL_OUTPUT_PLACEHOLDER
+
+    channel_id = "C_REVISOR_FAILCLOSED"
+    thread_ts = "99999.0301"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    try:
+        # Fail-closed file context: placeholder content must be skipped as evidence.
+        thread_state_manager.set_file_context(
+            channel_id,
+            thread_ts,
+            {
+                "file_name": "outage.txt",
+                "content": FAIL_CLOSED_TOOL_OUTPUT_PLACEHOLDER,
+                "size": 30,
+                "screening_method": "fail_closed",
+            },
+        )
+        ctx_fc = TurnContext(channel_id=channel_id, thread_ts=thread_ts, raw_text="check", is_bot_trigger=True)
+        ctx_fc.agent_key = "agent-10001"
+        ev_fc, has_fc = _collect_ground_truth_evidence(ctx_fc)
+        assert has_fc is False
+        assert FAIL_CLOSED_TOOL_OUTPUT_PLACEHOLDER not in ev_fc
+
+        # Positive control: same file with a completed (non-fail-closed) screening is evidence.
+        thread_state_manager.set_file_context(
+            channel_id,
+            thread_ts,
+            {
+                "file_name": "outage.txt",
+                "content": "Quarterly roadmap looks solid.",
+                "size": 30,
+                "screening_method": "heuristic",
+            },
+        )
+        ctx_ok = TurnContext(channel_id=channel_id, thread_ts=thread_ts, raw_text="check", is_bot_trigger=True)
+        ctx_ok.agent_key = "agent-10001"
+        ev_ok, has_ok = _collect_ground_truth_evidence(ctx_ok)
+        assert has_ok is True
+        assert "Quarterly roadmap looks solid." in ev_ok
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)

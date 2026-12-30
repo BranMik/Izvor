@@ -1,3 +1,4 @@
+import logging
 from unittest.mock import AsyncMock, patch
 
 import pytest
@@ -10,6 +11,7 @@ from agents.usage_agent import (
     update_usage_for_thread,
     usage_tracker,
 )
+from services.slack.messages import _sanitize_and_truncate_slack_text
 
 
 @pytest.fixture(autouse=True)
@@ -313,4 +315,179 @@ async def test_pytest_slack_and_cache_isolation():
     reset_slack_caches()
     assert CHANNEL_NAME_CACHE == {}
     assert sc._RESOLVED_USAGE_CHANNEL_ID is None
+
+
+def test_sanitize_and_truncate_slack_text_enforces_utf8_byte_limit():
+    """Positive: reproduces the live #izvor-usage msg_too_long failure — a 3,763-char
+    payload that is 4,317 UTF-8 bytes (box-drawing dividers + 4-byte emojis), i.e. under
+    the 3,800-char limit yet over Slack's 4,000-byte chat.update limit."""
+    payload = ("x" * 3488) + "📊📥📤💰" + ("━" * 271)
+    assert len(payload) == 3763
+    assert len(payload.encode("utf-8")) == 4317
+
+    out = _sanitize_and_truncate_slack_text(payload)
+
+    assert out != payload
+    assert len(out) <= 3800
+    assert len(out.encode("utf-8")) <= 3800
+    assert out.encode("utf-8").decode("utf-8") == out  # valid UTF-8, no broken multibyte sequences
+    assert out.endswith("_...[truncated to fit Slack limits]_")
+
+
+def test_sanitize_and_truncate_slack_text_noop_within_limits():
+    """Negative: a payload within both the char and UTF-8 byte limits is returned unchanged."""
+    payload = "Line item alpha beta gamma delta epsilon.\n" * 80
+    assert len(payload) <= 3800
+    assert len(payload.encode("utf-8")) <= 3800
+
+    out = _sanitize_and_truncate_slack_text(payload)
+
+    assert out == payload
+    assert "truncated to fit Slack limits" not in out
+
+
+@pytest.mark.anyio
+async def test_format_usage_slack_message_deduplicates_shared_pricing_urls():
+    """Positive: 7 models sharing 2 pricing URLs render each unique URL exactly once
+    while all 7 models keep the full Tier-1 breakdown within the 3,600-byte budget."""
+    channel_id = "C_DEDUP_URLS"
+    thread_ts = "1700000000.333333"
+    url_a = "https://example.com/pricing-provider-a"
+    url_b = "https://example.com/pricing-provider-b"
+
+    pricing_by_model = {}
+    for i in range(7):
+        if i < 4:
+            pricing_by_model[f"provider/model-{i}"] = {
+                "input_price_per_1m": 1.0,
+                "output_price_per_1m": 2.0,
+                "source": "Provider A Docs",
+                "source_url": url_a,
+            }
+        else:
+            pricing_by_model[f"provider/model-{i}"] = {
+                "input_price_per_1m": 3.0,
+                "output_price_per_1m": 4.0,
+                "source": "Provider B Docs",
+                "source_url": url_b,
+            }
+
+    def fake_get_model_pricing(model_name: str) -> dict:
+        return pricing_by_model[model_name]
+
+    with patch("agents.usage_agent.get_model_pricing", new=fake_get_model_pricing):
+        for i in range(7):
+            record_thread_tokens(
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                model_name=f"provider/model-{i}",
+                prompt_tokens=1000 + i * 100,
+                completion_tokens=200 + i * 10,
+                channel_name="#dedup-test",
+            )
+        msg = await format_usage_slack_message(channel_id, thread_ts, is_completed=False)
+
+    assert msg.count(url_a) == 1
+    assert msg.count(url_b) == 1
+    assert "https://" in msg
+    assert "(4 models)" in msg
+    assert "(3 models)" in msg
+    assert msg.count("Prompt (Input):") == 7  # full Tier-1 breakdown rendered for all 7 models
+    for i in range(7):
+        assert f"provider/model-{i}" in msg
+    assert len(msg.encode("utf-8")) <= 3600
+
+
+@pytest.mark.anyio
+async def test_format_usage_slack_message_compacts_25_models_within_byte_budget():
+    """Positive: 25 distinct models with distinct long pricing URLs compact via the
+    tiered renderer so the report stays within the 3,600-byte UTF-8 budget while the
+    header, grand totals, total cost, and metrics notice remain fully intact."""
+    channel_id = "C_COMPACT_25"
+    thread_ts = "1700000000.666666"
+
+    def model_name(i: int) -> str:
+        return f"provider/model-number-{i:02d}-with-a-fairly-long-model-identifier"
+
+    pricing_by_model = {}
+    for i in range(25):
+        pricing_by_model[model_name(i)] = {
+            "input_price_per_1m": 1.0 + i,
+            "output_price_per_1m": 2.0 + i,
+            "source": f"Provider {i:02d} Docs",
+            "source_url": (
+                f"https://example.com/pricing/provider-{i:02d}/regional/eu-central/"
+                "very-long-path-segment-for-pricing/details"
+            ),
+        }
+
+    def fake_get_model_pricing(name: str) -> dict:
+        return pricing_by_model[name]
+
+    expected_total_tokens = 0
+    with patch("agents.usage_agent.get_model_pricing", new=fake_get_model_pricing):
+        for i in range(25):
+            p_tok = 100_000 + i * 1_000
+            c_tok = 50_000 + i * 500
+            expected_total_tokens += p_tok + c_tok
+            record_thread_tokens(
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                model_name=model_name(i),
+                prompt_tokens=p_tok,
+                completion_tokens=c_tok,
+                channel_name="#compact-test",
+            )
+        msg = await format_usage_slack_message(channel_id, thread_ts, is_completed=False)
+
+    assert len(msg.encode("utf-8")) <= 3600
+    # Fixed sections are never truncated mid-report
+    assert "*📈 GRAND TOTAL THREAD USAGE:*" in msg
+    assert "💰 *TOTAL COST:*" in msg
+    assert "💡 *METRICS NOTICE:*" in msg
+    assert f"🔢 Total Tokens: *{expected_total_tokens:,}*" in msg
+    # Tier-1 full breakdown is compacted away; top-cost models plus an overflow rollup render
+    assert "Prompt (Input):" not in msg
+    assert "additional model(s)" in msg
+    assert model_name(24) in msg  # highest-cost model is always kept in the top-N
+    # Pricing sources alone overflow the budget, so they condense to a source count line
+    assert "25 unique pricing source(s)" in msg
+
+
+@pytest.mark.anyio
+async def test_update_usage_for_thread_logs_warning_on_failed_update(caplog):
+    """Negative: a failed chat.update (e.g. msg_too_long) logs a WARNING with the error
+    and must NOT log the false-success 'Updated existing usage report message' INFO."""
+    channel_id = "C_FAIL_UPDATE"
+    thread_ts = "1700000000.444444"
+
+    record_thread_tokens(
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        model_name="gemini/gemini-3.8-flash",
+        prompt_tokens=1000,
+        completion_tokens=250,
+        channel_name="#fail-test",
+    )
+    usage_tracker.upsert_thread_meta(channel_id, thread_ts, usage_msg_ts="usage_msg_ts_fail")
+
+    with patch("agents.usage_agent.get_or_create_usage_channel", new_callable=AsyncMock) as mock_get_ch, \
+         patch("agents.usage_agent.update_usage_message", new_callable=AsyncMock) as mock_update:
+        mock_get_ch.return_value = "C_USAGE"
+        mock_update.return_value = {"ok": False, "error": "msg_too_long"}
+
+        with caplog.at_level(logging.INFO, logger="agents.usage_agent"):
+            res = await update_usage_for_thread(channel_id, thread_ts, is_completed=False)
+
+    assert res["ok"] is False
+    assert res["error"] == "msg_too_long"
+    mock_update.assert_awaited_once()
+
+    warning_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any(
+        "Failed updating existing usage report message" in m and "msg_too_long" in m
+        for m in warning_msgs
+    )
+    info_msgs = [r.getMessage() for r in caplog.records if r.levelno == logging.INFO]
+    assert not any("Updated existing usage report message" in m for m in info_msgs)
 

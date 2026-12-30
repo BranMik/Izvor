@@ -96,8 +96,9 @@ async def fetch_thread_files(channel_id: str, thread_ts: str, max_messages: int 
     if _fetch_thread_files_override is not None:
         res = _fetch_thread_files_override(channel_id, thread_ts, max_messages=max_messages)
         if asyncio.iscoroutine(res):
-            return await res
-        return res
+            res = await res
+        result: list[dict[str, Any]] = res
+        return result
 
     bot_token = get_slack_bot_token()
     if not bot_token or bot_token == "xoxb-your-bot-user-oauth-token":
@@ -120,13 +121,14 @@ async def fetch_thread_files(channel_id: str, thread_ts: str, max_messages: int 
 
             await slack_rate_limiter.acquire()
             response = await client.conversations_replies(**kwargs)
-            page_messages = response.get("messages", [])
+            page_messages: list[dict[str, Any]] = response.get("messages", [])
             messages.extend(page_messages)
 
             if not response.get("has_more"):
                 break
 
-            cursor = response.get("response_metadata", {}).get("next_cursor")
+            metadata: dict[str, Any] = response.get("response_metadata", {})
+            cursor = metadata.get("next_cursor")
             if not cursor:
                 break
 
@@ -251,7 +253,7 @@ def _validate_slack_redirect_url(next_url: str) -> tuple[bool, str | None, str |
         if not addr_info:
             return False, f"Could not resolve redirect host '{hostname_lower}'.", None
         for entry in addr_info:
-            ip_str = entry[4][0]
+            ip_str = str(entry[4][0])
             ip = ipaddress.ip_address(ip_str)
             if is_ip_blocked(ip):
                 return False, f"Redirect host '{hostname_lower}' resolved to restricted IP '{ip}'.", None
@@ -296,6 +298,19 @@ async def download_slack_file(
     file_name = file_info.get("name", "unknown_file")
     url = file_info.get("url_private_download") or file_info.get("url_private")
     file_size = file_info.get("size", 0)
+
+    # Plan 299 (T-2.4): capture the GDPR erasure epoch at entry (before the HTTP download)
+    # so a mid-download erasure aborts the cache write below instead of resurrecting
+    # erased attachment content on disk.
+    from core.thread_locks import get_thread_erasure_epoch, get_thread_io_lock
+
+    resolved_cid = channel_id or file_info.get("channel_id")
+    resolved_tts = thread_ts or file_info.get("thread_ts")
+    dl_epoch = (
+        get_thread_erasure_epoch(str(resolved_cid), str(resolved_tts))
+        if resolved_cid and resolved_tts
+        else None
+    )
 
     from config_store.system_settings import (
         get_max_file_size_bytes,
@@ -446,21 +461,38 @@ async def download_slack_file(
         # Cache local copy to workspace safely (thread-scoped subdir when channel_id+thread_ts available)
         try:
             downloads_dir = get_downloads_dir().resolve()
-            resolved_cid = channel_id or file_info.get("channel_id")
-            resolved_tts = thread_ts or file_info.get("thread_ts")
             if resolved_cid and resolved_tts:
                 target_dir = get_thread_downloads_subdir(str(resolved_cid), str(resolved_tts), downloads_dir=downloads_dir)
             else:
                 target_dir = downloads_dir
-            target_dir.mkdir(parents=True, exist_ok=True)
             safe_name = sanitize_slack_download_filename(file_name, prefix_len=6)
             file_path = (target_dir / safe_name).resolve()
             if not file_path.is_relative_to(downloads_dir):
                 raise PermissionError(
                     f"Path traversal detected: '{file_name}' resolves outside downloads directory"
                 )
-            await asyncio.to_thread(file_path.write_bytes, raw_bytes)
-            logger.info(f"[SLACK FILE] Cached Slack file safely to workspace: {file_path}")
+
+            def _write_cache_copy() -> bool:
+                # Plan 299 (T-2.4): run the mkdir+write behind the per-thread disk I/O lock and
+                # abort without writing when a GDPR erasure landed during the HTTP download
+                # (the erasure bumps the epoch before purging under the same lock).
+                if dl_epoch is not None:
+                    with get_thread_io_lock(str(resolved_cid), str(resolved_tts)):
+                        if get_thread_erasure_epoch(str(resolved_cid), str(resolved_tts)) != dl_epoch:
+                            logger.info(
+                                f"[SLACK FILE] Thread {resolved_cid}:{resolved_tts} was erased mid-download; "
+                                f"skipping cache write for '{file_name}'."
+                            )
+                            return False
+                        target_dir.mkdir(parents=True, exist_ok=True)
+                        file_path.write_bytes(raw_bytes)
+                    return True
+                target_dir.mkdir(parents=True, exist_ok=True)
+                file_path.write_bytes(raw_bytes)
+                return True
+
+            if await asyncio.to_thread(_write_cache_copy):
+                logger.info(f"[SLACK FILE] Cached Slack file safely to workspace: {file_path}")
         except (OSError, PermissionError) as save_err:
             logger.warning(f"[SLACK FILE] Could not save local copy to workspace: {save_err}")
 

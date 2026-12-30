@@ -118,12 +118,14 @@ def translate_mcp_tool_to_litellm_schema(server_name: str, mcp_tool: Any) -> dic
         }
     }
     """
-    raw_name = getattr(mcp_tool, "name", None) or (mcp_tool.get("name") if isinstance(mcp_tool, dict) else "unknown_tool")
+    raw_name_value = getattr(mcp_tool, "name", None) or (mcp_tool.get("name") if isinstance(mcp_tool, dict) else "unknown_tool")
+    raw_name = raw_name_value if isinstance(raw_name_value, str) else "unknown_tool"
     description = getattr(mcp_tool, "description", None) or (mcp_tool.get("description") if isinstance(mcp_tool, dict) else "")
     input_schema = getattr(mcp_tool, "inputSchema", None) or (mcp_tool.get("inputSchema") if isinstance(mcp_tool, dict) else {})
 
-    if hasattr(input_schema, "model_dump"):
-        parameters = input_schema.model_dump()
+    model_dump_fn = getattr(input_schema, "model_dump", None)
+    if callable(model_dump_fn):
+        parameters = model_dump_fn()
     elif isinstance(input_schema, dict):
         parameters = dict(input_schema)
     else:

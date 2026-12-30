@@ -11,6 +11,7 @@ triggers:
     - /file
     - /attachment
     - /document_reader
+    - /document-reader
   arg_type: file_target
   param_name: target_file
   handles_files: true

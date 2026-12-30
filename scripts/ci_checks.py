@@ -9,16 +9,20 @@ live, and the runner fails fast on the first non-zero exit code.
 from __future__ import annotations
 
 import argparse
+import collections
 import os
 import shutil
 import subprocess
 import sys
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 STAGE_ORDER: tuple[str, ...] = ("lint", "audit", "test")
+
+FAILURE_TAIL_LINES = 80
 
 
 @dataclass(frozen=True)
@@ -90,7 +94,7 @@ def build_stage_steps(
             CheckStep(name="ruff check", argv=(python_executable, "-m", "ruff", "check", ".")),
             CheckStep(
                 name="mypy",
-                argv=(python_executable, "-m", "mypy", "engine/core", "engine/orchestration/protocols.py"),
+                argv=(python_executable, "-m", "mypy", "engine"),
             ),
         ),
         "audit": (
@@ -117,27 +121,71 @@ def _is_skipped(step: CheckStep, skip_audit: bool) -> bool:
     return os.environ.get(step.optional_skip_env) == "1"
 
 
-def _run_step(step: CheckStep) -> int:
-    print(f"[ci-checks] running: {' '.join(step.argv)}", flush=True)
+def _run_step(
+    step: CheckStep,
+    *,
+    failure_tail_lines: int = FAILURE_TAIL_LINES,
+    stdout_stream: TextIO | None = None,
+    stderr_stream: TextIO | None = None,
+) -> int:
+    """Run a single CI step, streaming output live and replaying the failure tail to stderr.
+
+    Every line the subprocess emits is streamed live to `stdout_stream` (default
+    `sys.stdout`) while the last `failure_tail_lines` lines are retained in a bounded
+    deque. When the step exits non-zero, the retained tail is replayed to
+    `stderr_stream` (default `sys.stderr`) so IDE Git Sync surfaces the failing
+    pytest traceback even when the hook's stdout is hidden. On success nothing is
+    written to stderr.
+    """
+    out = stdout_stream if stdout_stream is not None else sys.stdout
+    err = stderr_stream if stderr_stream is not None else sys.stderr
+    print(f"[ci-checks] running: {' '.join(step.argv)}", file=out, flush=True)
     try:
-        result = subprocess.run(step.argv, cwd=REPO_ROOT, check=False)
+        proc = subprocess.Popen(
+            step.argv,
+            cwd=REPO_ROOT,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+        )
     except FileNotFoundError:
         if Path(step.argv[0]).name == "uv":
             print(
                 f"[ci-checks] error: '{step.argv[0]}' was not found on PATH. "
                 "Install uv (https://docs.astral.sh/uv/) or ensure astral-sh/setup-uv ran, "
                 "then re-run this stage.",
-                file=sys.stderr,
+                file=err,
                 flush=True,
             )
         else:
             print(
                 f"[ci-checks] error: executable '{step.argv[0]}' was not found on PATH.",
-                file=sys.stderr,
+                file=err,
                 flush=True,
             )
         return 1
-    return result.returncode
+
+    tail: collections.deque[str] = collections.deque(maxlen=failure_tail_lines)
+    assert proc.stdout is not None
+    for line in proc.stdout:
+        print(line, end="", file=out, flush=True)
+        tail.append(line)
+    returncode = proc.wait()
+
+    if returncode != 0 and tail:
+        print(
+            f"[ci-checks] --- last {len(tail)} line(s) of failing step '{step.name}' output ---",
+            file=err,
+            flush=True,
+        )
+        for line in tail:
+            print(line, end="", file=err, flush=True)
+        print(f"[ci-checks] --- end of '{step.name}' output ---", file=err, flush=True)
+
+    return returncode
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -175,6 +223,8 @@ def main(argv: list[str] | None = None) -> int:
         uv_executable=shutil.which("uv"),
         pytest_workers=workers,
     )
+
+    print(f"[ci-checks] python: {sys.version.split()[0]} ({sys.executable})", flush=True)
 
     for stage in stages:
         print(f"[ci-checks] === stage '{stage}' ===", flush=True)

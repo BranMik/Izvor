@@ -41,7 +41,7 @@
 
 ## 1. System Definition
 
-**Izvor** (`v0.12.5`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation and Orchestration Platform for Slack** built on FastAPI, LiteLLM, SQLite (WAL mode), LanceDB + Tantivy hybrid RAG, and Microsoft Presidio privacy filters, with built-in client support for external Model Context Protocol (MCP) servers.
+**Izvor** (`v0.14.4`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation and Orchestration Platform for Slack** built on FastAPI, LiteLLM, SQLite (WAL mode), LanceDB + Tantivy hybrid RAG, and Microsoft Presidio privacy filters, with built-in client support for external Model Context Protocol (MCP) servers.
 
 Instead of relying on a single generic chatbot that is prone to sycophancy or narrow framing, Izvor orchestrates structured, multi-turn discussions among **multiple specialized debate personas** (17 default OOB, such as *Visionary*, *Innovator*, *Sceptic*, *Security Architect*, *ROI Strategist*, *Legal Advisor*, and *Tactician*) and **5 built-in system agents** (*Discussion Scribe*, *Internal Revisor*, *Dialectical Challenger*, *Arbitrator*, and *Pricing Agent*) directly inside Slack threads. Personas critique one another, dynamically nominate peers, invoke sandboxed tools, and synthesize actionable conclusions under strict cost, privacy, and security guardrails.
 
@@ -60,7 +60,7 @@ Managed by [workflow_manager.py](engine/config_store/workflow_manager.py) and [s
 ### 2.2 Context Engineering, Epistemic Integrity & Skills
 - **3-Tier Thread Memory**: Combines (1) *Episodic Summaries* maintained by the *Discussion Scribe* ([scribe.py](engine/pipeline/discussion_scribe/scribe.py)), (2) *Shared Round Evidence* deduplicating read-only tool outputs across turns ([evidence_store.py](engine/orchestration/state/evidence_store.py)), and (3) *Sliding-Window History* ([message_builder.py](engine/nlp/message_builder.py)).
 - **Two-Stage Internal Revisor**: After every turn, [revisor_service.py](engine/orchestration/revisor_service.py) screens the agent's claims against authoritative ground truth (`<initial_user_prompt>` and `<retrieved_evidence>`) with a fast model and confirms any flagged hallucination with a stronger reasoning model before posting a warning.
-- **Declarative Skills & Progressive Disclosure**: Loads **27 declarative skills** — **4 configurable agent tool skills** ([config/skills/](config/skills): `web_research`, `document_reader`, `document_authoring`, `knowledge_base_rag`), **23 built-in directive/control-plane skills** ([engine/skills/builtin/](engine/skills/builtin), including deterministic zero-LLM `/usage` reporting, `/list_agents` roster inspection, `/list_workflows` preset catalog, admin `/create_workflow_fixed` preset creation, and admin GDPR erasure `/forget_thread`), and external **MCP servers** ([client_manager.py](engine/services/mcp/client_manager.py)). `SkillRegistry` uses lazy initialization (`auto_load=False` + explicit startup `reload()`); agents start with `load_skill` and unlock authorized tool schemas on demand, enforced by fail-closed `ToolPrincipal` ACLs.
+- **Declarative Skills & Progressive Disclosure**: Loads **28 declarative skills** — **4 configurable agent tool skills** ([config/skills/](config/skills): `web_research`, `document_reader`, `document_authoring`, `knowledge_base_rag`), **24 built-in directive/control-plane skills** ([engine/skills/builtin/](engine/skills/builtin), including deterministic zero-LLM `/usage` reporting, `/list_agents` roster inspection, `/list_workflows` preset catalog, admin `/create_workflow_fixed` preset creation, and admin GDPR erasure `/forget_thread`), and external **MCP servers** ([client_manager.py](engine/services/mcp/client_manager.py)). `SkillRegistry` uses lazy initialization (`auto_load=False` + explicit startup `reload()`); agents start with `load_skill` and unlock authorized tool schemas on demand, enforced by fail-closed `ToolPrincipal` ACLs.
 - **Hybrid Local RAG**: Combines dense vector embeddings in LanceDB with Tantivy BM25 full-text search using Reciprocal Rank Fusion ([service.py](engine/services/rag/service.py)), kept in sync via incremental SHA-256 manifest scanning, collision-free SHA-256 `sanitize_id`, code-fence-aware Markdown parsing, shared per-document PII `token_mapping`, and `__meta__.config_hash` auto-reindexing over shared and agent-scoped documents in [config/rag_knowledge/](config/rag_knowledge) ([sync_engine.py](engine/services/rag/sync_engine.py)).
 
 ### 2.3 Security, Privacy & Spend Governance
@@ -85,11 +85,11 @@ https://github.com/user-attachments/assets/53767391-790a-4f28-ba39-7cfc34ef92cc
 
 ## 3. Architecture Overview
 
-Izvor is structured around a **3-Pillar Physical Layout** ([paths.py](engine/core/paths.py)) and a strict **5-Tier Unidirectional DAG Architecture** (`155` Python files across `11` engine packages):
+Izvor is structured around a **3-Pillar Physical Layout** ([paths.py](engine/core/paths.py)) and a strict **5-Tier Unidirectional DAG Architecture** (`167` Python files across `11` engine packages):
 
 1. **`config/` (Implementer Configuration Pillar)**: Shipped OOB agent defaults ([agent_settings.json](config/settings/agent_settings.json)), gitignored local overlay (`config/settings/agent_settings_custom.json`), system settings ([system_settings.json](config/settings/system_settings.json)), 17 persona Markdown prompts (`config/personas/`), agent tool skills (`config/skills/`, 4 OOB), custom workflows (`config/workflows/`), and RAG documents (`config/rag_knowledge/`).
 2. **`engine/` (Immutable Core Engine Pillar)**: Python modules across 5 DAG tiers enforced by AST checks in [test_architecture_layers.py](tests/unit/test_architecture_layers.py):
-   - **Tier 1 (`engine/core/`)**: Zero-upward-import foundation (`database.py`, `domain.py`, `models.py`, `paths.py`, `llm_utils.py`, `slack_security.py`, `logging_filters.py`).
+   - **Tier 1 (`engine/core/`)**: Zero-upward-import foundation (`database.py`, `domain.py`, `models.py`, `paths.py`, `llm_utils.py`, `slack_security.py`, `slash_boundary.py`, `logging_filters.py`, `thread_locks.py`).
    - **Tier 1.5 (`engine/config_store/`)**: Single-Source-of-Truth config & preset persistence (`WorkflowManager`, `AgentSettingsManager`, `SystemSettingsManager`, `AppSettingsManager`, `JsonSettingsStore`, `ConfigIntegrityValidator`, `StartupDiagnosticsManager`).
    - **Tier 2 (`engine/services/`, `engine/skills/`, `engine/nlp/`, `engine/prompts/`, `engine/pipeline/`)**: Directive parsing, Sandwich/Scatter-Gather routing, hybrid RAG (`LanceDB` + `Tantivy` BM25), MCP client manager, PII masking, HITL, pricing, audit logging, `ReadinessRegistry` (`readiness.py`), Prometheus metrics (`metrics.py`), loop-aware telemetry batch flusher (`telemetry.py`), and `ThreadSkillsManager`.
    - **Tier 3 (`engine/orchestration/`, `engine/agents/`)**: `DiscussionLoop`, the 5-stage `TurnPipeline` (`ValidationStage`, `ResolutionStage`, `ContextPrepStage`,`ExecutionStage`,`PostRecordStage`), `ThreadStateManager`, `RevisorService`, `AppIntegrityValidator`, and background support agents (`ThreadNotesAgent`, `UsageAgent`).
@@ -184,10 +184,13 @@ Expose local port `8000` over HTTPS using `cloudflared` (full instructions in [P
   cloudflared tunnel route dns izvor-hub izvor.yourdomain.com
   cloudflared tunnel run --url http://localhost:8000 izvor-hub
   ```
+- **Option A1 — Remotely-Managed Tunnel (Cloudflare Zero Trust Dashboard)**: create a tunnel in the [Zero Trust Dashboard](https://one.dash.cloudflare.com/) (Networks → Tunnels → Add a tunnel → Cloudflared), then copy its token into `CLOUDFLARE_TUNNEL_TOKEN` in your gitignored `.env`. The one-command startup scripts in Step 3 then launch `cloudflared` automatically (the token is passed via the `TUNNEL_TOKEN` environment variable, never on the command line). Alternatively set `CLOUDFLARE_TUNNEL_NAME=izvor-hub` for a CLI-created named tunnel.
 - **Option B — Instant Ephemeral Tunnel (No account required)**:
   ```bash
   cloudflared tunnel --url http://localhost:8000
   ```
+  (Or simply leave both `CLOUDFLARE_TUNNEL_TOKEN` and `CLOUDFLARE_TUNNEL_NAME` unset — the startup scripts launch an ephemeral Quick Tunnel automatically.)
+
 Copy your public HTTPS tunnel hostname (e.g., `https://izvor.yourdomain.com` or `https://<random>.trycloudflare.com`).
 
 ### Step 3: Configure `.env` & Start the Izvor Server
@@ -202,8 +205,15 @@ Copy your public HTTPS tunnel hostname (e.g., `https://izvor.yourdomain.com` or 
    MISTRAL_API_KEY=your-mistral-api-key
    ```
    **Production hardening:** on any internet-exposed deployment, set `ENVIRONMENT=production` (aliases `IZVOR_ENV`/`APP_ENV`), configure a strong `AUDIT_HMAC_SECRET` (or `AUDIT_HMAC_KEYS_JSON`), and change `ADMIN_USERNAME` away from the default `admin`. Production mode enforces HTTP Basic Auth on `/docs`, `/redoc`, and `/openapi.json`, and fails fast at startup if the audit HMAC secret is missing. Mutating `/api/*` endpoints additionally enforce same-origin browser checks (CSRF/origin validation) on top of Basic Auth.
-   Your `.env` should contain at least the API keys for the models configured for system agents and platform defaults in [`config/settings/system_settings.json`](config/settings/system_settings.json) (`default_fast_model`, `default_reasoning_model`, and `rag.embedding_model`, which default to `GEMINI_API_KEY` and `MISTRAL_API_KEY` — also used by built-in system agents such as *DiscussionScribe*, *InternalRevisor*, *Challenger*, and *Arbitrator*). Default panel agents use Mistral, Gemini, Anthropic, and OpenAI models; if an agent's configured key is missing from `.env`, it automatically falls back to `default_reasoning_model` (if its key is present) or the first available model in `.env`, adding a brief fallback footer on the Slack message.
-2. Start the FastAPI server (so it can answer Slack's webhook `url_verification` challenge in Step 4):
+   Your `.env` should contain at least the API keys for the models configured for system agents and platform defaults in [`config/settings/system_settings.json`](config/settings/system_settings.json) (`default_fast_model`, `default_reasoning_model`, and `rag.embedding_model`, which default to `GEMINI_API_KEY` and `MISTRAL_API_KEY`). Built-in system agents default as follows: *DiscussionScribe* (`mistral/mistral-small-latest`), *Challenger* and *Arbitrator* (`mistral/mistral-large-latest`), and *PricingAgent* (`gemini/gemini-helium`) use `MISTRAL_API_KEY` / `GEMINI_API_KEY`; *InternalRevisor* defaults to `anthropic/claude-haiku-5-5` (`ANTHROPIC_API_KEY`, falling back to `default_reasoning_model` when unset). Default panel agents use Mistral, Gemini, Anthropic, and OpenAI models; if an agent's configured key is missing from `.env`, it automatically falls back to `default_reasoning_model` (if its key is present) or the first available model in `.env`, adding a brief fallback footer on the Slack message.
+2. Start the FastAPI server (so it can answer Slack's webhook `url_verification` challenge in Step 4). **One-command startup (recommended)** — [`scripts/start_server.bat`](scripts/start_server.bat) on Windows or [`scripts/start_server.sh`](scripts/start_server.sh) on Linux/macOS launches Uvicorn and the Cloudflare tunnel together:
+   ```bash
+   # Windows
+   scripts\start_server.bat
+   # Linux / macOS
+   ./scripts/start_server.sh
+   ```
+   Both wrappers auto-detect the repo root, use the `.venv` Python, and read `PORT` plus either `CLOUDFLARE_TUNNEL_TOKEN` or `CLOUDFLARE_TUNNEL_NAME` from `.env` (see [`.env.example`](.env.example)). They start `cloudflared` + Uvicorn together, disable `--reload` automatically when `ENVIRONMENT=production`, and on exit cleanly stop only the `cloudflared` process they spawned. Useful flags: `--no-tunnel` (Uvicorn only), `--no-reload` / `--reload`, `--port`, `--host`, `--env-file <path>`. **Manual start (custom setups)**:
    ```bash
    uvicorn main:app --host 0.0.0.0 --port 8000 --reload
    ```
@@ -221,7 +231,7 @@ Follow the complete [Slack App Setup Guide](docs/getting-started/slack-app-setup
    SLACK_SIGNING_SECRET=your-slack-signing-secret
    SLACK_ADMIN_USER_IDS=U0123456789
    ```
-2. Restart `uvicorn main:app --host 0.0.0.0 --port 8000 --reload`, verify `curl http://localhost:8000/health`, and invite `@Izvor` to any Slack channel (`/invite @Izvor`)!
+2. Restart via `scripts\start_server.bat` / `./scripts/start_server.sh` (or manually: `uvicorn main:app --host 0.0.0.0 --port 8000 --reload`), verify `curl http://localhost:8000/health`, and invite `@Izvor` to any Slack channel (`/invite @Izvor`)!
 
 ### Updating an Existing Installation
 
@@ -235,6 +245,11 @@ To update an existing deployment to the latest release without losing local conf
    # uv sync --frozen --no-dev
    ```
 3. **Restart & Verify Startup:** Start `uvicorn main:app --host 0.0.0.0 --port 8000` (SQLite schema migrations, incremental RAG reconciliation, startup integrity checks, and missing runtime file scaffolding run automatically on boot). Check `data/startup_warnings.md` or `GET /api/health/ready` if any configuration warnings appear.
+
+#### Upgrading from `v0.12.x` / `v0.13.x` to `v0.14.x`
+1. **Automatic SQLite Migrations 17–18:** `data/izvor.db` migrates automatically on boot — no manual intervention required.
+2. **PDF Parsing Dependency (`pypdf>=7.2.0`):** When upgrading from `< v0.12.5`, ensure `pypdf>=7.2.0` is installed (`pip install -r requirements.txt` or `uv sync`) to pick up the fix for `CVE-2026-150312`.
+3. **Legacy Model Pins:** Check gitignored `config/settings/agent_settings_custom.json` for removed legacy model pins (`gemini/gemini-4-hydrogen`, `gemini/gemini-4-argon`, `anthropic/claude-opus-5-5`) and update them to current catalog models (see `data/pricing/model_provider_catalog.json`).
 
 #### Upgrading from `v0.11.x` to `v0.12.0`
 1. **Reverse-Proxy Header Breaking Change (`TRUST_PROXY_HEADERS=true`):** Forwarded IP headers are now ignored unless the TCP peer IP matches `TRUSTED_PROXY_CIDRS` (default `127.0.0.1/8,::1/128`), and only the single header selected by `TRUSTED_IP_HEADER` (default `x-forwarded-for`) is read. Operators behind Cloudflare Tunnel must add `TRUSTED_IP_HEADER=cf-connecting-ip` to `.env`; operators behind non-loopback Docker/LAN proxies must add their proxy subnet to `TRUSTED_PROXY_CIDRS`.
@@ -250,6 +265,9 @@ In `v0.11.0`, `workflow_config` and `enabled_agents` moved out of tracked [`conf
 ---
 
 ## 6. Usage Guide
+
+> [!NOTE]
+> **Start the server first:** Before interacting with `@Izvor` in Slack, make sure the Izvor server (and your public tunnel, if not already running) is started — either via the one-command startup script ([`scripts/start_server.bat`](scripts/start_server.bat) on Windows or [`scripts/start_server.sh`](scripts/start_server.sh) on Linux/macOS) or manually from a command prompt (`uvicorn main:app --host 0.0.0.0 --port 8000 --reload`; see [Step 3](#step-3-configure-env--start-the-izvor-server)).
 
 Once the server is running and `@Izvor` is invited to a channel (`/invite @Izvor`), you interact with the platform directly inside Slack channels, threads, and direct messages.
 
@@ -314,15 +332,19 @@ Slash directives are parsed deterministically by [`DirectiveParser`](engine/pipe
   - `/max_words N` (`/max`, clamped `1–2000`; `< 60` activates Compact Override Mode) and `/min_words N` (`/min`, clamped `1–1000`).
   - `/scribe_max_words N` and `/scribe_min_words N` (clamped `1–2000`) control the *Discussion Scribe*'s summary length.
   - `/history N` (clamped `0–50`; `/history 0` ignores prior messages while preserving the Scribe's episodic summary).
-- **Debate Rounds & Immediate Stop**:
+- **Debate Rounds, Immediate Stop & Resume**:
   ```text
   @Izvor /rounds 2 Debate build vs. buy for our internal feature store.
   ```
   ```text
   @Izvor /stop
   ```
+  ```text
+  @Izvor /continue
+  ```
   - `/rounds N` is clamped `1–5` (global thread cap `20` turns) and requires explicit slash syntax.
-  - `@Izvor /stop` immediately halts automated agent turns in the thread.
+  - `@Izvor /stop` immediately halts automated agent turns in the thread, preserving the shared round evidence and persisting a resumable stop snapshot (interrupted speaker first, then the remaining queue).
+  - `@Izvor /continue` (alias `/resume`) restores that snapshot and seamlessly resumes from the interrupted speaker, honoring thread skill grants and any directive changes applied in between; pivoting to a new prompt instead discards the snapshot.
 - **Invoking Agent Tool Skills Explicitly**:
   ```text
   @Izvor /web_research "Anthropic vs Gemini pricing" Compare current API token pricing.
@@ -361,7 +383,7 @@ Slash directives are parsed deterministically by [`DirectiveParser`](engine/pipe
 ### 6.4 Inferred Skills (`auto_detect: true`)
 
 Instead of memorizing slash commands, users can express constraints and tool requests in natural language (in any language). During pre-flight parsing, [`IntentExtractor`](engine/nlp/intent_extractor.py) performs a single LLM pass over the cleaned text to extract:
-1. `detected_language` (locks the thread's response language on the first turn),
+1. `detected_language` (dynamically updates the thread's active response language on every substantive human prompt, not just the first turn),
 2. `is_pure_skill_task` (whether the request is a focused skill/file lookup rather than an open strategic debate), and
 3. Modifiers and actions **strictly allowlisted** to skills configured with `auto_detect: true` (tagged `origin: "inferred"`).
 
@@ -377,7 +399,7 @@ Instead of memorizing slash commands, users can express constraints and tool req
 > **Smart Merge & Security Boundary (`auto_detect: false`)**:
 > - **Slash Priority**: If you combine slash commands with prose (e.g., `/max_words 200` alongside *"keep it brief"*), the explicit slash value always wins.
 > - **Skill Routing Filter**: For `is_pure_skill_task` prompts, Izvor filters out unequipped personas from the active chain and routes to agents authorized for the inferred skill.
-> - **Fail-Closed Privilege Gate**: Loop-control, utility, and admin skills (`/rounds`, `/first`, `/open_debate`, `/stop`, `/list_skills`, `/list_agents`, `/list_workflows`, `/usage`, `/grant_skill`, `/grant_skill_for_all`, `/revoke_skill_for_all`, `/revoke_constraint`, `/forget_thread`, `/select_workflow`, `/create_workflow_fixed`) have `auto_detect: false` and **cannot** be triggered via natural language, protecting against prompt-injection escalation.
+> - **Fail-Closed Privilege Gate**: Loop-control, utility, and admin skills (`/rounds`, `/first`, `/open_debate`, `/stop`, `/continue`, `/resume`, `/list_skills`, `/list_agents`, `/list_workflows`, `/usage`, `/grant_skill`, `/grant_skill_for_all`, `/revoke_skill_for_all`, `/revoke_constraint`, `/forget_thread`, `/select_workflow`, `/create_workflow_fixed`) have `auto_detect: false` and **cannot** be triggered via natural language, protecting against prompt-injection escalation.
 
 ---
 
@@ -393,16 +415,16 @@ Instead of memorizing slash commands, users can express constraints and tool req
 
 ## 7. Skills
 
-Izvor ships with **27 declarative skills** defined via `SKILL.md` manifests: **4 configurable agent tool skills** in [`config/skills/`](config/skills) and **23 built-in orchestrator/prompt-modifier skills** in [`engine/skills/builtin/`](engine/skills/builtin).
+Izvor ships with **28 declarative skills** defined via `SKILL.md` manifests: **4 configurable agent tool skills** in [`config/skills/`](config/skills) and **24 built-in orchestrator/prompt-modifier skills** in [`engine/skills/builtin/`](engine/skills/builtin).
 
 ### 7.1 Configurable Agent Tool Skills (`config/skills/`)
 
 | Skill | Description | Slash Trigger(s) | Auto-Detect | Notes |
 |---|---|---|---|---|
-| [`web_research`](config/skills/web_research/SKILL.md) | Searches the live web (`web_search`) and extracts clean text from URLs (`fetch_web_page`). | `/web_research`, `/webresearch` | **Yes** (`true`) | SSRF, DNS-rebinding & Slowloris protected |
-| [`knowledge_base_rag`](config/skills/knowledge_base_rag/SKILL.md) | Hybrid LanceDB vector + BM25 search (`search_knowledge_rag`) over `config/rag_knowledge/`. | `/rag`, `/search_docs`, `/knowledge` | **Yes** (`true`) | Supports `all` and `self` scopes |
-| [`document_reader`](config/skills/document_reader/SKILL.md) | Lists (`list_documents`) and reads (`read_document`) files in `agents_resources/` or Slack attachments. | `/read_file`, `/read-file`, `/file`, `/attachment`, `/document_reader` | **Yes** (`true`) | `handles_files: true` |
-| [`document_authoring`](config/skills/document_authoring/SKILL.md) | Creates, overwrites, or appends to non-code documents (`write_document` with `mode="overwrite"` / `"append"`) inside `agents_resources/`. | `/document_authoring`, `/authoring`, `/write_document`, `/document_writer` | **Yes** (`true`) | Requires Slack **HITL** approval (`requires_human_ITL: true`) |
+| [`web_research`](config/skills/web_research/SKILL.md) | Searches the live web (`web_search`) and extracts clean text from URLs (`fetch_web_page`). | `/web_research`, `/web-research`, `/webresearch` | **Yes** (`true`) | SSRF, DNS-rebinding & Slowloris protected |
+| [`knowledge_base_rag`](config/skills/knowledge_base_rag/SKILL.md) | Hybrid LanceDB vector + BM25 search (`search_knowledge_rag`) over `config/rag_knowledge/`. | `/rag`, `/search_docs`, `/search-docs`, `/knowledge` | **Yes** (`true`) | Supports `all` and `self` scopes |
+| [`document_reader`](config/skills/document_reader/SKILL.md) | Lists (`list_documents`) and reads (`read_document`) files in `agents_resources/` or Slack attachments. | `/read_file`, `/read-file`, `/file`, `/attachment`, `/document_reader`, `/document-reader` | **Yes** (`true`) | `handles_files: true` |
+| [`document_authoring`](config/skills/document_authoring/SKILL.md) | Creates, overwrites, or appends to non-code documents (`write_document` with `mode="overwrite"` / `"append"`) inside `agents_resources/`. | `/document_authoring`, `/authoring`, `/write_document`, `/write_doc`, `/document_writer`, `/document-authoring`, `/document-writer`, `/write-document`, `/write-doc` | **Yes** (`true`) | Requires Slack **HITL** approval (`requires_human_ITL: true`) |
 
 ### 7.2 Built-in Orchestrator & Prompt-Modifier Skills (`engine/skills/builtin/`)
 
@@ -419,7 +441,8 @@ Izvor ships with **27 declarative skills** defined via `SKILL.md` manifests: **4
 | [`rounds`](engine/skills/builtin/rounds/SKILL.md) | Sets or continues multi-agent debate rounds (`1–5`, global cap `20` turns). | `/rounds`, `/round`, `/next_round`, `/next-round`, `/nextround` | **No** (`false`) | Slash-only |
 | [`first`](engine/skills/builtin/first/SKILL.md) | Designates the opening speaker and continues in normal workflow order. | `/first` | **No** (`false`) | Slash-only |
 | [`open_debate`](engine/skills/builtin/open_debate/SKILL.md) | Designates the opening speaker and runs an open debate with dynamic peer nominations. | `/open_debate`, `/open-debate`, `/opendebate` | **No** (`false`) | Slash-only |
-| [`stop_discussion`](engine/skills/builtin/stop_discussion/SKILL.md) | Immediately halts the active thread debate and chained panel responses. | `/stop` | **No** (`false`) | Immediate short-circuit stop (requires mention, tag, or DM) |
+| [`stop_discussion`](engine/skills/builtin/stop_discussion/SKILL.md) | Immediately halts the active thread debate, persisting a resumable stop snapshot (shared round evidence and thread skill grants are preserved). | `/stop` | **No** (`false`) | Immediate short-circuit stop (requires mention, tag, or DM); resumable via `/continue` |
+| [`continue_discussion`](engine/skills/builtin/continue_discussion/SKILL.md) | Resumes a previously `/stop`-ped thread from the interrupted speaker, restoring queue, rounds, prompt, file context, and priority tiers. | `/continue`, `/resume` | **No** (`false`) | Slash-only (all users), deterministic (no LLM); no-op notice when nothing is stopped |
 | [`list_skills`](engine/skills/builtin/list_skills/SKILL.md) | Lists all available platform skills and the agents authorized for each skill. | `/list_skills`, `/list-skills`, `/skills` | **No** (`false`) | Slash-only, deterministic (no LLM) |
 | [`list_agents`](engine/skills/builtin/list_agents/SKILL.md) | Lists agents across thread/workflow/active/system/all scopes with optional detailed model/skills/objective breakdown. | `/list_agents`, `/list-agents`, `/agents` | **No** (`false`) | Slash-only (all users), deterministic (no LLM) |
 | [`list_workflows`](engine/skills/builtin/list_workflows/SKILL.md) | Lists built-in and custom workflow presets with active thread override status and optional detailed chain breakdown. | `/list_workflows`, `/list-workflows`, `/workflows` | **No** (`false`) | Slash-only (all users), deterministic (no LLM) |
@@ -491,7 +514,10 @@ Izvor uses a **4-tier verification pyramid** — fast offline unit/integration t
 
   # Static CI quality gates (Ruff + Mypy)
   cmd /c .venv\Scripts\python.exe -m ruff check .
-  cmd /c .venv\Scripts\python.exe -m mypy engine/core engine/orchestration/protocols.py
+  cmd /c .venv\Scripts\python.exe -m mypy engine
+
+  # Full CI pipeline (wraps ruff, mypy engine, uv lock --check, pip_audit, and pytest)
+  cmd /c .venv\Scripts\python.exe scripts/ci_checks.py --stage all
   ```
 - **Tier 3 — E2E Behavioral Simulation Harness (`tests/e2e/`)**: Exercises Slack HMAC webhook ingress, Block Kit interactivity, HITL checkpoints, and topologies end-to-end (live LLMs by default, `--mock` for zero-cost offline simulation, or `--live-slack` to stream real messages, avatars, and summary threads into a live Slack test channel; live-LLM runs also sync token/USD costs into `test_spend_ledger`):
   ```bash

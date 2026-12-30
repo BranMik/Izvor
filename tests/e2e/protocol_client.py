@@ -28,7 +28,7 @@ from slack_sdk.errors import SlackApiError
 
 import services.slack as _sc
 from services.slack.client_core import get_slack_async_client
-from services.slack.messages import _prepare_outbound_payload
+from services.slack.messages import _prepare_outbound_payload, is_ephemeral_status_message
 from core.config import SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET, resolve_avatar_url
 from main import app
 
@@ -36,6 +36,10 @@ logger = logging.getLogger("tests.e2e.protocol_client")
 
 TEST_ADMIN_USER_ID = "U_ADMIN_TESTER"
 TEST_USER_ID = "U_USER_TESTER"
+
+# HITL wait messages start with the ephemeral "_⏳" prefix but must stay visible so
+# scenarios can detect a turn parked on human approval.
+_HITL_WAITING_PREFIX = "_⏳ Waiting for human approval"
 
 _SUPPRESS_SPY_POST_RECORD: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "_SUPPRESS_SPY_POST_RECORD", default=False
@@ -110,7 +114,7 @@ class OutboundEventBus:
         return self.system_messages[-1] if self.system_messages else None
 
     def get_messages_for_thread(
-        self, channel_id: str, thread_ts: str
+        self, channel_id: str, thread_ts: str, *, include_ephemeral: bool = False
     ) -> list[dict[str, Any]]:
         return [
             m
@@ -129,6 +133,13 @@ class OutboundEventBus:
                 "Test Runner",
                 "Panel System",
                 "Orchestrator",
+            )
+            and (
+                include_ephemeral
+                or not (
+                    is_ephemeral_status_message(str(m.get("text", "")))
+                    and not str(m.get("text", "")).strip().startswith(_HITL_WAITING_PREFIX)
+                )
             )
         ]
 

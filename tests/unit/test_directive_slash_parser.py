@@ -836,4 +836,91 @@ async def test_plan291_standalone_admin_after_text_mention_skips_intent_extracto
         reset_intent_extractor()
 
 
+# ==============================================================================
+# 9. Plan 302 — File-Read vs File-Authoring Directive Isolation (T-1)
+# ==============================================================================
+
+
+def test_plan302_document_authoring_with_target_file_is_not_file_req():
+    """document_authoring with target_file must NOT be treated as a file-read request."""
+    from core.models import ActionDirective
+    from pipeline.directive_parser.parser import ParsedDirectives
+
+    res = ParsedDirectives(
+        cleaned_prompt="Write a plan",
+        actions=[ActionDirective(name="document_authoring", params={"target_file": "agents_resources/new_doc.md"})],
+    )
+    assert res.is_file_req is False
+
+
+def test_plan302_document_authoring_without_target_file_is_not_file_req():
+    """document_authoring without target_file: is_file_req=False and target_filename=None."""
+    from core.models import ActionDirective
+    from pipeline.directive_parser.parser import ParsedDirectives
+
+    res = ParsedDirectives(
+        cleaned_prompt="Write a plan",
+        actions=[ActionDirective(name="document_authoring", params={})],
+    )
+    assert res.is_file_req is False
+    assert res.target_filename is None
+
+
+def test_plan302_mixed_authoring_and_reader_prioritizes_reader_target():
+    """Mixed document_authoring + document_reader: is_file_req=True, target from document_reader."""
+    from core.models import ActionDirective
+    from pipeline.directive_parser.parser import ParsedDirectives
+
+    res = ParsedDirectives(
+        cleaned_prompt="Read spec and write summary",
+        actions=[
+            ActionDirective(name="document_authoring", params={"target_file": "out.md"}),
+            ActionDirective(name="document_reader", params={"target_file": "spec.pdf"}),
+        ],
+    )
+    assert res.is_file_req is True
+    assert res.target_filename == "spec.pdf"
+
+
+@pytest.mark.anyio
+async def test_plan302_micro_llm_authoring_action_does_not_synthesize_document_reader():
+    """Micro-LLM returning target_file modifier + document_authoring action must NOT synthesize document_reader."""
+    from core.models import ActionDirective, ExtractedIntent
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+
+    def fake_extractor(text, **kwargs):
+        return ExtractedIntent(
+            modifiers={"target_file": "plan.md"},
+            actions=[ActionDirective(name="document_authoring", params={})],
+        )
+
+    configure_intent_extractor(fake_extractor)
+    try:
+        parser = DirectiveParser()
+        res = await parser.parse("Write a plan to plan.md")
+        assert not any(a.name == "document_reader" for a in res.actions)
+        assert res.is_file_req is False
+    finally:
+        reset_intent_extractor()
+
+
+@pytest.mark.anyio
+async def test_plan302_micro_llm_file_use_without_file_action_still_synthesizes_reader():
+    """Negative check: micro-LLM file_use=True with no file action still synthesizes document_reader."""
+    from core.models import ExtractedIntent
+    from nlp.intent_extractor import configure_intent_extractor, reset_intent_extractor
+
+    def fake_extractor(text, **kwargs):
+        return ExtractedIntent(modifiers={"file_use": True})
+
+    configure_intent_extractor(fake_extractor)
+    try:
+        parser = DirectiveParser()
+        res = await parser.parse("Check the attached file")
+        assert any(a.name == "document_reader" for a in res.actions)
+        assert res.is_file_req is True
+    finally:
+        reset_intent_extractor()
+
+
 

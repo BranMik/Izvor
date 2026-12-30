@@ -69,6 +69,11 @@ def reset_env_provider() -> None:
     _env_provider = None
 
 
+def get_env_provider() -> Callable[[], Mapping[str, str | None]] | None:
+    """Returns the currently configured in-memory environment mapping provider (or None)."""
+    return _env_provider
+
+
 def format_model_fallback_footer(configured_model: str, fallback_model: str) -> str:
     """Formats a brief Slack mrkdwn footer indicating an API-key fallback model was used."""
     return (

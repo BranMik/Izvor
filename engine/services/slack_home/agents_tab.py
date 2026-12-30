@@ -1,4 +1,5 @@
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from core.model_catalog import get_available_models
@@ -7,11 +8,11 @@ from services.slack_home.formatting import format_agent_heading, format_section_
 logger = logging.getLogger(__name__)
 
 
-def _get_example_agent_username(agents_cfg: dict[str, Any] | None = None) -> str:
+def _get_example_agent_username(agents_cfg: Mapping[str, Any] | None = None) -> str:
     """Returns an example agent username from configured agents, or 'AgentName' as fallback."""
     if agents_cfg is None:
         from config_store.agent_settings import get_agents_config
-        cfg = get_agents_config()
+        cfg: Mapping[str, Any] = get_agents_config()
     else:
         cfg = agents_cfg
     for key, entry in (cfg or {}).items():
@@ -23,11 +24,11 @@ def _get_example_agent_username(agents_cfg: dict[str, Any] | None = None) -> str
     return "AgentName"
 
 
-def _get_example_agent_names(agents_cfg: dict[str, Any] | None = None, count: int = 2) -> str:
+def _get_example_agent_names(agents_cfg: Mapping[str, Any] | None = None, count: int = 2) -> str:
     """Returns comma-separated example agent displaynames from configured agents."""
     if agents_cfg is None:
         from config_store.agent_settings import get_agents_config
-        cfg = get_agents_config()
+        cfg: Mapping[str, Any] = get_agents_config()
     else:
         cfg = agents_cfg
     names: list[str] = []
@@ -96,7 +97,7 @@ def build_bulk_actions_blocks(active_count: int, total_agents: int) -> list[dict
 
 
 def build_agent_roster_blocks(
-    agents_cfg: dict[str, Any],
+    agents_cfg: Mapping[str, Any],
     enabled_agents: set[str],
     cached_env: dict[str, Any],
     cached_catalog: dict[str, Any],

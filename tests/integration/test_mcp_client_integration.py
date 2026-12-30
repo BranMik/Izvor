@@ -11,10 +11,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from core.domain import ToolPrincipal
-from config_store.system_settings import set_mcp_servers
+from config_store.system_settings import McpServerConfig, set_mcp_servers
 from services.mcp.client_manager import (
     McpClientManager,
+    configure_url_security_validator,
     get_mcp_client_manager,
+    reset_url_security_validator,
 )
 from services.mcp.security_bridge import execute_external_mcp_tool
 from skills.registry import SkillDefinition, SkillRegistry
@@ -688,3 +690,364 @@ async def test_da1_05_windows_stdio_subprocess_is_in_job_and_terminates(tmp_path
         assert terminated, f"child pid {child_pid} did not terminate within 3s"
     finally:
         await mgr.shutdown()
+
+
+@pytest.mark.anyio
+async def test_deep223_caller_cancelled_mid_initialize_cleans_up_owner_task():
+    """Negative (DEEP-223 / T-2.2): cancelling the caller task while `await ready_fut` is
+    still blocked in session.initialize() must propagate CancelledError, run the transport
+    context manager's __aexit__ on the OWNER task (anyio cancel-scope affinity), finish the
+    owner task, and leave zero 'mcp-session:*' tasks behind."""
+    _da405_server_config()
+    mgr = McpClientManager()
+
+    init_started = asyncio.Event()
+    never_set = asyncio.Event()
+    aexit_task_names: list[str] = []
+    owner_task_ref: list[asyncio.Task] = []
+
+    session = MagicMock()
+
+    async def _blocking_initialize():
+        init_started.set()
+        await never_set.wait()  # blocks until the owner task is cancelled
+        return None
+
+    session.initialize = _blocking_initialize
+
+    @asynccontextmanager
+    async def slow_transport_factory(server_name, server_cfg):
+        # The factory is entered on the dedicated owner task, not the caller's.
+        owner_task_ref.append(asyncio.current_task())
+        try:
+            yield session
+        finally:
+            aexit_task_names.append(asyncio.current_task().get_name())
+
+    mgr.configure_transport_factory(slow_transport_factory)
+    try:
+        caller = asyncio.create_task(
+            mgr.discover_server_tools("github", force_refresh=True), name="caller-deep223"
+        )
+        await asyncio.wait_for(init_started.wait(), timeout=5.0)
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+
+        # The owner task was cancelled and its AsyncExitStack unwound on the owner task itself
+        assert owner_task_ref, "transport factory never entered"
+        owner_task = owner_task_ref[0]
+        assert owner_task.get_name() == "mcp-session:github"
+        assert owner_task.done() is True
+        assert aexit_task_names == ["mcp-session:github"]
+        # Zero leaked mcp-session tasks and zero stale cached sessions
+        remaining_mcp_tasks = [t for t in asyncio.all_tasks() if t.get_name().startswith("mcp-session:")]
+        assert remaining_mcp_tasks == []
+        assert len(mgr._sessions) == 0
+    finally:
+        await mgr.shutdown()
+        mgr.reset_transport_factory()
+
+
+@pytest.mark.anyio
+async def test_deep223_subsequent_connect_after_cancelled_initialize_succeeds():
+    """Positive (DEEP-223 / T-2.2): after a caller-cancelled connect attempt, a follow-up
+    connect on the same server_name succeeds cleanly with no stale _sessions entries."""
+    _da405_server_config()
+    mgr = McpClientManager()
+
+    init_started = asyncio.Event()
+    never_set = asyncio.Event()
+
+    blocked_session = MagicMock()
+
+    async def _blocking_initialize():
+        init_started.set()
+        await never_set.wait()
+        return None
+
+    blocked_session.initialize = _blocking_initialize
+
+    @asynccontextmanager
+    async def slow_transport_factory(server_name, server_cfg):
+        yield blocked_session
+
+    mgr.configure_transport_factory(slow_transport_factory)
+    caller = asyncio.create_task(mgr.discover_server_tools("github", force_refresh=True))
+    await asyncio.wait_for(init_started.wait(), timeout=5.0)
+    caller.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await caller
+    assert len(mgr._sessions) == 0
+
+    # Swap in a healthy transport and reconnect on the same server name
+    ok_session = MagicMock()
+    ok_session.initialize = AsyncMock()
+    ok_session.list_tools = AsyncMock(return_value=MagicMock(tools=[]))
+
+    @asynccontextmanager
+    async def ok_transport_factory(server_name, server_cfg):
+        yield ok_session
+
+    try:
+        mgr.configure_transport_factory(ok_transport_factory)
+        tools = await mgr.discover_server_tools("github", force_refresh=True)
+        assert tools == []
+        assert ok_session.initialize.await_count == 1
+        assert "github" in mgr._sessions
+        assert len(mgr._sessions) == 1  # exactly one live entry, no stale duplicates
+    finally:
+        await mgr.shutdown()
+        mgr.reset_transport_factory()
+
+
+@pytest.mark.anyio
+async def test_t34_mcp_teardown_timeout_consumes_late_owner_exception():
+    """Plan 299 (T-3.4) / Plan 311 boundary: when a cancelled caller's owner-task teardown
+    outlives the 5s bounded wait and THEN raises, the late exception must be consumed with
+    zero loop exception-handler logs across Python 3.11–3.14 (neither 'Task exception was
+    never retrieved' nor Python 3.14's 'exception in shielded future'). Verifies non-hollow
+    delivery directly via the real owner_task's stored RuntimeError and orphaned-task tracking."""
+    import gc
+    import time
+    from contextlib import asynccontextmanager
+
+    from config_store.system_settings import set_mcp_servers
+    from services.mcp.client_manager import get_mcp_client_manager
+
+    server_name = "t34teardownsrv"
+    set_mcp_servers(
+        {
+            server_name: {
+                "enabled": True,
+                "transport": "stdio",
+                "command": "npx",
+                "args": [],
+                "timeout_seconds": 120.0,
+            }
+        },
+        save=False,
+    )
+
+    teardown_finished = asyncio.Event()
+
+    @asynccontextmanager
+    async def slow_teardown_transport(srv_name, srv_cfg):
+        session = MagicMock()
+
+        async def _hang_initialize():
+            await asyncio.sleep(3600.0)  # never ready -> caller waits on ready_fut
+
+        session.initialize = _hang_initialize
+        try:
+            yield session
+        finally:
+            # Teardown outlives the 5s bounded wait, then raises late.
+            await asyncio.sleep(6.0)
+            teardown_finished.set()
+            raise RuntimeError("late teardown boom")
+
+    mgr = get_mcp_client_manager()
+    mgr.configure_transport_factory(slow_teardown_transport)
+
+    loop = asyncio.get_running_loop()
+    captured: list[str] = []
+    prev_handler = loop.get_exception_handler()
+
+    def _capture_handler(lop, context):
+        captured.append(str(context.get("message", "")))
+
+    loop.set_exception_handler(_capture_handler)
+    try:
+        start = time.monotonic()
+        caller = asyncio.create_task(mgr.discover_server_tools(server_name))
+        await asyncio.sleep(0.3)  # owner task spawned; initialize() hanging
+
+        matching = [t for t in asyncio.all_tasks() if t.get_name() == f"mcp-session:{server_name}"]
+        assert len(matching) == 1
+        owner_task = matching[0]
+        assert not owner_task.done()
+
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller  # bounded by the 5s wait, then re-raised
+        elapsed = time.monotonic() - start
+        assert 4.0 < elapsed < 5.5  # the wait respected its 5s bound
+        assert not owner_task.done()  # teardown continues unwinding undisturbed
+        assert owner_task in mgr._orphaned_owner_tasks
+
+        # The owner teardown finishes ~1s after the 5s timeout and raises late.
+        deadline = time.monotonic() + 15.0
+        while not teardown_finished.is_set() and time.monotonic() < deadline:
+            await asyncio.sleep(0.05)
+        assert teardown_finished.is_set()  # the late teardown really ran and raised
+        await asyncio.sleep(0.3)  # let the owner task complete + done-callbacks fire
+        gc.collect()
+        await asyncio.sleep(0.1)
+
+        # Non-hollow: the late exception really fired on the real owner task and tracking cleared.
+        assert owner_task.done()
+        assert not owner_task.cancelled()
+        exc = owner_task.exception()
+        assert isinstance(exc, RuntimeError) and "late teardown boom" in str(exc)
+        assert owner_task not in mgr._orphaned_owner_tasks
+        # Zero loop exception-handler logs across Python 3.11–3.14 (neither
+        # 'Task exception was never retrieved' nor 'exception in shielded future').
+        assert captured == []
+    finally:
+        loop.set_exception_handler(prev_handler)
+        mgr.reset_transport_factory()
+
+
+@pytest.mark.anyio
+async def test_mcp_fast_teardown_exception_consumed_within_timeout():
+    """Plan 311 fast-path boundary: when a cancelled caller's owner-task teardown raises
+    within the 5s asyncio.wait bound, the exception is retrieved and suppressed cleanly
+    with zero 'Task exception was never retrieved' warnings and no orphaned-task entry."""
+    import gc
+    import time
+    from contextlib import asynccontextmanager
+
+    from config_store.system_settings import set_mcp_servers
+    from services.mcp.client_manager import get_mcp_client_manager
+
+    server_name = "p311fastteardownsrv"
+    set_mcp_servers(
+        {
+            server_name: {
+                "enabled": True,
+                "transport": "stdio",
+                "command": "npx",
+                "args": [],
+                "timeout_seconds": 120.0,
+            }
+        },
+        save=False,
+    )
+
+    @asynccontextmanager
+    async def fast_teardown_transport(srv_name, srv_cfg):
+        session = MagicMock()
+
+        async def _hang_initialize():
+            await asyncio.sleep(3600.0)
+
+        session.initialize = _hang_initialize
+        try:
+            yield session
+        finally:
+            await asyncio.sleep(0.1)
+            raise RuntimeError("fast teardown boom")
+
+    mgr = get_mcp_client_manager()
+    mgr.configure_transport_factory(fast_teardown_transport)
+
+    loop = asyncio.get_running_loop()
+    captured: list[str] = []
+    prev_handler = loop.get_exception_handler()
+
+    def _capture_handler(lop, context):
+        captured.append(str(context.get("message", "")))
+
+    loop.set_exception_handler(_capture_handler)
+    try:
+        start = time.monotonic()
+        caller = asyncio.create_task(mgr.discover_server_tools(server_name))
+        await asyncio.sleep(0.3)
+
+        matching = [t for t in asyncio.all_tasks() if t.get_name() == f"mcp-session:{server_name}"]
+        assert len(matching) == 1
+        owner_task = matching[0]
+        assert not owner_task.done()
+
+        caller.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await caller
+        elapsed = time.monotonic() - start
+        assert elapsed < 2.0
+
+        await asyncio.sleep(0.1)
+        gc.collect()
+        await asyncio.sleep(0.1)
+
+        assert owner_task.done()
+        assert not owner_task.cancelled()
+        exc = owner_task.exception()
+        assert isinstance(exc, RuntimeError) and "fast teardown boom" in str(exc)
+        assert owner_task not in mgr._orphaned_owner_tasks
+        assert captured == []
+    finally:
+        loop.set_exception_handler(prev_handler)
+        mgr.reset_transport_factory()
+
+
+@pytest.mark.anyio
+async def test_plan307_streamable_http_unpacks_mcp2_two_tuple_transport_streams():
+    """Positive (Plan 307 Phase 4): the streamable_http branch must enter the mcp>=2.0
+    streamable_http_client context as the 2-tuple TransportStreams (read_stream, write_stream)
+    and initialize ClientSession(read_stream, write_stream) without ValueError.
+
+    Uses the manager's DI hooks only (zero monkeypatch): a permissive SSRF validator override
+    plus a streamable_http client factory override backed by the MCP SDK's own in-memory
+    client/server transport, so a real initialize handshake completes fully offline.
+    """
+    from mcp.client._memory import InMemoryTransport
+    from mcp.server import Server
+
+    server = Server("izvor-plan307-test", version="1.0.0")
+    transport = InMemoryTransport(server)
+    factory_calls: list[tuple[str, object]] = []
+
+    @asynccontextmanager
+    async def fake_streamable_http_client(url, *, http_client=None):
+        factory_calls.append((url, http_client))
+        async with transport as streams:
+            # mcp>=2.0 yields TransportStreams = (read_stream, write_stream) — exactly 2 items;
+            # the legacy 3-tuple unpack raised ValueError here on every connection.
+            assert len(streams) == 2
+            yield streams
+
+    configure_url_security_validator(lambda url: (True, url, None, "93.184.216.34"))
+    mgr = McpClientManager()
+    mgr.configure_streamable_http_client_factory(fake_streamable_http_client)
+    try:
+        cfg = McpServerConfig(
+            enabled=True,
+            transport="streamable_http",
+            url="https://mcp.example.com/mcp",
+            timeout_seconds=5.0,
+        )
+        async with mgr._create_client_session("plan307_srv", cfg) as session:
+            init_result = await session.initialize()
+            assert init_result.server_info.name == "izvor-plan307-test"
+
+        # Non-hollow: the factory was invoked exactly once with the SSRF-validated URL and
+        # the pinned httpx2 client the manager built for the transport.
+        assert len(factory_calls) == 1
+        called_url, called_http_client = factory_calls[0]
+        assert called_url == "https://mcp.example.com/mcp"
+        assert called_http_client is not None
+    finally:
+        mgr.reset_transport_factory()
+        reset_url_security_validator()
+
+
+@pytest.mark.anyio
+async def test_plan307_streamable_http_missing_url_raises_valueerror():
+    """Negative (Plan 307 Phase 4): streamable_http transport with a missing/empty url must
+    raise ValueError cleanly from the transport branch's own guard, before any HTTP client
+    is built or any network I/O is attempted.
+
+    A permissive SSRF validator override is DI'd so the branch guard itself is exercised
+    deterministically offline (the real validator also fails closed on an empty URL, raising
+    ValueError earlier during SSRF validation).
+    """
+    configure_url_security_validator(lambda url: (True, url, None, "93.184.216.34"))
+    mgr = McpClientManager()
+    try:
+        cfg = McpServerConfig(enabled=True, transport="streamable_http", url="")
+        with pytest.raises(ValueError, match="no 'url' configured"):
+            async with mgr._create_client_session("plan307_srv", cfg):
+                pass
+    finally:
+        reset_url_security_validator()

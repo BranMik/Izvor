@@ -1,8 +1,11 @@
 #!/bin/sh
 # Tracked pre-push hook: runs the full CI suite (scripts/ci_checks.py --stage all)
-# inside a hermetic, clean Linux checkout of every pushed commit.
+# inside a hermetic, clean Linux checkout of every pushed branch commit.
 # Direct pushes to refs/heads/main are rejected fail-fast below, before any
-# WSL2/Linux CI dispatch.
+# WSL2/Linux CI dispatch. Tag refs (refs/tags/*) are skipped for CI parity with
+# .github/workflows/ci.yml (which never triggers on tag pushes), so
+# push.followTags=true and `git push --tags` verify pushed branch commits only
+# instead of re-running today's CI on historical tag trees.
 #
 #   Windows (MINGW*/MSYS*/CYGWIN*): pipes `git archive --format=tar` of each pushed
 #     oid into WSL2 (`wsl.exe -d "${IZVOR_WSL_DISTRO:-Ubuntu}"`) and fails closed if
@@ -76,6 +79,7 @@ env -i \
     UV_PROJECT_ENVIRONMENT="$VENV_DIR" \
     SKIP_PIP_AUDIT="$SKIP_AUDIT" \
     uv sync --frozen --group dev
+echo "[pre-push] ($OID) python: $(env -i PATH=\"$SCRUB_PATH\" HOME=\"$HOME\" UV_PROJECT_ENVIRONMENT=\"$VENV_DIR\" uv run --no-sync python --version 2>&1)"
 echo "[pre-push] ($OID) scripts/ci_checks.py --stage all"
 env -i \
     PATH="$SCRUB_PATH" \
@@ -95,10 +99,14 @@ RUNNER_EOF
 )"
 
 # --- Collect the commits to verify (dedup non-zero local oids) ---------------
+# Tag refs (matched on remote_ref, so a tag pushed onto a remote branch still
+# runs CI) are skipped for parity with GitHub Actions, which never runs on tag
+# pushes; the refs/heads/main guard above always fires first, fail-fast.
 oids=" "
 if [ ! -t 0 ]; then
     has_refs=0
-    has_non_delete=0
+    has_deletes=0
+    has_tag_refs=0
     while read -r local_ref local_oid remote_ref remote_oid || [ -n "${local_ref:-}" ]; do
         [ -n "${local_ref:-}" ] || continue
         if [ "${remote_ref:-}" = "refs/heads/main" ]; then
@@ -108,17 +116,33 @@ if [ ! -t 0 ]; then
             exit 1
         fi
         has_refs=1
-        if [ "${local_oid:-}" != "$ZERO40" ] && [ "${local_oid:-}" != "$ZERO64" ]; then
-            has_non_delete=1
-            case "$oids" in
-                *" $local_oid "*) ;; # already queued
-                *) oids="$oids$local_oid " ;;
-            esac
+        if [ "${local_oid:-}" = "$ZERO40" ] || [ "${local_oid:-}" = "$ZERO64" ]; then
+            has_deletes=1
+            continue
         fi
+        case "${remote_ref:-}" in
+            refs/tags/*)
+                has_tag_refs=1
+                continue
+                ;;
+        esac
+        case "$oids" in
+            *" $local_oid "*) ;; # already queued
+            *) oids="$oids$local_oid " ;;
+        esac
     done
-    if [ "$has_refs" -eq 1 ] && [ "$has_non_delete" -eq 0 ]; then
-        echo "[pre-push] Remote branch/tag deletion only — skipping local CI checks."
+    if [ "$has_refs" -eq 1 ] && [ "$oids" = " " ]; then
+        if [ "$has_tag_refs" -eq 1 ] && [ "$has_deletes" -eq 0 ]; then
+            echo "[pre-push] Tag push only (refs/tags/*) — skipping local CI checks."
+        elif [ "$has_tag_refs" -eq 1 ]; then
+            echo "[pre-push] Tag push / remote deletion only — skipping local CI checks."
+        else
+            echo "[pre-push] Remote branch/tag deletion only — skipping local CI checks."
+        fi
         exit 0
+    fi
+    if [ "$has_tag_refs" -eq 1 ]; then
+        echo "[pre-push] Skipping CI for tag ref(s) (refs/tags/*); verifying pushed branch commit(s) only:$oids"
     fi
 fi
 # Interactive (TTY) invocation or empty stdin: verify HEAD.

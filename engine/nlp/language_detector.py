@@ -19,45 +19,87 @@ from prompts.builder import load_system_prompt
 
 logger = logging.getLogger(__name__)
 
-# Normalization map for canonical English language names
+# Normalization map for canonical English language names (names, endonyms, and ISO-639-1 codes)
 LANGUAGE_NAME_MAP: Final[dict[str, str]] = {
     "croatian": "Croatian",
     "hrvatski": "Croatian",
+    "hr": "Croatian",
     "bosnian": "Bosnian",
     "bosanski": "Bosnian",
+    "bs": "Bosnian",
     "serbian": "Serbian",
     "srpski": "Serbian",
+    "sr": "Serbian",
+    "slovenian": "Slovenian",
+    "sl": "Slovenian",
     "english": "English",
     "engleski": "English",
+    "en": "English",
     "german": "German",
     "deutsch": "German",
     "njemački": "German",
     "njemacki": "German",
+    "de": "German",
     "spanish": "Spanish",
     "español": "Spanish",
     "espanol": "Spanish",
     "španjolski": "Spanish",
     "spanjolski": "Spanish",
+    "es": "Spanish",
     "french": "French",
     "français": "French",
     "francais": "French",
     "francuski": "French",
+    "fr": "French",
     "italian": "Italian",
     "italiano": "Italian",
     "talijanski": "Italian",
+    "it": "Italian",
     "portuguese": "Portuguese",
     "português": "Portuguese",
     "portugalski": "Portuguese",
+    "pt": "Portuguese",
+    "polish": "Polish",
+    "pl": "Polish",
+    "dutch": "Dutch",
+    "nl": "Dutch",
+    "czech": "Czech",
+    "cs": "Czech",
+    "slovak": "Slovak",
+    "sk": "Slovak",
+    "russian": "Russian",
+    "ru": "Russian",
+    "ukrainian": "Ukrainian",
+    "uk": "Ukrainian",
+    "japanese": "Japanese",
+    "ja": "Japanese",
+    "chinese": "Chinese",
+    "zh": "Chinese",
+    "korean": "Korean",
+    "ko": "Korean",
 }
 
 SYSTEM_PROMPT: Final[str] = load_system_prompt("Language_Detector")
 
 
 def normalize_language_name(name: str) -> str:
-    """Normalizes any detected language name into canonical English capitalized title."""
+    """Normalizes any detected language name or ISO-639-1 code into canonical English title.
+
+    Strips punctuation/whitespace and returns "" for empty input. Known codes/names map via
+    LANGUAGE_NAME_MAP; unrecognized hr*/croat* and en*/engl* prefixes fall back to
+    Croatian/English before the generic .capitalize() fallback.
+    """
+    if not name:
+        return ""
     clean = name.strip().lower().strip("'\"`.:;!?()[]{}*~_")
+    if not clean:
+        return ""
     if clean in LANGUAGE_NAME_MAP:
         return LANGUAGE_NAME_MAP[clean]
+    if clean.startswith("hr") or clean.startswith("croat"):
+        return "Croatian"
+    if clean.startswith("en") or clean.startswith("engl"):
+        return "English"
     return clean.capitalize()
 
 
@@ -85,7 +127,7 @@ def _extract_language_from_content(content: str | None, default: str = "English"
     return default
 
 
-def _is_empty_or_pure_code(text: str) -> bool:
+def is_empty_or_pure_code(text: str) -> bool:
     """Deterministic pre-check: returns True if text lacks any natural language words (>1 letter)."""
     if not text or not text.strip():
         return True
@@ -244,7 +286,7 @@ async def detect_language_llm(
     if is_system_message(text):
         return default
     clean_text = clean_system_and_tags(text)
-    if _is_empty_or_pure_code(clean_text):
+    if is_empty_or_pure_code(clean_text):
         return default
 
     from config_store.system_settings import (
@@ -345,7 +387,7 @@ def detect_language(text: str, default: str = "English") -> str:
         if is_system_message(text):
             return default
         clean_text = clean_system_and_tags(text)
-        if _is_empty_or_pure_code(clean_text):
+        if is_empty_or_pure_code(clean_text):
             return default
         return _heuristic_detect(clean_text, default=default)
     except Exception as e:  # noqa: BLE001 - Language detection error boundary falls back to default language

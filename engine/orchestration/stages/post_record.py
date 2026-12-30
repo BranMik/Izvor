@@ -335,7 +335,7 @@ class PostRecordStage:
                 or getattr(ctx, "convergence_signaled", False)
             ):
                 wf_snap = thread_state_manager.get_workflow_snapshot(ctx.input.channel_id, ctx.input.thread_ts)
-                sandwich_cfg = wf_snap.get("sandwich_config") if wf_snap else get_sandwich_config()
+                sandwich_cfg = (wf_snap.get("sandwich_config") if wf_snap else get_sandwich_config()) or {}
                 end_chain = sandwich_cfg.get("end_chain", [])
                 if end_chain:
                     ctx.next_designated_agent = end_chain[0]
@@ -506,6 +506,21 @@ class PostRecordStage:
         if posted_ts is not None or not waiting_hitl:
             logger.info(f"[WORKSPACE] Successfully posted message! Received ts: {posted_ts}")
 
+        if not waiting_hitl and not cb_tripped and posted_ts is not None:
+            # Plan 303: the final reply is already delivered to Slack. Clear intermediate_msg_ts
+            # so a /stop or supersession during slack_post_pause_seconds / InternalRevisor cannot
+            # overwrite the finalized reply, and clear in_flight (plus mark scatter completion) so
+            # /stop never re-queues a speaker that already posted. The later calls in
+            # turn_pipeline.py remain harmless defense-in-depth no-ops (both methods are idempotent).
+            ctx.intermediate_msg_ts = None
+            thread_state_manager.clear_agent_in_flight(
+                ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key
+            )
+            if ctx.input.isolated_branch:
+                thread_state_manager.mark_scatter_agent_completed(
+                    ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key
+                )
+
         if not waiting_hitl:
             pause_secs = getattr(self.deps, "slack_post_pause_seconds", None)
             if pause_secs is None:
@@ -594,6 +609,8 @@ class PostRecordStage:
             slack_res["clarification_question"] = getattr(
                 ctx, "control_plane_clarification_question", None
             ) or getattr(ctx.control, "clarification_question", None)
+            # Plan 293: surface the resume flag so DiscussionLoop can seed prior-round speakers.
+            slack_res["resumed_from_stop"] = bool(getattr(ctx, "resumed_from_stop", False))
 
         logger.info(
             f"[{time.time()}] <<< END process_and_respond for thread_ts: {ctx.input.thread_ts} (Total: {time.time() - ctx.start_time:.2f}s) <<<\n"
@@ -704,7 +721,7 @@ class PostRecordStage:
                 mode = wf_snap.get("mode") if wf_snap else settings_manager.get_orchestration_mode()
                 if ctx.agent_key not in ctx.remaining:
                     if mode == OrchestrationMode.SANDWICH:
-                        sandwich_cfg = wf_snap.get("sandwich_config") if wf_snap else settings_manager.get_sandwich_config()
+                        sandwich_cfg = (wf_snap.get("sandwich_config") if wf_snap else settings_manager.get_sandwich_config()) or {}
                         end_chain = sandwich_cfg.get("end_chain", [])
                         end_chain_indices = [
                             i
@@ -758,14 +775,14 @@ class PostRecordStage:
                         next_agent = self._select_error_skip_next_agent(ctx, other_candidates, mode)
                     else:
                         next_agent = random.choice(other_candidates)
-                    next_nomination = format_nomination(next_agent)
+                    next_nomination = format_nomination(next_agent) if next_agent else None
                 elif [a for a in ctx.remaining if a not in standby_exclusions]:
                     eligible_remaining = [a for a in ctx.remaining if a not in standby_exclusions]
                     if mode in (OrchestrationMode.FIXED, OrchestrationMode.SANDWICH, OrchestrationMode.SCATTER_GATHER) or ctx.is_custom_flow:
                         next_agent = self._select_error_skip_next_agent(ctx, eligible_remaining, mode)
                     else:
                         next_agent = eligible_remaining[0]
-                    next_nomination = format_nomination(next_agent)
+                    next_nomination = format_nomination(next_agent) if next_agent else None
             elif ctx.remaining:
                 standby_exclusions = {
                     k for k in (settings_manager.get_challenger_agent(), settings_manager.get_arbitrator_agent()) if k

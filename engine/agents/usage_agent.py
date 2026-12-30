@@ -2,6 +2,7 @@ import asyncio
 import logging
 import math
 import time
+from collections.abc import Callable
 from datetime import datetime
 from typing import Any
 
@@ -19,6 +20,87 @@ from core.config import USAGE_CHANNEL_NAME, get_report_timezone
 logger = logging.getLogger(__name__)
 
 _MIN_VALID_SLACK_EPOCH = 1356998400.0  # 2013-01-01 00:00:00 UTC (predates Slack launch)
+
+# Safe margin below Slack's 4,000-byte chat.update limit and the 3,800-byte ceiling
+# enforced by _sanitize_and_truncate_slack_text, so usage reports are never truncated.
+_USAGE_REPORT_MAX_UTF8_BYTES = 3600
+
+
+def _utf8_byte_len(text: str) -> int:
+    """Returns the UTF-8 byte length of a string (Slack enforces message limits in bytes, not characters)."""
+    return len(text.encode("utf-8"))
+
+
+def _build_full_model_lines(models: dict[str, dict[str, Any]]) -> list[str]:
+    """Tier 1 breakdown: full 4-line per-model token/cost details."""
+    lines: list[str] = []
+    for model_name, m_info in models.items():
+        p_tok = m_info["prompt_tokens"]
+        c_tok = m_info["completion_tokens"]
+        tot_tok = m_info["total_tokens"]
+        in_cost = m_info["input_cost_usd"]
+        out_cost = m_info["output_cost_usd"]
+        m_cost = m_info["total_cost_usd"]
+        in_rate = m_info["input_price_per_1m"]
+        out_rate = m_info["output_price_per_1m"]
+
+        lines.append(f"• *`{model_name}`*")
+        lines.append(
+            f"   ├ 📥 *Prompt (Input):* `{p_tok:,}` tok.  |  *${in_cost:.5f}*  _(${in_rate:.2f}/1M)_"
+        )
+        lines.append(
+            f"   ├ 📤 *Completion (Output):* `{c_tok:,}` tok.  |  *${out_cost:.5f}*  _(${out_rate:.2f}/1M)_"
+        )
+        lines.append(
+            f"   └ 🔹 *Model Total:* `{tot_tok:,}` tokens  |  *${m_cost:.5f} USD*"
+        )
+    return lines
+
+
+def _build_compact_model_line(model_name: str, m_info: dict[str, Any]) -> str:
+    """Tier 2/3 breakdown: single-line per-model token/cost summary."""
+    p_tok = m_info["prompt_tokens"]
+    c_tok = m_info["completion_tokens"]
+    m_cost = m_info["total_cost_usd"]
+    return f"• *`{model_name}`*: `{p_tok:,}` in / `{c_tok:,}` out | *${m_cost:.5f} USD*"
+
+
+def _build_pricing_source_lines(models: dict[str, dict[str, Any]]) -> list[str]:
+    """Builds deduplicated pricing source lines grouped by (source_url, source_name) in deterministic order."""
+    counts: dict[tuple[str, str], int] = {}
+    for m_info in models.values():
+        s_name = str(m_info.get("source") or "Official Docs / Web").strip()
+        s_url = str(m_info.get("source_url") or "").strip()
+        key = (s_url, s_name)
+        counts[key] = counts.get(key, 0) + 1
+
+    lines: list[str] = []
+    for s_url, s_name in sorted(counts):
+        count = counts[(s_url, s_name)]
+        count_suffix = f" _({count} models)_" if count > 1 else ""
+        if s_url:
+            label = s_name or s_url
+            lines.append(f"• <{s_url}|{label}>{count_suffix}")
+        else:
+            lines.append(f"• _{s_name}_{count_suffix}")
+    return lines
+
+
+def _assemble_usage_report(
+    header_lines: list[str],
+    model_lines: list[str],
+    totals_lines: list[str],
+    source_lines: list[str],
+    footer_lines: list[str],
+) -> str:
+    """Joins the usage report sections into the final Slack mrkdwn message."""
+    lines = [*header_lines, *model_lines, *totals_lines]
+    if source_lines:
+        lines.append("━" * 38)
+        lines.append("*🌐 PRICING SOURCES & WEB REFERENCES:*")
+        lines.extend(source_lines)
+    lines.extend(footer_lines)
+    return "\n".join(lines)
 
 
 def parse_thread_creation_time(thread_ts: str) -> str:
@@ -38,7 +120,7 @@ class ThreadUsageTracker:
 
     def __init__(self) -> None:
         self.usage_locks: dict[tuple[str, str], asyncio.Lock] = {}
-        self.running_usage_tasks: dict[tuple[str, str], asyncio.Task] = {}
+        self.running_usage_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
         self.pending_usage_updates: dict[tuple[str, str], bool] = {}
         self.pending_usage_completed: dict[tuple[str, str], bool] = {}
 
@@ -75,7 +157,7 @@ class ThreadUsageTracker:
         self,
         channel_id: str,
         thread_ts: str,
-        caller_task: asyncio.Task | None = None,
+        caller_task: asyncio.Task[None] | None = None,
     ) -> None:
         """DA1-15 (DEEP-219): clears pending flags, pops the running usage task, and cancels+awaits it on the event loop."""
         thread_key = (channel_id, thread_ts)
@@ -392,7 +474,10 @@ class ThreadUsageTracker:
     ) -> str:
         """
         Generates the formatted Slack Mrkdwn message representing the current
-        token and monetary consumption for the thread.
+        token and monetary consumption for the thread. Renders in up to three
+        tiers (full breakdown -> compact lines -> top-N by cost with overflow
+        rollup) so the report always fits Slack's UTF-8 byte limits without
+        truncating the header, grand totals, or metrics notice.
         """
         existing_entry = self.get_thread_meta(channel_id, thread_ts) or {}
         existing_name = existing_entry.get("channel_name")
@@ -412,7 +497,7 @@ class ThreadUsageTracker:
 
         status_str = "✅ *Completed*" if completed_status else "🟢 *In Progress / Active*"
 
-        lines = [
+        header_lines = [
             "📊 *THREAD USAGE REPORT (TOKENS & COSTS)*",
             "━" * 38,
             f"📍 *Channel:* `{ch_name}`",
@@ -423,60 +508,83 @@ class ThreadUsageTracker:
             "*BREAKDOWN BY MODEL:*",
         ]
 
-        models = cost_data["models"]
-        if not models:
-            lines.append("_(No tokens recorded yet for this thread)_")
-        else:
-            for model_name, m_info in models.items():
-                clean_name = model_name
-                p_tok = m_info["prompt_tokens"]
-                c_tok = m_info["completion_tokens"]
-                tot_tok = m_info["total_tokens"]
-                in_cost = m_info["input_cost_usd"]
-                out_cost = m_info["output_cost_usd"]
-                m_cost = m_info["total_cost_usd"]
-                in_rate = m_info["input_price_per_1m"]
-                out_rate = m_info["output_price_per_1m"]
-
-                lines.append(f"• *`{clean_name}`*")
-                lines.append(
-                    f"   ├ 📥 *Prompt (Input):* `{p_tok:,}` tok.  |  *${in_cost:.5f}*  _(${in_rate:.2f}/1M)_"
-                )
-                lines.append(
-                    f"   ├ 📤 *Completion (Output):* `{c_tok:,}` tok.  |  *${out_cost:.5f}*  _(${out_rate:.2f}/1M)_"
-                )
-                lines.append(
-                    f"   └ 🔹 *Model Total:* `{tot_tok:,}` tokens  |  *${m_cost:.5f} USD*"
-                )
-
-        lines.append("━" * 38)
-        lines.append("*📈 GRAND TOTAL THREAD USAGE:*")
-        lines.append(f"📥 Total Input Tokens: *{cost_data['grand_prompt_tokens']:,}*")
-        lines.append(f"📤 Total Output Tokens: *{cost_data['grand_completion_tokens']:,}*")
-        lines.append(f"🔢 Total Tokens: *{cost_data['grand_total_tokens']:,}*")
-        lines.append(f"💰 *TOTAL COST:* *${cost_data['grand_total_cost_usd']:.5f} USD*")
-
-        if models:
-            lines.append("━" * 38)
-            lines.append("*🌐 PRICING SOURCES & WEB REFERENCES:*")
-            for model_name, m_info in models.items():
-                s_name = m_info.get("source", "Official Docs / Web")
-                s_url = m_info.get("source_url", "")
-                if s_url:
-                    lines.append(f"• *`{model_name}`*: <{s_url}|{s_url}>")
-                else:
-                    lines.append(f"• *`{model_name}`*: _{s_name}_")
-
-        lines.append("━" * 38)
-        lines.append(
-            "💡 *METRICS NOTICE:* The primary metric is *token consumption*. "
-            "Displayed prices are orientational estimates only and may be inaccurate, so it is recommended to verify them on the provider's official pricing pages."
-        )
+        totals_lines = [
+            "━" * 38,
+            "*📈 GRAND TOTAL THREAD USAGE:*",
+            f"📥 Total Input Tokens: *{cost_data['grand_prompt_tokens']:,}*",
+            f"📤 Total Output Tokens: *{cost_data['grand_completion_tokens']:,}*",
+            f"🔢 Total Tokens: *{cost_data['grand_total_tokens']:,}*",
+            f"💰 *TOTAL COST:* *${cost_data['grand_total_cost_usd']:.5f} USD*",
+        ]
 
         curr_time = datetime.now(get_report_timezone()).strftime("%H:%M:%S %Z")
-        lines.append(f"\n_🕒 Last updated: {curr_time} | Rates refreshed every 7 days_")
+        footer_lines = [
+            "━" * 38,
+            "💡 *METRICS NOTICE:* The primary metric is *token consumption*. "
+            "Displayed prices are orientational estimates only and may be inaccurate, so it is recommended to verify them on the provider's official pricing pages.",
+            f"\n_🕒 Last updated: {curr_time} | Rates refreshed every 7 days_",
+        ]
 
-        return "\n".join(lines)
+        models: dict[str, dict[str, Any]] = cost_data["models"]
+        if not models:
+            return _assemble_usage_report(
+                header_lines,
+                ["_(No tokens recorded yet for this thread)_"],
+                totals_lines,
+                [],
+                footer_lines,
+            )
+
+        source_lines = _build_pricing_source_lines(models)
+
+        # Tier 1 (Standard): full 4-line per-model breakdown + deduplicated pricing sources.
+        tier1_msg = _assemble_usage_report(
+            header_lines, _build_full_model_lines(models), totals_lines, source_lines, footer_lines
+        )
+        if _utf8_byte_len(tier1_msg) <= _USAGE_REPORT_MAX_UTF8_BYTES:
+            return tier1_msg
+
+        # Tier 2 (Compact): 1-line per-model breakdown + deduplicated pricing sources.
+        compact_lines = {
+            name: _build_compact_model_line(name, info) for name, info in models.items()
+        }
+        tier2_msg = _assemble_usage_report(
+            header_lines, list(compact_lines.values()), totals_lines, source_lines, footer_lines
+        )
+        if _utf8_byte_len(tier2_msg) <= _USAGE_REPORT_MAX_UTF8_BYTES:
+            return tier2_msg
+
+        # Tier 3 (Top-N by cost + overflow rollup): Header, Grand Total, Total Cost,
+        # Pricing Sources, and Metrics Notice stay strictly within the UTF-8 byte budget.
+        sorted_models = sorted(
+            models.items(), key=lambda kv: (-kv[1]["total_cost_usd"], kv[0])
+        )
+        fixed_bytes = _utf8_byte_len(
+            _assemble_usage_report(header_lines, [], totals_lines, source_lines, footer_lines)
+        )
+        if fixed_bytes > _USAGE_REPORT_MAX_UTF8_BYTES:
+            source_lines = [
+                f"• _{len(source_lines)} unique pricing source(s) omitted to fit Slack limits_"
+            ]
+
+        for included_count in range(len(sorted_models), -1, -1):
+            included = sorted_models[:included_count]
+            remaining = sorted_models[included_count:]
+            model_lines = [compact_lines[name] for name, _ in included]
+            if remaining:
+                rem_tokens = sum(info["total_tokens"] for _, info in remaining)
+                rem_cost = sum(info["total_cost_usd"] for _, info in remaining)
+                model_lines.append(
+                    f"• _...and {len(remaining)} additional model(s): `{rem_tokens:,}` tokens | *${rem_cost:.5f} USD*_"
+                )
+            tier3_msg = _assemble_usage_report(
+                header_lines, model_lines, totals_lines, source_lines, footer_lines
+            )
+            if _utf8_byte_len(tier3_msg) <= _USAGE_REPORT_MAX_UTF8_BYTES:
+                return tier3_msg
+
+        # Defensive fallback: fixed sections only (the outbound Slack sanitizer remains the final backstop).
+        return _assemble_usage_report(header_lines, [], totals_lines, source_lines, footer_lines)
 
     async def update_usage_for_thread(
         self,
@@ -513,7 +621,7 @@ class ThreadUsageTracker:
                 usage_msg_ts = entry.get("usage_msg_ts")
 
                 if not usage_msg_ts:
-                    post_res = await post_usage_message(
+                    post_res: dict[str, Any] = await post_usage_message(
                         channel_id=usage_ch_id,
                         text=formatted_text,
                         username="Izvor Usage Analyst",
@@ -527,14 +635,19 @@ class ThreadUsageTracker:
                         )
                     return post_res
                 else:
-                    update_res = await update_usage_message(
+                    update_res: dict[str, Any] = await update_usage_message(
                         channel_id=usage_ch_id,
                         message_ts=usage_msg_ts,
                         text=formatted_text,
                     )
-                    logger.info(
-                        f"[USAGE AGENT] Updated existing usage report message {usage_msg_ts} in channel {usage_ch_id} for thread {thread_ts}"
-                    )
+                    if update_res.get("ok"):
+                        logger.info(
+                            f"[USAGE AGENT] Updated existing usage report message {usage_msg_ts} in channel {usage_ch_id} for thread {thread_ts}"
+                        )
+                    else:
+                        logger.warning(
+                            f"[USAGE AGENT] Failed updating existing usage report message {usage_msg_ts} in channel {usage_ch_id} for thread {thread_ts}: {update_res.get('error')}"
+                        )
                     return update_res
 
             except asyncio.CancelledError:
@@ -589,7 +702,7 @@ class ThreadUsageTracker:
         channel_id: str,
         thread_ts: str,
         is_completed: bool = False,
-    ) -> asyncio.Task | None:
+    ) -> asyncio.Task[None] | None:
         """
         Dispatches live thread usage calculation/update as a non-blocking background task.
         Coalesces rapid successive triggers so only one worker runs with pending follow-up.
@@ -633,12 +746,12 @@ class ThreadUsageTracker:
 # Default singleton instance
 usage_tracker = ThreadUsageTracker()
 
-_record_thread_tokens_override: Any = None
-_calculate_thread_costs_override: Any = None
-_trigger_usage_update_override: Any = None
+_record_thread_tokens_override: Callable[..., dict[str, Any]] | None = None
+_calculate_thread_costs_override: Callable[..., dict[str, Any]] | None = None
+_trigger_usage_update_override: Callable[..., asyncio.Task[None] | None] | None = None
 
 
-def configure_record_thread_tokens(fn: Any) -> None:
+def configure_record_thread_tokens(fn: Callable[..., dict[str, Any]]) -> None:
     """Configures an in-memory record_thread_tokens override for tests and DI."""
     global _record_thread_tokens_override
     _record_thread_tokens_override = fn
@@ -650,7 +763,7 @@ def reset_record_thread_tokens() -> None:
     _record_thread_tokens_override = None
 
 
-def configure_calculate_thread_costs(fn: Any) -> None:
+def configure_calculate_thread_costs(fn: Callable[..., dict[str, Any]]) -> None:
     """Configures an in-memory calculate_thread_costs override for tests and DI."""
     global _calculate_thread_costs_override
     _calculate_thread_costs_override = fn
@@ -662,7 +775,7 @@ def reset_calculate_thread_costs() -> None:
     _calculate_thread_costs_override = None
 
 
-def configure_trigger_usage_update(fn: Any) -> None:
+def configure_trigger_usage_update(fn: Callable[..., asyncio.Task[None] | None]) -> None:
     """Configures an in-memory trigger_usage_update override for tests and DI."""
     global _trigger_usage_update_override
     _trigger_usage_update_override = fn
@@ -729,7 +842,7 @@ def trigger_usage_update(
     channel_id: str,
     thread_ts: str,
     is_completed: bool = False,
-) -> asyncio.Task | None:
+) -> asyncio.Task[None] | None:
     if _trigger_usage_update_override is not None:
         return _trigger_usage_update_override(channel_id, thread_ts, is_completed=is_completed)
     return usage_tracker.trigger_update(

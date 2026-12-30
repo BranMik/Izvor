@@ -8,7 +8,7 @@ This document provides a comprehensive catalog of all **17 pre-configured debate
 
 In Izvor, personas are not simply "chatbots" with different system instructions. Each persona represents an executive or engineering stakeholder with:
 1. A distinct domain perspective (e.g., technical risk vs. commercial ROI).
-2. A specific default reasoning model (e.g., Gemini 3.8 Flash, Mistral Large, Claude Opus, GPT-5).
+2. A specific default reasoning model (e.g., Gemini Helium, Mistral Large, Claude Opus 5.6, GPT-6).
 3. A set of authorized tools and skills (e.g., web search, RAG document retrieval).
 4. Autonomous consensus convergence stress-testing handled by dedicated dialectical system agents (`Challenger` and `Arbitrator`).
 5. Custom visual identities (avatar icons and display names) inside Slack.
@@ -21,23 +21,23 @@ The debate panel roster is loaded from the OOB base catalog in [`config/settings
 
 | Agent ID | Display Name | Username Tag | Default LLM Model | Default Assigned Skills | Output Style |
 |---|---|---|---|---|---|
-| `agent-10001` | **Visionary** | `Visionary` | `gemini/gemini-3.8-flash` | None | Full |
-| `agent-10002` | **Innovator** | `Innovator` | `anthropic/claude-opus-5` | `document_authoring`, `document_reader`, `knowledge_base_rag` | Full |
-| `agent-10003` | **Sceptic** | `Sceptic` | `anthropic/claude-opus-5` | None | Full |
+| `agent-10001` | **Visionary** | `Visionary` | `gemini/gemini-helium` | None | Full |
+| `agent-10002` | **Innovator** | `Innovator` | `anthropic/claude-opus-5-6` | `document_authoring`, `document_reader`, `knowledge_base_rag` | Full |
+| `agent-10003` | **Sceptic** | `Sceptic` | `anthropic/claude-opus-5-6` | None | Full |
 | `agent-10004` | **Compliance, Privacy & Governance Officer** | `CompliancePrivacyAndGovernanceOfficer` | `mistral/mistral-large-latest` | None | Short / Concise |
 | `agent-10005` | **Scope Optimizer** | `ScopeOptimizer` | `mistral/mistral-large-latest` | None | Short / Concise |
-| `agent-10006` | **ROI Strategist** | `ROIStrategist` | `gemini/gemini-3.8-flash` | `document_authoring`, `document_reader`, `knowledge_base_rag` | Full |
-| `agent-10007` | **User Advocate** | `UserAdvocate` | `openai/gpt-5.6-terra` | None | Full |
+| `agent-10006` | **ROI Strategist** | `ROIStrategist` | `gemini/gemini-helium` | `document_authoring`, `document_reader`, `knowledge_base_rag` | Full |
+| `agent-10007` | **User Advocate** | `UserAdvocate` | `openai/gpt-6.1-terra` | None | Full |
 | `agent-10008` | **Security Architect** | `SecurityArchitect` | `mistral/mistral-large-latest` | `document_reader`, `knowledge_base_rag` | Full |
 | `agent-10009` | **Market & Competition Research Expert** | `MarketAndCompetitionResearchExpert` | `mistral/mistral-large-latest` | `web_research` | Full |
-| `agent-10010` | **Sales Advisor** | `SalesAdvisor` | `gemini/gemini-3.8-flash` | `knowledge_base_rag`, `web_research` | Short / Concise |
-| `agent-10011` | **Legal Advisor** | `LegalAdvisor` | `gemini/gemini-3.8-flash` | `knowledge_base_rag`, `web_research` | Short / Concise |
-| `agent-10012` | **Product Strategist** | `ProductStrategist` | `openai/gpt-5.6-terra` | None | Full |
-| `agent-10013` | **Risk Auditor** | `RiskAuditor` | `gemini/gemini-3.8-flash` | None | Full |
-| `agent-10014` | **Tactician** | `Tactician` | `gemini/gemini-3.8-flash` | None | Full |
-| `agent-10015` | **Revisor** | `Revisor` | `gemini/gemini-3.8-flash` | `web_research`, `knowledge_base_rag` | Full |
-| `agent-10016` | **Creative Advisor** | `CreativeAdvisor` | `gemini/gemini-3.8-flash` | `document_authoring`, `document_reader`, `knowledge_base_rag`, `web_research` | Full |
-| `agent-10017` | **Engineering Lead** | `EngineeringLead` | `gemini/gemini-4-hydrogen` | `document_authoring`, `document_reader`, `knowledge_base_rag`, `web_research` | Full |
+| `agent-10010` | **Sales Advisor** | `SalesAdvisor` | `gemini/gemini-helium` | `knowledge_base_rag`, `web_research` | Short / Concise |
+| `agent-10011` | **Legal Advisor** | `LegalAdvisor` | `gemini/gemini-helium` | `knowledge_base_rag`, `web_research` | Short / Concise |
+| `agent-10012` | **Product Strategist** | `ProductStrategist` | `openai/gpt-6.1-terra` | None | Full |
+| `agent-10013` | **Risk Auditor** | `RiskAuditor` | `gemini/gemini-helium` | None | Full |
+| `agent-10014` | **Tactician** | `Tactician` | `gemini/gemini-helium` | None | Full |
+| `agent-10015` | **Revisor** | `Revisor` | `gemini/gemini-helium` | `web_research`, `knowledge_base_rag` | Full |
+| `agent-10016` | **Creative Advisor** | `CreativeAdvisor` | `gemini/gemini-helium` | `document_authoring`, `document_reader`, `knowledge_base_rag`, `web_research` | Full |
+| `agent-10017` | **Engineering Lead** | `EngineeringLead` | `gemini/gemini-helium` | `document_authoring`, `document_reader`, `knowledge_base_rag`, `web_research` | Full |
 
 ---
 
@@ -47,7 +47,7 @@ In addition to the 17-persona debate roster in `config/settings/agent_settings.j
 
 ### 1. The Orchestrator (`Orchestrator`)
 - **Role**: Evaluates inbound user prompts, detects directives and language in a single pre-flight pass ([`nlp/intent_extractor.py`](file:///engine/nlp/intent_extractor.py)), selects the initial speaker chain, and manages debate transitions.
-- **Models**: Configured with a fast model (`gemini/gemini-3.8-flash`) for routing and an advanced reasoning model (`mistral/mistral-large-latest`) for complex structural planning.
+- **Models**: Configured with a fast model (`gemini/gemini-helium`) for routing and an advanced reasoning model (`mistral/mistral-large-latest`) for complex structural planning.
 
 ### 2. Dialectical Stress-Test Challenger (`Challenger`)
 - **Prompt**: [`prompts/system_agents/Challenger.md`](file:///engine/prompts/system_agents/Challenger.md)
@@ -70,7 +70,7 @@ In addition to the 17-persona debate roster in `config/settings/agent_settings.j
 - **Role**: Synthesizes structured live briefs and comprehensive dialectical conclusion notes with strict speaker attribution verification.
 
 ### 7. Internal Revisor (`InternalRevisor`)
-- **Role**: Inline validation barrier running at the end of `TurnPipeline.run()` and `resume_from_checkpoint()` with a 3.5s timeout, evaluating responses against user constraints and injecting `[Internal Revisor Warning]` feedback into accumulated history for subsequent speakers.
+- **Role**: Inline validation barrier running at the end of `TurnPipeline.run()` and `resume_from_checkpoint()` via `run_internal_revisor` with a `system_agent_inference_timeout_seconds` timeout (default `20.0`s), evaluating responses against user constraints and injecting `[Internal Revisor Warning]` feedback into accumulated history for subsequent speakers.
 - **Service**: Implemented in [`orchestration/revisor_service.py`](file:///engine/orchestration/revisor_service.py).
 
 ### 8. Thread Notes Agent (`Thread_Notes_Agent`)

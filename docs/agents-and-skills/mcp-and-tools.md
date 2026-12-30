@@ -29,7 +29,7 @@ Izvor provides two distinct, defense-in-depth tool execution layers:
 1. **Local Sandboxed Tools ([`services/local_tools.py`](file:///engine/services/local_tools.py))**:
    Built-in, in-process tools for reading/writing documents in `agents_resources/` and web tools ([`services/web_tools.py`](file:///engine/services/web_tools.py)) with strict SSRF defenses.
 2. **External Model Context Protocol (MCP) Client Subsystem ([`services/mcp/`](file:///engine/services/mcp/)):**
-   Full external MCP client integration connecting Izvor to external MCP servers (via `stdio` or `sse`), discovering tools dynamically, and converting them to LiteLLM-compatible function schemas.
+   Full external MCP client integration connecting Izvor to external MCP servers (via `stdio`, `sse`, or `streamable_http`), discovering tools dynamically, and converting them to LiteLLM-compatible function schemas.
 
 ```mermaid
 graph TD
@@ -52,7 +52,7 @@ graph TD
         HITLMCP -->|Yes & Unapproved| SaveCP
         HITLMCP -->|Approved / Read-Only| SecBridge["Security Bridge: services/mcp/security_bridge.py"]
         SecBridge --> OutboundSanitize["Outbound Masking: PII / Secret Stripping"]
-        OutboundSanitize --> MCPClientMgr["McpClientManager Dispatch: Stdio / SSE"]
+        OutboundSanitize --> MCPClientMgr["McpClientManager Dispatch: Stdio / SSE / Streamable HTTP"]
         MCPClientMgr --> InboundSanitize["Inbound Sanitization: Secret Leak Scanning"]
         LocalExec --> IndirectScreen["Indirect Injection Screening (screen_untrusted_tool_output)"]
         InboundSanitize --> IndirectScreen
@@ -115,10 +115,11 @@ mcp_tools:
 When `load_skill` is invoked by an authorized agent, Izvor discovers tools from `mcp_server` on-demand and dynamically unlocks them in LiteLLM for subsequent turns.
 
 ### 5. Roadmap R-04 Defenses (`security_bridge.py`)
-- **Outbound Masking**: Arguments sent to external MCP servers are scanned by `PIIMasker`, preventing host tokens or sensitive entities from leaking to third-party MCP endpoints.
+- **Outbound Masking (strict vs. non-strict)**: Arguments sent to external MCP servers are scanned by `PIIMasker`, preventing host tokens or sensitive entities from leaking to third-party MCP endpoints. When `strict_privacy_mode_enabled` is `true`, `execute_external_mcp_tool()` passes the turn's shared `token_mapping` as `existing_mapping`, so full PII masking reuses the turn's token vocabulary across sibling fields. When `false`, the bridge restricts scrubbing to deterministic secrets via `PIIMasker.mask_secrets_only()` with a **call-local** mapping — never seeded from or propagated back into `token_mapping` — so no `<PERSON_N>`-style placeholders are injected into outbound arguments.
 - **Inbound Secret Scanning (unconditional)**: Responses from MCP servers are always checked by `scan_output_for_secrets()`. Any response containing leaked credentials (e.g. AWS keys, tokens) is immediately redacted.
 - **Inbound PII Masking (gated on `strict_privacy_mode_enabled`)**: Inbound MCP results are irreversibly masked with `<PERSON_0>`/`<EMAIL_0>`-style placeholders only while `strict_privacy_mode_enabled` is `true`; when disabled, the secret-scanned text passes through without placeholder injection.
 - **Mandatory HITL Gate for Mutating Tools**: Any tool listed in `mutating_tools` or marked with `destructiveHint=True` triggers Slack approval buttons before execution.
+- **Fail-Closed SSRF Validation in `McpClientManager`**: HTTP-based MCP transports in [`services/mcp/client_manager.py`](file:///engine/services/mcp/client_manager.py) resolve and validate the server hostname off the event loop via `asyncio.to_thread` (blocking private/loopback/link-local ranges), then pin the connection to the validated IP through `_PinnedIPTransportHttpx2`/`_PinnedIPBackendHttpx2`, which fail closed on a missing, empty, or invalid `pinned_ip` (zero unpinned fallback).
 
 
 ---
@@ -132,6 +133,12 @@ Every tool execution in **Stage 4 ([`ToolLoopRunner`](file:///engine/orchestrati
 - `allowed_skills`: The set of skills explicitly authorized for this agent in this thread (combining `agent_settings.json` baseline skills, `global: true` skills like `control_plane`, and active `ThreadSkillsManager` grants).
 
 [`SkillRegistry`](file:///engine/skills/registry.py) verifies `ToolPrincipal` before any tool handler is invoked. If `ToolPrincipal` is missing or the tool does not belong to `allowed_skills`, execution fails closed immediately. Before returning any external tool result (`fetch_web_page`, `web_search`, `read_document`, MCP outputs) to the LLM context, `ToolLoopRunner` runs [`guardrail_service.screen_untrusted_tool_output()`](file:///engine/services/security/guardrail.py) (heuristic detection, plus optional embedding check when `guardrail_indirect_embedding_enabled: true`), neutralizing injected payloads and logging `INDIRECT_INJECTION_DETECTED`. If the embedding/LanceDB verification path is unavailable and `guardrail_fail_mode="closed"`, screening **fails closed** — the output is replaced by a `[CONTENT BLOCKED: ...]` placeholder and never cached as round evidence.
+
+Additional fail-closed layers enforced around this pipeline:
+- **Stage-1 Passive Attachment Screening**: [`ValidationStage`](file:///engine/orchestration/stages/validation.py) screens Slack thread attachments and targeted `agents_resources/` reads through `screen_untrusted_tool_output()` before any agent turn runs — unconditionally, including content starting with spoofable `[Error` / `[No attached file` prefixes. Fail-closed placeholders are skipped by `InternalRevisor` and never treated as verified evidence.
+- **Per-File `authorized_agents` ACL**: Each thread file context carries a canonicalized `authorized_agents` set enforced across [`RoundEvidenceStore`](file:///engine/orchestration/state/evidence_store.py) cache lookups, HITL `read_document` execution ([`hitl_actions.py`](file:///engine/adapters/slack/actions/hitl_actions.py)), and `InternalRevisor` evidence gathering; a denied path emits exactly one `SECURITY_POLICY_VIOLATION` audit event.
+- **Non-Object JSON Tool-Argument Guards**: Every tool dispatch path rejects non-object JSON `arguments` fail closed — [`ToolLoopRunner`](file:///engine/orchestration/stages/tool_loop_runner.py), [`SkillRegistry`](file:///engine/skills/registry.py), [`local_tools.py`](file:///engine/services/local_tools.py), [`security_bridge.py`](file:///engine/services/mcp/security_bridge.py), [`hitl_actions.py`](file:///engine/adapters/slack/actions/hitl_actions.py), and [`ControlPlaneHandler`](file:///engine/orchestration/stages/control_plane_handler.py) all require `arguments` to be a `dict` before execution.
+- **Expired `/grant_skill` Renewal Hint**: A direct call to a tool whose thread-granted skill has expired emits a `WARNING` `SKILL_EXPIRED` audit event with an actionable renewal hint (TTL hours) instead of a false `CRITICAL` `SECURITY_POLICY_VIOLATION` ([`registry.py`](file:///engine/skills/registry.py), [`hitl_actions.py`](file:///engine/adapters/slack/actions/hitl_actions.py)).
 
 ---
 
@@ -175,7 +182,7 @@ Implemented in [`services/web_tools.py`](file:///engine/services/web_tools.py) a
 ## Wall-Clock Execution Timeout & Iteration Cap
 
 Izvor bounds tool calling loops with two limits in [`config/settings/system_settings.json`](file:///config/settings/system_settings.json):
-- **`max_tool_iterations`** (default: `3`): Maximum sequential tool-calling rounds per agent turn. When the final allowed iteration completes (`iteration >= max_tool_iterations`) without pausing, [`ToolLoopRunner`](file:///engine/orchestration/stages/tool_loop_runner.py) skips a redundant tool-enabled follow-up completion and proceeds straight to tool-free synthesis in [`TurnFinalizer`](file:///engine/orchestration/stages/turn_finalizer.py).
+- **`max_tool_iterations`** (default: `3`): Maximum sequential tool-calling rounds per agent turn. When the final allowed iteration completes (`substantive_iteration >= max_tool_iterations` or `skill_load_only_turns >= MAX_SKILL_LOAD_ONLY_ITERATIONS`) without pausing, [`ToolLoopRunner`](file:///engine/orchestration/stages/tool_loop_runner.py) skips a redundant tool-enabled follow-up completion and proceeds straight to tool-free synthesis in [`TurnFinalizer`](file:///engine/orchestration/stages/turn_finalizer.py). **Pure `load_skill`-only turns** (turns where every tool call is `load_skill`) do **not** consume `max_tool_iterations`; they are capped separately by `MAX_SKILL_LOAD_ONLY_ITERATIONS = 3` (module constant in `tool_loop_runner.py`) to prevent infinite skill-loading loops while allowing agents to discover and unlock skills without burning their substantive tool budget.
 - **`tool_call_loop_timeout_seconds`** (default: `60.0` seconds): Maximum wall-clock time for the iterative tool loop and the bounded timeout for final tool-free synthesis (`resolve_synthesis_timeout()`). If exceeded or if final synthesis fails, execution terminates safely and populates a clear timeout or synthesis-failure fallback notice.
 
 ---
@@ -191,3 +198,5 @@ Posting immediate status messages for every tool call creates Slack notification
    > _🔍 *Visionary* is searching the web for industry benchmarks..._
 3. **In-Place Resolution**:
    When the tool completes, Izvor calls Slack’s `chat.update` API to edit the placeholder in-place with the final markdown response. This leaves zero redundant messages in the Slack thread.
+
+**Ephemeral Status Filtering**: Intermediate status placeholders are centrally filtered from `fetch_thread_history` re-ingestion via `EPHEMERAL_STATUS_PREFIXES` / `is_ephemeral_status_message()` ([`services/slack/messages.py`](file:///engine/services/slack/messages.py)), including stop-button ephemeral confirmations (`_:black_square_for_stop:`), so transient UI artifacts never pollute agent context on subsequent turns.

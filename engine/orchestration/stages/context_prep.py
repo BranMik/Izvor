@@ -93,6 +93,27 @@ class ContextPrepStage:
                 logger.info(
                     f"[ROUTER] Applying /history {ctx.history_limit}: kept {len(effective_prior)} of {len(prior_messages)} prior messages for user prompt."
                 )
+            elif getattr(ctx, "resumed_from_stop", False):
+                # Plan 293: on a /continue or /resume turn the trailing slash trigger message is
+                # already stripped above (prior_messages = history[:-1]); an explicit /history N
+                # in the resume message took the branch above, otherwise the restored
+                # history_limit_config from the stop_snapshot is preserved (never cleared here).
+                hist_limit_info = thread_state_manager.get_history_limit(
+                    ctx.input.channel_id, ctx.input.thread_ts
+                )
+                if hist_limit_info is not None:
+                    limit = hist_limit_info["limit"]
+                    cutoff = hist_limit_info["prior_cutoff_index"]
+                    prior_part = prior_messages[:cutoff]
+                    discussion_part = prior_messages[cutoff:]
+                    kept_prior = prior_part[-limit:] if limit > 0 else []
+                    effective_prior = kept_prior + discussion_part
+                    logger.info(
+                        f"[ROUTER] Resumed from /stop: applying restored history limit ({limit}): kept "
+                        f"{len(kept_prior)}/{len(prior_part)} prior messages + {len(discussion_part)} discussion messages."
+                    )
+                else:
+                    effective_prior = prior_messages
             else:
                 thread_state_manager.clear_history_limit(ctx.input.channel_id, ctx.input.thread_ts)
                 effective_prior = prior_messages
@@ -126,9 +147,10 @@ class ContextPrepStage:
         active_agent_skills = thread_skills_manager.get_active_agent_skills(ctx.input.channel_id, ctx.input.thread_ts, ctx.agent_key)
         extra_skills = list(dict.fromkeys(global_skills + active_thread_skills + active_agent_skills))
 
+        agent_skills_cfg = ctx.agent_cfg.get("skills")
         base_skills = list(
-            ctx.agent_cfg.get("skills")
-            if ctx.agent_cfg.get("skills") is not None
+            agent_skills_cfg
+            if agent_skills_cfg is not None
             else (settings_manager.get_agent_skills(ctx.agent_key) or [])
         )
         thread_granted = set(active_thread_skills) | set(active_agent_skills)
@@ -209,6 +231,9 @@ class ContextPrepStage:
                 (ctx.was_explicit_target and not ctx.input.is_bot_trigger and not ctx.remaining)
                 or (ctx.is_custom_flow and not ctx.remaining)
                 or (ctx.input.is_bot_trigger and not ctx.remaining and not pending_retries)
+                # DEEP-222 (T-2.1): resuming the final speaker from a /stop snapshot enforces
+                # clean turn termination (strips hallucinated nominations) in any workflow.
+                or (getattr(ctx, "resumed_from_stop", False) and not ctx.remaining and not pending_retries)
             )
             and active_rounds <= 1
             or thread_state_manager.is_stopped(ctx.input.channel_id, ctx.input.thread_ts)
@@ -225,7 +250,7 @@ class ContextPrepStage:
             )
 
         wf_snap = thread_state_manager.get_workflow_snapshot(ctx.input.channel_id, ctx.input.thread_ts)
-        mode = wf_snap.get("mode") if wf_snap else get_orchestration_mode()
+        mode = (wf_snap.get("mode") if wf_snap else None) or get_orchestration_mode()
         ctx.next_designated_agent = None
         ctx.eligible_remaining_agents = list(ctx.remaining)
         if ctx.input.isolated_branch:
@@ -237,8 +262,8 @@ class ContextPrepStage:
             arbitrator_agent_key = get_arbitrator_agent()
             standby_set = {k for k in (challenger_agent_key, arbitrator_agent_key) if k}
 
-            sandwich_cfg = wf_snap.get("sandwich_config") if wf_snap else get_sandwich_config()
-            fixed_cfg = wf_snap.get("fixed_config") if wf_snap else settings_manager.get_fixed_config()
+            sandwich_cfg = (wf_snap.get("sandwich_config") if wf_snap else get_sandwich_config()) or {}
+            fixed_cfg = (wf_snap.get("fixed_config") if wf_snap else settings_manager.get_fixed_config()) or {}
             orchestrator = SandwichOrchestrator(
                 mode=mode,
                 start_chain=sandwich_cfg.get("start_chain", []),
@@ -339,7 +364,21 @@ class ContextPrepStage:
         file_name_for_ctx: str | None = None
         if ctx.file_context:
             auth_agents = ctx.file_context.get("authorized_agents")
-            is_agent_auth = auth_agents is None or ctx.agent_key in auth_agents
+            # Plan 299 (T-1.3): compare canonical internal keys on both sides so
+            # display-name aliases cannot bypass or wrongly trigger the file ACL.
+            from pipeline.entity_resolver import entity_resolver
+
+            canon_agent_key = entity_resolver.resolve_internal_key(str(ctx.agent_key)) or str(ctx.agent_key)
+            canon_auth_agents = (
+                {entity_resolver.resolve_internal_key(str(a)) or str(a) for a in auth_agents}
+                if auth_agents is not None
+                else None
+            )
+            is_agent_auth = (
+                auth_agents is None
+                or ctx.agent_key in auth_agents
+                or (canon_auth_agents is not None and canon_agent_key in canon_auth_agents)
+            )
             file_name_for_ctx = ctx.file_context.get("file_name", "unknown")
             file_req_skill = ctx.file_context.get("required_skill")
             if not file_req_skill:
@@ -356,27 +395,30 @@ class ContextPrepStage:
                 if file_req_skill not in ctx.output.skills_used:
                     ctx.output.skills_used.append(file_req_skill)
                 file_name = file_name_for_ctx or "unknown"
-                file_size = ctx.file_context.get("size", len(file_content))
-                # Persist the FULL document payload (not just a metadata stub) so the InternalRevisor
-                # and later turns/rounds retain ground truth after file_context is cleared.
-                evidence_payload = json.dumps(
-                    {
-                        "status": "success",
-                        "document": file_name,
-                        "size": file_size,
-                        "content": file_content,
-                    }
-                )
-                thread_state_manager.add_round_evidence(
-                    channel_id=ctx.input.channel_id,
-                    thread_ts=ctx.input.thread_ts,
-                    tool_name=file_req_skill,
-                    arguments={"file": file_name},
-                    result=evidence_payload,
-                    agent_key=ctx.agent_key,
-                )
+                screening_method = ctx.file_context.get("screening_method")
+                if screening_method != "fail_closed":
+                    file_size = ctx.file_context.get("size", len(file_content))
+                    # Persist the FULL document payload (not just a metadata stub) so the InternalRevisor
+                    # and later turns/rounds retain ground truth after file_context is cleared.
+                    evidence_payload = json.dumps(
+                        {
+                            "status": "success",
+                            "document": file_name,
+                            "size": file_size,
+                            "content": file_content,
+                        }
+                    )
+                    thread_state_manager.add_round_evidence(
+                        channel_id=ctx.input.channel_id,
+                        thread_ts=ctx.input.thread_ts,
+                        tool_name=file_req_skill,
+                        arguments={"file": file_name},
+                        result=evidence_payload,
+                        agent_key=ctx.agent_key,
+                        allowed_agents=frozenset(auth_agents) if auth_agents is not None else None,
+                    )
                 # The same file is injected directly into file_block this turn; exclude it from the
-                # shared evidence block to avoid paying duplicate prompt tokens for identical content.
+                # shared evidence block to avoid paying duplicate prompt tokens (or leaking stale data).
                 exclude_evidence_files = {file_name}
 
         # Check if history is truncated (episodic summary tier 2)
@@ -400,6 +442,7 @@ class ContextPrepStage:
             ctx.input.channel_id,
             ctx.input.thread_ts,
             exclude_file_names=exclude_evidence_files,
+            agent_key=ctx.agent_key,
         )
 
         # Resolve source agent usernames when shared round evidence covers a missing skill
@@ -426,6 +469,7 @@ class ContextPrepStage:
                     file_name=target_file_for_match,
                     tool_names=missing_tool_names,
                     exclude_file_names=exclude_evidence_files,
+                    agent_key=ctx.agent_key,
                 )
                 seen_sources: set[str] = set()
                 for src_key in raw_source_keys:
@@ -471,8 +515,9 @@ class ContextPrepStage:
                     active_prompt = stored_prompt
             elif ctx.effective_history:
                 for h_msg in reversed(ctx.effective_history):
-                    if h_msg.get("role") == "user" and h_msg.get("content"):
-                        active_prompt = h_msg.get("content")
+                    h_content = h_msg.get("content")
+                    if h_msg.get("role") == "user" and h_content:
+                        active_prompt = h_content
                         break
 
         ctx.messages = build_llm_messages(

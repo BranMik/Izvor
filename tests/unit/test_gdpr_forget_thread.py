@@ -601,7 +601,7 @@ def test_dead_action_py_removed_skill_registry_intact():
     assert skill_def is not None
     assert skill_def.action_handler is None
     assert skill_def.requires_admin is True
-    assert len(skill_registry.list_skills()) >= 27
+    assert len(skill_registry.list_skills()) >= 28
 
 
 # ---------------------------------------------------------------------------
@@ -740,3 +740,262 @@ async def test_da1_15_drain_timeout_surfaces_partial_failure(tmp_path: Path):
         flat_history_recorder.reset_paths()
         set_downloads_dir_override(None)
 
+
+def test_deep230_delayed_disk_writers_blocked_after_erasure_epoch_bump(tmp_path: Path):
+    """Negative (DEEP-230 / T-2.6): forget_thread bumps the thread erasure epoch; afterwards
+    save_thread_notes_to_disk / record_flat_history called with the STALE captured epoch abort
+    and write zero bytes (no resurrected .md files). Positive control: the current epoch writes."""
+    from core.thread_locks import get_thread_erasure_epoch, reset_thread_io_locks
+
+    flat_dir = tmp_path / "flat"
+    notes_dir = tmp_path / "notes"
+    dl_dir = tmp_path / "downloads"
+    flat_history_recorder.configure_paths(flat_dir)
+    thread_notes_writer.configure_paths(thread_notes_dir=notes_dir)
+    set_downloads_dir_override(dl_dir)
+
+    cid = "C_DEEP230_EPOCH"
+    tts = "1712346600.00777"
+    try:
+        reset_thread_io_locks()
+        # Seed real on-disk artifacts for the thread
+        out = thread_notes_writer.save_thread_notes_to_disk(cid, tts, initial_prompt="Topic", live_notes_text="notes")
+        assert out
+        written = flat_history_recorder.record_flat_history(
+            cid, tts, initial_prompt="Topic", messages=[{"role": "user", "content": "hi"}]
+        )
+        assert written is not None
+        assert list(notes_dir.glob("*.md"))
+        assert list(flat_dir.glob("*.md"))
+
+        epoch_before = get_thread_erasure_epoch(cid, tts)
+        assert epoch_before == 0
+        result = forget_thread(cid, tts)
+        assert result.is_complete is True
+        epoch_after = get_thread_erasure_epoch(cid, tts)
+        assert epoch_after == epoch_before + 1
+        # Erasure deleted the files
+        assert list(notes_dir.glob("*.md")) == []
+        assert list(flat_dir.glob("*.md")) == []
+
+        # Delayed writers holding the STALE epoch abort with zero bytes written
+        out_stale = thread_notes_writer.save_thread_notes_to_disk(
+            cid, tts, initial_prompt="Topic", live_notes_text="resurrected",
+            expected_erasure_epoch=epoch_before,
+        )
+        assert out_stale == {}
+        assert list(notes_dir.glob("*.md")) == []
+        res_stale = flat_history_recorder.record_flat_history(
+            cid, tts, initial_prompt="Topic",
+            messages=[{"role": "user", "content": "resurrected"}],
+            expected_erasure_epoch=epoch_before,
+        )
+        assert res_stale is None
+        assert list(flat_dir.glob("*.md")) == []
+
+        # Positive control: a writer capturing the CURRENT epoch writes normally
+        out_fresh = thread_notes_writer.save_thread_notes_to_disk(
+            cid, tts, initial_prompt="Topic", live_notes_text="fresh",
+            expected_erasure_epoch=epoch_after,
+        )
+        assert out_fresh
+        assert list(notes_dir.glob("*.md"))
+    finally:
+        reset_thread_io_locks()
+        flat_history_recorder.reset_paths()
+        thread_notes_writer.reset_paths()
+        set_downloads_dir_override(None)
+
+
+
+@pytest.mark.anyio
+async def test_r4_async_flat_history_write_aborted_by_concurrent_erasure(tmp_path: Path):
+    """Positive (R-4 / DEEP-230 follow-up): async_record_flat_history with NO explicit
+    expected_erasure_epoch must capture get_thread_erasure_epoch BEFORE asyncio.to_thread,
+    so a concurrent forget_thread bumping the epoch makes the worker abort — zero .md files
+    are re-created on disk after erasure."""
+    import asyncio
+
+    from core.thread_locks import get_thread_io_lock, get_thread_erasure_epoch, reset_thread_io_locks
+
+    flat_dir = tmp_path / "flat"
+    notes_dir = tmp_path / "notes"
+    dl_dir = tmp_path / "downloads"
+    flat_history_recorder.configure_paths(flat_dir)
+    thread_notes_writer.configure_paths(thread_notes_dir=notes_dir)
+    set_downloads_dir_override(dl_dir)
+
+    cid = "C_R4_RACE"
+    tts = "1712346600.00999"
+    try:
+        reset_thread_io_locks()
+        # Seed an on-disk artifact so the erasure has something to delete
+        written = flat_history_recorder.record_flat_history(
+            cid, tts, initial_prompt="Topic", messages=[{"role": "user", "content": "hi"}]
+        )
+        assert written is not None
+        assert list(flat_dir.glob("*.md"))
+        assert get_thread_erasure_epoch(cid, tts) == 0
+
+        # Hold the per-thread I/O lock in THIS thread so the async writer's worker blocks
+        # inside record_flat_history after the epoch was captured.
+        lock = get_thread_io_lock(cid, tts)
+        lock.acquire()
+        try:
+            task = asyncio.create_task(
+                flat_history_recorder.async_record_flat_history(
+                    cid,
+                    tts,
+                    initial_prompt="Topic",
+                    messages=[{"role": "assistant", "content": "resurrected"}],
+                )
+            )
+            # Let the coroutine capture epoch 0 and the worker block on the I/O lock
+            await asyncio.sleep(0.2)
+            assert list(flat_dir.glob("*.md"))  # still only the original file
+
+            # Concurrent GDPR erasure bumps the epoch (same-thread RLock re-entry lets
+            # forget_thread proceed and delete the files despite the held lock)
+            result = forget_thread(cid, tts)
+            assert result.is_complete is True
+            assert get_thread_erasure_epoch(cid, tts) == 1
+            assert list(flat_dir.glob("*.md")) == []
+        finally:
+            lock.release()
+
+        out = await task
+        assert out is None  # captured epoch 0 != current epoch 1 -> write aborted
+        assert list(flat_dir.glob("*.md")) == []  # zero .md re-created on disk
+    finally:
+        reset_thread_io_locks()
+        flat_history_recorder.reset_paths()
+        thread_notes_writer.reset_paths()
+        set_downloads_dir_override(None)
+
+
+def test_r4_erasure_epoch_read_is_zero_allocation_on_miss():
+    """Boundary (R-4): get_thread_erasure_epoch on a cache miss returns 0 WITHOUT inserting
+    into the bounded _THREAD_ERASURE_EPOCHS registry — 3,000 misses leave the registry holding
+    only the real bumped entry and never evict it."""
+    from core.thread_locks import (
+        _THREAD_ERASURE_EPOCHS,
+        bump_thread_erasure_epoch,
+        get_thread_erasure_epoch,
+        reset_thread_io_locks,
+    )
+
+    reset_thread_io_locks()
+    try:
+        assert bump_thread_erasure_epoch("C_BUMP", "1.0") == 1
+        for i in range(3000):
+            assert get_thread_erasure_epoch("C_NEW", f"{i}") == 0
+        # No zero-insertion on miss: the registry holds ONLY the bumped entry
+        assert len(_THREAD_ERASURE_EPOCHS) == 1
+        assert ("C_NEW", "0") not in _THREAD_ERASURE_EPOCHS
+        # The real bumped epoch was not evicted by the 3,000 reads
+        assert get_thread_erasure_epoch("C_BUMP", "1.0") == 1
+    finally:
+        reset_thread_io_locks()
+
+
+def test_r4_io_lock_never_evicts_cross_thread_held_lock():
+    """Boundary (R-4): get_thread_io_lock must never evict an RLock held by ANOTHER thread
+    (RLock._is_owned() only reports the calling thread). Flood the registry past capacity
+    while a worker thread holds one thread's lock — the held lock object survives and is
+    still returned for that thread."""
+    import threading
+
+    from core.thread_locks import (
+        _THREAD_IO_LOCKS,
+        _THREAD_IO_LOCKS_MAX,
+        get_thread_io_lock,
+        reset_thread_io_locks,
+    )
+
+    reset_thread_io_locks()
+    held = get_thread_io_lock("C_HELD", "1.0")
+    acquired = threading.Event()
+    release = threading.Event()
+
+    def _worker() -> None:
+        held.acquire()
+        acquired.set()
+        release.wait(10.0)
+        held.release()
+
+    worker = threading.Thread(target=_worker)
+    worker.start()
+    try:
+        assert acquired.wait(10.0)
+        for i in range(_THREAD_IO_LOCKS_MAX + 10):
+            get_thread_io_lock("C_FLOOD", f"{i}.0")
+        assert len(_THREAD_IO_LOCKS) <= _THREAD_IO_LOCKS_MAX  # registry stays bounded
+        assert ("C_HELD", "1.0") in _THREAD_IO_LOCKS  # cross-thread held lock NOT evicted
+        assert get_thread_io_lock("C_HELD", "1.0") is held  # same RLock object still returned
+    finally:
+        release.set()
+        worker.join(10.0)
+        reset_thread_io_locks()
+
+
+@pytest.mark.anyio
+async def test_t24_erasure_mid_llm_aborts_thread_notes_update(tmp_path: Path):
+    """Plan 299 (T-2.4) negative: a GDPR erasure landing while generate_thread_notes is in
+    flight (epoch bumped inside the mocked LLM call) must abort update_notes_for_thread
+    before any Slack note post, DB note-state update, or disk persist — zero Slack posts
+    and zero .md files after the erasure."""
+    from agents.thread_notes_agent import (
+        get_thread_note_content,
+        reset_thread_notes,
+        update_notes_for_thread,
+    )
+    from core.thread_locks import bump_thread_erasure_epoch, reset_thread_io_locks
+
+    notes_dir = tmp_path / "notes"
+    thread_notes_writer.configure_paths(thread_notes_dir=notes_dir)
+    cid, tts = "C_T24_NOTES_ERASE", "1712346600.00888"
+    reset_thread_notes()
+    reset_thread_io_locks()
+    posts: list[dict] = []
+
+    async def _fake_post_thread_note(**kwargs):
+        posts.append(kwargs)
+        return {"ok": True, "ts": "1.1"}
+
+    async def _erasing_generate_thread_notes(*args, **kwargs):
+        # GDPR erasure lands while the scribe LLM call is in flight
+        bump_thread_erasure_epoch(cid, tts)
+        return (
+            "Synthesis notes that must never be posted",
+            {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        )
+
+    try:
+        with (
+            patch(
+                "agents.thread_notes_agent.fetch_thread_history",
+                new_callable=AsyncMock,
+                return_value=[{"role": "user", "content": "hi"}],
+            ),
+            patch(
+                "agents.thread_notes_agent.generate_thread_notes",
+                new=AsyncMock(side_effect=_erasing_generate_thread_notes),
+            ),
+            patch(
+                "agents.thread_notes_agent.post_thread_note",
+                new=AsyncMock(side_effect=_fake_post_thread_note),
+            ),
+            patch("agents.thread_notes_agent.update_thread_note", new_callable=AsyncMock) as mock_update,
+        ):
+            res = await update_notes_for_thread(cid, tts, is_completed=False)
+
+        assert res.get("ok") is False
+        assert res.get("reason") == "thread_erased_mid_update"
+        assert posts == [], "no Slack note post may follow an erasure"
+        mock_update.assert_not_awaited()
+        assert get_thread_note_content(cid, tts) is None, "DB note state must stay untouched"
+        assert list(notes_dir.glob("*.md")) == [], "no .md file may be persisted after erasure"
+    finally:
+        reset_thread_notes()
+        reset_thread_io_locks()
+        thread_notes_writer.reset_paths()

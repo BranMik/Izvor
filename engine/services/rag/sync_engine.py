@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from pathlib import Path
+from typing import Any
 
 from .config import (
     EMBEDDING_DIM,
@@ -129,7 +130,7 @@ class SyncReconciliationEngine:
                 logger.error(f"[RAG Sync] Failed saving manifest after consistency invalidation: {e}")
         return stats
 
-    async def reconcile(self) -> dict[str, int]:
+    async def reconcile(self) -> dict[str, Any]:
         """
         Executes non-blocking reconciliation pass.
         Returns counts of processed files: {'new': N, 'modified': M, 'deleted': D, 'unchanged': U}.
@@ -163,7 +164,7 @@ class SyncReconciliationEngine:
                     )
             except Exception as e:  # noqa: BLE001
                 logger.warning(f"[RAG Sync] Startup manifest consistency check failed (continuing): {e}")
-            stats = {"new": 0, "modified": 0, "deleted": 0, "unchanged": 0}
+            stats: dict[str, Any] = {"new": 0, "modified": 0, "deleted": 0, "unchanged": 0}
             current_config_hash = self._current_config_hash()
             had_errors = False
 

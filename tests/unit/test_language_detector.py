@@ -236,8 +236,48 @@ async def test_detect_language_llm_falls_back_when_key_missing():
         "nlp.language_detector.litellm.acompletion",
         AsyncMock(return_value=_make_mock_response("Croatian")),
     ) as mock_comp:
-        res = await detect_language_llm("kratki test", model="gemini/gemini-4-hydrogen")
+        res = await detect_language_llm("kratki test", model="gemini/gemini-helium")
 
     assert res == "Croatian"
-    assert mock_comp.call_args.kwargs["model"] == "openai/gpt-6.2-astra"
+    assert mock_comp.call_args.kwargs["model"] == "openai/gpt-6.3-astra"
 
+
+
+def test_normalize_language_name_handles_iso_codes_and_empty_inputs():
+    """Plan 305: canonical normalization maps ISO-639-1 codes and names, and returns ""
+    for empty/blank input instead of a bogus capitalized token."""
+    # ISO-639-1 codes
+    assert normalize_language_name("hr") == "Croatian"
+    assert normalize_language_name("en") == "English"
+    assert normalize_language_name("de") == "German"
+    assert normalize_language_name("es") == "Spanish"
+    assert normalize_language_name("fr") == "French"
+    assert normalize_language_name("bs") == "Bosnian"
+    assert normalize_language_name("sr") == "Serbian"
+    assert normalize_language_name("ja") == "Japanese"
+    # Case/punctuation-insensitive names
+    assert normalize_language_name("  Croatian  ") == "Croatian"
+    assert normalize_language_name("ENGLISH") == "English"
+    assert normalize_language_name("hrvatski") == "Croatian"
+    # Prefix fallbacks for unrecognized variants
+    assert normalize_language_name("hr-HR") == "Croatian"
+    assert normalize_language_name("croatian_bosnian") == "Croatian"
+    assert normalize_language_name("en-US") == "English"
+    # Empty / blank input yields "" (never a fabricated language)
+    assert normalize_language_name("") == ""
+    assert normalize_language_name("   ") == ""
+    assert normalize_language_name("???") == ""
+
+
+def test_is_empty_or_pure_code_public_precheck():
+    """Plan 305: the public is_empty_or_pure_code precheck guards per-turn language
+    re-detection against code/numeric/emoji-only inputs."""
+    from nlp.language_detector import is_empty_or_pure_code
+
+    assert is_empty_or_pure_code("") is True
+    assert is_empty_or_pure_code("   ") is True
+    assert is_empty_or_pure_code("12345") is True
+    assert is_empty_or_pure_code("```python\nx = 1\n```") is True
+    assert is_empty_or_pure_code("42") is True
+    assert is_empty_or_pure_code("Give me one more") is False
+    assert is_empty_or_pure_code("Ovo je test") is False

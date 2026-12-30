@@ -1,7 +1,7 @@
 """
 E2E Behavioural Test Scenarios.
 
-Defines 44 comprehensive test scenarios (`TC-01`..`TC-44`) matching
+Defines 45 comprehensive test scenarios (`TC-01`..`TC-45`) matching
 `tests/e2e/SLACK_BEHAVIOURAL_TEST_CASES.md`, supporting both live-LLM execution
 (default) and offline deterministic simulation (`--mock`).
 """
@@ -2238,6 +2238,125 @@ async def tc_44_sandwich_end_chain_skill_fallback(client: SlackProtocolClient) -
         )
 
 
+async def tc_45_resumable_stop_and_continue(client: SlackProtocolClient) -> ScenarioResult:
+    """TC-45 (DEEP-417 / Plan 299 T-4.2): /stop mid-discussion — landed while the next
+    speaker's turn is slowed in flight via simulated_turn_delay_seconds — persists a
+    resumable stop snapshot; /continue posts the Resuming Discussion notice, resumes the
+    stop snapshot's first speaker (the interrupted in-flight speaker when /stop lands
+    mid-turn), and completes the remaining speakers without duplicating any already-finished
+    speaker. Mode-agnostic (mock AND Live-LLM): never inspects interceptor.call_history,
+    which is only populated in mock mode."""
+    channel = client.get_channel("C_TEST_45")
+    thread_ts = client.get_thread_ts()
+
+    interceptor = getattr(client, "interceptor", None)
+
+    def _panel_speakers(ch: str, th: str) -> list[str]:
+        # client.bus.get_messages_for_thread filters out BOTH in-flight ("_⏳ *Agent* ...",
+        # "_🔍", "_🌐", "_⚡") and cancelled ("_⏹️", "_:stop_button:", "_:black_square_for_stop:")
+        # status placeholders (Plan 303), so /stop only triggers after a finalized turn posts
+        # and stopped placeholders are never double-counted as speaker turns. HITL wait
+        # messages ("_⏳ Waiting for human approval ...") remain visible.
+        return [
+            m.get("username")
+            for m in client.bus.get_messages_for_thread(ch, th)
+            if m.get("username") and m.get("username") not in ("Internal Revisor", "InternalRevisor")
+        ]
+
+    try:
+        if interceptor is not None:
+            # Slow the in-flight turn down so the /stop reliably lands mid-discussion.
+            interceptor.simulated_turn_delay_seconds = 0.5
+
+        await client.send_mention(
+            "/[Visionary] /[Innovator] /[Security Architect] /max_words 15 Debate whether to adopt event sourcing for the inventory service.",
+            channel_id=channel,
+            thread_ts=thread_ts,
+            wait_for_task=False,
+        )
+        actual_thread = _resolve_thread_ts(client, thread_ts)
+
+        # Poll mode-agnostically at 0.02s until Turn 1 has posted and at least one speaker is
+        # still queued. Every turn is slowed via simulated_turn_delay_seconds (0.5s above),
+        # so this posted+queued state is stable across the whole Turn-2 delay window and /stop
+        # deterministically interrupts the ACTIVE discussion — no dependence on the
+        # InternalRevisor barrier width or poll-interval races (Plan 299 T-4.2), under both
+        # --mock and Live-LLM, with the Revisor enabled or disabled. Stopping here lands
+        # mid-discussion with a non-empty remaining queue and guarantees the resume cannot
+        # re-run an already-posted speaker (never vacuous, never racy).
+        live_mode = bool(getattr(client, "live_mode", False)) or interceptor is None
+        max_iters = 2250 if live_mode else 500  # 45s live / 10s mock at 0.02s per iteration
+        mid_discussion_ready = False
+        for _ in range(max_iters):
+            speakers_now = _panel_speakers(channel, actual_thread)
+            remaining_now = thread_state_manager.get_remaining_agents(channel, actual_thread)
+            if len(speakers_now) >= 1 and len(remaining_now) >= 1:
+                mid_discussion_ready = True
+                break
+            await asyncio.sleep(0.02)
+
+        await client.send_mention("/stop", channel_id=channel, thread_ts=actual_thread)
+        # Poll until the stop is persisted (snapshot + stopped flag), then let cancellation settle.
+        for _ in range(40):  # up to 2.0s
+            if (
+                thread_state_manager.is_stopped(channel, actual_thread)
+                and thread_state_manager.get_stop_snapshot(channel, actual_thread) is not None
+            ):
+                break
+            await asyncio.sleep(0.05)
+        await asyncio.sleep(0.1)
+
+        if interceptor is not None:
+            interceptor.simulated_turn_delay_seconds = 0.0
+
+        was_stopped = thread_state_manager.is_stopped(channel, actual_thread)
+        snapshot = thread_state_manager.get_stop_snapshot(channel, actual_thread)
+        speakers_before = _panel_speakers(channel, actual_thread)
+
+        await client.send_mention("/continue", channel_id=channel, thread_ts=actual_thread)
+        await client.drain_background_tasks()
+
+        sys_msgs_after = [
+            s["text"] for s in client.bus.system_messages if s.get("channel_id") == channel
+        ]
+        has_resume_notice = any("▶️ *Resuming Discussion*" in m for m in sys_msgs_after)
+
+        speakers_after = _panel_speakers(channel, actual_thread)
+        first_speaker_posted = len(speakers_before) >= 1
+        expected_remaining = list((snapshot or {}).get("remaining_agents") or [])
+        stopped_ok = snapshot is not None and len(expected_remaining) >= 1 and was_stopped
+        # No speaker may appear twice: finished speakers are not re-run after /continue.
+        unique_speakers_ok = len(speakers_after) == len(set(speakers_after))
+        finished_preserved = first_speaker_posted and set(speakers_before).issubset(
+            set(speakers_after)
+        )
+        all_remaining_completed = len(speakers_after) >= len(speakers_before) + len(
+            expected_remaining
+        )
+
+        passed = bool(
+            mid_discussion_ready
+            and first_speaker_posted
+            and stopped_ok
+            and has_resume_notice
+            and unique_speakers_ok
+            and finished_preserved
+            and all_remaining_completed
+        )
+        return ScenarioResult(
+            "TC-45",
+            "Resumable /stop -> /continue Without Duplicating Finished Speakers",
+            passed,
+            f"mid_discussion_ready={mid_discussion_ready}, first_speaker_posted={first_speaker_posted}, "
+            f"snapshot={bool(snapshot)}, remaining={expected_remaining}, stopped={stopped_ok}, "
+            f"resume_notice={has_resume_notice}, unique={unique_speakers_ok}, "
+            f"speakers_before={speakers_before}, speakers_after={speakers_after}",
+        )
+    finally:
+        if interceptor is not None:
+            interceptor.simulated_turn_delay_seconds = 0.0
+
+
 ALL_SCENARIOS: list[Scenario] = [
     Scenario(
         "TC-01",
@@ -2546,5 +2665,12 @@ ALL_SCENARIOS: list[Scenario] = [
         "Topology & Skills",
         tc_44_sandwich_end_chain_skill_fallback,
         capability="Sandwich workflow (>5 agents) promoting sole skill-holding end_chain closer to Turn 1, resuming start -> middle order, and never repeating the closer",
+    ),
+    Scenario(
+        "TC-45",
+        "Resumable /stop -> /continue Without Duplicating Finished Speakers",
+        "Concurrency & Lifecycle",
+        tc_45_resumable_stop_and_continue,
+        capability="Mid-discussion /stop (landed while the next speaker's delayed turn is in flight or queued, polled at 0.02s for posted-speaker + queued-remaining) persists a resumable stop snapshot; /continue posts the Resuming Discussion notice, resumes the snapshot's first speaker, and finishes remaining speakers without re-running finished ones",
     ),
 ]

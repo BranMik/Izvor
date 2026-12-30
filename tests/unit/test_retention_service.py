@@ -323,6 +323,8 @@ def test_forget_thread_purges_thread_notes_via_configured_dir(tmp_path):
 def test_prune_extended_sessions_spend_archives_and_audit_anchors(tmp_path):
     """TKT-1243: Tests inactive thread_sessions cascade, opt-in spend/archive pruning, downloads, and safe audit_anchors compaction."""
     import os
+    from unittest.mock import MagicMock
+
     from services.audit_logger import audit_logger, log_audit_event, verify_audit_log_integrity
     from services.flat_history_recorder import configure_paths as cfg_flat, reset_paths as rst_flat
     from services.slack.files import cleanup_old_downloads
@@ -333,7 +335,9 @@ def test_prune_extended_sessions_spend_archives_and_audit_anchors(tmp_path):
     current_month = time.strftime("%Y_%m", time.gmtime(now))
 
     with get_db_transaction(immediate=True) as conn:
-        # 1. Inactive stale session (should cascade) vs active stale session (must stay)
+        # 1. Inactive stale session (should cascade) vs active stale session WITH a live
+        #    in-process task (must stay — Plan 305: abandoned 'active' rows without a live
+        #    task are now reclaimed by multi-day retention).
         conn.execute(
             """
             INSERT INTO thread_sessions (channel_id, thread_ts, status, created_at, last_activity) VALUES
@@ -425,6 +429,11 @@ def test_prune_extended_sessions_spend_archives_and_audit_anchors(tmp_path):
 
     cfg_flat(flat_dir)
     cfg_notes(notes_dir)
+    # Plan 305: register a live (not-done) in-process task for the 'active' session so the
+    # retention sweep must preserve it via the live-task filter.
+    live_task = MagicMock()
+    live_task.done.return_value = False
+    thread_state_manager.set_active_task("C_ACTIVE", "20.2", live_task)
     try:
         # First pass: opt-in defaults (0) preserve spend_ledger and flat/notes archives
         res_opt_in = prune_expired_records(
@@ -477,6 +486,8 @@ def test_prune_extended_sessions_spend_archives_and_audit_anchors(tmp_path):
         assert res_enabled["thread_notes"] == 1
         assert not old_flat.exists() and not old_note.exists()
     finally:
+        thread_state_manager.pop_active_task("C_ACTIVE", "20.2")
+        thread_state_manager.evict_in_memory_thread("C_ACTIVE", "20.2")
         rst_flat()
         rst_notes()
 
@@ -610,3 +621,275 @@ def test_da1_17_retention_prunes_old_invalid_settings_archives(tmp_path):
         assert fresh_file.exists()
     finally:
         startup_diagnostics.reset_paths()
+
+
+@pytest.mark.anyio
+async def test_deep230_causal_drain_hooks_run_sequentially_in_order(tmp_path):
+    """Positive (DEEP-230 / T-2.6): drain hooks run SEQUENTIALLY sorted by
+    (order, registration_index) — thread_state (10) completes before thread_notes (20)
+    starts, and thread_notes completes before usage_tracker (30) starts."""
+    import asyncio
+
+    from services import flat_history_recorder
+    from core.paths import set_downloads_dir_override
+    from services.retention_service import (
+        execute_gdpr_thread_erasure,
+        register_thread_drain_hook,
+        unregister_thread_drain_hook,
+    )
+
+    flat_history_recorder.configure_paths(tmp_path / "flat")
+    set_downloads_dir_override(tmp_path / "downloads")
+    cid, tts = "C_DEEP230_DRAIN", "1712346500.00666"
+    events: list[tuple[str, str]] = []
+
+    def _make_hook(name: str):
+        async def _hook(c: str, t: str, caller_task) -> None:
+            events.append(("start", name))
+            await asyncio.sleep(0.02)
+            events.append(("end", name))
+
+        return _hook
+
+    # Register in scrambled order; the (order, registration_index) sort must fix the sequence
+    register_thread_drain_hook("usage_tracker", _make_hook("usage_tracker"), order=30)
+    register_thread_drain_hook("thread_state", _make_hook("thread_state"), order=10)
+    register_thread_drain_hook("thread_notes", _make_hook("thread_notes"), order=20)
+    try:
+        result = await execute_gdpr_thread_erasure(cid, tts, actor={"type": "admin_user", "id": "U_ADMIN"})
+        assert result.is_complete is True
+        # Strict interleave proves sequential execution (asyncio.gather would interleave all starts first)
+        assert events == [
+            ("start", "thread_state"),
+            ("end", "thread_state"),
+            ("start", "thread_notes"),
+            ("end", "thread_notes"),
+            ("start", "usage_tracker"),
+            ("end", "usage_tracker"),
+        ]
+    finally:
+        unregister_thread_drain_hook("usage_tracker")
+        unregister_thread_drain_hook("thread_state")
+        unregister_thread_drain_hook("thread_notes")
+        flat_history_recorder.reset_paths()
+        set_downloads_dir_override(None)
+
+
+@pytest.mark.anyio
+async def test_t24_gdpr_erasure_not_blocked_by_hitl_continuation():
+    """Plan 299 (T-2.4) positive: while a HITL-resumed multi-turn continuation is running
+    (continue_discussion_from_turn_result in flight), execute_gdpr_thread_erasure must
+    acquire the ingress + sibling-resume locks promptly and complete without hanging —
+    the continuation holds the sibling-resume lock only across resume_from_checkpoint
+    (pre-fix it held the lock across the whole multi-turn discussion and blocked erasure)."""
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    from adapters.slack.actions.hitl_actions import _execute_and_resume_hitl_approval
+    from core.thread_locks import (
+        reset_sibling_resume_locks,
+        reset_thread_ingress_locks,
+        reset_thread_io_locks,
+    )
+    from services.retention_service import execute_gdpr_thread_erasure
+    from services.turn_checkpoint_store import turn_checkpoint_store
+
+    ch, ts = "C_T24_ERASE_BLOCK", "1712346600.01010"
+    thread_state_manager.reset_all()
+    reset_thread_io_locks()
+    reset_sibling_resume_locks()
+    reset_thread_ingress_locks()
+
+    req = SimpleNamespace(
+        request_id="req_t24_erasure",
+        channel_id=ch,
+        thread_ts=ts,
+        agent_name="Arbitrator",
+        fn_name="safe_lookup",
+        fn_args={"q": "x"},
+    )
+    turn_checkpoint_store.save_checkpoint(
+        TurnCheckpoint(
+            checkpoint_id="chk_t24_erasure",
+            session_id=f"{ch}:{ts}",
+            channel_id=ch,
+            thread_ts=ts,
+            agent_key="Arbitrator",
+            pause_reason="hitl",
+            hitl_request_id="req_t24_erasure",
+            status="ACTIVE",
+            my_generation=0,
+        )
+    )
+
+    continuation_started = asyncio.Event()
+    release_continuation = asyncio.Event()
+
+    async def _slow_continuation(**kwargs):
+        """Simulates the multi-turn discussion that continue_discussion_from_turn_result runs."""
+        continuation_started.set()
+        try:
+            await asyncio.wait_for(release_continuation.wait(), timeout=30.0)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            pass
+
+    resume_mock = AsyncMock(
+        return_value={"ok": True, "agent_key": "Arbitrator", "final_text": "Resumed turn done."}
+    )
+    try:
+        with (
+            patch("adapters.slack.actions.hitl_actions.is_slack_admin", return_value=True),
+            patch("services.hitl.consume_tool_approval", return_value=True),
+            patch("services.hitl.consume_tool_approval_async", new=AsyncMock(return_value=True)),
+            patch("skills.registry.skill_registry.execute_tool_async", AsyncMock(return_value="tool_ok")),
+            patch(
+                "adapters.slack.actions.hitl_actions.post_message_to_slack",
+                AsyncMock(return_value={"ok": True}),
+            ),
+            patch("orchestration.turn_pipeline.TurnPipeline.resume_from_checkpoint", resume_mock),
+            patch(
+                "orchestration.agent_router.continue_discussion_from_turn_result",
+                new=AsyncMock(side_effect=_slow_continuation),
+            ),
+        ):
+            await _execute_and_resume_hitl_approval(req, user_id="U_ADMIN")
+            # The resumed turn dispatched its continuation; wait until it is in flight.
+            await asyncio.wait_for(continuation_started.wait(), timeout=10.0)
+
+            # GDPR erasure must acquire both locks and complete promptly despite the
+            # running multi-turn continuation (pre-fix this blocked unboundedly).
+            result = await asyncio.wait_for(
+                execute_gdpr_thread_erasure(ch, ts, actor={"type": "slack_user", "id": "U_ADMIN"}),
+                timeout=15.0,
+            )
+            assert result.is_complete is True
+    finally:
+        release_continuation.set()
+        # Let the dispatched continuation task finish cleanly before resetting state.
+        active = thread_state_manager.get_active_task(ch, ts)
+        if active is not None and not active.done():
+            try:
+                await asyncio.wait_for(active, timeout=5.0)
+            except (asyncio.TimeoutError, asyncio.CancelledError, Exception):
+                pass
+        thread_state_manager.reset_all()
+        reset_thread_io_locks()
+        reset_sibling_resume_locks()
+        reset_thread_ingress_locks()
+        with get_db_transaction(immediate=True) as conn:
+            conn.execute("DELETE FROM turn_checkpoints WHERE channel_id = ?;", (ch,))
+
+
+def test_multi_day_retention_prunes_aged_context_and_abandoned_active_sessions():
+    """Plan 305 positive/boundary: multi-day retention prunes aged completed rows AND abandoned
+    crashed 'active' rows (no live task) from thread_sessions + thread_context, while threads
+    with a live in-process task, paused status, an unexpired active checkpoint, or a pending
+    HITL request are all preserved."""
+    from unittest.mock import MagicMock
+
+    from core.database import get_db_transaction
+    from services.retention_service import prune_expired_records
+
+    now = time.time()
+    day = 86400.0
+    aged = now - 2 * day
+
+    ch_done, ts_done = "C_RET_DONE", "1.1"
+    ch_abandoned, ts_abandoned = "C_RET_ABANDONED", "2.2"
+    ch_live, ts_live = "C_RET_LIVE", "3.3"
+    ch_paused, ts_paused = "C_RET_PAUSED", "4.4"
+    ch_chk, ts_chk = "C_RET_CHK", "5.5"
+    ch_hitl, ts_hitl = "C_RET_HITL", "6.6"
+    all_keys = [
+        (ch_done, ts_done),
+        (ch_abandoned, ts_abandoned),
+        (ch_live, ts_live),
+        (ch_paused, ts_paused),
+        (ch_chk, ts_chk),
+        (ch_hitl, ts_hitl),
+    ]
+
+    with get_db_transaction(immediate=True) as conn:
+        for ch, ts, status in [
+            (ch_done, ts_done, "completed"),
+            (ch_abandoned, ts_abandoned, "active"),  # abandoned crash: no live task
+            (ch_live, ts_live, "active"),  # protected by live task below
+            (ch_paused, ts_paused, "paused"),
+            (ch_chk, ts_chk, "completed"),
+            (ch_hitl, ts_hitl, "completed"),
+        ]:
+            conn.execute(
+                "INSERT OR REPLACE INTO thread_sessions (channel_id, thread_ts, status, created_at, last_activity) VALUES (?, ?, ?, ?, ?);",
+                (ch, ts, status, aged, aged),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO thread_context (channel_id, thread_ts, max_words) VALUES (?, ?, 7);",
+                (ch, ts),
+            )
+        # Unexpired ACTIVE checkpoint protects ch_chk
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO turn_checkpoints (
+                checkpoint_id, session_id, channel_id, thread_ts, agent_key,
+                pause_reason, messages_json, status, created_at, expires_at
+            ) VALUES ('chk_ret_keep', 'S', ?, ?, 'A1', 'hitl', '[]', 'ACTIVE', ?, ?);
+            """,
+            (ch_chk, ts_chk, aged, now + 1000),
+        )
+        # Pending HITL request protects ch_hitl
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO hitl_approvals (
+                request_id, channel_id, thread_ts, agent_name, skill_name,
+                fn_name, fn_args, args_hash, status, created_at, expires_at
+            ) VALUES ('req_ret_keep', ?, ?, 'A', 's', 'f', '{}', 'h', 'PENDING', ?, ?);
+            """,
+            (ch_hitl, ts_hitl, aged, now + 1000),
+        )
+
+    # Live in-process (not-done) task protects ch_live
+    live_task = MagicMock()
+    live_task.done.return_value = False
+    thread_state_manager.set_active_task(ch_live, ts_live, live_task)
+    try:
+        counts = prune_expired_records(retention_thread_sessions_days=1)
+        assert counts.get("thread_sessions", 0) >= 2
+        with get_connection() as conn:
+            # Aged completed + abandoned 'active' rows are pruned from both tables
+            for ch, ts in [(ch_done, ts_done), (ch_abandoned, ts_abandoned)]:
+                assert (
+                    conn.execute(
+                        "SELECT 1 FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?", (ch, ts)
+                    ).fetchone()
+                    is None
+                ), f"{ch}:{ts} should have been pruned from thread_sessions"
+                assert (
+                    conn.execute(
+                        "SELECT 1 FROM thread_context WHERE channel_id = ? AND thread_ts = ?", (ch, ts)
+                    ).fetchone()
+                    is None
+                ), f"{ch}:{ts} should have been cascade-pruned from thread_context"
+            # Live task / paused / checkpointed / HITL-pending threads are preserved
+            for ch, ts in [(ch_live, ts_live), (ch_paused, ts_paused), (ch_chk, ts_chk), (ch_hitl, ts_hitl)]:
+                assert (
+                    conn.execute(
+                        "SELECT 1 FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?", (ch, ts)
+                    ).fetchone()
+                    is not None
+                ), f"{ch}:{ts} must be preserved in thread_sessions"
+                assert (
+                    conn.execute(
+                        "SELECT 1 FROM thread_context WHERE channel_id = ? AND thread_ts = ?", (ch, ts)
+                    ).fetchone()
+                    is not None
+                ), f"{ch}:{ts} must be preserved in thread_context"
+    finally:
+        thread_state_manager.pop_active_task(ch_live, ts_live)
+        thread_state_manager.evict_in_memory_thread(ch_live, ts_live)
+        with get_db_transaction(immediate=True) as conn:
+            for ch, ts in all_keys:
+                conn.execute("DELETE FROM thread_sessions WHERE channel_id = ? AND thread_ts = ?", (ch, ts))
+                conn.execute("DELETE FROM thread_context WHERE channel_id = ? AND thread_ts = ?", (ch, ts))
+            conn.execute("DELETE FROM turn_checkpoints WHERE checkpoint_id = 'chk_ret_keep'")
+            conn.execute("DELETE FROM hitl_approvals WHERE request_id = 'req_ret_keep'")

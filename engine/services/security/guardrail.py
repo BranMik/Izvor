@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
+from collections.abc import Callable
 import contextvars
 from dataclasses import dataclass
 import hashlib
 import logging
+from pathlib import Path
 import re
 from typing import Any
 
@@ -205,7 +207,7 @@ def _get_guardrail_window_config() -> tuple[int, int, int, bool]:
         return 800, 200, 8, False
 
 
-def _search_lance_table(table: Any, query_vector: list[float]):
+def _search_lance_table(table: Any, query_vector: list[float]) -> Any:
     """Synchronous LanceDB table search helper executed in background thread."""
     return table.search(query_vector).metric("cosine").limit(1).to_pandas()
 
@@ -235,11 +237,11 @@ class GuardrailService:
 
     def __init__(
         self,
-        db_dir=LANCEDB_DIR,
+        db_dir: Path | str = LANCEDB_DIR,
         threshold: float = GUARDRAIL_THRESHOLD,
-        connect_fn=None,
-        table=None,
-    ):
+        connect_fn: Callable[[str], Any] | None = None,
+        table: Any = None,
+    ) -> None:
         self.default_db_dir = db_dir
         self.default_table = table
         self.db_dir = db_dir
@@ -250,7 +252,7 @@ class GuardrailService:
         self._table_missing = False
         self._missing_checks = 0
 
-    def configure_paths(self, db_dir=None, table=None) -> None:
+    def configure_paths(self, db_dir: Path | str | None = None, table: Any = None) -> None:
         """Configures isolated LanceDB path or in-memory table override for tests."""
         if db_dir is not None:
             self.db_dir = db_dir
@@ -281,14 +283,14 @@ class GuardrailService:
         return check_heuristic_injection(text)
 
     @staticmethod
-    def _list_table_names(db) -> list[str]:
+    def _list_table_names(db: Any) -> list[str]:
         """Normalizes the lancedb table listing across versions."""
         raw = db.list_tables() if hasattr(db, "list_tables") else db.table_names()
         tables_attr = getattr(raw, "tables", None)
         return list(tables_attr) if tables_attr is not None else list(raw)
 
     @property
-    def table(self):
+    def table(self) -> Any:
         if self._table is False:
             return None
         if self._table is not None:

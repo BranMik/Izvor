@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -389,3 +390,466 @@ def test_handle_signal_consensus_convergence_direct_invocation_rejected_when_dis
     assert parsed_ok["status"] == "consensus_signaled"
     assert parsed_ok["summary_of_agreement"] == "agreed"
 
+
+# ==============================================================================
+# Plan 302 — T-2: Pure load_skill turns exempt from max_tool_iterations
+# ==============================================================================
+
+
+@pytest.mark.anyio
+async def test_plan302_load_skill_turns_do_not_consume_substantive_budget():
+    """Pure load_skill turn followed by read_document then write_document completes within max_tool_iterations=2."""
+    from orchestration.stages.tool_loop_runner import MAX_SKILL_LOAD_ONLY_ITERATIONS
+
+    assert MAX_SKILL_LOAD_ONLY_ITERATIONS == 3
+
+    call_sequence: list[str] = []
+    captured_kwargs: list[dict] = []
+
+    async def mock_exec(func, kwargs, **rest):
+        captured_kwargs.append(dict(kwargs))
+        # Turn 1 response already provided via initial_response_message.
+        # Follow-up 1 (after load_skill): request read_document
+        if len(captured_kwargs) == 1:
+            tc = SimpleNamespace(
+                id="call_2",
+                function=SimpleNamespace(name="read_document", arguments='{"rel_path": "agents_resources/spec.md"}'),
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[tc]))],
+                usage=None,
+            )
+        # Follow-up 2 (after read_document): request write_document
+        if len(captured_kwargs) == 2:
+            tc = SimpleNamespace(
+                id="call_3",
+                function=SimpleNamespace(name="write_document", arguments='{"rel_path": "agents_resources/out.md", "content": "done"}'),
+            )
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[tc]))],
+                usage=None,
+            )
+        # Follow-up 3 (after write_document): final text, no more tool calls
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="All done.", tool_calls=None))],
+            usage=None,
+        )
+
+    async def mock_tool(fn_name: str, fn_args: dict) -> str:
+        call_sequence.append(fn_name)
+        return '{"ok": true}'
+
+    mock_reg = SimpleNamespace(
+        find_skill_for_tool=lambda fn: "document_authoring" if fn in ("read_document", "write_document") else "document_reader",
+        get=lambda name: SimpleNamespace(
+            name=name, is_global=False, requires_admin=False, mcp_server="", triggers={},
+            get_tool_schemas=lambda: [], requires_human_ITL=False,
+        ),
+        execute_tool_async=AsyncMock(side_effect=lambda fn, args, **kw: call_sequence.append(fn) or '{"ok": true}'),
+    )
+
+    # Initial message: pure load_skill turn
+    load_tc = SimpleNamespace(
+        id="call_1",
+        function=SimpleNamespace(name="load_skill", arguments='{"skill_name": "document_authoring"}'),
+    )
+    initial_msg = SimpleNamespace(
+        content=None,
+        tool_calls=[load_tc],
+        model_dump=lambda: {"role": "assistant", "content": ""},
+    )
+
+    ctx = TurnContext(channel_id="C_T2", thread_ts="300.1", raw_text="Write a doc")
+    ctx.agent_key = "agent-10006"
+    ctx.agent_cfg = {"model": "mistral/mistral-large-latest", "skills": ["document_authoring", "document_reader"]}
+    ctx.messages = [{"role": "user", "content": "Write a doc"}]
+    ctx.turn_token_mapping = {}
+
+    runner = ToolLoopRunner(
+        PipelineDeps(
+            llm_executor=mock_exec,
+            tool_executor=mock_tool,
+            skill_registry=mock_reg,
+            max_tool_iterations=2,
+        )
+    )
+
+    from unittest.mock import patch
+
+    with patch("services.local_tools.is_agent_authorized_for_tool", return_value=True):
+        await runner.run(
+            ctx,
+            active_tools=[{"type": "function", "function": {"name": "load_skill"}}],
+            agent_skills=["document_authoring", "document_reader"],
+            expired_thread_skills=[],
+            thread_ttl_hours=1.0,
+            initial_response_message=initial_msg,
+        )
+
+    # load_skill (exempt) + read_document + write_document all executed within budget of 2 substantive iterations
+    assert "load_skill" in call_sequence
+    assert "read_document" in call_sequence
+    assert "write_document" in call_sequence
+    assert ctx.output.final_text == "All done."
+
+
+@pytest.mark.anyio
+async def test_plan302_repeated_load_skill_only_turns_stop_at_cap():
+    """Repeated load_skill-only turns stop at MAX_SKILL_LOAD_ONLY_ITERATIONS=3 and invoke tool-free synthesis."""
+    from orchestration.stages.tool_loop_runner import MAX_SKILL_LOAD_ONLY_ITERATIONS
+
+    captured_kwargs: list[dict] = []
+
+    async def mock_exec(func, kwargs, **rest):
+        captured_kwargs.append(dict(kwargs))
+        # Always request another load_skill — infinite loop attempt
+        tc = SimpleNamespace(
+            id=f"call_{len(captured_kwargs)}",
+            function=SimpleNamespace(name="load_skill", arguments='{"skill_name": "document_reader"}'),
+        )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=None, tool_calls=[tc]))],
+            usage=None,
+        )
+
+    mock_reg = SimpleNamespace(
+        find_skill_for_tool=lambda fn: "document_reader",
+        get=lambda name: SimpleNamespace(
+            name=name, is_global=False, requires_admin=False, mcp_server="", triggers={},
+            get_tool_schemas=lambda: [], requires_human_ITL=False,
+        ),
+        execute_tool_async=AsyncMock(return_value='{"ok": true}'),
+    )
+
+    load_tc = SimpleNamespace(
+        id="call_0",
+        function=SimpleNamespace(name="load_skill", arguments='{"skill_name": "document_reader"}'),
+    )
+    initial_msg = SimpleNamespace(
+        content=None,
+        tool_calls=[load_tc],
+        model_dump=lambda: {"role": "assistant", "content": ""},
+    )
+
+    ctx = TurnContext(channel_id="C_T2B", thread_ts="300.2", raw_text="Loop forever")
+    ctx.agent_key = "agent-10006"
+    ctx.agent_cfg = {"model": "mistral/mistral-large-latest", "skills": ["document_reader"]}
+    ctx.messages = [{"role": "user", "content": "Loop forever"}]
+    ctx.turn_token_mapping = {}
+
+    runner = ToolLoopRunner(
+        PipelineDeps(
+            llm_executor=mock_exec,
+            skill_registry=mock_reg,
+            max_tool_iterations=10,  # high substantive budget — should NOT be the binding constraint
+        )
+    )
+
+    await runner.run(
+        ctx,
+        active_tools=[{"type": "function", "function": {"name": "load_skill"}}],
+        agent_skills=["document_reader"],
+        expired_thread_skills=[],
+        thread_ttl_hours=1.0,
+        initial_response_message=initial_msg,
+    )
+
+    # The loop must have terminated due to MAX_SKILL_LOAD_ONLY_ITERATIONS, not max_tool_iterations.
+    # Initial message + MAX_SKILL_LOAD_ONLY_ITERATIONS follow-up LLM calls, then tool-free synthesis.
+    # The last LLM call must be tool-free (synthesis). Exact equality: the loop stops strictly
+    # at MAX_SKILL_LOAD_ONLY_ITERATIONS = 3, never approaching max_tool_iterations = 10.
+    assert len(captured_kwargs) == MAX_SKILL_LOAD_ONLY_ITERATIONS
+    assert "tools" not in captured_kwargs[-1]
+
+
+
+# ==============================================================================
+# Plan 316 — Phase 1: Model-agnostic thinking-block sanitization on tool-list mutation
+# ==============================================================================
+
+
+def _p316_assistant_msg() -> dict:
+    """Builds an assistant message carrying every tool-bound thinking artifact plus
+    Gemini thought_signature values that MUST survive sanitization."""
+    return {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "plain trace", "signature": "sig-anthropic"},
+            {"type": "redacted_thinking", "data": "redacted"},
+            {"type": "text", "text": "I will load the skill."},
+        ],
+        "thinking_blocks": [{"type": "thinking", "thinking": "notes", "signature": "sig-anthropic"}],
+        "reasoning_content": "reasoning trace",
+        "provider_specific_fields": {
+            "thinking_blocks": [{"type": "thinking", "signature": "sig-anthropic"}],
+            "thought_signature": "msg-thought-sig",
+            "other_provider_field": "keep-me",
+        },
+        "tool_calls": [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "load_skill", "arguments": '{"skill_name": "document_authoring"}'},
+                "provider_specific_fields": {"thought_signature": "tc-thought-sig"},
+            }
+        ],
+    }
+
+
+def test_plan316_strip_tool_bound_thinking_blocks_sanitizes_only_thinking_artifacts():
+    """Plan 316 Phase 1 positive: strip_tool_bound_thinking_blocks removes top-level
+    thinking_blocks, provider_specific_fields['thinking_blocks'], thinking/redacted_thinking
+    content parts, and reasoning_content (only on sanitized messages) while preserving
+    text parts, tool_calls, and Gemini thought_signature at both message and tool-call level.
+    Returns the exact sanitized message count."""
+    from orchestration.stages.turn_finalizer import strip_tool_bound_thinking_blocks
+
+    full = _p316_assistant_msg()
+    # Assistant message whose ONLY artifact is reasoning_content: nothing tool-bound was
+    # signed, so it must remain byte-for-byte untouched and must NOT be counted.
+    reasoning_only = {
+        "role": "assistant",
+        "content": "plain answer",
+        "reasoning_content": "unbound reasoning",
+    }
+    # Assistant message whose content list is entirely thinking parts.
+    thinking_only_with_tools = {
+        "role": "assistant",
+        "content": [{"type": "thinking", "thinking": "t"}],
+        "tool_calls": [{"id": "c9", "function": {"name": "web_search", "arguments": "{}"}}],
+    }
+    thinking_only_no_tools = {
+        "role": "assistant",
+        "content": [{"type": "redacted_thinking", "data": "x"}],
+    }
+    user_msg = {"role": "user", "content": "hello"}
+    tool_msg = {"role": "tool", "tool_call_id": "call_1", "name": "load_skill", "content": "ok"}
+
+    messages = [user_msg, full, reasoning_only, thinking_only_with_tools, thinking_only_no_tools, tool_msg, "not-a-dict"]
+    count = strip_tool_bound_thinking_blocks(messages)
+
+    # Exactly 3 assistant messages carried tool-bound thinking artifacts.
+    assert count == 3
+
+    # Non-assistant and non-dict entries are untouched.
+    assert messages[0] is user_msg
+    assert messages[5] is tool_msg
+    assert messages[6] == "not-a-dict"
+
+    # reasoning_content alone never marks a message as sanitized.
+    assert messages[2] == reasoning_only
+    assert messages[2]["reasoning_content"] == "unbound reasoning"
+
+    sanitized = messages[1]
+    assert "thinking_blocks" not in sanitized
+    assert "reasoning_content" not in sanitized
+    psf = sanitized["provider_specific_fields"]
+    assert "thinking_blocks" not in psf
+    assert psf["thought_signature"] == "msg-thought-sig"
+    assert psf["other_provider_field"] == "keep-me"
+    # Content list keeps only the non-thinking text part.
+    assert sanitized["content"] == [{"type": "text", "text": "I will load the skill."}]
+    # tool_calls are never touched, including per-call thought_signature.
+    assert sanitized["tool_calls"][0]["provider_specific_fields"]["thought_signature"] == "tc-thought-sig"
+    assert sanitized["tool_calls"][0]["function"]["name"] == "load_skill"
+
+    # All-thinking content lists collapse to None when tool_calls exist, else to "".
+    assert messages[3]["content"] is None
+    assert messages[3]["tool_calls"][0]["id"] == "c9"
+    assert messages[4]["content"] == ""
+
+
+def _p316_load_skill_runner(
+    captured_kwargs: list[dict],
+    *,
+    skill_schemas: list[dict],
+    active_tools: list[dict],
+    thread_ts: str,
+    final_text: str = "Done.",
+):
+    """Builds a ToolLoopRunner whose single turn is one load_skill tool call followed by
+    one follow-up LLM call returning final text. Deep-copies every LLM kwargs at call time."""
+
+    async def mock_exec(func, kwargs, **rest):
+        captured_kwargs.append(copy.deepcopy(kwargs))
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content=final_text, tool_calls=None))],
+            usage=None,
+        )
+
+    skill_def = SimpleNamespace(
+        name="document_authoring",
+        is_global=False,
+        requires_admin=False,
+        mcp_server="",
+        triggers={},
+        get_tool_schemas=lambda: skill_schemas,
+        requires_human_ITL=False,
+    )
+    mock_reg = SimpleNamespace(
+        find_skill_for_tool=lambda fn: "document_authoring",
+        get=lambda name: skill_def if name == "document_authoring" else None,
+        execute_tool_async=AsyncMock(return_value='{"ok": true}'),
+    )
+
+    load_tc = SimpleNamespace(
+        id="call_1",
+        function=SimpleNamespace(name="load_skill", arguments='{"skill_name": "document_authoring"}'),
+    )
+    initial_msg = SimpleNamespace(
+        content=None,
+        tool_calls=[load_tc],
+        model_dump=lambda: _p316_assistant_msg(),
+    )
+
+    ctx = TurnContext(channel_id="C_P316", thread_ts=thread_ts, raw_text="Write a doc")
+    ctx.agent_key = "agent-10006"
+    ctx.agent_cfg = {"model": "anthropic/claude-sonnet-4", "skills": ["document_authoring"]}
+    ctx.messages = [{"role": "user", "content": "Write a doc"}]
+    ctx.turn_token_mapping = {}
+
+    runner = ToolLoopRunner(
+        PipelineDeps(
+            llm_executor=mock_exec,
+            skill_registry=mock_reg,
+            max_tool_iterations=5,
+        )
+    )
+    return runner, ctx, initial_msg, active_tools
+
+
+@pytest.mark.anyio
+async def test_plan316_tool_loop_strips_thinking_blocks_when_load_skill_unlocks_new_tools():
+    """Plan 316 Phase 1 positive: when load_skill unlocks NEW tool schemas (added > 0), the
+    follow-up LLM call receives ctx.messages with thinking_blocks,
+    provider_specific_fields['thinking_blocks'], thinking content parts, and
+    reasoning_content stripped from the assistant message, while Gemini thought_signature
+    (message-level and tool-call-level) and tool_calls stay intact."""
+    write_schema = {
+        "type": "function",
+        "function": {"name": "write_document", "parameters": {"type": "object", "properties": {}}},
+    }
+    load_schema = {"type": "function", "function": {"name": "load_skill", "parameters": {}}}
+    captured_kwargs: list[dict] = []
+    runner, ctx, initial_msg, active_tools = _p316_load_skill_runner(
+        captured_kwargs,
+        skill_schemas=[write_schema],
+        active_tools=[load_schema],
+        thread_ts="400.1",
+    )
+
+    await runner.run(
+        ctx,
+        active_tools=active_tools,
+        agent_skills=["document_authoring"],
+        expired_thread_skills=[],
+        thread_ttl_hours=1.0,
+        initial_response_message=initial_msg,
+    )
+
+    # The new schema was unlocked into the active tools list.
+    assert [t["function"]["name"] for t in active_tools] == ["load_skill", "write_document"]
+    # Exactly one follow-up LLM call happened, and it advertised the expanded tools list.
+    assert len(captured_kwargs) == 1
+    sent = captured_kwargs[0]
+    assert [t["function"]["name"] for t in sent["tools"]] == ["load_skill", "write_document"]
+
+    sent_assistant = next(m for m in sent["messages"] if m.get("role") == "assistant")
+    assert "thinking_blocks" not in sent_assistant
+    assert "reasoning_content" not in sent_assistant
+    assert "thinking_blocks" not in sent_assistant["provider_specific_fields"]
+    assert sent_assistant["provider_specific_fields"]["thought_signature"] == "msg-thought-sig"
+    assert sent_assistant["content"] == [{"type": "text", "text": "I will load the skill."}]
+    assert sent_assistant["tool_calls"][0]["provider_specific_fields"]["thought_signature"] == "tc-thought-sig"
+    assert ctx.output.final_text == "Done."
+
+
+@pytest.mark.anyio
+async def test_plan316_tool_loop_preserves_thinking_blocks_when_no_new_tools_unlocked():
+    """Plan 316 Phase 1 negative: when load_skill re-loads an already-unlocked skill
+    (added == 0, active_tools unchanged), the follow-up LLM call receives the assistant
+    message with thinking_blocks, reasoning_content, and thinking content parts
+    byte-for-byte intact."""
+    write_schema = {
+        "type": "function",
+        "function": {"name": "write_document", "parameters": {"type": "object", "properties": {}}},
+    }
+    load_schema = {"type": "function", "function": {"name": "load_skill", "parameters": {}}}
+    captured_kwargs: list[dict] = []
+    # write_document schema is ALREADY active, so unlocking adds nothing.
+    runner, ctx, initial_msg, active_tools = _p316_load_skill_runner(
+        captured_kwargs,
+        skill_schemas=[write_schema],
+        active_tools=[load_schema, write_schema],
+        thread_ts="400.3",
+    )
+
+    await runner.run(
+        ctx,
+        active_tools=active_tools,
+        agent_skills=["document_authoring"],
+        expired_thread_skills=[],
+        thread_ttl_hours=1.0,
+        initial_response_message=initial_msg,
+    )
+
+    assert [t["function"]["name"] for t in active_tools] == ["load_skill", "write_document"]
+    assert len(captured_kwargs) == 1
+    sent_assistant = next(m for m in captured_kwargs[0]["messages"] if m.get("role") == "assistant")
+    # Byte-for-byte identical to the original dumped assistant message.
+    assert sent_assistant == _p316_assistant_msg()
+    assert ctx.output.final_text == "Done."
+
+
+@pytest.mark.anyio
+async def test_plan316_turn_finalizer_synthesis_strips_thinking_blocks_preserving_thought_signature():
+    """Plan 316 Phase 1 positive: TurnFinalizer.synthesize_if_needed strips tool-bound
+    thinking blocks from prior assistant messages before dispatching the tool-free
+    synthesis call (tools=None) while preserving Gemini thought_signature and tool_calls."""
+    captured_kwargs: list[dict] = []
+
+    async def mock_exec(func, kwargs, **rest):
+        captured_kwargs.append(copy.deepcopy(kwargs))
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="Synthesized answer.", tool_calls=None))],
+            usage=None,
+        )
+
+    finalizer = TurnFinalizer(PipelineDeps(llm_executor=mock_exec))
+
+    ctx = TurnContext(channel_id="C_P316", thread_ts="400.2", raw_text="Summarize")
+    ctx.agent_key = "agent-10001"
+    ctx.agent_cfg = {"model": "anthropic/claude-sonnet-4"}
+    ctx.messages = [
+        {"role": "user", "content": "Summarize"},
+        _p316_assistant_msg(),
+        {"role": "tool", "tool_call_id": "call_1", "name": "load_skill", "content": "ok"},
+    ]
+    ctx.turn_token_mapping = {}
+
+    res = await finalizer.synthesize_if_needed(
+        ctx,
+        response_message=SimpleNamespace(content="", tool_calls=[{"id": "call_1"}]),
+        tool_calls=[{"id": "call_1"}],
+        timed_out_with_evidence=False,
+        iteration=3,
+        max_tool_iterations=3,
+        allow_503_immediate=False,
+        force_synthesis=True,
+    )
+
+    assert res is None
+    assert len(captured_kwargs) == 1
+    sent = captured_kwargs[0]
+    # Tool-free synthesis: no tools key in the payload.
+    assert "tools" not in sent
+    sent_assistant = next(m for m in sent["messages"] if m.get("role") == "assistant")
+    assert "thinking_blocks" not in sent_assistant
+    assert "reasoning_content" not in sent_assistant
+    assert "thinking_blocks" not in sent_assistant["provider_specific_fields"]
+    assert sent_assistant["provider_specific_fields"]["thought_signature"] == "msg-thought-sig"
+    assert sent_assistant["content"] == [{"type": "text", "text": "I will load the skill."}]
+    assert sent_assistant["tool_calls"][0]["provider_specific_fields"]["thought_signature"] == "tc-thought-sig"
+    # The synthesis directive user message was appended after the sanitized history.
+    assert sent["messages"][-1]["role"] == "user"
+    assert ctx.output.final_text == "Synthesized answer."

@@ -146,7 +146,9 @@ class ManifestManager:
             return []
         record = self._manifest.pop(rel_doc_id, None)
         if record:
-            return record.get("chunk_ids", [])
+            chunk_ids = record.get("chunk_ids", [])
+            if isinstance(chunk_ids, list):
+                return chunk_ids
         return []
 
     def get_all_records(self) -> dict[str, dict[str, Any]]:
@@ -219,7 +221,7 @@ class ManifestManager:
                 logger.error(f"[RAG Manifest] Could not read file {path}: {e}")
                 continue
 
-            if rel_doc_id not in self._manifest or rel_doc_id == META_KEY:
+            if rel_doc_id not in self._manifest or rel_doc_id == META_KEY or existing_record is None:
                 diff["new"].append((rel_doc_id, path, agent_id, current_sha, mtime))
             else:
                 if config_drifted or existing_record.get("sha256") != current_sha:

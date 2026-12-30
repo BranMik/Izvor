@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+from collections.abc import Callable
 from typing import Any
 
 from core.registry import active_thread_scope
@@ -23,7 +24,7 @@ logger = logging.getLogger(__name__)
 THREAD_LOCKS: dict[tuple[str, str], asyncio.Lock] = {}
 
 # Track active background worker task and pending updates per thread
-_RUNNING_TASKS: dict[tuple[str, str], asyncio.Task] = {}
+_RUNNING_TASKS: dict[tuple[str, str], asyncio.Task[None]] = {}
 _PENDING_UPDATES: dict[tuple[str, str], bool] = {}
 _PENDING_COMPLETED: dict[tuple[str, str], bool] = {}
 
@@ -386,7 +387,7 @@ def clear_thread_note(channel_id: str, thread_ts: str) -> None:
 async def drain_thread_note_task(
     channel_id: str,
     thread_ts: str,
-    caller_task: asyncio.Task | None = None,
+    caller_task: asyncio.Task[None] | None = None,
 ) -> None:
     """DA1-15 (DEEP-219): clears pending flags, pops the running notes task, and cancels+awaits it on the event loop."""
     thread_key = (channel_id, thread_ts)
@@ -508,6 +509,11 @@ async def update_notes_for_thread(
         return {"ok": False, "reason": "Scribe is disabled"}
 
     async with lock:
+        # Plan 299 (T-2.4): capture the GDPR erasure epoch at entry so an erasure landing
+        # mid-LLM aborts every subsequent Slack post / DB state update / disk persist.
+        from core.thread_locks import get_thread_erasure_epoch
+
+        notes_epoch = get_thread_erasure_epoch(channel_id, thread_ts)
         with active_thread_scope(channel_id, thread_ts):
             start_time = time.time()
         logger.info(
@@ -549,6 +555,14 @@ async def update_notes_for_thread(
                 scribe_min_words=scribe_min_words,
                 thread_key=(channel_id, thread_ts),
             )
+            # Plan 299 (T-2.4): abort cleanly when a GDPR erasure landed during the LLM call —
+            # no Slack post, no DB state update, no disk persist may follow for an erased thread.
+            if get_thread_erasure_epoch(channel_id, thread_ts) != notes_epoch:
+                logger.info(
+                    f"[THREAD NOTES] Thread {thread_ts} in channel {channel_id} was erased mid-generation; "
+                    "aborting notes update."
+                )
+                return {"ok": False, "reason": "thread_erased_mid_update"}
             live_prompt_tokens = token_stats.get("prompt_tokens", 0)
             live_completion_tokens = token_stats.get("completion_tokens", 0)
             live_model = token_stats.get("model") or discussion_scribe.model
@@ -633,6 +647,13 @@ async def update_notes_for_thread(
                     scribe_min_words=scribe_min_words,
                     thread_key=(channel_id, thread_ts),
                 )
+                # Plan 299 (T-2.4): same erasure re-check after the conclusion LLM call.
+                if get_thread_erasure_epoch(channel_id, thread_ts) != notes_epoch:
+                    logger.info(
+                        f"[THREAD NOTES] Thread {thread_ts} in channel {channel_id} was erased mid-conclusion; "
+                        "aborting notes update."
+                    )
+                    return {"ok": False, "reason": "thread_erased_mid_update"}
                 conc_prompt_tokens = conc_tokens.get("prompt_tokens", 0)
                 conc_completion_tokens = conc_tokens.get("completion_tokens", 0)
                 conc_model = conc_tokens.get("model") or discussion_scribe.model
@@ -690,6 +711,9 @@ async def update_notes_for_thread(
                 # 5. Persist usable notes to data/thread_notes/ (IZVOR_THREAD_NOTES_DIR)
                 if formatted_text or formatted_conclusion_text:
                     try:
+                        # DEEP-230 (T-2.6) + Plan 299 (T-2.4): pass the ENTRY-captured erasure
+                        # epoch so save_thread_notes_to_disk aborts if a GDPR erasure landed
+                        # at any point during this update.
                         await asyncio.to_thread(
                             save_thread_notes_to_disk,
                             channel_id=channel_id,
@@ -697,6 +721,7 @@ async def update_notes_for_thread(
                             initial_prompt=initial_prompt,
                             live_notes_text=formatted_text,
                             conclusion_text=formatted_conclusion_text,
+                            expected_erasure_epoch=notes_epoch,
                         )
                     except Exception as disk_err:  # noqa: BLE001
                         logger.warning(
@@ -819,10 +844,10 @@ async def _notes_worker(
         _PENDING_COMPLETED.pop(thread_key, None)
 
 
-_trigger_thread_notes_update_override: Any = None
+_trigger_thread_notes_update_override: Callable[..., asyncio.Task[None] | None] | None = None
 
 
-def configure_trigger_thread_notes_update(fn: Any) -> None:
+def configure_trigger_thread_notes_update(fn: Callable[..., asyncio.Task[None] | None]) -> None:
     """Configures an in-memory trigger_thread_notes_update override for tests and DI."""
     global _trigger_thread_notes_update_override
     _trigger_thread_notes_update_override = fn
@@ -839,7 +864,7 @@ def trigger_thread_notes_update(
     thread_ts: str,
     is_completed: bool = False,
     bot_user_id: str | None = None,
-) -> asyncio.Task | None:
+) -> asyncio.Task[None] | None:
     """
     Dispatches live thread note creation/update as a non-blocking background task.
     Coalesces rapid successive triggers so only one worker runs with pending follow-up.

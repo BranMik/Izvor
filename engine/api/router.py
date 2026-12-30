@@ -21,8 +21,10 @@ from api.schemas import (
     PublicReadinessResponse,
     RagReconcileResponse,
     RagStatusResponse,
+    SkillItemResponse,
     SkillsListResponse,
     ThreadDeleteResponse,
+    TurnTraceItemResponse,
     TurnTracesResponse,
 )
 from core.config import AGENTS_CONFIG
@@ -32,7 +34,7 @@ logger = logging.getLogger(__name__)
 public_router = APIRouter(tags=["Public & Docs"])
 api_router = APIRouter(
     tags=["Admin API"],
-    dependencies=[Depends(verify_admin_request_origin)],
+    dependencies=[Depends(verify_admin_basic_auth), Depends(verify_admin_request_origin)],
 )
 
 
@@ -115,16 +117,16 @@ async def get_registered_skills() -> SkillsListResponse:
     from core.registry import get_skill_registry
 
     skill_registry = get_skill_registry()
-    skills_data = []
+    skills_data: list[SkillItemResponse] = []
     for s in skill_registry.list_skills():
         skills_data.append(
-            {
-                "name": s.name,
-                "display_name": s.display_name,
-                "description": s.description,
-                "tools": [t.get("function", {}).get("name") for t in s.get_tool_schemas()],
-                "schemas": s.get_tool_schemas(),
-            }
+            SkillItemResponse(
+                name=s.name,
+                display_name=s.display_name,
+                description=s.description,
+                tools=[t.get("function", {}).get("name") for t in s.get_tool_schemas()],
+                schemas=s.get_tool_schemas(),
+            )
         )
     return SkillsListResponse(skills=skills_data)
 
@@ -275,7 +277,10 @@ async def list_turn_traces(
         status=trace_status,
         limit=limit,
     )
-    return TurnTracesResponse(count=len(rows), traces=rows)
+    return TurnTracesResponse(
+        count=len(rows),
+        traces=[TurnTraceItemResponse.model_validate(row) for row in rows],
+    )
 
 
 @api_router.get(

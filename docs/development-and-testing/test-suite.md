@@ -9,7 +9,7 @@ This document details the test suites, testing practices, and quality assurance 
 Izvor organizes its tests into a clean, 4-tier hierarchy:
 1. **Unit Tests** ([`tests/unit/`](file:///tests/unit)): Fast, isolated component test files verifying models, parsers, policies, security sanitizers, pricing logic, eval framework schemas/scorers, and architectural rules.
 2. **Integration Tests** ([`tests/integration/`](file:///tests/integration)): Multi-component test files verifying SQLite engines, Turn Pipeline lifecycle, Slack interactivity endpoints, RAG Vector DB, HITL checkpoints, and multi-agent loops.
-3. **E2E Behavioral Simulation Harness** ([`tests/e2e/`](file:///tests/e2e)): 28 comprehensive Slack event, WebClient interception, and dialectical scenario simulations (**8** harness modules, executed explicitly via `test_e2e_suite.py` or `tests.e2e.runner`).
+3. **E2E Behavioral Simulation Harness** ([`tests/e2e/`](file:///tests/e2e)): 45 comprehensive Slack event, WebClient interception, and dialectical scenario simulations (`TC-01`–`TC-45`, **10** harness modules, executed explicitly via `test_e2e_suite.py` or `tests.e2e.runner`).
 4. **Live AI Evaluation & Rating Suite** ([`tests/evals/`](file:///tests/evals)): Live-LLM & live-embedding quality ratings (1–5 LLM-as-judge rubrics, InternalRevisor precision/recall/F1, RAG Recall@K/MRR/scope isolation, and Guardrail holdout metrics) with cost budget circuit breakers and baseline diffing. See the [AI Evaluation & Rating Suite Guide](eval-suite.md).
 
 ```
@@ -27,7 +27,7 @@ tests/
 │   ├── test_intent_extractor.py               # Unified pre-flight NLP directive & language detection
 │   ├── test_pricing_service.py                # Token cost lookup, price bounds & fail-expensive fallback
 │   ├── test_rate_limiter.py                   # Token bucket / rate limiter tests
-│   └── ...                                    # (74 unit test files total)
+│   └── ...                                    # (85 unit test files total)
 ├── integration/                               # Tier 2: Multi-component & lifecycle integration tests
 │   ├── test_db_migrations.py                  # SQLite PRAGMA user_version numbered MIGRATIONS tests
 │   ├── test_discussion_loop.py                # DiscussionLoop multi-turn routing & continuation tests
@@ -46,14 +46,17 @@ tests/
 │   ├── test_turn_pipeline_di.py               # 5-stage pipeline dependency injection isolation
 │   ├── test_turn_pipeline_hooks.py            # PipelineDeps hooks & telemetry trace recording
 │   ├── test_web_tools_security.py             # PinnedIPTransport DNS rebinding, IPv6/NAT64 & fetch cap
-│   └── ...                                    # (45 integration test files total)
+│   └── ...                                    # (46 integration test files total)
 └── e2e/                                       # Tier 3: Synthetic Slack event & behavioral harness
-    ├── conftest.py                            # E2E CLI parser flags (--mock, --hybrid--mocked-llm)
+    ├── conftest.py                            # E2E CLI parser flags (--mock, --hybrid-mocked-llm)
+    ├── guardrail_stub.py                      # Fail-closed guardrail stub for --mock E2E runs
     ├── hybrid_interceptor.py                  # Intercepts outbound WebClient calls & records assertions
     ├── protocol_client.py                     # Synthesizes authentic HMAC-signed Slack Events API POSTs
     ├── runner.py                              # Standalone CLI test runner
-    ├── scenarios.py                           # 28 behavioral scenario specifications
+    ├── scenarios.py                           # 45 behavioral scenario specifications (TC-01–TC-45)
     ├── test_e2e_suite.py                      # Pytest runner wrapper
+    ├── test_guardrail_stub.py                 # Guardrail stub unit tests
+    ├── test_mock_guard.py                     # Fail-closed mock-guard enforcement tests
     ├── workspace_adapter.py                   # In-memory workspace adapter
     └── SLACK_BEHAVIOURAL_TEST_CASES.md        # Comprehensive scenario specifications
 └── evals/                                     # Tier 4: Live AI evaluation & rating suite
@@ -86,6 +89,8 @@ cmd /c .venv\Scripts\python.exe -u -m pytest -n 4 --dist loadscope
 cmd /c .venv\Scripts\python.exe -u -m pytest
 ```
 
+Direct `pytest` invocations choose `-n` explicitly as above. In contrast, [`scripts/ci_checks.py`](file:///scripts/ci_checks.py) (and therefore GitHub Actions CI and the [`.githooks/pre-push`](file:///.githooks/pre-push) hook, which delegate to it) size the xdist worker count **memory-aware on Linux/WSL2** via `resolve_pytest_workers()` reading `/proc/meminfo`: **<6 GiB → `-n 2`**, **6–10 GiB → `-n 4`**, **≥10 GiB or non-Linux → `-n auto`** — preventing OOM kills on memory-constrained hosts (e.g. a 3.7 GiB WSL2 VM) where 8 workers would load spaCy/Presidio/LanceDB/pyarrow simultaneously. Override with `scripts/ci_checks.py --stage all --pytest-workers <N|auto>` (or the `IZVOR_PYTEST_WORKERS` env var), skip the dependency audit with `--skip-audit` (same as `SKIP_PIP_AUDIT=1`), and override the pre-push hook's sizing per push with `IZVOR_PYTEST_WORKERS=<N|auto> git push`.
+
 ### 1.1 Static Linting, Type Checking, Lockfile & Vulnerability Audit (CI Gates)
 GitHub Actions CI ([`.github/workflows/ci.yml`](file:///.github/workflows/ci.yml)) runs the full quality gate suite on pushes to `main` and `dev` and on pull requests targeting `main`. Every gate is defined exactly once in the canonical runner [`scripts/ci_checks.py`](file:///scripts/ci_checks.py), which each CI job delegates to — run the same stages locally with:
 
@@ -103,23 +108,35 @@ The individual gates executed by those stages are:
 
 ```bash
 cmd /c .venv\Scripts\python.exe -m ruff check .
-cmd /c .venv\Scripts\python.exe -m mypy engine/core engine/orchestration/protocols.py
+cmd /c .venv\Scripts\python.exe -m mypy engine
 cmd /c .venv\Scripts\python.exe -m pip_audit
 cmd /c uv lock --check
 ```
 
-The same stages also run locally on every `git push` via the tracked clean-Linux pre-push hook [`.githooks/pre-push`](file:///.githooks/pre-push), which rejects direct pushes to `refs/heads/main` fail-fast before any CI runs (activate once per clone with `git config --local core.hooksPath .githooks`). Direct local commits on `main` are blocked by the tracked [`.githooks/pre-commit`](file:///.githooks/pre-commit) hook (bypass once with `git commit --no-verify`). The hook verifies each pushed commit with `scripts/ci_checks.py --stage all` inside a clean Linux checkout of that commit — on Windows via WSL2 Ubuntu (`wsl.exe -d "${IZVOR_WSL_DISTRO:-Ubuntu}"`), on native Linux/macOS directly — matching the `ubuntu-latest` environment of `.github/workflows/ci.yml` exactly, free of git-ignored state files, `.env`, and uncommitted edits. Bypass once with `git push --no-verify`; skip the dependency audit with `SKIP_PIP_AUDIT=1 git push`.
+The `mypy engine` gate enforces top-level `strict = true` across the full engine package; the only `follow_imports = "skip"` override is scoped to `litellm`.
+
+[`scripts/ci_checks.py`](file:///scripts/ci_checks.py) prints the active Python version before running any stage and, on step failure, replays the last 80 lines of the failing step's output to `stderr` so IDE Git Sync surfaces failing pytest tracebacks.
+
+The same stages also run locally on every `git push` via the tracked clean-Linux pre-push hook [`.githooks/pre-push`](file:///.githooks/pre-push), which rejects direct pushes to `refs/heads/main` fail-fast before any CI runs (activate once per clone with `git config --local core.hooksPath .githooks`). Direct local commits on `main` are blocked by the tracked [`.githooks/pre-commit`](file:///.githooks/pre-commit) hook (bypass once with `git commit --no-verify`). The hook verifies each pushed **branch** commit (`refs/heads/*`) with `scripts/ci_checks.py --stage all` inside a clean Linux checkout of that commit — on Windows via WSL2 Ubuntu (`wsl.exe -d "${IZVOR_WSL_DISTRO:-Ubuntu}"`), on native Linux/macOS directly — matching the `ubuntu-latest` environment of `.github/workflows/ci.yml` exactly, free of git-ignored state files, `.env`, and uncommitted edits. Tag refs (`refs/tags/*`) are skipped for parity with `.github/workflows/ci.yml` (which never triggers on tag pushes), so `push.followTags = true` and `git push --tags` verify pushed branch commits only; the fail-fast `refs/heads/main` guard still fires first, including for tag-to-`main` pushes. Bypass once with `git push --no-verify`; skip the dependency audit with `SKIP_PIP_AUDIT=1 git push`.
 
 ### 2. Running E2E Behavioral Simulation Suite
-The behavioral harness can be executed deliberately via pytest or the standalone runner:
+The behavioral harness (45 scenarios, `TC-01`–`TC-45`) can be executed deliberately via pytest or the standalone runner. The standalone runner executes with **live LLMs by default** (pass `--mock` for zero-cost offline simulation):
 
 ```bash
 # Via pytest:
 cmd /c .venv\Scripts\python.exe -u -m pytest tests/e2e/test_e2e_suite.py -v
 
-# Via CLI runner:
-cmd /c .venv\Scripts\python.exe -u -m tests.e2e.runner --all
+# Via CLI runner (live LLMs by default):
 cmd /c .venv\Scripts\python.exe -u -m tests.e2e.runner --case TC-01
+
+# Offline in-memory simulation (no real Slack or LLM APIs):
+cmd /c .venv\Scripts\python.exe -u -m tests.e2e.runner --mock
+
+# Live Slack dispatch (uses SLACK_TEST_CHANNEL_ID from .env, or pass --channel <ID>):
+cmd /c .venv\Scripts\python.exe -u -m tests.e2e.runner --live-slack --channel C0123456789 --pacing 1.0
+
+# Hybrid mode (mocked LLMs with live Slack):
+cmd /c .venv\Scripts\python.exe -u -m tests.e2e.runner --hybrid-mocked-llm --live-slack
 ```
 
 ### 3. Running Live AI Evaluation & Rating Suite
@@ -164,8 +181,8 @@ cmd /c .venv\Scripts\python.exe -u -m pytest tests/unit/test_code_hygiene.py tes
 
 ## 🛡️ Testing Conventions & Principles
 
-1. **Deterministic Mocking, Fail-Closed LLM Guard & `InMemoryWorkspaceAdapter`**: Real LLM API calls and Slack HTTP calls must never be executed in standard unit/integration tests. [`tests/conftest.py`](file:///tests/conftest.py) enforces both a fail-closed `_UnmockedSlackClientGuard` and `guard_unmocked_llm_calls_for_tests` (via `configure_default_llm_guard` in [`llm_utils.py`](file:///engine/core/llm_utils.py)), failing any test that triggers an unmocked `litellm.acompletion` or `litellm.aembedding` call even behind `try/except` fallbacks. Its `make_mock_acompletion()` helper automatically intercepts system-agent prompts (`Language_Detector`, `Intent_Extractor`, `InternalRevisor`, and `Discussion_Scribe_Live` / `Discussion_Scribe_Conclusion`), and router/orchestration integration suites stub `trigger_thread_notes_update` in autouse fixtures to prevent background Scribe races. Use [`InMemoryWorkspaceAdapter`](file:///engine/adapters/slack/workspace_adapter.py), [`PipelineDeps`](file:///engine/orchestration/protocols.py), `configure_llm_completion_fn(...)`, `configure_intent_extractor(...)` (e.g. `noop_intent_extractor`), and `conftest.py` stubs.
+1. **Deterministic Mocking, Fail-Closed LLM Guard & `InMemoryWorkspaceAdapter`**: Real LLM API calls and Slack HTTP calls must never be executed in standard unit/integration tests. [`tests/conftest.py`](file:///tests/conftest.py) enforces both a fail-closed `_UnmockedSlackClientGuard` and `guard_unmocked_llm_calls_for_tests` (via `configure_default_llm_guard` in [`llm_utils.py`](file:///engine/core/llm_utils.py)), failing any test that triggers an unmocked `litellm.acompletion` or `litellm.aembedding` call even behind `try/except` fallbacks. The fail-closed LLM guard scope is shared via [`tests/_llm_guard_helper.py`](file:///tests/_llm_guard_helper.py), wired into both [`tests/conftest.py`](file:///tests/conftest.py) and [`tests/e2e/conftest.py`](file:///tests/e2e/conftest.py) so `--mock` E2E runs remain fail-closed. The `pytest_runtest_call` hookwrapper in both conftest files surfaces any recorded unmocked LLM guard hits after the call phase as a clean call-phase `FAILED` (when the test body swallowed the `RuntimeError` behind `try/except`) or as a report section (when the test already failed), clearing the stash to prevent duplicate teardown errors. Live eval runs execute inside `eval_isolation()` ([`tests/evals/isolation.py`](file:///tests/evals/isolation.py)), whose try/finally teardown restores the exact pre-entry `env_provider`, `embeddings_fn`, and `default_llm_guard` on every exit path. Its `make_mock_acompletion()` helper automatically intercepts system-agent prompts (`Language_Detector`, `Intent_Extractor`, `InternalRevisor`, and `Discussion_Scribe_Live` / `Discussion_Scribe_Conclusion`), and router/orchestration integration suites stub `trigger_thread_notes_update` in autouse fixtures to prevent background Scribe races. Use [`InMemoryWorkspaceAdapter`](file:///engine/adapters/slack/workspace_adapter.py), [`PipelineDeps`](file:///engine/orchestration/protocols.py), `configure_llm_completion_fn(...)`, `configure_intent_extractor(...)` (e.g. `noop_intent_extractor`), and `conftest.py` stubs.
 2. **Scoped Presidio NER (`@pytest.mark.presidio`)**: Heavy spaCy/Presidio NER initialization (`en_core_web_md`) is disabled by default on the global `pii_masker` singleton during unit/integration tests (running deterministic regex scrubbing in `<0.1ms`). Tests exercising real Presidio NER on the singleton must be marked `@pytest.mark.presidio`.
 3. **Generation Divergence Tests**: Concurrency tests must verify that incrementing thread generation aborts ongoing background tasks without dangling coroutines.
 4. **Clean Fixture Teardown**: Async tests using `ThreadStateManager`, `TurnTraceRecorder`, or SQLite connections must cleanly close background worker coroutines and reset database connections upon teardown.
-5. **Hygiene & Layer Asserts**: All source and documentation files must conform to [`test_code_hygiene.py`](file:///tests/unit/test_code_hygiene.py) and [`test_architecture_layers.py`](file:///tests/unit/test_architecture_layers.py), preventing debug print statements, broken markdown file links, legacy brand strings, and upward layer imports.
+5. **Hygiene & Layer Asserts**: All source and documentation files must conform to [`test_code_hygiene.py`](file:///tests/unit/test_code_hygiene.py) and [`test_architecture_layers.py`](file:///tests/unit/test_architecture_layers.py), preventing debug print statements, broken markdown file links, legacy brand strings, and upward layer imports. `test_code_hygiene.py` additionally enforces config-to-backup/docs model sync (`test_model_configs_backups_and_docs_synced`), keeping `config/settings/agent_settings.json`, its backups, and README/docs model references consistent with the active model provider catalog, plus version-reference sync with the `pyproject.toml` SSOT.

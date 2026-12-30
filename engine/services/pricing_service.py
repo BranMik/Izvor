@@ -157,7 +157,7 @@ def _get_baseline_signature(model_name: str) -> str | None:
         return None
     in_p = matched.get("input_price_per_1m")
     out_p = matched.get("output_price_per_1m")
-    if not _is_valid_price_pair(in_p, out_p):
+    if in_p is None or out_p is None or not _is_valid_price_pair(in_p, out_p):
         return None
     return f"{float(in_p):.6f}:{float(out_p):.6f}"
 
@@ -544,7 +544,7 @@ class PricingService:
 
         raw_in = data.get("input_price_per_1m")
         raw_out = data.get("output_price_per_1m")
-        if not _is_valid_price_pair(raw_in, raw_out):
+        if raw_in is None or raw_out is None or not _is_valid_price_pair(raw_in, raw_out):
             return _fallback_payload()
 
         in_price = float(raw_in)

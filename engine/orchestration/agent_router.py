@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from typing import Any
+from typing import Any, TYPE_CHECKING
 
 import litellm
 
@@ -31,6 +31,9 @@ from services.slack import (
 
 from .protocols import PipelineDeps, resolve_pipeline_deps
 from .turn_pipeline import TurnContext, TurnPipeline
+
+if TYPE_CHECKING:
+    from orchestration.discussion_loop import DiscussionLoop
 
 __all__ = [
     "_apply_convergence_stress_test_or_fast_forward",
@@ -146,7 +149,11 @@ def _apply_convergence_stress_test_or_fast_forward(
 
     raw_arbitrator = settings_manager.get_arbitrator_agent()
     arbitrator_key = raw_arbitrator if raw_arbitrator and raw_arbitrator not in excluded else None
-    arbitrator_name = (settings_manager.get_agent(arbitrator_key) or {}).get("displayname") or "Arbitrator"
+    arbitrator_name = (
+        (settings_manager.get_agent(arbitrator_key) or {}).get("displayname")
+        if arbitrator_key
+        else None
+    ) or "Arbitrator"
     threshold = get_convergence_consecutive_threshold()
     wf_snap = thread_state_manager.get_workflow_snapshot(channel_id, thread_ts)
     sandwich_cfg = (wf_snap.get("sandwich_config") if wf_snap else None) or get_sandwich_config() or {}
@@ -327,7 +334,9 @@ async def process_and_respond(
                         thread_ts=thread_ts,
                         text="⚠️ *Security Guardrail Triggered*\nThis request violates safety policies and has been blocked.",
                     )
-                    thread_state_manager.request_stop(channel_id, thread_ts)
+                    # Plan 293: guardrail blocks must never leave resumable state behind
+                    # (stop_snapshot cleared, RoundEvidenceStore wiped).
+                    thread_state_manager.request_stop(channel_id, thread_ts, preserve_resumable_state=False)
                     return {"status": "blocked_by_guardrail"}
 
                 # DA-302: fail-open is preserved, but a semantic-layer failure during this
@@ -384,7 +393,8 @@ async def process_and_respond(
                         thread_ts=thread_ts,
                         text="⚠️ *Security Guardrail Error*\nGuardrail verification failed in fail-closed mode. This request has been blocked.",
                     )
-                    thread_state_manager.request_stop(channel_id, thread_ts)
+                    # Plan 293: fail-closed guardrail blocks wipe resumable state too.
+                    thread_state_manager.request_stop(channel_id, thread_ts, preserve_resumable_state=False)
                     return {"status": "blocked_by_guardrail"}
                 logger.error(f"[GUARDRAIL] Check failed, allowing request: {e}")
                 # DA-302: the open-mode outer-exception path is also loud — Slack notice +
@@ -451,7 +461,7 @@ async def process_and_respond(
         return await pipeline.run(ctx)
 
 
-def _build_discussion_loop(sleep_fn: Any = None, deps: PipelineDeps | None = None) -> Any:
+def _build_discussion_loop(sleep_fn: Any = None, deps: PipelineDeps | None = None) -> "DiscussionLoop":
     from orchestration.discussion_loop import DiscussionLoop
 
     active_deps = deps
@@ -487,11 +497,17 @@ async def orchestrate_discussion(
     deps: PipelineDeps | None = None,
     guardrail_checked: bool = False,
     accumulated_history: list[dict[str, Any]] | None = None,
+    isolated_branch: bool = False,
 ) -> dict[str, Any]:
     """
     Internal multi-agent discussion loop:
     Orchestrates the entire multi-agent discussion chain in-memory without relying on
     Slack Events API webhook bounce-backs.
+
+    Plan 299 (T-2.3): ``isolated_branch=True`` re-enters Turn 1 as an isolated scatter
+    branch (used when Continue Sequence resumes a reserve_budget-denied Stage-2 checkpoint)
+    so the resumed agent never appends [NextAgent] nominations, runs the InternalRevisor,
+    or decrements rounds.
     """
     return await _build_discussion_loop(deps=deps).run(
         channel_id=channel_id,
@@ -505,6 +521,7 @@ async def orchestrate_discussion(
         is_bot_trigger=is_bot_trigger,
         guardrail_checked=guardrail_checked,
         accumulated_history=accumulated_history,
+        isolated_branch=isolated_branch,
     )
 
 

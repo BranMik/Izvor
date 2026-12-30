@@ -50,6 +50,12 @@ def configure_security_settings_file(path: Path | None) -> None:
         _cached_settings_key = None
 
 
+def get_security_settings_file_override() -> Path | None:
+    """Returns the currently configured system_settings.json override (None when unset)."""
+    with _cache_lock:
+        return _settings_file_override
+
+
 def _resolve_settings_file(settings_file: Path | None = None) -> Path:
     if settings_file is not None:
         return settings_file
@@ -150,6 +156,7 @@ __all__ = [
     "MAIN_PATTERNS",
     "load_additional_patterns",
     "configure_security_settings_file",
+    "get_security_settings_file_override",
     "PIIMasker",
     "pii_masker",
     "extract_skill_exclusion_terms",

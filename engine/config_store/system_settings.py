@@ -639,15 +639,18 @@ class SystemSettingsManager:
 
     def load(self, force: bool = False) -> None:
         target_file = self.active_settings_file
+        backup_file = self.default_backup_file
         has_primary = target_file.exists()
-        has_backup = bool(self.default_backup_file and self.default_backup_file.exists())
-        if not has_primary and not has_backup:
+        if has_primary:
+            mtime_target = target_file
+        elif backup_file is not None and backup_file.exists():
+            mtime_target = backup_file
+        else:
             self._loaded_from_disk = False
             self._last_load_error = f"System settings file not found: {target_file}"
             return
 
         try:
-            mtime_target = target_file if has_primary else self.default_backup_file
             mtime = mtime_target.stat().st_mtime
             if not force and mtime == self._last_loaded_mtime and self._last_loaded_mtime > 0:
                 return

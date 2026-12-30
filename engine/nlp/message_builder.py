@@ -67,12 +67,13 @@ def _select_single_authorized_username(
 
         reg = get_skill_registry()
         if hasattr(reg, "recommend_agent_from_keys"):
-            return reg.recommend_agent_from_keys(
+            recommended: str | None = reg.recommend_agent_from_keys(
                 authorized_agents,
                 channel_id=channel_id,
                 thread_ts=thread_ts,
                 exclude_agent_key=exclude_agent_key,
             )
+            return recommended
     except (ImportError, AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
         logger.debug(f"[MESSAGE BUILDER] SkillRegistry recommendation fallback: {exc}")
     try:
@@ -103,12 +104,13 @@ def build_skill_resolution_hint(
 
         reg = get_skill_registry()
         if hasattr(reg, "get_skill_resolution_hint"):
-            return reg.get_skill_resolution_hint(
+            hint: str = reg.get_skill_resolution_hint(
                 skill_names,
                 channel_id=channel_id,
                 thread_ts=thread_ts,
                 exclude_agent_key=exclude_agent_key,
             )
+            return hint
     except (ImportError, AttributeError, KeyError, RuntimeError, TypeError, ValueError) as exc:
         logger.debug(f"[MESSAGE BUILDER] Skill resolution hint fallback: {exc}")
     s_str = skill_names if isinstance(skill_names, str) else ", ".join(f"'{s}'" for s in skill_names)
@@ -249,7 +251,20 @@ def build_llm_messages(
         content = file_context.get("content", "")
         size = file_context.get("size", 0)
 
-        is_agent_authorized = authorized_agents is None or agent_key in authorized_agents
+        # Plan 299 (T-1.3): compare canonical internal keys on both sides — stored
+        # authorized_agents are canonicalized at set_file_context time, and the
+        # incoming agent_key may be a display-name alias.
+        canon_agent_key = entity_resolver.resolve_internal_key(str(agent_key)) or str(agent_key)
+        canon_authorized_agents = (
+            {entity_resolver.resolve_internal_key(str(a)) or str(a) for a in authorized_agents}
+            if authorized_agents is not None
+            else None
+        )
+        is_agent_authorized = (
+            authorized_agents is None
+            or agent_key in authorized_agents
+            or (canon_authorized_agents is not None and canon_agent_key in canon_authorized_agents)
+        )
         agent_skills = agent_cfg.get("skills") or []
         has_skill = (required_skill in agent_skills) if required_skill else True
 

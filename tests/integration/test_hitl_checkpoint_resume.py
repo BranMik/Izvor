@@ -1,5 +1,6 @@
 import json
 import asyncio
+import copy
 
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -915,3 +916,699 @@ async def test_da1_13_stop_cancels_orphaned_hitl_waiting_message():
     after = turn_checkpoint_store.get_checkpoint("chk_da113_orph")
     assert after is not None and after.status == "ABANDONED"
     assert thread_state_manager.is_stopped(channel_id, thread_ts) is True
+
+
+@pytest.mark.anyio
+async def test_deep225_hitl_checkpoint_expires_at_matches_request_ttl():
+    """Positive (DEEP-225 / T-2.4): the paired pause_reason='hitl' TurnCheckpoint gets
+    expires_at == req.expires_at (~600s), NOT the 86400s default, so the checkpoint cannot
+    stay ACTIVE for ~24h after the hitl_approvals row expires."""
+    from services.hitl import get_pending_request
+
+    channel_id = "C_HITL_TTL225"
+    thread_ts = "99998.0001"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+    ctx = TurnContext(
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        raw_text="Please delete all database tables.",
+        is_bot_trigger=False,
+    )
+    ctx.agent_key = "agent-10001"
+    ctx.agent_cfg = {"model": "test-model", "username": "Visionary", "skills": ["db_admin"]}
+    ctx.messages = [{"role": "user", "content": ctx.input.raw_text}]
+
+    tool_call = MagicMock()
+    tool_call.id = "call_del_225"
+    tool_call.function.name = "execute_db_deletion"
+    tool_call.function.arguments = json.dumps({"table": "all"})
+
+    mock_llm_response = MagicMock()
+    mock_llm_response.choices = [
+        MagicMock(message=MagicMock(content="", tool_calls=[tool_call]))
+    ]
+    mock_llm_response.usage = MagicMock(prompt_tokens=100, completion_tokens=50)
+
+    skill_def = MagicMock()
+    skill_def.name = "db_admin"
+    skill_def.tools = ["execute_db_deletion"]
+    skill_def.requires_human_ITL = True
+
+    mock_skill_registry = MagicMock()
+    mock_skill_registry.find_skill_for_tool.return_value = "db_admin"
+    mock_skill_registry.get.return_value = skill_def
+    mock_skill_registry.get_global_skills.return_value = []
+
+    pipeline = TurnPipeline(
+        llm_executor=AsyncMock(return_value=mock_llm_response),
+        skill_registry=mock_skill_registry,
+    )
+    exec_stage = ExecutionStage(pipeline.deps)
+
+    with patch("services.hitl.post_message_to_slack", AsyncMock(return_value={"ok": True, "ts": "22222"})):
+        await exec_stage.stage_execute_llm(ctx)
+
+    assert ctx.output.waiting_hitl is True
+    chk = turn_checkpoint_store.get_checkpoint(ctx.output.checkpoint_id)
+    assert chk is not None and chk.pause_reason == "hitl"
+    req = get_pending_request(chk.hitl_request_id)
+    assert req is not None
+    # DEEP-225: checkpoint TTL aligned with the HITL approval (~600s), not 86400s
+    assert chk.expires_at == pytest.approx(req.expires_at, abs=1.0)
+    assert chk.expires_at - chk.created_at == pytest.approx(600.0, abs=2.0)
+    assert chk.expires_at - chk.created_at < 3600.0  # definitely not the 86400s default
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_deep225_expired_hitl_sibling_abandons_checkpoint_no_deadlock():
+    """Negative (DEEP-225 / T-2.4): in a 2-branch SCATTER_GATHER HITL pause, advancing past
+    Branch B's expires_at makes _prune_expired() abandon Branch B's paired checkpoint inside the
+    same transaction; approving Branch A then sees zero active siblings and proceeds without
+    waiting_sibling_checkpoints."""
+    from core.config import set_internal_revisor_enabled_override
+    from core.llm_utils import configure_llm_completion_fn, reset_llm_completion_fn
+    from services.hitl import has_pending_request_for_thread, register_hitl_request, reset_hitl_prune_throttle
+    from services.slack.messages import configure_post_agent_response, reset_post_agent_response
+
+    set_internal_revisor_enabled_override(False)
+    channel_id = "C_DEEP225_SIB"
+    thread_ts = "3000.0001"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    gen = thread_state_manager.get_generation(channel_id, thread_ts)
+
+    async def _capture_post(channel_id, thread_ts, text, username, icon_url=None, blocks=None):
+        return {"ok": True, "ts": "930.1"}
+
+    async def _mock_llm(*args, **kwargs):
+        return MagicMock(
+            choices=[MagicMock(message=MagicMock(content="Sibling A output.", tool_calls=None))],
+            usage=MagicMock(prompt_tokens=8, completion_tokens=4),
+        )
+
+    try:
+        req_a = register_hitl_request(
+            channel_id=channel_id, thread_ts=thread_ts, fn_name="tool_a", fn_args={"x": 1},
+            agent_name="agent-10002", skill_name="s", ttl_seconds=3600.0,
+        )
+        req_b = register_hitl_request(
+            channel_id=channel_id, thread_ts=thread_ts, fn_name="tool_b", fn_args={"x": 2},
+            agent_name="agent-10003", skill_name="s", ttl_seconds=0.2,
+        )
+        # Paired checkpoints with expires_at aligned to their requests (T-2.4) — Branch B's is
+        # short-lived, Branch A's long-lived.
+        chk_a = TurnCheckpoint(
+            checkpoint_id="chk_225_a", session_id=f"{channel_id}:{thread_ts}", channel_id=channel_id,
+            thread_ts=thread_ts, agent_key="agent-10002", pause_reason="hitl",
+            hitl_request_id=req_a.request_id, my_generation=gen, isolated_branch=True,
+            expires_at=req_a.expires_at, messages=[{"role": "user", "content": "a"}],
+            accumulated_history=[{"role": "user", "content": "Topic"}],
+        )
+        chk_b = TurnCheckpoint(
+            checkpoint_id="chk_225_b", session_id=f"{channel_id}:{thread_ts}", channel_id=channel_id,
+            thread_ts=thread_ts, agent_key="agent-10003", pause_reason="hitl",
+            hitl_request_id=req_b.request_id, my_generation=gen, isolated_branch=True,
+            expires_at=req_b.expires_at, messages=[{"role": "user", "content": "b"}],
+            accumulated_history=[{"role": "user", "content": "Topic"}],
+        )
+        turn_checkpoint_store.save_checkpoint(chk_a)
+        turn_checkpoint_store.save_checkpoint(chk_b)
+        assert len(turn_checkpoint_store.list_active_checkpoints_for_thread(channel_id, thread_ts)) == 2
+
+        # Advance past Branch B's expires_at (0.2s) and force the prune
+        await asyncio.sleep(0.3)
+        reset_hitl_prune_throttle()
+        assert has_pending_request_for_thread(channel_id, thread_ts) is True  # only req_a left; prune ran
+
+        # Branch B's paired checkpoint ABANDONED + payload redacted by the same-transaction prune
+        chk_b_after = turn_checkpoint_store.get_checkpoint("chk_225_b")
+        assert chk_b_after is not None and chk_b_after.status == "ABANDONED"
+        assert chk_b_after.messages == []
+        # Branch A untouched
+        assert turn_checkpoint_store.get_checkpoint("chk_225_a").status == "ACTIVE"
+        # Approving Branch A: zero active siblings remain (no deadlock, no waiting flag)
+        assert (
+            turn_checkpoint_store.list_active_checkpoints_for_thread(
+                channel_id, thread_ts, exclude_checkpoint_id="chk_225_a"
+            )
+            == []
+        )
+
+        # Real resume of Branch A through TurnPipeline proceeds without waiting_sibling_checkpoints
+        configure_llm_completion_fn(_mock_llm)
+        configure_post_agent_response(_capture_post)
+        pipeline = TurnPipeline(llm_executor=AsyncMock(side_effect=_mock_llm), slack_poster=_capture_post)
+        res_a = await pipeline.resume_from_checkpoint(checkpoint=chk_a, tool_result="A approved", user_id="U_ADMIN")
+        assert isinstance(res_a, dict) and res_a.get("agent_key") == "agent-10002"
+        assert not res_a.get("waiting_sibling_checkpoints")
+        assert turn_checkpoint_store.get_checkpoint("chk_225_a").status == "RESUMED"
+    finally:
+        reset_llm_completion_fn()
+        reset_post_agent_response()
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+# ---------- DEEP-325 (T-3.6): filter chk.active_tools against live authorized_skills on resume ----------
+
+
+def _da325_schema(name: str) -> dict:
+    return {"type": "function", "function": {"name": name, "parameters": {"type": "object", "properties": {}}}}
+
+
+def _da325_checkpoint(chk_id: str, channel_id: str, thread_ts: str, active_tools: list) -> TurnCheckpoint:
+    chk = TurnCheckpoint(
+        checkpoint_id=chk_id,
+        session_id=f"{channel_id}:{thread_ts}",
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        agent_key="agent-10001",
+        pause_reason="hitl",
+        messages=[{"role": "user", "content": "hi"}],
+        pending_tool_call=None,
+        active_tools=active_tools,
+    )
+    turn_checkpoint_store.save_checkpoint(chk)
+    return chk
+
+
+def _da325_llm_tools(llm_mock) -> set:
+    names = set()
+    for call in llm_mock.call_args_list:
+        kwargs = call.args[1] if len(call.args) > 1 else call.kwargs
+        for t in (kwargs.get("tools") or []):
+            if isinstance(t, dict):
+                names.add(t.get("function", {}).get("name"))
+    return names
+
+
+@pytest.mark.anyio
+async def test_da325_resume_retains_active_skill_load_skill_and_control_plane_tools():
+    """Positive: on resume, tools for a still-authorized thread skill, load_skill, and a
+    control-plane tool are all retained in the tools= payload sent to the LLM."""
+    from services.thread_skills_store import ThreadSkillsManager
+
+    channel_id = "C_DA325_POS"
+    thread_ts = "777.001"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    ThreadSkillsManager().grant_skills(channel_id, thread_ts, ["web_research"])
+
+    active_tools = [_da325_schema("load_skill"), _da325_schema("web_search"), _da325_schema("nominate_next_speaker")]
+    _da325_checkpoint("chk_da325_pos", channel_id, thread_ts, active_tools)
+
+    final = MagicMock(choices=[MagicMock(message=MagicMock(content="done", tool_calls=None))], usage=None)
+    llm_mock = AsyncMock(return_value=final)
+    pipeline = TurnPipeline(llm_executor=llm_mock, slack_poster=AsyncMock(return_value={"ok": True, "ts": "1"}))
+
+    try:
+        res = await pipeline.resume_from_checkpoint(checkpoint="chk_da325_pos", tool_result=None, user_id="U_USER")
+        assert res.get("ok") is True
+        names = _da325_llm_tools(llm_mock)
+        assert {"load_skill", "web_search", "nominate_next_speaker"} <= names
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_da325_resume_strips_revoked_skill_tool_keeps_load_skill_and_control_plane():
+    """Negative: when the thread skill is revoked between save and resume, its tool schema is
+    stripped from the tools= payload, while load_skill and control-plane tools remain."""
+    from services.thread_skills_store import ThreadSkillsManager
+
+    channel_id = "C_DA325_NEG"
+    thread_ts = "777.002"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    # Grant then revoke web_research so it is NOT live-authorized at resume time.
+    mgr = ThreadSkillsManager()
+    mgr.grant_skills(channel_id, thread_ts, ["web_research"])
+    mgr.revoke_skills(channel_id, thread_ts, ["web_research"])
+
+    active_tools = [_da325_schema("load_skill"), _da325_schema("web_search"), _da325_schema("nominate_next_speaker")]
+    _da325_checkpoint("chk_da325_neg", channel_id, thread_ts, active_tools)
+
+    final = MagicMock(choices=[MagicMock(message=MagicMock(content="done", tool_calls=None))], usage=None)
+    llm_mock = AsyncMock(return_value=final)
+    pipeline = TurnPipeline(llm_executor=llm_mock, slack_poster=AsyncMock(return_value={"ok": True, "ts": "1"}))
+
+    try:
+        res = await pipeline.resume_from_checkpoint(checkpoint="chk_da325_neg", tool_result=None, user_id="U_USER")
+        assert res.get("ok") is True
+        names = _da325_llm_tools(llm_mock)
+        assert "web_search" not in names  # revoked skill tool stripped
+        assert "load_skill" in names
+        assert "nominate_next_speaker" in names
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+# ---------- Plan 299 (T-3.3): retain authorized MCP tools on cold-cache checkpoint resume ----------
+
+
+def _t33_register_mcp_skill(skill_name: str, server: str):
+    """Registers a test MCP skill definition via the registry's DI helper and returns the
+    snapshot needed to restore the registry afterwards."""
+    from core.registry import get_skill_registry
+    from skills.parser import SkillDefinition
+
+    registry = get_skill_registry()
+    snapshot = registry.snapshot_skills_for_tests()
+    registry.register_skill_definition_for_tests(
+        SkillDefinition(
+            name=skill_name,
+            display_name=skill_name,
+            description="Plan 299 T-3.3 test MCP skill",
+            tools=[],
+            mcp_server=server,
+            mcp_tools=["*"],
+        )
+    )
+    return registry, snapshot
+
+
+@pytest.mark.anyio
+async def test_t33_resume_retains_authorized_mcp_tool_on_cold_discovery_cache():
+    """Plan 299 (T-3.3) positive: with the MCP discovery cache COLD (no cached tools for the
+    server), a checkpoint whose active_tools include mcp__<srv>__<tool> still resumes with
+    that tool retained when ctx.authorized_skills includes the server's skill. Pre-fix,
+    get_permitted_tools_for_principal only collected CACHED MCP tool names, so the cold cache
+    stripped the legitimately authorized tool from the resumed tools= payload."""
+    from config_store.system_settings import set_mcp_servers
+    from services.thread_skills_store import ThreadSkillsManager
+
+    server = "t33coldsrv"
+    skill_name = "t33_mcp_skill_pos"
+    mcp_tool_name = f"mcp__{server}__search_repos"
+    set_mcp_servers(
+        {server: {"enabled": True, "transport": "stdio", "command": "npx", "args": []}},
+        save=False,
+    )
+    registry, snapshot = _t33_register_mcp_skill(skill_name, server)
+
+    channel_id = "C_T33_POS"
+    thread_ts = "778.001"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    ThreadSkillsManager().grant_skills(channel_id, thread_ts, [skill_name])
+
+    active_tools = [
+        _da325_schema("load_skill"),
+        _da325_schema(mcp_tool_name),
+        _da325_schema("nominate_next_speaker"),
+    ]
+    _da325_checkpoint("chk_t33_pos", channel_id, thread_ts, active_tools)
+
+    final = MagicMock(choices=[MagicMock(message=MagicMock(content="done", tool_calls=None))], usage=None)
+    llm_mock = AsyncMock(return_value=final)
+    pipeline = TurnPipeline(llm_executor=llm_mock, slack_poster=AsyncMock(return_value={"ok": True, "ts": "1"}))
+
+    try:
+        res = await pipeline.resume_from_checkpoint(checkpoint="chk_t33_pos", tool_result=None, user_id="U_USER")
+        assert res.get("ok") is True
+        names = _da325_llm_tools(llm_mock)
+        # The authorized MCP tool survives the cold discovery cache.
+        assert mcp_tool_name in names
+        assert "load_skill" in names
+        assert "nominate_next_speaker" in names
+    finally:
+        registry.restore_skills_for_tests(snapshot)
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_t33_resume_strips_mcp_tool_when_skill_revoked():
+    """Plan 299 (T-3.3) negative: when the MCP skill is revoked between checkpoint save and
+    resume, mcp__<srv>__<tool> IS stripped from the resumed tools= payload — the cold-cache
+    retention must not over-retain tools for revoked/expired MCP skills."""
+    from config_store.system_settings import set_mcp_servers
+    from services.thread_skills_store import ThreadSkillsManager
+
+    server = "t33coldsrv"
+    skill_name = "t33_mcp_skill_neg"
+    mcp_tool_name = f"mcp__{server}__search_repos"
+    set_mcp_servers(
+        {server: {"enabled": True, "transport": "stdio", "command": "npx", "args": []}},
+        save=False,
+    )
+    registry, snapshot = _t33_register_mcp_skill(skill_name, server)
+
+    channel_id = "C_T33_NEG"
+    thread_ts = "778.002"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    mgr = ThreadSkillsManager()
+    mgr.grant_skills(channel_id, thread_ts, [skill_name])
+    mgr.revoke_skills(channel_id, thread_ts, [skill_name])  # revoked before resume
+
+    active_tools = [
+        _da325_schema("load_skill"),
+        _da325_schema(mcp_tool_name),
+        _da325_schema("nominate_next_speaker"),
+    ]
+    _da325_checkpoint("chk_t33_neg", channel_id, thread_ts, active_tools)
+
+    final = MagicMock(choices=[MagicMock(message=MagicMock(content="done", tool_calls=None))], usage=None)
+    llm_mock = AsyncMock(return_value=final)
+    pipeline = TurnPipeline(llm_executor=llm_mock, slack_poster=AsyncMock(return_value={"ok": True, "ts": "1"}))
+
+    try:
+        res = await pipeline.resume_from_checkpoint(checkpoint="chk_t33_neg", tool_result=None, user_id="U_USER")
+        assert res.get("ok") is True
+        names = _da325_llm_tools(llm_mock)
+        assert mcp_tool_name not in names  # revoked MCP skill tool stripped
+        assert "load_skill" in names
+        assert "nominate_next_speaker" in names
+    finally:
+        registry.restore_skills_for_tests(snapshot)
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+# ---------- Plan 299 (T-4.3 / R3-5): malformed checkpoint active_tools must not crash resume ----------
+
+
+@pytest.mark.anyio
+async def test_r35_resume_tolerates_malformed_active_tools_and_retains_valid_tool():
+    """Plan 299 (T-4.3 / R3-5) boundary: resume_from_checkpoint must not raise AttributeError
+    on malformed checkpoint active_tools entries ({"function": None} and a non-dict "bad")
+    — the R3-5 guard requires both the entry and its "function" member to be dicts before
+    reading ["function"]["name"] — and must retain a legitimately permitted tool while
+    dropping every malformed entry from the tools= payload sent to the LLM."""
+    channel_id = "C_R35_MALFORMED"
+    thread_ts = "777.003"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+    valid_tool = _da325_schema("load_skill")  # control-plane tool, permitted for agent-10001
+    active_tools = [{"function": None}, "bad", valid_tool]
+    _da325_checkpoint("chk_r35_malformed", channel_id, thread_ts, active_tools)
+
+    final = MagicMock(choices=[MagicMock(message=MagicMock(content="done", tool_calls=None))], usage=None)
+    llm_mock = AsyncMock(return_value=final)
+    pipeline = TurnPipeline(llm_executor=llm_mock, slack_poster=AsyncMock(return_value={"ok": True, "ts": "1"}))
+
+    try:
+        # Zero AttributeError: the malformed entries must not crash the resume path.
+        res = await pipeline.resume_from_checkpoint(checkpoint="chk_r35_malformed", tool_result=None, user_id="U_USER")
+        assert res.get("ok") is True
+
+        # Inspect the RAW tools= payloads: every entry that reached the LLM is a well-formed
+        # function schema with a non-empty name (no malformed entry leaked through).
+        sent_tools: list = []
+        for call in llm_mock.call_args_list:
+            kwargs = call.args[1] if len(call.args) > 1 else call.kwargs
+            sent_tools.extend(kwargs.get("tools") or [])
+        assert sent_tools, "expected at least one tool schema to reach the LLM call"
+        for t in sent_tools:
+            assert isinstance(t, dict) and isinstance(t.get("function"), dict), (
+                f"malformed tool entry leaked into the LLM payload: {t!r}"
+            )
+            assert t["function"].get("name"), f"tool entry with empty name leaked: {t!r}"
+        names = {t["function"]["name"] for t in sent_tools}
+        # The valid permitted tool is retained.
+        assert "load_skill" in names
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+# ---------- Plan 316 (Phase 1): thinking-block sanitization on tool-list mutation at resume ----------
+
+
+def _p316_thinking_assistant_msg() -> dict:
+    """Assistant message carrying every tool-bound thinking artifact plus Gemini
+    thought_signature values that MUST survive sanitization."""
+    return {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "plain trace", "signature": "sig-anthropic"},
+            {"type": "text", "text": "I will search."},
+        ],
+        "thinking_blocks": [{"type": "thinking", "thinking": "notes", "signature": "sig-anthropic"}],
+        "reasoning_content": "reasoning trace",
+        "provider_specific_fields": {
+            "thinking_blocks": [{"type": "thinking", "signature": "sig-anthropic"}],
+            "thought_signature": "msg-thought-sig",
+        },
+        "tool_calls": [
+            {
+                "id": "call_ws_1",
+                "type": "function",
+                "function": {"name": "web_search", "arguments": '{"query": "x"}'},
+                "provider_specific_fields": {"thought_signature": "tc-thought-sig"},
+            }
+        ],
+    }
+
+
+def _p316_resume_messages() -> list[dict]:
+    return [
+        {"role": "user", "content": "Search for x"},
+        _p316_thinking_assistant_msg(),
+        {"role": "tool", "tool_call_id": "call_ws_1", "name": "web_search", "content": "results"},
+    ]
+
+
+def _p316_capturing_exec(captured: list[dict]):
+    """LLM executor that deep-copies every kwargs payload at call time and returns a
+    final no-tool-call message."""
+
+    async def mock_exec(func, kwargs, **rest):
+        captured.append(copy.deepcopy(kwargs))
+        return MagicMock(choices=[MagicMock(message=MagicMock(content="done", tool_calls=None))], usage=None)
+
+    return mock_exec
+
+
+def _p316_first_call_with_assistant(captured: list[dict]) -> dict:
+    """Returns the first captured LLM payload whose messages include an assistant message
+    (the resumed tool-loop call)."""
+    for kwargs in captured:
+        msgs = kwargs.get("messages") or []
+        if any(isinstance(m, dict) and m.get("role") == "assistant" for m in msgs):
+            return kwargs
+    raise AssertionError("no captured LLM call contained an assistant message")
+
+
+@pytest.mark.anyio
+async def test_plan316_resume_strips_thinking_blocks_when_revoked_tool_filtered():
+    """Plan 316 Phase 1 positive: when resume_from_checkpoint filters out a revoked tool
+    (len(active_tools) < len(chk.active_tools)), thinking_blocks, nested
+    provider_specific_fields['thinking_blocks'], thinking content parts, and
+    reasoning_content are stripped from ctx.messages before the resumed LLM call, while
+    Gemini thought_signature (message-level and tool-call-level) and tool_calls stay intact."""
+    from services.thread_skills_store import ThreadSkillsManager
+
+    channel_id = "C_P316_POS"
+    thread_ts = "779.001"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    mgr = ThreadSkillsManager()
+    mgr.grant_skills(channel_id, thread_ts, ["web_research"])
+    mgr.revoke_skills(channel_id, thread_ts, ["web_research"])  # revoked before resume
+
+    chk = TurnCheckpoint(
+        checkpoint_id="chk_p316_pos",
+        session_id=f"{channel_id}:{thread_ts}",
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        agent_key="agent-10001",
+        pause_reason="hitl",
+        messages=_p316_resume_messages(),
+        pending_tool_call=None,
+        active_tools=[
+            _da325_schema("load_skill"),
+            _da325_schema("web_search"),
+            _da325_schema("nominate_next_speaker"),
+        ],
+    )
+    turn_checkpoint_store.save_checkpoint(chk)
+
+    captured: list[dict] = []
+    pipeline = TurnPipeline(
+        llm_executor=_p316_capturing_exec(captured),
+        slack_poster=AsyncMock(return_value={"ok": True, "ts": "1"}),
+    )
+
+    try:
+        res = await pipeline.resume_from_checkpoint(checkpoint="chk_p316_pos", tool_result=None, user_id="U_USER")
+        assert res.get("ok") is True
+
+        sent = _p316_first_call_with_assistant(captured)
+        # The revoked tool was filtered out of the resumed tools payload.
+        sent_tool_names = {t["function"]["name"] for t in (sent.get("tools") or [])}
+        assert "web_search" not in sent_tool_names
+        assert "load_skill" in sent_tool_names
+
+        sent_assistant = next(m for m in sent["messages"] if m.get("role") == "assistant")
+        # Tool-bound thinking artifacts are stripped.
+        assert "thinking_blocks" not in sent_assistant
+        assert "reasoning_content" not in sent_assistant
+        assert "thinking_blocks" not in sent_assistant["provider_specific_fields"]
+        assert sent_assistant["content"] == [{"type": "text", "text": "I will search."}]
+        # Gemini thought_signature and tool_calls are preserved untouched.
+        assert sent_assistant["provider_specific_fields"]["thought_signature"] == "msg-thought-sig"
+        assert sent_assistant["tool_calls"][0]["provider_specific_fields"]["thought_signature"] == "tc-thought-sig"
+        assert sent_assistant["tool_calls"][0]["function"]["name"] == "web_search"
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_plan316_resume_preserves_thinking_blocks_when_tools_unchanged():
+    """Plan 316 Phase 1 negative: when resume_from_checkpoint retains every checkpoint tool
+    (standard HITL resume, no tool filtered out), the assistant message reaches the resumed
+    LLM call with thinking_blocks, reasoning_content, thinking content parts, and
+    thought_signature byte-for-byte identical to the persisted checkpoint payload."""
+    from services.thread_skills_store import ThreadSkillsManager
+
+    channel_id = "C_P316_NEG"
+    thread_ts = "779.002"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    ThreadSkillsManager().grant_skills(channel_id, thread_ts, ["web_research"])  # still active
+
+    original_assistant = _p316_thinking_assistant_msg()
+    chk = TurnCheckpoint(
+        checkpoint_id="chk_p316_neg",
+        session_id=f"{channel_id}:{thread_ts}",
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        agent_key="agent-10001",
+        pause_reason="hitl",
+        messages=[
+            {"role": "user", "content": "Search for x"},
+            original_assistant,
+            {"role": "tool", "tool_call_id": "call_ws_1", "name": "web_search", "content": "results"},
+        ],
+        pending_tool_call=None,
+        active_tools=[
+            _da325_schema("load_skill"),
+            _da325_schema("web_search"),
+            _da325_schema("nominate_next_speaker"),
+        ],
+    )
+    turn_checkpoint_store.save_checkpoint(chk)
+
+    captured: list[dict] = []
+    pipeline = TurnPipeline(
+        llm_executor=_p316_capturing_exec(captured),
+        slack_poster=AsyncMock(return_value={"ok": True, "ts": "1"}),
+    )
+
+    try:
+        res = await pipeline.resume_from_checkpoint(checkpoint="chk_p316_neg", tool_result=None, user_id="U_USER")
+        assert res.get("ok") is True
+
+        sent = _p316_first_call_with_assistant(captured)
+        # All three tools were retained, so no sanitization was triggered.
+        sent_tool_names = {t["function"]["name"] for t in (sent.get("tools") or [])}
+        assert {"load_skill", "web_search", "nominate_next_speaker"} <= sent_tool_names
+
+        sent_assistant = next(m for m in sent["messages"] if m.get("role") == "assistant")
+        # Byte-for-byte identical to the persisted checkpoint payload (JSON round-trip).
+        assert sent_assistant == json.loads(json.dumps(original_assistant))
+        assert sent_assistant["thinking_blocks"][0]["signature"] == "sig-anthropic"
+        assert sent_assistant["reasoning_content"] == "reasoning trace"
+        assert sent_assistant["provider_specific_fields"]["thought_signature"] == "msg-thought-sig"
+        assert sent_assistant["tool_calls"][0]["provider_specific_fields"]["thought_signature"] == "tc-thought-sig"
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_plan316_hitl_write_document_invalidates_stale_document_evidence(tmp_path):
+    """Plan 316 Phase 3 positive: HITL auto-execution of an approved write_document
+    invalidates the stale cached read_document and list_documents evidence for the
+    written file (and clears the matching file_context) while preserving the unrelated
+    document_reader evidence for 01_AI_Maturity_Assessment.pdf.
+
+    Drives the real handler end-to-end with zero monkeypatching: a real registered +
+    approved HITL request, a real thread skill grant, the real skill registry
+    authorization chain, and a real write_document execution into a configure_paths()
+    isolated resources directory. Only the outbound Slack post boundary is mocked."""
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, patch
+
+    from adapters.slack.actions.hitl_actions import _execute_and_resume_hitl_approval
+    from services.hitl import approve_hitl_request, register_hitl_request
+    from services.local_tools import configure_paths, reset_paths
+    from services.thread_skills_store import ThreadSkillsManager
+
+    channel_id = "C_P316_HITL_WD"
+    thread_ts = "779.003"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    configure_paths(agents_resources_dir=tmp_path)
+    dispatched: list = []
+    fn_args = {"rel_path": "Agents_Testing_review.md", "content": "Zone 7 content", "mode": "overwrite"}
+
+    try:
+        # Pre-write cached evidence snapshot (the stale state from the live incident).
+        thread_state_manager.add_round_evidence(
+            channel_id, thread_ts, "read_document",
+            {"rel_path": "Agents_Testing_review.md"}, "6 zones snapshot", "agent-10001",
+        )
+        thread_state_manager.add_round_evidence(
+            channel_id, thread_ts, "list_documents", {}, "listing without zone 7", "agent-10001"
+        )
+        thread_state_manager.add_round_evidence(
+            channel_id, thread_ts, "document_reader",
+            {"file": "01_AI_Maturity_Assessment.pdf"}, "pdf content", "agent-10001",
+        )
+        thread_state_manager.set_file_context(channel_id, thread_ts, {
+            "file_name": "Agents_Testing_review.md",
+            "rel_path": "Agents_Testing_review.md",
+            "content": "6 zones snapshot",
+        })
+
+        # Real thread-skill grant so the real skill registry authorizes write_document.
+        ThreadSkillsManager().grant_skills(channel_id, thread_ts, ["document_authoring"])
+
+        # Real HITL request lifecycle: register -> approve -> handler consumes.
+        req_row = register_hitl_request(
+            channel_id=channel_id,
+            thread_ts=thread_ts,
+            fn_name="write_document",
+            fn_args=fn_args,
+            agent_name="agent-10001",
+            skill_name="document_authoring",
+        )
+        approved = approve_hitl_request(req_row.request_id)
+        assert approved is not None and approved.status == "APPROVED"
+
+        req = SimpleNamespace(
+            request_id=req_row.request_id,
+            channel_id=channel_id,
+            thread_ts=thread_ts,
+            agent_name="agent-10001",
+            fn_name="write_document",
+            fn_args=fn_args,
+        )
+
+        # Capture the post-execution resumption turn instead of running a real LLM loop.
+        thread_state_manager.configure_task_dispatcher(lambda cid, ts, coro: dispatched.append(coro))
+
+        with patch(
+            "adapters.slack.actions.hitl_actions.post_message_to_slack",
+            AsyncMock(return_value={"ok": True, "ts": "1"}),
+        ):
+            await _execute_and_resume_hitl_approval(req, user_id="U_ADMIN")
+
+        # The approved write really executed against the configured resources directory.
+        written = tmp_path / "Agents_Testing_review.md"
+        assert written.exists()
+        assert "Zone 7 content" in written.read_text(encoding="utf-8")
+
+        # Stale evidence for the written file and the directory listing is invalidated.
+        assert thread_state_manager.evidence.get_evidence(
+            channel_id, thread_ts, "read_document", {"rel_path": "Agents_Testing_review.md"}
+        ) is None
+        assert thread_state_manager.evidence.get_evidence(channel_id, thread_ts, "list_documents", {}) is None
+        # The unrelated PDF evidence survives untouched.
+        pdf = thread_state_manager.evidence.get_evidence(
+            channel_id, thread_ts, "document_reader", {"file": "01_AI_Maturity_Assessment.pdf"}
+        )
+        assert pdf is not None and pdf.result == "pdf content"
+        # The matching file_context was cleared so context_prep cannot re-inject the
+        # stale pre-write snapshot on the next turn.
+        assert thread_state_manager.get_file_context(channel_id, thread_ts) is None
+        # The resumption turn was handed off to the dispatcher exactly once.
+        assert len(dispatched) == 1
+    finally:
+        for coro in dispatched:
+            coro.close()
+        thread_state_manager.reset_task_dispatcher()
+        reset_paths()
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)

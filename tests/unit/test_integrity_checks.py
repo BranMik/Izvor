@@ -1082,4 +1082,104 @@ class TestDA1_17ArchiveRedaction:
         assert archived is not None
         assert archived.read_bytes() == raw
 
+    def test_t1_5_truncated_unclosed_headers_value_redacted(self, tmp_path):
+        """Plan 299 (T-1.5) negative: a truncated JSON archive whose headers block ends mid-value
+        (the literal secret lost its closing quote) must still be redacted — the unclosed
+        trailing pair can no longer leak the raw secret into data/invalid_settings/."""
+        invalid_dir = tmp_path / "invalid_settings"
+        mgr = StartupDiagnosticsManager(
+            invalid_settings_dir=invalid_dir,
+            warnings_file=tmp_path / "warnings.md",
+        )
+        src = tmp_path / "system_settings.json"
+        raw = b'{"mcp_servers": {"s": {"headers": {"X-API-Key": "raw-secret-12345'
+        src.write_bytes(raw)
 
+        archived = mgr.archive_file(src, reason="broken_json")
+        assert archived is not None
+        text = archived.read_text(encoding="utf-8")
+
+        assert "raw-secret-12345" not in text
+        assert '"X-API-Key": "[REDACTED]"' in text
+
+        # Positive control: an unclosed pure ${ENV_VAR} ref is preserved, not redacted.
+        src2 = tmp_path / "system_settings2.json"
+        raw2 = b'{"mcp_servers": {"s": {"headers": {"X-API-Key": "${MCP_API_KEY}'
+        src2.write_bytes(raw2)
+        archived2 = mgr.archive_file(src2, reason="broken_json")
+        assert archived2 is not None
+        text2 = archived2.read_text(encoding="utf-8")
+        assert "${MCP_API_KEY}" in text2
+        assert "[REDACTED]" not in text2
+
+
+
+
+# ---------- DEEP-324 (T-3.5): unclosed headers/env archive redaction ----------
+
+
+class TestDA324UnclosedBlockRedaction:
+    def test_da324_unclosed_headers_block_redacts_literal_secrets_to_eof(self, tmp_path):
+        """A syntax-broken (truncated, unclosed) headers block must still redact literals."""
+        invalid_dir = tmp_path / "invalid_settings"
+        mgr = StartupDiagnosticsManager(
+            invalid_settings_dir=invalid_dir,
+            warnings_file=tmp_path / "warnings.md",
+        )
+        src = tmp_path / "system_settings.json"
+        raw = b'{"mcp_servers": {"s": {"headers": {"X-API-Key": "raw-secret-12345", "Cookie": "sid=abc999"'
+        src.write_bytes(raw)
+
+        archived = mgr.archive_file(src, reason="broken_json")
+        assert archived is not None
+        text = archived.read_text(encoding="utf-8")
+
+        assert "raw-secret-12345" not in text
+        assert "sid=abc999" not in text
+        assert text.count("[REDACTED]") == 2
+        # The unclosed block is redacted up to EOF, not skipped entirely.
+        assert '"X-API-Key": "[REDACTED]"' in text
+        assert '"Cookie": "[REDACTED]"' in text
+
+    def test_da324_balanced_headers_block_preserves_env_ref(self, tmp_path):
+        """Balanced headers block keeps ${VAR} refs and redacts only literal values (positive)."""
+        invalid_dir = tmp_path / "invalid_settings"
+        mgr = StartupDiagnosticsManager(
+            invalid_settings_dir=invalid_dir,
+            warnings_file=tmp_path / "warnings.md",
+        )
+        src = tmp_path / "system_settings.json"
+        raw = (
+            b'{"mcp_servers": {"s": {"headers": {"Authorization": "${MCP_TOKEN}", '
+            b'"X-Key": "literal-abc123"}}}}'
+        )
+        src.write_bytes(raw)
+
+        archived = mgr.archive_file(src, reason="broken_json")
+        assert archived is not None
+        text = archived.read_text(encoding="utf-8")
+
+        assert "${MCP_TOKEN}" in text  # env-ref template preserved
+        assert "literal-abc123" not in text
+        assert '"X-Key": "[REDACTED]"' in text
+
+
+def test_r3_4_redact_archive_bytes_preserves_env_placeholders_on_credential_named_keys():
+    """R3-4 / DEEP-324: _redact_archive_bytes preserves pure ${ENV_VAR} placeholders even on
+    credential-named env keys (OPENAI_API_KEY / CLIENT_SECRET), while a literal secret on a
+    non-credential key (RAW_KEY) is still redacted by the env-block redactor."""
+    from config_store.startup_diagnostics import _redact_archive_bytes
+
+    raw = (
+        b'{"mcp_servers": {"s": {"env": {"OPENAI_API_KEY": "${OPENAI_API_KEY}", '
+        b'"CLIENT_SECRET": "${SECRET}", "RAW_KEY": "raw-secret-999999"}}}}'
+    )
+    out = _redact_archive_bytes(raw).decode("utf-8")
+
+    # Pure placeholders on credential-named keys survive redact_text + the env-block redactor.
+    assert "${OPENAI_API_KEY}" in out
+    assert "${SECRET}" in out
+    assert "[REDACTED_CREDENTIAL]" not in out  # redact_text no longer clobbers them
+    # The literal secret value is redacted (by _redact_secret_blocks).
+    assert "raw-secret-999999" not in out
+    assert '"RAW_KEY": "[REDACTED]"' in out

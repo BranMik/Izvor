@@ -6,6 +6,7 @@ scope: agent
 triggers:
   slash:
     - /web_research
+    - /web-research
     - /webresearch
   auto_detect: true
   param_name: query

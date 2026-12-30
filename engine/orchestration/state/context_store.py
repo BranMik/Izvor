@@ -1,7 +1,7 @@
 from collections.abc import Callable
 import json
 import logging
-from typing import Any, TypeVar
+from typing import Any, TypeVar, overload
 
 from core.database import get_connection, get_db_transaction
 from core.models import FileContext, HistoryLimitConfig
@@ -20,7 +20,7 @@ def _safe_json(obj: Any) -> str:
 
 
 class ThreadContextStore:
-    """Manages thread-level contextual constraints (history limits, word limits, language locks, and file attachments) using pure SQLite state."""
+    """Manages thread-level contextual constraints (history limits, word limits, active thread language, and file attachments) using pure SQLite state."""
 
     def __init__(self) -> None:
         pass
@@ -41,13 +41,30 @@ class ThreadContextStore:
             logger.debug(f"[CONTEXT STORE] Failed to read context from DB for ({channel_id}, {thread_ts}): {e}")
             return None
 
+    @overload
     def _mutate_fields(
         self,
         channel_id: str,
         thread_ts: str,
         mutator: Callable[[dict[str, Any]], tuple[dict[str, Any], _T]],
-        default_result: _T = None,
-    ) -> _T:
+    ) -> _T | None: ...
+
+    @overload
+    def _mutate_fields(
+        self,
+        channel_id: str,
+        thread_ts: str,
+        mutator: Callable[[dict[str, Any]], tuple[dict[str, Any], _T]],
+        default_result: _T,
+    ) -> _T: ...
+
+    def _mutate_fields(
+        self,
+        channel_id: str,
+        thread_ts: str,
+        mutator: Callable[[dict[str, Any]], tuple[dict[str, Any], _T]],
+        default_result: _T | None = None,
+    ) -> _T | None:
         try:
             with get_db_transaction(immediate=True) as conn:
                 cursor = conn.cursor()
@@ -147,9 +164,10 @@ class ThreadContextStore:
         row = self._get_row(channel_id, thread_ts)
         if row and row.get("history_limit_config"):
             try:
-                return json.loads(row["history_limit_config"])
+                limit = json.loads(row["history_limit_config"])
             except (json.JSONDecodeError, TypeError):
                 return None
+            return limit if isinstance(limit, dict) else None
         return None
 
     def set_history_limit(self, channel_id: str, thread_ts: str, limit: int, prior_cutoff_index: int) -> None:
@@ -224,17 +242,17 @@ class ThreadContextStore:
         self._update_fields(channel_id, thread_ts, scribe_min_words=None)
 
     def get_language(self, channel_id: str, thread_ts: str) -> str | None:
-        """Returns the locked language for this thread, if any."""
+        """Returns the active thread language for this thread, if any."""
         row = self._get_row(channel_id, thread_ts)
         return str(row["language"]) if row and row.get("language") else None
 
     def set_language(self, channel_id: str, thread_ts: str, language: str) -> None:
-        """Sets and locks the language for this thread."""
+        """Sets the active language for this thread (updated per substantive human prompt)."""
         self._update_fields(channel_id, thread_ts, language=str(language))
-        logger.info(f"[CONTEXT STORE] Set locked language for thread {(channel_id, thread_ts)}: {language}")
+        logger.info(f"[CONTEXT STORE] Set active thread language for thread {(channel_id, thread_ts)}: {language}")
 
     def clear_language(self, channel_id: str, thread_ts: str) -> None:
-        """Clears locked language for this thread."""
+        """Clears the active thread language for this thread."""
         self._update_fields(channel_id, thread_ts, language=None)
 
     def get_excluded_agents(self, channel_id: str, thread_ts: str) -> list[str]:
@@ -388,16 +406,31 @@ class ThreadContextStore:
         if row and row.get("file_context"):
             try:
                 fc_data = json.loads(row["file_context"])
-                if isinstance(fc_data, dict) and isinstance(fc_data.get("authorized_agents"), list):
-                    fc_data["authorized_agents"] = set(fc_data["authorized_agents"])
-                return fc_data
             except (json.JSONDecodeError, TypeError):
                 return None
+            if not isinstance(fc_data, dict):
+                return None
+            if isinstance(fc_data.get("authorized_agents"), list):
+                fc_data["authorized_agents"] = set(fc_data["authorized_agents"])
+            return fc_data
         return None
 
     def set_file_context(self, channel_id: str, thread_ts: str, file_context: dict[str, Any] | FileContext) -> None:
         """Sets active file context for this thread."""
         ctx_dict = file_context.to_dict() if isinstance(file_context, FileContext) else file_context
+        # Plan 299 (T-1.3): canonicalize authorized_agents to internal agent keys at the
+        # storage choke point so every reader (ToolLoopRunner, ContextPrepStage,
+        # build_llm_messages, read_document) compares like-for-like keys. None stays
+        # unrestricted; display-name aliases resolve to their canonical internal key.
+        if isinstance(ctx_dict, dict):
+            auth_agents = ctx_dict.get("authorized_agents")
+            if auth_agents is not None:
+                from pipeline.entity_resolver import entity_resolver
+
+                ctx_dict = dict(ctx_dict)
+                ctx_dict["authorized_agents"] = {
+                    entity_resolver.resolve_internal_key(str(a)) or str(a) for a in auth_agents
+                }
         self._update_fields(channel_id, thread_ts, file_context=_safe_json(ctx_dict))
         logger.info(
             f"[CONTEXT STORE] Set active file context for thread {(channel_id, thread_ts)}: file='{ctx_dict.get('file_name')}', authorized_agents={ctx_dict.get('authorized_agents')}"
@@ -408,7 +441,7 @@ class ThreadContextStore:
         self._update_fields(channel_id, thread_ts, file_context=None)
 
     def revoke_all(self, channel_id: str, thread_ts: str) -> None:
-        """Revokes all format constraints, language locks, and agent exclusions/inclusions for this thread."""
+        """Revokes all format constraints, the active thread language, and agent exclusions/inclusions for this thread."""
         self._update_fields(
             channel_id,
             thread_ts,

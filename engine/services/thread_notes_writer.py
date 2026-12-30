@@ -36,6 +36,17 @@ def reset_paths() -> None:
     _configured_thread_notes_dir = None
 
 
+def snapshot_paths() -> Path | None:
+    """Returns the active configured thread notes dir override for later restore_paths()."""
+    return _configured_thread_notes_dir
+
+
+def restore_paths(snapshot: Path | None) -> None:
+    """Restores a snapshot_paths() value exactly (unlike reset_paths(), which drops to defaults)."""
+    global _configured_thread_notes_dir
+    _configured_thread_notes_dir = snapshot
+
+
 def get_thread_notes_dir() -> Path:
     """Resolves the active thread notes directory taking configured paths and IZVOR_THREAD_NOTES_DIR into account."""
     if _configured_thread_notes_dir is not None:
@@ -120,46 +131,60 @@ def save_thread_notes_to_disk(
     live_notes_text: str | None = None,
     conclusion_text: str | None = None,
     force: bool = False,
+    expected_erasure_epoch: int | None = None,
 ) -> dict[str, str]:
     """
     Atomically writes the live notes and/or conclusion notes to data/thread_notes/ (IZVOR_THREAD_NOTES_DIR).
     If called repeatedly on thread re-engagement, safely updates the existing files.
+
+    DEEP-230 (T-2.6): when ``expected_erasure_epoch`` is given, the write runs under the
+    per-thread I/O lock and aborts (writing zero bytes) if a GDPR erasure bumped the epoch
+    after the caller captured it.
     """
+    from core.thread_locks import get_thread_erasure_epoch, get_thread_io_lock
+
     out_paths: dict[str, str] = {}
-    target_dir = get_thread_notes_dir()
-    try:
-        target_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as e:
-        logger.error(f"[THREAD NOTES WRITER] Could not create directory {target_dir}: {e}")
-        return out_paths
+    with get_thread_io_lock(channel_id, thread_ts):
+        if expected_erasure_epoch is not None and get_thread_erasure_epoch(channel_id, thread_ts) != expected_erasure_epoch:
+            logger.warning(
+                f"[THREAD NOTES WRITER] Skipping write for erased thread {channel_id}:{thread_ts} "
+                f"(erasure epoch changed)."
+            )
+            return out_paths
+        target_dir = get_thread_notes_dir()
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            logger.error(f"[THREAD NOTES WRITER] Could not create directory {target_dir}: {e}")
+            return out_paths
 
-    # 1. Write live notes if present
-    if live_notes_text and live_notes_text.strip():
-        filename = generate_notes_filename(initial_prompt, thread_ts, "live_notes", channel_id=channel_id)
-        filepath = target_dir / filename
-        content = format_note_document(
-            title="📋 Live Discussion Scribe Notes",
-            channel_id=channel_id,
-            thread_ts=thread_ts,
-            body=live_notes_text,
-            initial_prompt=initial_prompt,
-        )
-        if _atomic_write_file(filepath, content):
-            out_paths["live_notes_path"] = str(filepath)
+        # 1. Write live notes if present
+        if live_notes_text and live_notes_text.strip():
+            filename = generate_notes_filename(initial_prompt, thread_ts, "live_notes", channel_id=channel_id)
+            filepath = target_dir / filename
+            content = format_note_document(
+                title="📋 Live Discussion Scribe Notes",
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                body=live_notes_text,
+                initial_prompt=initial_prompt,
+            )
+            if _atomic_write_file(filepath, content):
+                out_paths["live_notes_path"] = str(filepath)
 
-    # 2. Write conclusion if present
-    if conclusion_text and conclusion_text.strip():
-        filename = generate_notes_filename(initial_prompt, thread_ts, "conclusion", channel_id=channel_id)
-        filepath = target_dir / filename
-        content = format_note_document(
-            title="🎯 Discussion Conclusion & Dialectical Analysis",
-            channel_id=channel_id,
-            thread_ts=thread_ts,
-            body=conclusion_text,
-            initial_prompt=initial_prompt,
-        )
-        if _atomic_write_file(filepath, content):
-            out_paths["conclusion_path"] = str(filepath)
+        # 2. Write conclusion if present
+        if conclusion_text and conclusion_text.strip():
+            filename = generate_notes_filename(initial_prompt, thread_ts, "conclusion", channel_id=channel_id)
+            filepath = target_dir / filename
+            content = format_note_document(
+                title="🎯 Discussion Conclusion & Dialectical Analysis",
+                channel_id=channel_id,
+                thread_ts=thread_ts,
+                body=conclusion_text,
+                initial_prompt=initial_prompt,
+            )
+            if _atomic_write_file(filepath, content):
+                out_paths["conclusion_path"] = str(filepath)
 
     return out_paths
 

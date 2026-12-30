@@ -477,6 +477,23 @@ def test_validate_required_startup_settings_fails_when_file_missing(tmp_path):
         mgr.validate_required_startup_settings()
 
 
+def test_validate_required_startup_settings_fails_when_no_backup_configured(tmp_path):
+    """load() guards a None backup path: missing primary with no backup configured fails closed."""
+    import pytest
+
+    mgr = SystemSettingsManager(
+        settings_file=tmp_path / "missing.json",
+        backup_file=None,
+        auto_load=True,
+    )
+    assert mgr.active_backup_file is None
+    with pytest.raises(FileNotFoundError, match="Required system settings file not found"):
+        mgr.validate_required_startup_settings()
+    # Fail-closed: constructor defaults retained, no partial state loaded from disk.
+    assert mgr.max_file_size_mb == 50.0
+    assert mgr.log_level == "INFO"
+
+
 def test_validate_required_startup_settings_fails_when_corrupted_without_backup(tmp_path):
     """Startup validation fails fast with RuntimeError when JSON is corrupted and no backup exists."""
     import pytest

@@ -14,6 +14,7 @@ POSIX process-group children.
 import asyncio
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+import ipaddress
 import json
 import logging
 from typing import Any, AsyncGenerator, Callable
@@ -47,13 +48,43 @@ _TRANSIENT_MCP_ERRORS = (
     anyio.ClosedResourceError,
 )
 
+# DI hook (DEEP-326 / T-3.7): tests may override the SSRF URL validator to observe off-loop
+# execution without monkeypatching the real services.web_tools.validate_url_security.
+_url_security_validator: Callable[[str], tuple[bool, str, str | None, str | None]] | None = None
+
+
+def configure_url_security_validator(
+    fn: Callable[[str], tuple[bool, str, str | None, str | None]] | None,
+) -> None:
+    """Overrides the SSRF URL validator used by _create_client_session (tests only)."""
+    global _url_security_validator
+    _url_security_validator = fn
+
+
+def reset_url_security_validator() -> None:
+    """Resets the SSRF URL validator override back to the real implementation."""
+    global _url_security_validator
+    _url_security_validator = None
+
 
 class _PinnedIPBackendHttpx2(_Httpx2AutoBackend):
     """Routes httpcore2 TCP connections directly to a pre-validated IP (anti-DNS-rebinding)."""
 
     def __init__(self, pinned_ip: str):
         super().__init__()
-        self._pinned_ip = pinned_ip
+        # DEEP-326 (T-3.7): fail closed — the pinned IP must be a parseable, non-blocked address
+        # (mirrors services.web_tools.PinnedIPBackend), never an empty/garbage string.
+        from services.web_tools import is_ip_blocked
+
+        if not isinstance(pinned_ip, str) or not pinned_ip.strip():
+            raise ValueError("_PinnedIPBackendHttpx2 requires a non-empty pinned IP address string.")
+        try:
+            ip_obj = ipaddress.ip_address(pinned_ip.strip())
+        except ValueError:
+            raise ValueError(f"_PinnedIPBackendHttpx2 received invalid IP address: '{pinned_ip}'.") from None
+        if is_ip_blocked(ip_obj):
+            raise ValueError(f"_PinnedIPBackendHttpx2 refuses blocked/non-global IP address: '{ip_obj}'.")
+        self._pinned_ip = str(ip_obj)
 
     async def connect_tcp(self, host: str, port: int, *args: Any, **kwargs: Any) -> Any:
         return await super().connect_tcp(self._pinned_ip, port, *args, **kwargs)
@@ -80,10 +111,11 @@ def _build_pinned_mcp_http_client(
     auth: Any = None,
 ) -> httpx2.AsyncClient:
     """Builds an httpx2.AsyncClient pinned to the validated IP (for mcp sse / streamable_http)."""
-    transport = _PinnedIPTransportHttpx2(pinned_ip) if pinned_ip else None
-    kwargs: dict[str, Any] = {"follow_redirects": False}
-    if transport is not None:
-        kwargs["transport"] = transport
+    # DEEP-326 (T-3.7): fail closed — a pinned IP is mandatory; never fall back to an unpinned client.
+    if not pinned_ip or not str(pinned_ip).strip():
+        raise ValueError("pinned_ip is required for MCP HTTP client")
+    transport = _PinnedIPTransportHttpx2(str(pinned_ip).strip())
+    kwargs: dict[str, Any] = {"follow_redirects": False, "transport": transport}
     if headers is not None:
         kwargs["headers"] = headers
     if timeout is not None:
@@ -151,10 +183,12 @@ class McpClientManager:
         self._discovered_tools: dict[str, list[McpDiscoveredTool]] = {}
         self._mutating_tools: set[str] = set()
         self._custom_transport_factory: Callable[[str, McpServerConfig], Any] | None = None
+        self._streamable_http_client_factory: Callable[..., Any] | None = None
         self._lock: asyncio.Lock | None = None
         self._lock_loop: asyncio.AbstractEventLoop | None = None
         self._sessions: dict[str, _ManagedServerSession] = {}
         self._server_connect_locks: dict[str, tuple[asyncio.AbstractEventLoop | None, asyncio.Lock]] = {}
+        self._orphaned_owner_tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def _async_lock(self) -> asyncio.Lock:
@@ -187,15 +221,29 @@ class McpClientManager:
         """Dependency injection hook for testing without real subprocesses or network."""
         self._custom_transport_factory = factory_fn
 
+    def configure_streamable_http_client_factory(
+        self,
+        factory_fn: Callable[..., Any] | None,
+    ) -> None:
+        """DI hook (Plan 307 Phase 4): tests may override the mcp>=2.0 streamable_http
+        transport client factory to verify the 2-tuple TransportStreams unpacking
+        contract without network access. Pass None to restore the real SDK client."""
+        self._streamable_http_client_factory = factory_fn
+
     def reset_transport_factory(self) -> None:
         """Resets the custom transport factory and clears sessions and discovery caches."""
         self._custom_transport_factory = None
+        self._streamable_http_client_factory = None
         # Best-effort cleanup of owner tasks so tests never leak pending MCP session owners.
         for entry in list(self._sessions.values()):
             entry.closed = True
             entry.stop_event.set()
             if entry.owner_task is not None and not entry.owner_task.done():
                 entry.owner_task.cancel()
+        for orphan in list(self._orphaned_owner_tasks):
+            if not orphan.done():
+                orphan.cancel()
+        self._orphaned_owner_tasks.clear()
         self._sessions.clear()
         self._server_connect_locks.clear()
         self._discovered_tools.clear()
@@ -236,14 +284,25 @@ class McpClientManager:
         if transport_type in ("sse", "streamable_http"):
             from services.web_tools import validate_url_security
 
-            is_safe, cleaned_url, reason, resolved_ip = validate_url_security(server_cfg.url or "")
-            if not is_safe:
-                logger.error(f"[MCP_CLIENT] Rejecting MCP server '{server_name}' URL: {reason}")
-                raise ValueError(f"MCP server '{server_name}' URL failed SSRF validation: {reason}")
+            validator = _url_security_validator or validate_url_security
+            # DEEP-326 (T-3.7): offload the blocking DNS/socket validation off the event loop.
+            is_safe, cleaned_url, reason, resolved_ip = await asyncio.to_thread(
+                validator, server_cfg.url or ""
+            )
+            # Fail closed when validation passed but no IP could be pinned.
+            if not is_safe or not resolved_ip:
+                logger.error(f"[MCP_CLIENT] Rejecting MCP server '{server_name}' URL: {reason or 'no resolved IP'}")
+                raise ValueError(
+                    f"MCP server '{server_name}' URL failed SSRF validation: {reason or 'no resolved IP'}"
+                )
             target_url = cleaned_url
             pinned_ip = resolved_ip
 
-        def _pinned_httpx_client(headers=None, timeout=None, auth=None) -> Any:
+        def _pinned_httpx_client(
+            headers: dict[str, Any] | None = None,
+            timeout: Any = None,
+            auth: Any = None,
+        ) -> Any:
             """Builds an httpx2 client pinned to the validated IP (no redirect following)."""
             return _build_pinned_mcp_http_client(
                 pinned_ip,
@@ -283,13 +342,18 @@ class McpClientManager:
                 )
             from mcp.client.streamable_http import streamable_http_client
 
+            # mcp>=2.0.0's streamable_http_client yields the 2-tuple TransportStreams
+            # (read_stream, write_stream) — NOT the legacy 3-tuple with a session-id
+            # getter; unpacking 3 values here raised ValueError on every connection.
+            streamable_http_factory: Callable[..., Any] = (
+                self._streamable_http_client_factory or streamable_http_client
+            )
             http_headers = dict(server_cfg.headers) if server_cfg.headers else None
             http_timeout = httpx2.Timeout(server_cfg.timeout_seconds or 30.0, read=300.0)
             async with _pinned_httpx_client(headers=http_headers, timeout=http_timeout) as http_client:
-                async with streamable_http_client(target_url, http_client=http_client) as (
+                async with streamable_http_factory(target_url, http_client=http_client) as (
                     read_stream,
                     write_stream,
-                    _get_session_id,
                 ):
                     async with ClientSession(read_stream, write_stream) as session:
                         yield session
@@ -337,7 +401,52 @@ class McpClientManager:
         owner_task = asyncio.get_running_loop().create_task(
             _session_owner_loop(), name=f"mcp-session:{server_name}"
         )
-        session = await ready_fut
+        try:
+            session = await ready_fut
+        except BaseException:
+            # DEEP-223 (T-2.2): the caller was cancelled (or failed) while the owner task was
+            # still initializing. Signal the stop event and cancel the owner task so the
+            # AsyncExitStack unwinds on the owner task's own context (preserving anyio
+            # cancel-scope affinity), tearing down the child MCP subprocess / socket instead
+            # of leaking a task blocked forever on stop_event.wait().
+            stop_event.set()
+            if not owner_task.done():
+                owner_task.cancel()
+            if ready_fut.done() and not ready_fut.cancelled():
+                # Mark a concurrently-set exception as retrieved to avoid
+                # "Future exception was never retrieved" warnings on the orphaned future.
+                ready_fut.exception()
+            def _consume_orphaned_owner(task: asyncio.Task[Any]) -> None:
+                self._orphaned_owner_tasks.discard(task)
+                if not task.cancelled():
+                    task.exception()
+
+            try:
+                # Bounded wait without shield(): asyncio.wait() never cancels owner_task on
+                # timeout or caller re-cancellation, and avoids Python 3.14's spurious
+                # "exception in shielded future" loop-handler log on abandoned shields.
+                done, _pending = await asyncio.wait({owner_task}, timeout=5.0)
+                if owner_task in done and not owner_task.cancelled():
+                    exc = owner_task.exception()
+                    if exc is not None:
+                        logger.debug(
+                            f"[MCP_CLIENT] Owner task teardown after caller cancellation for '{server_name}' "
+                            f"completed with a suppressed error: {exc}"
+                        )
+            except asyncio.CancelledError:
+                logger.debug(
+                    f"[MCP_CLIENT] Owner task teardown wait after caller cancellation for '{server_name}' "
+                    "was interrupted by another cancellation."
+                )
+            if not owner_task.done():
+                # Plan 299 (T-3.4) / Plan 311: teardown outlived the 5s wait — retain a strong
+                # reference until completion and consume any late exception so asyncio never
+                # logs "Task exception was never retrieved" across Python 3.11–3.14.
+                self._orphaned_owner_tasks.add(owner_task)
+                owner_task.add_done_callback(_consume_orphaned_owner)
+            elif not owner_task.cancelled():
+                owner_task.exception()
+            raise
         return _ManagedServerSession(
             server_name=server_name,
             config_signature=sig,
@@ -486,7 +595,8 @@ class McpClientManager:
 
                     discovered: list[McpDiscoveredTool] = []
                     for tool in raw_tools:
-                        raw_name = getattr(tool, "name", None) or (tool.get("name") if isinstance(tool, dict) else "unknown")
+                        raw_name_value = getattr(tool, "name", None) or (tool.get("name") if isinstance(tool, dict) else "unknown")
+                        raw_name = raw_name_value if isinstance(raw_name_value, str) else "unknown"
                         description = getattr(tool, "description", None) or (tool.get("description") if isinstance(tool, dict) else "")
                         input_schema = getattr(tool, "inputSchema", None) or (tool.get("inputSchema") if isinstance(tool, dict) else {})
                         annotations = getattr(tool, "annotations", None) or (tool.get("annotations") if isinstance(tool, dict) else None)
@@ -495,11 +605,13 @@ class McpClientManager:
                         namespaced_name = litellm_schema["function"]["name"]
                         is_mutating = is_mcp_tool_destructive(server_cfg, raw_name, annotations)
 
-                        schema_dict = (
-                            input_schema.model_dump()
-                            if hasattr(input_schema, "model_dump")
-                            else (dict(input_schema) if isinstance(input_schema, dict) else {})
-                        )
+                        model_dump_fn = getattr(input_schema, "model_dump", None)
+                        if callable(model_dump_fn):
+                            schema_dict: dict[str, Any] = model_dump_fn()
+                        elif isinstance(input_schema, dict):
+                            schema_dict = dict(input_schema)
+                        else:
+                            schema_dict = {}
 
                         discovered.append(
                             McpDiscoveredTool(
@@ -665,6 +777,10 @@ class McpClientManager:
         """Cleanly closes all managed sessions and cached state."""
         for server_name in list(self._sessions.keys()):
             await self._close_server_session(server_name)
+        for orphan in list(self._orphaned_owner_tasks):
+            if not orphan.done():
+                orphan.cancel()
+        self._orphaned_owner_tasks.clear()
         self._server_connect_locks.clear()
         self._discovered_tools.clear()
         self._mutating_tools.clear()

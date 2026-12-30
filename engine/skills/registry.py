@@ -357,6 +357,35 @@ class SkillRegistry:
                 return True
         return False
 
+    def get_continue_slash_triggers(self) -> list[str]:
+        """Returns normalized slash triggers configured on the built-in continue_discussion skill."""
+        self.ensure_loaded()
+        continue_skill = self._skills.get("continue_discussion")
+        triggers: list[str] = []
+        if continue_skill is not None:
+            slash_list = continue_skill.triggers.get("slash") or []
+            if isinstance(slash_list, str):
+                slash_list = [slash_list]
+            for cmd in slash_list:
+                cleaned = str(cmd).strip().lower()
+                if cleaned:
+                    if not cleaned.startswith("/"):
+                        cleaned = f"/{cleaned}"
+                    triggers.append(cleaned)
+        return triggers or ["/continue", "/resume"]
+
+    def is_continue_command(self, raw_text: str) -> bool:
+        """Detects if raw_text contains an explicit continue/resume slash command configured on the `continue_discussion` skill."""
+        if not raw_text:
+            return False
+
+        continue_triggers = self.get_continue_slash_triggers()
+        for cmd in continue_triggers:
+            pattern = rf"{SLASH_CMD_LEFT_BOUNDARY}{re.escape(cmd)}(?=[\s!.,;?]|$)"
+            if re.search(pattern, raw_text, re.IGNORECASE):
+                return True
+        return False
+
     def get_file_handler_skill(self) -> SkillDefinition | None:
         """Returns the skill configured to handle file attachments, or None."""
         self.ensure_loaded()
@@ -782,6 +811,11 @@ class SkillRegistry:
         agent_name: Any = "",
     ) -> tuple[bool, str | None, list[str]]:
         """Unified tool and skill authorization check with audit event logging."""
+        # DEEP-323 (T-3.4): fail closed on non-object tool arguments before any .get() access.
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            return False, "TOOL EXECUTION ERROR: Tool arguments must be a JSON object.", []
         self.ensure_loaded()
         is_system_principal = isinstance(agent_name, ToolPrincipal) and agent_name.kind == "system"
         is_internal = (
@@ -799,7 +833,16 @@ class SkillRegistry:
         )
 
         if tool_name == "load_skill":
-            skill_name = arguments.get("skill_name", "").strip()
+            # Plan 299 (T-3.2): a non-string or blank skill_name (null / 42 / [...]) must
+            # return a clean tool error instead of crashing .strip() with AttributeError.
+            raw_skill = arguments.get("skill_name")
+            if not isinstance(raw_skill, str) or not raw_skill.strip():
+                return (
+                    False,
+                    "TOOL EXECUTION ERROR: 'skill_name' must be a non-empty string.",
+                    effective_authorized_skills,
+                )
+            skill_name = raw_skill.strip()
             target_skill = skills_snapshot.get(skill_name)
             is_globally_allowed = bool(
                 target_skill and target_skill.is_global and not getattr(target_skill, "requires_admin", False)
@@ -920,6 +963,33 @@ class SkillRegistry:
             if tool_name not in permitted_tools:
                 allowed_tools_str = ", ".join(f"'{t}'" for t in sorted(permitted_tools)) or "none"
                 s_name = self.find_skill_for_tool(tool_name) or tool_name
+                # DEEP-325 (T-3.6): a direct call to a tool whose thread-global skill expired gets
+                # an actionable renewal hint (WARNING), not a false CRITICAL policy violation.
+                if expired_skills and s_name in expired_skills:
+                    ttl_str = f"{ttl_hours:.1f} hours" if ttl_hours else "the expiration limit"
+                    from services.audit_logger import log_audit_event
+
+                    log_audit_event(
+                        event_type="SKILL_EXPIRED",
+                        actor={"type": actor_kind, "id": actor_id},
+                        action="execute_tool",
+                        target=f"tool:{tool_name}",
+                        details={"reason": "Thread global skill expired", "skill": s_name, "ttl_hours": ttl_hours},
+                        severity="WARNING",
+                        status="BLOCKED",
+                    )
+                    return (
+                        False,
+                        json.dumps(
+                            {
+                                "error": (
+                                    f"Permission denied: Thread global skill '{s_name}' expired after {ttl_str}. "
+                                    f"Run `/grant_skill_for_all {s_name}` to renew access."
+                                )
+                            }
+                        ),
+                        effective_authorized_skills,
+                    )
                 hint_str = self.get_skill_resolution_hint(s_name, exclude_agent_key=actor_id)
                 from services.audit_logger import log_audit_event
 
@@ -965,6 +1035,11 @@ class SkillRegistry:
         authorized_agents: set[str] | list[str] | None = None,
     ) -> str:
         """Asynchronously dispatches tool execution with fail-closed authorization."""
+        # DEEP-323 (T-3.4): fail closed on non-object tool arguments before any .get() access.
+        if arguments is None:
+            arguments = {}
+        if not isinstance(arguments, dict):
+            return "TOOL EXECUTION ERROR: Tool arguments must be a JSON object."
         self.ensure_loaded()
         is_ok, early_resp, effective_authorized_skills = self._verify_tool_authorization(
             tool_name=tool_name,
@@ -982,7 +1057,7 @@ class SkillRegistry:
         if is_mcp_namespaced_tool(tool_name):
             from services.mcp.security_bridge import execute_external_mcp_tool
 
-            return await execute_external_mcp_tool(
+            mcp_result: str = await execute_external_mcp_tool(
                 namespaced_tool_name=tool_name,
                 arguments=arguments,
                 agent_name=agent_name,
@@ -990,6 +1065,7 @@ class SkillRegistry:
                 skill_registry=self,
                 token_mapping=token_mapping,
             )
+            return mcp_result
 
         skills_snapshot = self._skills
         for s_def in skills_snapshot.values():
@@ -1009,19 +1085,21 @@ class SkillRegistry:
                     if "token_mapping" in sig.parameters:
                         kwargs["token_mapping"] = token_mapping
                     if inspect.iscoroutinefunction(async_fn):
-                        return await async_fn(arguments, **kwargs)
+                        handler_result: str = await async_fn(arguments, **kwargs)
+                        return handler_result
                     return await asyncio.to_thread(handler, arguments, **kwargs)
                 except Exception as e:  # noqa: BLE001 - Isolate arbitrary skill plugin errors
                     logger.error(f"[SKILLS] Custom tool handler error for '{tool_name}': {e}")
                     return json.dumps({"error": f"Tool execution failed: {e}"})
 
-        return await execute_local_tool(
+        local_result: str = await execute_local_tool(
             tool_name,
             arguments,
             agent_name=agent_name,
             authorized_skills=list(effective_authorized_skills),
             authorized_agents=authorized_agents,
         )
+        return local_result
 
 
 _skill_registry_instance: SkillRegistry | None = None

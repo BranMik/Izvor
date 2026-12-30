@@ -66,9 +66,11 @@ register_thread_purge_hook("usage_tracker", cleanup_thread_usage)
 register_thread_purge_hook("thread_notes", clear_thread_note)
 register_thread_purge_hook("thread_state", thread_state_manager.cleanup_thread)
 # DA1-15 (DEEP-219): async drain hooks cancel+await live tasks on the event loop before purge.
-register_thread_drain_hook("thread_state", thread_state_manager.drain_thread_task)
-register_thread_drain_hook("thread_notes", drain_thread_note_task)
-register_thread_drain_hook("usage_tracker", usage_tracker.drain_thread_usage_task)
+# DEEP-230 (T-2.6): causal drain order — thread_state (10) drains before thread_notes (20),
+# which drains before usage_tracker (30); hooks run sequentially sharing one deadline.
+register_thread_drain_hook("thread_state", thread_state_manager.drain_thread_task, order=10)
+register_thread_drain_hook("thread_notes", drain_thread_note_task, order=20)
+register_thread_drain_hook("usage_tracker", usage_tracker.drain_thread_usage_task, order=30)
 
 # Configure logging format
 dynamic_log_level = getattr(logging, system_settings_manager.get_log_level(), logging.INFO)
@@ -205,14 +207,11 @@ async def _drain_active_tasks_and_close_db(timeout: float = 5.0) -> None:
             logger.warning("[MAIN] Timed out draining %d active tasks during shutdown", len(active_snapshot))
 
     try:
-        from services.audit_logger import audit_logger
+        # DEEP-231 (T-3.8): drain in-flight background audit alerts (asyncio.Task +
+        # concurrent.futures.Future via asyncio.wrap_future) so shutdown never drops them.
+        from services.audit_logger import drain_background_audit_tasks
 
-        audit_tasks = [t for t in list(getattr(audit_logger, "_background_audit_tasks", ())) if not t.done()]
-        if audit_tasks:
-            await asyncio.wait_for(
-                asyncio.gather(*audit_tasks, return_exceptions=True),
-                timeout=2.0,
-            )
+        await drain_background_audit_tasks(timeout=2.0)
     except (ImportError, TimeoutError, Exception) as audit_drain_err:  # noqa: BLE001
         logger.debug(f"[MAIN] Audit task drain note: {audit_drain_err}")
 

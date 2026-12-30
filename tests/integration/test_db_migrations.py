@@ -498,3 +498,232 @@ def test_fresh_baseline_schema_includes_skill_priority_tiers(tmp_path: Path):
         cols = {row["name"]: row for row in conn.execute("PRAGMA table_info(thread_sessions)").fetchall()}
     assert "skill_priority_tiers" in cols
     assert cols["skill_priority_tiers"]["dflt_value"] == "'[]'"
+
+
+def test_migration_v16_to_v17_adds_stop_snapshot_column(tmp_path: Path):
+    """Plan 293: Migration 17 (v16 -> v17) adds nullable stop_snapshot TEXT DEFAULT NULL to
+    thread_sessions. Existing rows keep NULL; DiscussionStateStore snapshot accessors
+    round-trip (with authorized_agents set->list->set) and tombstone cleanly."""
+    import sqlite3
+    from core.database import db_manager
+    from orchestration.state.discussion_store import DiscussionStateStore
+
+    db_file = tmp_path / "v16_stop_snapshot.db"
+    conn = sqlite3.connect(db_file)
+    conn.execute("PRAGMA user_version = 16;")
+    conn.execute(
+        """
+        CREATE TABLE thread_sessions (
+            channel_id TEXT NOT NULL,
+            thread_ts TEXT NOT NULL,
+            status TEXT NOT NULL CHECK(status IN ('active', 'paused', 'completed')),
+            remaining_agents TEXT DEFAULT NULL,
+            custom_flow INTEGER NOT NULL DEFAULT 0,
+            stop_requested INTEGER NOT NULL DEFAULT 0,
+            rounds INTEGER NOT NULL DEFAULT 0,
+            round_sequence TEXT NOT NULL DEFAULT '[]',
+            initial_prompt TEXT,
+            created_at REAL NOT NULL,
+            last_activity REAL NOT NULL,
+            workflow_snapshot TEXT DEFAULT NULL,
+            open_debate BOOLEAN NOT NULL DEFAULT 0,
+            consensus_reached BOOLEAN NOT NULL DEFAULT 0,
+            convergence_speakers TEXT NOT NULL DEFAULT '[]',
+            active_prompt TEXT DEFAULT NULL,
+            is_pure_skill_task INTEGER NOT NULL DEFAULT 0,
+            last_user_event_ts REAL DEFAULT NULL,
+            initiator_user_id TEXT DEFAULT NULL,
+            skill_priority_tiers TEXT NOT NULL DEFAULT '[]',
+            PRIMARY KEY (channel_id, thread_ts)
+        );
+        """
+    )
+    conn.execute(
+        "INSERT INTO thread_sessions (channel_id, thread_ts, status, created_at, last_activity) VALUES ('C_V16', 't.1', 'active', 1.0, 2.0);"
+    )
+    conn.commit()
+    conn.close()
+
+    orig_db_path = db_manager.db_path
+    try:
+        db_manager.configure_paths(db_file)
+        with db_manager.get_connection() as migrated_conn:
+            ver = migrated_conn.execute("PRAGMA user_version;").fetchone()[0]
+            assert ver == MIGRATIONS[-1][0]
+            assert ver == 18  # plan 295 T-2.3 adds migration 18 (turn_checkpoints.isolated_branch)
+            cols = {
+                row["name"]: row
+                for row in migrated_conn.execute("PRAGMA table_info(thread_sessions)").fetchall()
+            }
+            assert "stop_snapshot" in cols
+            assert cols["stop_snapshot"]["notnull"] == 0
+            assert cols["stop_snapshot"]["type"] == "TEXT"
+            # Pre-existing rows survive with NULL stop_snapshot
+            row = migrated_conn.execute(
+                "SELECT stop_snapshot FROM thread_sessions WHERE channel_id = 'C_V16';"
+            ).fetchone()
+            assert row["stop_snapshot"] is None
+
+        store = DiscussionStateStore()
+        assert store.get_stop_snapshot("C_V16", "t.1") is None
+        store.set_stop_snapshot(
+            "C_V16",
+            "t.1",
+            {
+                "version": 1,
+                "stopped_at": 10.0,
+                "remaining_agents": ["agent-10001", "agent-10003"],
+                "file_context": {"file_name": "a.pdf", "authorized_agents": {"agent-10001"}},
+            },
+        )
+        snapshot = store.get_stop_snapshot("C_V16", "t.1")
+        assert snapshot is not None
+        assert snapshot["version"] == 1
+        assert snapshot["remaining_agents"] == ["agent-10001", "agent-10003"]
+        # authorized_agents serialized as list by _safe_json, restored as set on read
+        assert snapshot["file_context"]["authorized_agents"] == {"agent-10001"}
+        with db_manager.get_connection() as c:
+            raw = c.execute(
+                "SELECT stop_snapshot FROM thread_sessions WHERE channel_id = 'C_V16' AND thread_ts = 't.1';"
+            ).fetchone()["stop_snapshot"]
+        assert isinstance(raw, str)
+        import json as _json
+
+        assert _json.loads(raw)["file_context"]["authorized_agents"] == ["agent-10001"]  # list in storage
+
+        store.clear_stop_snapshot("C_V16", "t.1")
+        assert store.get_stop_snapshot("C_V16", "t.1") is None
+
+        # Tombstone: a row whose only data is stop_snapshot survives while set, and is
+        # tombstoned back to NULL once cleared (has_data includes stop_snapshot).
+        store.set_stop_snapshot("C_TOMB17", "t.2", {"version": 1, "remaining_agents": ["agent-10001"]})
+        assert store.get_stop_snapshot("C_TOMB17", "t.2") is not None
+        with db_manager.get_connection() as c:
+            tomb = c.execute(
+                "SELECT status, stop_snapshot FROM thread_sessions WHERE channel_id = 'C_TOMB17' AND thread_ts = 't.2';"
+            ).fetchone()
+            assert tomb["stop_snapshot"] is not None
+            assert tomb["status"] == "completed"
+        store.clear_stop_snapshot("C_TOMB17", "t.2")
+        assert store.get_stop_snapshot("C_TOMB17", "t.2") is None
+        with db_manager.get_connection() as c:
+            tomb = c.execute(
+                "SELECT stop_snapshot FROM thread_sessions WHERE channel_id = 'C_TOMB17' AND thread_ts = 't.2';"
+            ).fetchone()
+            assert tomb["stop_snapshot"] is None
+
+        # Idempotent: a brand-new manager over the same file is a no-op at the current version
+        mgr2 = DatabaseManager(db_path=db_file)
+        mgr2.init_db()
+        with mgr2.get_connection() as again:
+            assert again.execute("PRAGMA user_version;").fetchone()[0] == MIGRATIONS[-1][0]
+    finally:
+        db_manager.configure_paths(orig_db_path)
+
+
+def test_fresh_baseline_schema_includes_stop_snapshot(tmp_path: Path):
+    """Fresh DBs (baseline CREATE TABLE + migration 17) must expose stop_snapshot like migrated DBs."""
+    db_file = tmp_path / "fresh_v17.db"
+    mgr = DatabaseManager(db_path=db_file)
+    mgr.init_db()
+    with mgr.get_connection() as conn:
+        ver = conn.execute("PRAGMA user_version;").fetchone()[0]
+        assert ver == MIGRATIONS[-1][0]
+        cols = {row["name"]: row for row in conn.execute("PRAGMA table_info(thread_sessions)").fetchall()}
+    assert "stop_snapshot" in cols
+    assert cols["stop_snapshot"]["notnull"] == 0
+    assert cols["stop_snapshot"]["type"] == "TEXT"
+
+
+def test_migration_v17_to_v18_adds_turn_checkpoints_isolated_branch(tmp_path: Path):
+    """Plan 295 T-2.3 (DEEP-224): migration 18 (v17 -> v18) adds
+    `isolated_branch INTEGER NOT NULL DEFAULT 0` to turn_checkpoints. Existing rows keep 0;
+    the migration is additive and non-destructive (zero rows dropped/rewritten)."""
+    import sqlite3
+    from core.database import db_manager
+
+    db_file = tmp_path / "v17_isolated_branch.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute("PRAGMA user_version = 17;")
+    conn.execute(
+        """
+        CREATE TABLE turn_checkpoints (
+            checkpoint_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL,
+            channel_id TEXT NOT NULL,
+            thread_ts TEXT NOT NULL,
+            agent_key TEXT NOT NULL,
+            pause_reason TEXT NOT NULL,
+            hitl_request_id TEXT,
+            messages_json TEXT NOT NULL,
+            pending_tool_call_json TEXT,
+            active_tools_json TEXT,
+            skills_used_json TEXT,
+            token_mapping_json TEXT,
+            accumulated_history_json TEXT,
+            prompt_tokens INTEGER DEFAULT 0,
+            completion_tokens INTEGER DEFAULT 0,
+            status TEXT NOT NULL,
+            prompt TEXT NOT NULL DEFAULT '',
+            my_generation INTEGER DEFAULT NULL,
+            initiator_user_id TEXT DEFAULT NULL,
+            intermediate_msg_ts TEXT DEFAULT NULL,
+            created_at REAL NOT NULL,
+            expires_at REAL NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO turn_checkpoints (
+            checkpoint_id, session_id, channel_id, thread_ts, agent_key, pause_reason,
+            messages_json, status, created_at, expires_at
+        ) VALUES ('chk_v17', 'C_V17:t.1', 'C_V17', 't.1', 'agent-10002', 'hitl', '[]', 'ACTIVE', 1.0, 9999999999.0);
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    orig_db_path = db_manager.db_path
+    try:
+        db_manager.configure_paths(db_file)
+        with db_manager.get_connection() as migrated_conn:
+            ver = migrated_conn.execute("PRAGMA user_version;").fetchone()[0]
+            assert ver == MIGRATIONS[-1][0]
+            assert ver == 18
+            cols = {
+                row["name"]: row
+                for row in migrated_conn.execute("PRAGMA table_info(turn_checkpoints)").fetchall()
+            }
+            assert "isolated_branch" in cols
+            assert cols["isolated_branch"]["notnull"] == 1
+            assert cols["isolated_branch"]["dflt_value"] == "0"
+            # Pre-existing row survives with the default 0 (additive, non-destructive)
+            row = migrated_conn.execute(
+                "SELECT agent_key, isolated_branch FROM turn_checkpoints WHERE checkpoint_id = 'chk_v17';"
+            ).fetchone()
+            assert row["agent_key"] == "agent-10002"
+            assert row["isolated_branch"] == 0
+
+        # Idempotent: a brand-new manager over the same file is a no-op at the current version
+        mgr2 = DatabaseManager(db_path=db_file)
+        mgr2.init_db()
+        with mgr2.get_connection() as again:
+            assert again.execute("PRAGMA user_version;").fetchone()[0] == 18
+    finally:
+        db_manager.configure_paths(orig_db_path)
+
+
+def test_fresh_baseline_schema_includes_turn_checkpoints_isolated_branch(tmp_path: Path):
+    """Fresh DBs (baseline CREATE TABLE) must expose turn_checkpoints.isolated_branch like migrated DBs."""
+    db_file = tmp_path / "fresh_v18.db"
+    mgr = DatabaseManager(db_path=db_file)
+    mgr.init_db()
+    with mgr.get_connection() as conn:
+        ver = conn.execute("PRAGMA user_version;").fetchone()[0]
+        assert ver == MIGRATIONS[-1][0]
+        assert ver == 18
+        cols = {row["name"]: row for row in conn.execute("PRAGMA table_info(turn_checkpoints)").fetchall()}
+    assert "isolated_branch" in cols
+    assert cols["isolated_branch"]["notnull"] == 1
+    assert cols["isolated_branch"]["dflt_value"] == "0"

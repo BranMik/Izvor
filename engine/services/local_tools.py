@@ -49,6 +49,17 @@ def reset_paths() -> None:
     configure_paths(None, None)
 
 
+def snapshot_paths() -> tuple[Path | None, Path | None]:
+    """Returns the active (workspace_dir, agents_resources_dir) overrides for later restore_paths()."""
+    return (_custom_workspace_dir, _custom_agents_resources_dir)
+
+
+def restore_paths(snapshot: tuple[Path | None, Path | None]) -> None:
+    """Restores a snapshot_paths() tuple exactly (unlike reset_paths(), which drops to defaults)."""
+    workspace_dir, agents_resources_dir = snapshot
+    configure_paths(workspace_dir, agents_resources_dir)
+
+
 def get_workspace_dir() -> Path:
     """Returns active workspace directory, checking override first."""
     if _custom_workspace_dir is not None:
@@ -239,10 +250,34 @@ def read_document(
     if authorized_agents is not None:
         actor_id = principal.id if hasattr(principal, "id") else str(principal)
         actor_kind = getattr(principal, "kind", "agent")
-        if actor_kind != "system" and actor_id != "system" and actor_id not in authorized_agents:
-            return json.dumps(
-                {"error": f"Permission denied: Agent '{actor_id}' is not authorized to access document '{rel_path}'."}
-            )
+        if actor_kind != "system" and actor_id != "system":
+            # Plan 299 (T-1.3): compare canonical internal keys on both sides so
+            # display-name aliases in authorized_agents cannot bypass (or wrongly
+            # trigger) the per-file ACL, then audit the denial as a security event.
+            from pipeline.entity_resolver import entity_resolver
+
+            canon_actor = entity_resolver.resolve_internal_key(str(actor_id)) or str(actor_id)
+            canon_allowed = {
+                entity_resolver.resolve_internal_key(str(a)) or str(a) for a in authorized_agents
+            }
+            if actor_id not in authorized_agents and canon_actor not in canon_allowed:
+                from services.audit_logger import log_audit_event
+
+                log_audit_event(
+                    event_type="SECURITY_POLICY_VIOLATION",
+                    actor={"type": actor_kind, "id": actor_id},
+                    action="read_document",
+                    target=f"document:{rel_path}",
+                    details={
+                        "reason": "per_file_acl_denied",
+                        "authorized_agents": sorted(str(a) for a in authorized_agents),
+                    },
+                    severity="CRITICAL",
+                    status="BLOCKED",
+                )
+                return json.dumps(
+                    {"error": f"Permission denied: Agent '{actor_id}' is not authorized to access document '{rel_path}'."}
+                )
 
     from config_store.system_settings import (
         get_max_file_size_bytes,
@@ -251,7 +286,6 @@ def read_document(
 
     max_size_bytes = get_max_file_size_bytes()
     max_size_mb = get_max_file_size_mb()
-    effective_max_chars = max(500, min(int(max_chars), 200000))
 
     def _truncate_doc(raw: str) -> tuple[str, bool]:
         if len(raw) > effective_max_chars:
@@ -263,6 +297,16 @@ def read_document(
         return raw, False
 
     try:
+        # DEEP-323 (T-3.4) + R3-3: coerce max_chars inside the try so a non-int value returns a
+        # clean error string instead of raising. bool is rejected explicitly (bool subclasses int,
+        # so int(True) would silently clamp to 500) and OverflowError is caught so float("inf")
+        # cannot escape as an uncaught exception.
+        try:
+            if isinstance(max_chars, bool):
+                raise ValueError("bool max_chars not allowed")
+            effective_max_chars = max(500, min(int(max_chars), 200000))
+        except (TypeError, ValueError, OverflowError):
+            return json.dumps({"error": "Error: invalid max_chars value"})
         path = _resolve_resource_path(rel_path)
         if not path.exists():
             return json.dumps({"error": f"Document '{rel_path}' does not exist in agents_resources."})
@@ -341,6 +385,11 @@ def write_document(
     norm_mode = str(mode if mode is not None else "overwrite").strip().lower() or "overwrite"
     if norm_mode not in {"overwrite", "append"}:
         return json.dumps({"error": f"Invalid write mode '{mode}'. Must be 'overwrite' or 'append'."})
+
+    # Plan 299 (T-3.2): reject non-string content cleanly instead of crashing on
+    # .encode()/.write() downstream (direct tool callers may pass null / objects).
+    if not isinstance(content, str):
+        return json.dumps({"error": "Invalid argument: 'content' must be a string."})
 
     actor_id = principal.id if hasattr(principal, "id") else str(principal)
     actor_kind = getattr(principal, "kind", "agent")
@@ -470,7 +519,7 @@ def write_document(
 
 
 # LiteLLM compatible tool schemas (OpenAI / Function calling standard)
-LOCAL_TOOLS_SCHEMAS = [
+LOCAL_TOOLS_SCHEMAS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
@@ -629,7 +678,7 @@ def is_agent_authorized_for_tool(
 
 def _mask_tool_args(args_dict: dict[str, Any]) -> dict[str, Any]:
     sensitive_keys = {"token", "secret", "password", "key", "auth", "credential", "api_key", "cookie"}
-    masked = {}
+    masked: dict[str, Any] = {}
     for k, v in args_dict.items():
         k_str = str(k).lower()
         if any(s in k_str for s in sensitive_keys):
@@ -655,11 +704,20 @@ async def execute_local_tool(
     Enforces principal tool authorization unconditionally (defense-in-depth).
     authorized_agents carries an optional per-file document ACL forwarded to ACL-aware tools.
     """
-    raw_args = arguments or {}
+    # DEEP-323 (T-3.4): fail closed on non-object tool arguments before any .keys() access.
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        return "TOOL EXECUTION ERROR: Tool arguments must be a JSON object."
+    raw_args = arguments
     normalized_authorized_agents = set(authorized_agents) if authorized_agents is not None else None
     args_hash = hashlib.sha256(json.dumps(raw_args, sort_keys=True, default=str).encode("utf-8")).hexdigest()
-    actor_id = agent_name.id if hasattr(agent_name, "id") else str(agent_name or "unknown")
-    actor_kind = getattr(agent_name, "kind", "agent")
+    if isinstance(agent_name, ToolPrincipal):
+        actor_id = agent_name.id
+        actor_kind: str = agent_name.kind
+    else:
+        actor_id = str(agent_name or "unknown")
+        actor_kind = "agent"
     logger.info(
         f"[Tool Call] Executing '{tool_name}' keys={list(raw_args.keys())} args_sha256={args_hash} (agent: {actor_id})"
     )
@@ -692,7 +750,7 @@ async def execute_local_tool(
         exec_error: Exception | None = None
         try:
             sig = inspect.signature(handler)
-            kwargs = {}
+            kwargs: dict[str, Any] = {}
             if "principal" in sig.parameters or any(
                 p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
             ):

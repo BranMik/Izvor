@@ -642,8 +642,8 @@ def test_discussion_scribe_system_agent_ssot_loaded():
 
     assert "PricingAgent" in settings_manager.system_agents_config
     assert "PricingAgent" in SYSTEM_AGENTS_CONFIG
-    assert settings_manager.system_agents_config["PricingAgent"]["model"] == "gemini/gemini-4-hydrogen"
-    assert get_system_agent_model("PricingAgent") == "gemini/gemini-4-hydrogen"
+    assert settings_manager.system_agents_config["PricingAgent"]["model"] == "gemini/gemini-helium"
+    assert get_system_agent_model("PricingAgent") == "gemini/gemini-helium"
 
 
 def test_system_agent_settings_prefers_primary_and_fails_over_to_backup_without_corrupting_backup(tmp_path):

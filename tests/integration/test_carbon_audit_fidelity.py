@@ -709,13 +709,18 @@ async def test_cb03_scatter_gather_stage2_circuit_breaker_returns_checkpoint_id_
 
 
 def test_cb08_forget_thread_purges_event_dedup_strictly_for_thread():
-    """CB-08: forget_thread deletes root + reply event_dedup rows for the thread without touching sibling threads."""
+    """CB-08 (DEEP-230 / T-2.6): forget_thread replaces the thread's PII-bearing event_dedup
+    rows with opaque SHA-256 tombstones (channel_id/thread_ts NULLed) — replay protection
+    stays active for Slack retries — while sibling-thread rows remain untouched."""
     from adapters.slack.events import PROCESSED_EVENTS
+    from core.thread_locks import make_erased_event_tombstone_id
     from services.retention_service import forget_thread
 
     ch = "C_CB08_EC"
     ts_target = "1700001417.1000"
     ts_sibling = "1700001417.2000"
+    raw_ids = (f"{ch}:{ts_target}", f"{ch}:1700001417.1001")
+    tombstone_ids = tuple(make_erased_event_tombstone_id(eid) for eid in raw_ids)
     thread_state_manager.reset_all()
     try:
         assert PROCESSED_EVENTS.claim_event((ch, ts_target), thread_ts=ts_target) is True
@@ -726,12 +731,41 @@ def test_cb08_forget_thread_purges_event_dedup_strictly_for_thread():
         assert purged.deleted.get("event_dedup") == 2
         assert purged.is_complete is True
         assert purged.errors == {}
-        assert (ch, ts_target) not in PROCESSED_EVENTS
-        assert (ch, "1700001417.1001") not in PROCESSED_EVENTS
+
+        with get_db_transaction(immediate=True) as conn:
+            # Raw PII-bearing rows are gone: no row keyed by channel/thread or raw event_id.
+            scoped = conn.execute(
+                "SELECT COUNT(*) FROM event_dedup WHERE channel_id = ? AND thread_ts = ?;",
+                (ch, ts_target),
+            ).fetchone()[0]
+            raw = conn.execute(
+                "SELECT COUNT(*) FROM event_dedup WHERE event_id IN (?, ?);", raw_ids
+            ).fetchone()[0]
+            assert scoped == 0
+            assert raw == 0
+            # Opaque SHA-256 tombstones exist with channel_id/thread_ts NULLed.
+            rows = conn.execute(
+                "SELECT event_id, channel_id, thread_ts FROM event_dedup WHERE event_id IN (?, ?);",
+                tombstone_ids,
+            ).fetchall()
+            assert len(rows) == 2
+            assert all(r["channel_id"] is None and r["thread_ts"] is None for r in rows)
+            # Sibling thread raw row is untouched.
+            sib = conn.execute(
+                "SELECT channel_id, thread_ts FROM event_dedup WHERE event_id = ?;",
+                (f"{ch}:{ts_sibling}",),
+            ).fetchone()
+            assert sib is not None and sib["channel_id"] == ch and sib["thread_ts"] == ts_sibling
+
+        # Replay protection remains active: tombstones still count as processed.
+        assert (ch, ts_target) in PROCESSED_EVENTS
+        assert (ch, "1700001417.1001") in PROCESSED_EVENTS
+        assert PROCESSED_EVENTS.claim_event((ch, ts_target), thread_ts=ts_target) is False
         assert (ch, ts_sibling) in PROCESSED_EVENTS
     finally:
         with get_db_transaction(immediate=True) as conn:
             conn.execute("DELETE FROM event_dedup WHERE channel_id = ?;", (ch,))
+            conn.execute("DELETE FROM event_dedup WHERE event_id IN (?, ?);", tombstone_ids)
         thread_state_manager.cleanup_thread(ch, ts_target)
         thread_state_manager.cleanup_thread(ch, ts_sibling)
 

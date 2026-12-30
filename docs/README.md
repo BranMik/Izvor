@@ -24,9 +24,9 @@ docs/
 │   ├── thread-state-memory.md             # 14 SQLite Tables, 3-Tier Memory & Data Retention
 │   └── spend-governance.md                # Pricing Service, Dual-Ledger Spend, /usage & Circuit Breakers
 ├── agents-and-skills/                     # Personas, Prompts & Tools
-│   ├── personas-catalog.md                # 16 Persona Roster, System Agents & Prompt Construction
+│   ├── personas-catalog.md                # 17 Persona Roster, System Agents & Prompt Construction
 │   ├── skills-framework.md                # Dynamic Skills Engine, Grant/Revoke & Injection
-│   ├── built-in-skills-reference.md       # Complete Manual of 27 Skills (4 Configurable + 23 Built-in)
+│   ├── built-in-skills-reference.md       # Complete Manual of 28 Skills (4 Configurable + 24 Built-in)
 │   └── mcp-and-tools.md                   # MCP Workspace Isolation, ToolPrincipal & Web Security
 ├── administration-and-security/           # Security, Operations & Governance
 │   ├── slack-app-home.md                  # App Home UI Configuration, Settings SSOT & Backups

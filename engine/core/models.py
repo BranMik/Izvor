@@ -47,6 +47,7 @@ class FileContext:
     truncated: bool = False
     authorized_agents: set[str] | None = None
     rel_path: str | None = None
+    screening_method: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -56,6 +57,7 @@ class FileContext:
             "truncated": self.truncated,
             "authorized_agents": sorted(self.authorized_agents) if self.authorized_agents is not None else None,
             "rel_path": self.rel_path,
+            "screening_method": self.screening_method,
         }
 
     @classmethod
@@ -69,6 +71,7 @@ class FileContext:
             truncated=data.get("truncated", False),
             authorized_agents=auth_set,
             rel_path=data.get("rel_path"),
+            screening_method=data.get("screening_method"),
         )
 
 

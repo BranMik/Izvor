@@ -1,5 +1,3 @@
-import asyncio
-from collections import OrderedDict
 import json
 import logging
 import re
@@ -11,11 +9,19 @@ from starlette.requests import ClientDisconnect
 
 from core.database import get_connection, get_db_transaction, run_db_write
 from core.slack_security import verify_slack_signature
+from core.thread_locks import (
+    _THREAD_INGRESS_LOCKS as _THREAD_INGRESS_LOCKS,
+    _THREAD_INGRESS_LOCKS_MAX as _THREAD_INGRESS_LOCKS_MAX,
+    get_thread_ingress_lock,
+    make_erased_event_tombstone_id,
+    reset_thread_ingress_locks as reset_thread_ingress_locks,
+)
 from core.slash_boundary import EXPLICIT_APP_MENTION_PATTERN
 from orchestration.agent_router import process_and_respond
 from orchestration.thread_state import thread_state_manager
-from pipeline.directive_parser import is_stop_command
+from pipeline.directive_parser import is_continue_command, is_stop_command
 from pipeline.entity_resolver import entity_resolver
+from services.slack import post_system_message
 from services.slack.views import safe_publish_home as _safe_publish_home
 
 logger = logging.getLogger("IzvorBackend.SlackEvents")
@@ -107,12 +113,21 @@ class EventDeduplicationCache:
             channel_id = event_id.split(":", 1)[0]
         cutoff = now - self.ttl_seconds
 
+        tombstone_id = make_erased_event_tombstone_id(event_id)
         try:
             with get_db_transaction(immediate=True) as conn:
                 conn.execute(
                     "DELETE FROM event_dedup WHERE event_id = ? AND received_at < ?",
                     (event_id, cutoff),
                 )
+                # DEEP-230 (T-2.6): an erased event's SHA-256 tombstone still counts as claimed,
+                # so Slack X-Slack-Retry-Num retries cannot replay a GDPR-erased prompt.
+                tombstone_row = conn.execute(
+                    "SELECT 1 FROM event_dedup WHERE event_id = ? AND received_at >= ?",
+                    (tombstone_id, cutoff),
+                ).fetchone()
+                if tombstone_row is not None:
+                    return False
                 cursor = conn.execute(
                     "INSERT OR IGNORE INTO event_dedup (event_id, received_at, channel_id, thread_ts) VALUES (?, ?, ?, ?)",
                     (event_id, float(now), channel_id, thread_ts),
@@ -134,22 +149,27 @@ class EventDeduplicationCache:
         """
         event_id = self._format_key(key)
         try:
-            return await run_db_write(lambda conn: self.claim_event(key, thread_ts=thread_ts))
+            claimed = await run_db_write(lambda conn: self.claim_event(key, thread_ts=thread_ts))
+            return claimed
         except Exception as e:  # noqa: BLE001
             self._handle_claim_db_error(event_id, e)
             return None
 
     def __contains__(self, key: Any) -> bool:
-        """DB-only membership check (DA-309: no in-memory fallback; errors read as not-present)."""
+        """DB-only membership check (DA-309: no in-memory fallback; errors read as not-present).
+
+        DEEP-230 (T-2.6): an erased event's SHA-256 tombstone also counts as present, so a
+        replayed Slack retry of a GDPR-erased event is still treated as a duplicate."""
         self._evict_expired()
         event_id = self._format_key(key)
+        tombstone_id = make_erased_event_tombstone_id(event_id)
         now = time.time()
         cutoff = now - self.ttl_seconds
         try:
             with get_connection() as conn:
                 cursor = conn.execute(
-                    "SELECT 1 FROM event_dedup WHERE event_id = ? AND received_at >= ?",
-                    (event_id, cutoff),
+                    "SELECT 1 FROM event_dedup WHERE event_id IN (?, ?) AND received_at >= ?",
+                    (event_id, tombstone_id, cutoff),
                 )
                 return cursor.fetchone() is not None
         except Exception as e:  # noqa: BLE001
@@ -237,32 +257,10 @@ PROCESSED_EVENTS: EventDeduplicationCache = EventDeduplicationCache(ttl_seconds=
 
 # DA1-12 (DEEP-218): bounded per-thread ingress locks serialize stop/normal dispatch per
 # (channel_id, thread_ts) so a concurrent message can never erase a /stop or interleave
-# interrupt -> dispatch ordering. Evicts only unlocked oldest entries at the 2048 cap.
-_THREAD_INGRESS_LOCKS: OrderedDict[tuple[str, str], asyncio.Lock] = OrderedDict()
-_THREAD_INGRESS_LOCKS_MAX = 2048
-
-
-def _get_thread_ingress_lock(channel_id: str, thread_ts: str) -> asyncio.Lock:
-    key = (channel_id, thread_ts)
-    lock = _THREAD_INGRESS_LOCKS.get(key)
-    if lock is not None:
-        _THREAD_INGRESS_LOCKS.move_to_end(key)
-        return lock
-    while len(_THREAD_INGRESS_LOCKS) >= _THREAD_INGRESS_LOCKS_MAX:
-        # Prefer evicting the oldest UNLOCKED entry; only if every entry is currently held,
-        # fall back to the oldest overall (the holder still finishes safely because the lock
-        # object itself remains alive even after registry eviction).
-        oldest_unlocked = next((k for k, lk in _THREAD_INGRESS_LOCKS.items() if not lk.locked()), None)
-        evict_key = oldest_unlocked if oldest_unlocked is not None else next(iter(_THREAD_INGRESS_LOCKS))
-        _THREAD_INGRESS_LOCKS.pop(evict_key, None)
-    lock = asyncio.Lock()
-    _THREAD_INGRESS_LOCKS[key] = lock
-    return lock
-
-
-def reset_thread_ingress_locks() -> None:
-    """Clears the per-thread ingress lock registry for test isolation."""
-    _THREAD_INGRESS_LOCKS.clear()
+# interrupt -> dispatch ordering. DEEP-230 (T-2.6): the registry lives in L1
+# core.thread_locks (single source of truth); the names above are re-exported here for
+# existing callers/tests. Plan 299 (T-2.4): the legacy private alias for the ingress lock
+# getter is removed — all call sites use get_thread_ingress_lock directly.
 
 def is_explicit_app_mention(raw_text: str, bot_user_id: str | None = None) -> bool:
     """
@@ -408,7 +406,7 @@ async def handle_slack_events(request: Request, background_tasks: BackgroundTask
 
                 # DA1-12 (DEEP-218): serialize the whole stop/normal dispatch block per thread so a
                 # concurrent M1 + /stop race can never erase the stop or reorder interrupt/dispatch.
-                async with _get_thread_ingress_lock(channel_id, thread_ts):
+                async with get_thread_ingress_lock(channel_id, thread_ts):
                     # Check if the user message is a stop command (highest-precedence immediate stop)
                     if is_stop_command(raw_text):
                         claimed = await PROCESSED_EVENTS.claim_event_async(event_key, thread_ts=thread_ts)
@@ -467,6 +465,26 @@ async def handle_slack_events(request: Request, background_tasks: BackgroundTask
                                 content=json.dumps({"ok": True, "ignored": "stale_event"}),
                                 media_type="application/json",
                             )
+
+                    # Plan 293: a /continue or /resume arriving while a discussion is already
+                    # running must NOT interrupt it — acknowledge and return 200.
+                    if (
+                        is_continue_command(raw_text)
+                        and thread_state_manager.is_discussion_active(channel_id, thread_ts)
+                        and not thread_state_manager.is_stopped(channel_id, thread_ts)
+                    ):
+                        logger.info(
+                            f"[WEBHOOK] /continue or /resume received while discussion already active in {channel_id}:{thread_ts}; not interrupting."
+                        )
+                        if event_ts is not None:
+                            await thread_state_manager.record_user_event_ts_if_newer_async(channel_id, thread_ts, event_ts)
+                        background_tasks.add_task(
+                            post_system_message,
+                            channel_id=channel_id,
+                            thread_ts=thread_ts,
+                            text="ℹ️ *Discussion Already Active*: This thread is currently running and does not need to be resumed.",
+                        )
+                        return Response(status_code=200)
 
                     if thread_state_manager.is_discussion_active(channel_id, thread_ts):
                         logger.info(

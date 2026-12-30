@@ -193,6 +193,7 @@ class TurnCheckpoint:
     my_generation: int | None = None
     initiator_user_id: str | None = None
     intermediate_msg_ts: str | None = None
+    isolated_branch: bool = False  # DEEP-224 (schema v18): scatter-gather branch checkpoint
     created_at: float = field(default_factory=time.time)
     expires_at: float = field(default_factory=lambda: time.time() + 86400.0)
 
@@ -209,6 +210,7 @@ class TurnCheckpoint:
             "my_generation": self.my_generation,
             "initiator_user_id": self.initiator_user_id,
             "intermediate_msg_ts": self.intermediate_msg_ts,
+            "isolated_branch": self.isolated_branch,
             "messages": self.messages,
             "pending_tool_call": self.pending_tool_call,
             "active_tools": self.active_tools,

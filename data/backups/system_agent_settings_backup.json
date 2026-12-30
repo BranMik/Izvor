@@ -42,7 +42,7 @@
     },
     "PricingAgent": {
       "username": "PricingAgent",
-      "model": "gemini/gemini-4-hydrogen",
+      "model": "gemini/gemini-helium",
       "displayname": "Pricing Agent",
       "icon_url": "avatars/image_98.png",
       "is_short_output": true,
@@ -50,7 +50,7 @@
     }
   },
   "orchestrator": {
-    "fast_model": "gemini/gemini-4-hydrogen",
+    "fast_model": "gemini/gemini-helium",
     "reasoning_model": "mistral/mistral-large-latest",
     "username": "Orchestrator",
     "displayname": "Orchestrator",

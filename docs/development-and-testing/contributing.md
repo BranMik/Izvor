@@ -40,10 +40,10 @@ If a requested solution represents poor engineering practice, an architectural a
 To introduce or customize a debate panel persona:
 1. **System Prompt**: Add a dedicated markdown prompt file in [`config/personas/`](file:///config/personas) (e.g., `config/personas/agent-10018.md`) matching the agent key.
 2. **Avatar Image**: Place the avatar PNG in [`config/avatars/`](file:///config/avatars).
-3. **Roster Registration**: Register the agent entry in [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json) under `"agents"` (and optionally add its ID to `"enabled_agents"`):
+3. **Roster Registration**: Register the agent entry in `config/settings/agent_settings_custom.json` under `"agents"` (enabled by default unless overridden in `data/state/agent_state.json` `"agent_enabled_overrides"`):
    - `username`: Canonical identifier (e.g. `DataScientist`).
    - `displayname`: Formatted title (e.g. `Data Scientist`).
-   - `model`: Default LLM router string (e.g. `gemini/gemini-3.8-flash`).
+   - `model`: Default LLM router string (e.g. `gemini/gemini-helium`).
    - `icon_url`: Relative avatar path (e.g. `avatars/image_18.png`).
    - `is_short_output`: Boolean controlling concise output mode (`false` or `true`).
    - `skills`: Initial tool permissions (e.g. `["knowledge_base_rag", "web_research"]`).
@@ -85,17 +85,21 @@ To implement a new skill:
   ```
   which runs the individual gates:
   - `cmd /c .venv\Scripts\python.exe -m ruff check .` (also enforced automatically in [`test_code_hygiene.py`](file:///tests/unit/test_code_hygiene.py))
-  - `cmd /c .venv\Scripts\python.exe -m mypy engine/core engine/orchestration/protocols.py` (strict typing on Tier 1 core & protocols)
+  - `cmd /c .venv\Scripts\python.exe -m mypy engine` (full-engine type checking with top-level `strict = true`; the only `follow_imports = "skip"` override covers `litellm`)
   - `cmd /c .venv\Scripts\python.exe -m pip_audit` and `cmd /c uv lock --check`
-  - `cmd /c .venv\Scripts\python.exe -u -m pytest -n auto --dist loadscope` (adhering to fail-closed LLM/Slack test guards and `@pytest.mark.presidio` scoping for real spaCy/Presidio NER tests)
+  - `cmd /c .venv\Scripts\python.exe -u -m pytest -n <workers> --dist loadscope` (adhering to fail-closed LLM/Slack test guards and `@pytest.mark.presidio` scoping for real spaCy/Presidio NER tests)
+
+**Memory-Aware pytest-xdist Worker Sizing:** the `test` stage does not unconditionally use `-n auto`. [`scripts/ci_checks.py`](file:///scripts/ci_checks.py) (`resolve_pytest_workers()`) sizes the `-n` value from Linux `/proc/meminfo` so memory-constrained hosts (e.g. a 3.7 GiB WSL2 VM) do not spawn enough xdist workers to trip the OOM killer while loading spaCy/Presidio/LanceDB/pyarrow simultaneously: **<6 GiB → `-n 2`**, **6–10 GiB → `-n 4`**, **≥10 GiB or non-Linux (MemTotal unavailable) → `-n auto`**. Override the sizing explicitly with `cmd /c .venv\Scripts\python.exe scripts/ci_checks.py --stage all --pytest-workers <N|auto>` (or the `IZVOR_PYTEST_WORKERS` environment variable), and skip the optional dependency audit with `--skip-audit` (same as `SKIP_PIP_AUDIT=1`). The same memory-aware sizing applies inside the clean-Linux pre-push hook below — override it per push with `IZVOR_PYTEST_WORKERS=<N|auto> git push`.
+
+**CI Diagnostics:** [`scripts/ci_checks.py`](file:///scripts/ci_checks.py) prints the active Python version banner before running any stage and, when a step fails, replays the last 80 lines of that step's output to `stderr` — so IDE Git Sync surfaces failing pytest tracebacks even when the hook's stdout is hidden.
 
 ---
 
 ## 🪝 Clean-Linux Pre-Push Hook (Local CI Parity)
 
-The tracked hook [`.githooks/pre-push`](file:///.githooks/pre-push) runs the exact same stages (`scripts/ci_checks.py --stage all`) on every pushed commit inside a hermetic **clean Linux checkout** of that commit (`git archive --format=tar` piped into a fresh disk-backed `$HOME/.cache/izvor-prepush/run-XXXXXX/work` dir with `TMPDIR` scoped to `.../tmp`): on Windows it goes through WSL2 (`wsl.exe -d "${IZVOR_WSL_DISTRO:-Ubuntu}"`, failing closed if WSL2/Ubuntu is missing — it never falls back to the dirty Windows working tree), and on native Linux/macOS it runs directly. This matches the `ubuntu-latest` environment of [`.github/workflows/ci.yml`](file:///.github/workflows/ci.yml) exactly: 100% of tracked files in the pushed commit, 0% git-ignored state files, `.env`, or uncommitted edits.
+The tracked hook [`.githooks/pre-push`](file:///.githooks/pre-push) runs the exact same stages (`scripts/ci_checks.py --stage all`) on every pushed **branch** commit (`refs/heads/*`) inside a hermetic **clean Linux checkout** of that commit (`git archive --format=tar` piped into a fresh disk-backed `$HOME/.cache/izvor-prepush/run-XXXXXX/work` dir with `TMPDIR` scoped to `.../tmp`): on Windows it goes through WSL2 (`wsl.exe -d "${IZVOR_WSL_DISTRO:-Ubuntu}"`, failing closed if WSL2/Ubuntu is missing — it never falls back to the dirty Windows working tree), and on native Linux/macOS it runs directly. This matches the `ubuntu-latest` environment of [`.github/workflows/ci.yml`](file:///.github/workflows/ci.yml) exactly: 100% of tracked files in the pushed commit, 0% git-ignored state files, `.env`, or uncommitted edits. **Tag refs (`refs/tags/*`) are skipped** (matched on the remote ref, so a tag pushed onto a remote branch still runs CI) for exact parity with `.github/workflows/ci.yml`, which never triggers on tag pushes — this lets `push.followTags = true` and `git push --tags` work cleanly without re-running today's CI suite on historical tag trees.
 
-Direct pushes to `main` are rejected **fail-fast** by [`.githooks/pre-push`](file:///.githooks/pre-push) — before any WSL2/Linux CI dispatch — covering `git push origin main`, `dev:main` refspecs, and remote `main` deletions. Direct local commits on `main` are blocked by the tracked [`.githooks/pre-commit`](file:///.githooks/pre-commit) hook, so all changes flow through `dev` (or feature branches) and Pull Requests targeting `main`.
+Direct pushes to `main` are rejected **fail-fast** by [`.githooks/pre-push`](file:///.githooks/pre-push) — before any tag-skip handling or WSL2/Linux CI dispatch — covering `git push origin main`, `dev:main` refspecs, tag-to-`main` pushes (e.g. `refs/tags/vX.Y.Z:refs/heads/main`), and remote `main` deletions. Direct local commits on `main` are blocked by the tracked [`.githooks/pre-commit`](file:///.githooks/pre-commit) hook, so all changes flow through `dev` (or feature branches) and Pull Requests targeting `main`.
 
 Activate the hooks once per clone:
 
@@ -106,3 +110,4 @@ git config --local core.hooksPath .githooks
 - Bypass the pre-push hook once: `git push --no-verify`
 - Bypass the pre-commit hook once: `git commit --no-verify`
 - Skip the dependency audit: `SKIP_PIP_AUDIT=1 git push`
+- Override pytest-xdist worker sizing: `IZVOR_PYTEST_WORKERS=<N|auto> git push` (default: memory-aware sizing)

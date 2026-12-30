@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Protocol, cast, runtime_checkable
+from typing import Any, Awaitable, Callable, Protocol, cast, runtime_checkable
 
 from core.registry import get_default_workspace_adapter_factory, get_skill_registry
 
@@ -256,8 +256,10 @@ class PipelineDeps:
     max_tool_iterations: int | None = None
     timeout_secs: float | None = None
     intermediate_delay_secs: float | None = None
+    intermediate_post_settle_timeout_secs: float | None = None
     skill_registry: Any = None
     spend_governance: Any = None
+    language_detector_fn: Callable[..., Awaitable[str]] | None = None
 
 
 def resolve_pipeline_deps(
@@ -367,6 +369,9 @@ def resolve_pipeline_deps(
         _get("TOOL_INTERMEDIATE_UPDATE_DELAY_SECONDS"),
         _get("intermediate_delay_seconds"),
     )
+    intermediate_post_settle_timeout_s = _first_not_none(
+        _get("intermediate_post_settle_timeout_secs"),
+    )
 
     skill_reg = _get("skill_registry")
     if skill_reg is None:
@@ -383,6 +388,8 @@ def resolve_pipeline_deps(
         from pipeline.spend_governance import spend_governance as default_spend_governance
 
         spend_gov = default_spend_governance
+
+    language_detector_fn = _get("language_detector_fn")
 
     return PipelineDeps(
         llm_executor=llm_executor,
@@ -405,8 +412,10 @@ def resolve_pipeline_deps(
         max_tool_iterations=max_tool_iters,
         timeout_secs=timeout_s,
         intermediate_delay_secs=intermediate_delay_s,
+        intermediate_post_settle_timeout_secs=intermediate_post_settle_timeout_s,
         skill_registry=skill_reg,
         spend_governance=spend_gov,
+        language_detector_fn=language_detector_fn,
     )
 
 

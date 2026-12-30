@@ -1,6 +1,6 @@
 # Izvor Slack Hub — End-to-End Behavioural Test Suite
 
-A comprehensive testing guide with **44 behavioural test scenarios** (`TC-01`–`TC-44`) validating agent personas, skills, directives, RBAC governance, InternalRevisor verification, Challenger/Arbitrator convergence, MCP tool integration, HITL checkpoints, and interactive Slack workflows.
+A comprehensive testing guide with **45 behavioural test scenarios** (`TC-01`–`TC-45`) validating agent personas, skills, directives, RBAC governance, InternalRevisor verification, Challenger/Arbitrator convergence, MCP tool integration, HITL checkpoints, resumable `/stop` -> `/continue`, and interactive Slack workflows.
 **This entire test matrix runs automatically via `tests/e2e/`.**
 
 ---
@@ -72,11 +72,12 @@ cmd /c .venv\Scripts\python.exe -u -m tests.e2e.runner --live-slack --channel C0
 | **TC-42** | Topology & Skills | Scatter-Gather (>5 Agents) Two-Wave Parallel Skill Priority + Gather | 7-agent `scatter_gather`: authorized Wave 1 parallel, unauthorized Wave 2 parallel, anchored Gather closer |
 | **TC-43** | Topology & Skills | Pure-Skill Routing Filter Preserving Authorized Sandwich Order | 6-agent `sandwich` pure-skill task: `Skill Routing Filter` notice + authorized-only start -> middle -> end order |
 | **TC-44** | Topology & Skills | Sandwich (>5 Agents) Unique End-Chain Skill Fallback | 6-agent `sandwich` with sole `document_reader` in `end_chain`: closer promoted to Turn 1, never repeated |
+| **TC-45** | Concurrency & Lifecycle | Resumable `/stop` -> `/continue` Without Duplicating Finished Speakers | Mid-discussion `/stop` (polled at 0.02s until one speaker has posted and at least one is still queued, while the next turn is slowed via `simulated_turn_delay_seconds` so the stop deterministically interrupts the active discussion) persists a resumable stop snapshot; `/continue` posts the `Resuming Discussion` notice, resumes the snapshot's first speaker, and finishes the remaining speakers with zero duplicate speakers |
 
 ---
 
 ## 🧪 Notes on Execution & Isolation
 - Under `pytest`, [`tests/conftest.py`](file:///tests/conftest.py) and [`tests/e2e/conftest.py`](file:///tests/e2e/conftest.py) isolate SQLite (`db_manager`), settings managers, audit logs, and `local_tools` (`agents_resources/`) inside temporary directories.
 - Under standalone CLI (`python -m tests.e2e.runner`), `_standalone_cli_isolation()` provides equivalent temporary isolation automatically.
-- **Guardrail isolation (`DAR-14`)**: tests and e2e runs pre-seed the isolated LanceDB `guardrail_signatures` table with a 1-row orthogonal sentinel signature and install deterministic unit-norm mock embeddings via [`tests/e2e/guardrail_stub.py`](file:///tests/e2e/guardrail_stub.py). This keeps **both** heuristic and semantic guardrail layers genuinely active while producing zero false-positive `GUARDRAIL_DEGRADED_OPEN` alerts on benign prompts (see [`tests/integration/test_guardrail_semantic_e2e.py`](file:///tests/integration/test_guardrail_semantic_e2e.py) and [`tests/e2e/test_guardrail_stub.py`](file:///tests/e2e/test_guardrail_stub.py)).
+- **Guardrail isolation (`DAR-14`)**: unit/integration tests and `--mock` E2E runs pre-seed the isolated LanceDB `guardrail_signatures` table with a 1-row orthogonal sentinel signature and install deterministic unit-norm mock embeddings via [`tests/e2e/guardrail_stub.py`](file:///tests/e2e/guardrail_stub.py). This keeps **both** heuristic and semantic guardrail layers genuinely active while producing zero false-positive `GUARDRAIL_DEGRADED_OPEN` alerts on benign prompts. Live (non-mock) E2E runs instead use the real embedding service and copy the real `guardrail_signatures.lance` table into the isolated environment, so live scenarios exercise real semantic guardrails (see [`tests/integration/test_guardrail_semantic_e2e.py`](file:///tests/integration/test_guardrail_semantic_e2e.py) and [`tests/e2e/test_guardrail_stub.py`](file:///tests/e2e/test_guardrail_stub.py)).
 - Admin-only directives (`/grant_skill`, `/grant_skill_for_all`, `/revoke_skill_for_all`, `/revoke_constraint`) execute under configured test admin `U_ADMIN_TESTER`, while standard user `U_USER_TESTER` verifies fail-closed RBAC rejection (`TC-28`).

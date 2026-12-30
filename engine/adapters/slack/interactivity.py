@@ -386,7 +386,9 @@ async def handle_slack_interactivity(request: Request, background_tasks: Backgro
         try:
             form_data = await request.form()
             if "payload" in form_data:
-                payload = json.loads(form_data["payload"])
+                form_payload = form_data["payload"]
+                if isinstance(form_payload, str):
+                    payload = json.loads(form_payload)
         except (json.JSONDecodeError, ValueError, KeyError, UnicodeDecodeError, AttributeError, TypeError) as e:
             logger.debug(f"[INTERACTIVITY] form-data extraction failed: {e}")
 

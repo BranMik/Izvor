@@ -17,11 +17,13 @@ This guide covers installing, configuring, and running **Izvor** locally or in p
   - [3. Runtime & Slack UI State (`data/`) — *Managed Automatically at Runtime*](#3-runtime--slack-ui-state-data--managed-automatically-at-runtime)
   - [System Settings (`config/settings/system_settings.json`)](#system-settings-configsettingssystem_settingsjson)
 - [Running the Application](#running-the-application)
+  - [One-Command Startup (Server + Cloudflare Tunnel)](#one-command-startup-server--cloudflare-tunnel)
   - [Development Mode](#development-mode)
   - [Windows Proactor Loop Notice](#windows-proactor-loop-notice)
   - [Health Check Verification](#health-check-verification)
 - [Public Ingress & Cloudflare Tunnel Setup](#public-ingress--cloudflare-tunnel-setup)
   - [Option A: Cloudflare Tunnel — Persistent Named Domain (Recommended)](#option-a-cloudflare-tunnel--persistent-named-domain-recommended)
+  - [Option A1: Cloudflare Zero Trust Dashboard — Remotely-Managed Token Tunnel](#option-a1-cloudflare-zero-trust-dashboard--remotely-managed-token-tunnel)
   - [Option B: Cloudflare Quick Tunnel (Zero-Account Local Testing)](#option-b-cloudflare-quick-tunnel-zero-account-local-testing)
   - [Option C: `ngrok`](#option-c-ngrok)
 
@@ -87,7 +89,7 @@ Izvor utilizes:
 - `mcp` for external Model Context Protocol (`stdio` / `sse` / `streamable_http`) client integration.
 - `httpx`, `httpcore`, `ddgs`, `beautifulsoup4`, and `pypdf` for SSRF-guarded web research and document parsing.
 - `pydantic` and `pyyaml` for domain models, configuration validation, and `SKILL.md` frontmatter parsing.
-- Standard-library `sqlite3` (`WAL` mode) for zero-infrastructure ACID state persistence, plus `ruff`, `mypy`, `pytest-xdist`, and `pip-audit` (`[dependency-groups].dev` in [`pyproject.toml`](file:///pyproject.toml) and [`uv.lock`](file:///uv.lock)) for linting, strict core/protocol type checking, parallel tests, and dependency vulnerability auditing.
+- Standard-library `sqlite3` (`WAL` mode) for zero-infrastructure ACID state persistence, plus `ruff`, `mypy`, `pytest-xdist`, and `pip-audit` (`[dependency-groups].dev` in [`pyproject.toml`](file:///pyproject.toml) and [`uv.lock`](file:///uv.lock)) for linting, full-engine type checking (top-level `strict = true` across the whole engine, with `follow_imports = "skip"` limited to `litellm`), parallel tests, and dependency vulnerability auditing.
 
 ---
 
@@ -115,6 +117,8 @@ Refer to [`core/config.py`](file:///engine/core/config.py) and [`core/paths.py`]
 | `AUDIT_HMAC_ACTIVE_KEY_ID` | Optional | `""` | Active key identifier in `AUDIT_HMAC_KEYS_JSON` used for newly written audit records (falls back to `SystemSettings.audit_hmac_key_id`). |
 | `ENVIRONMENT` | No | `development` | Runtime environment (aliases: `IZVOR_ENV`, `APP_ENV`). When `production`, `/docs`, `/redoc`, and `/openapi.json` require Admin Basic Auth and startup fails fast if `AUDIT_HMAC_SECRET`/`AUDIT_HMAC_KEYS_JSON` is missing. |
 | `PORT` | No | `8000` | HTTP port on which FastAPI listens. |
+| `CLOUDFLARE_TUNNEL_TOKEN` | Optional | `""` | Token for a Cloudflare Zero Trust Dashboard (remotely-managed) tunnel, read by [`scripts/start_server.py`](file:///scripts/start_server.py) and passed to `cloudflared` via the `TUNNEL_TOKEN` environment variable (never on the CLI). When set, the one-command startup scripts launch this tunnel automatically. |
+| `CLOUDFLARE_TUNNEL_NAME` | Optional | `""` | Name of a CLI-created named tunnel (e.g. `izvor-hub`), used by the one-command startup scripts when `CLOUDFLARE_TUNNEL_TOKEN` is unset. When both are unset, the scripts launch an ephemeral Quick Tunnel. |
 | `BASE_AVATAR_URL` | Recommended | `https://izvor.local/` | Public HTTPS URL of this deployment so Slack servers can fetch custom persona avatars at `/avatars/*`. |
 | `TOOLS_WORKSPACE_DIR` | No | `.` | Workspace root directory (`IZVOR_WORKSPACE_DIR` also supported); agent document tools remain sandboxed to `agents_resources/`. |
 | `IZVOR_DB_PATH` | No | `data/izvor.db` | Path to persistent SQLite WAL state database (part of the `IZVOR_*` path overrides in [`core/paths.py`](file:///engine/core/paths.py)). |
@@ -124,7 +128,7 @@ Refer to [`core/config.py`](file:///engine/core/config.py) and [`core/paths.py`]
 | `TRUSTED_IP_HEADER` | No | `x-forwarded-for` | Single header to read when proxy headers are trusted; allowed values: `x-forwarded-for`, `cf-connecting-ip`, `x-real-ip`. Cloudflare Tunnel operators should set `cf-connecting-ip`. |
 | `IZVOR_STARTUP_WARNINGS_FILE` | No | `data/startup_warnings.md` | Path to the persistent date-grouped Markdown log of startup configuration warnings. |
 | `WEB_CONCURRENCY` | No | `1` | Must remain `1`; Izvor coordinates in-memory `asyncio.Task` cancellation and thread state within a single worker process. |
-| `THREAD_STATE_TTL_SECONDS` | No | `3600.0` | Idle TTL in seconds before inactive in-memory thread state is evicted (`MAX_TRACKED_THREADS` defaults to `500`). |
+| `THREAD_STATE_TTL_SECONDS` | No | `3600.0` | Idle TTL in seconds before inactive **in-memory** thread tracking/evidence entries are evicted (RAM-only; SQLite thread state persists until multi-day retention) (`MAX_TRACKED_THREADS` defaults to `500`). |
 | `USAGE_CHANNEL_NAME` | No | `izvor-usage` | Default Slack channel name (`USAGE_CHANNEL_ID` optional) for posting thread token/cost summaries. |
 | `IZVOR_TIMEZONE` | No | `Europe/Zagreb` | IANA timezone governing calendar day, week, and month boundaries for `daily_budget_usd` and `/usage`. |
 
@@ -147,10 +151,10 @@ All domain-specific customization lives inside `config/`:
 - **Avatars & RAG Knowledge ([`config/avatars/`](file:///config/avatars), [`config/rag_knowledge/`](file:///config/rag_knowledge))**: Drop custom avatar PNGs into `config/avatars/` and domain markdown/text/PDF documents into `config/rag_knowledge/shared/` or `config/rag_knowledge/<agent_id>/`.
 
 ### 2. Core Engine & Built-ins (`engine/`) — *Do Not Modify During Configuration*
-The `engine/` directory contains the core Python runtime (**155 modules** across **11 packages**, including `engine/config_store/` and `engine/api/`) and immutable system definitions. Avoid modifying files in `engine/` unless performing a deliberate architectural refactoring:
+The `engine/` directory contains the core Python runtime (**167 modules** across **11 packages**, including `engine/config_store/` and `engine/api/`) and immutable system definitions. Avoid modifying files in `engine/` unless performing a deliberate architectural refactoring:
 - **System Agents & Orchestrator ([`engine/settings/system_agent_settings.json`](file:///engine/settings/system_agent_settings.json))**: Read-only engine configuration for the `orchestrator` (`fast_model`, `reasoning_model`) and the **5 built-in `system_agents`** (`InternalRevisor`, `Challenger`, `Arbitrator`, `DiscussionScribe`, and `PricingAgent`), backed up to [`data/backups/system_agent_settings_backup.json`](file:///data/backups/system_agent_settings_backup.json) for emergency failover.
 - **Built-in System Prompts ([`engine/prompts/system_agents/`](file:///engine/prompts/system_agents) & [`engine/prompts/shared/`](file:///engine/prompts/shared))**: Core prompt assembly rules, nomination syntax, and system prompt templates (`Arbitrator.md`, `Challenger.md`, `Discussion_Scribe_Live.md`, `Discussion_Scribe_Conclusion.md`, `InternalRevisor.md`, `Intent_Extractor.md`, `Language_Detector.md`, `Pricing_Agent.md`).
-- **Built-in Control & Modifier Skills ([`engine/skills/builtin/`](file:///engine/skills/builtin))**: **23 built-in** orchestration and directive skills (`control_plane`, `create_workflow_fixed`, `first`, `forget_thread`, `grant_skill`, `grant_skill_for_all`, `include_agents`, `exclude_agents`, `list_agents`, `list_skills`, `list_workflows`, `max_words`, `min_words`, `open_debate`, `revoke_constraint`, `revoke_skill_for_all`, `rounds`, `scribe_max_words`, `scribe_min_words`, `select_workflow`, `stop_discussion`, `thread_history`, `usage_summary`).
+- **Built-in Control & Modifier Skills ([`engine/skills/builtin/`](file:///engine/skills/builtin))**: **24 built-in** orchestration and directive skills (`control_plane`, `continue_discussion`, `create_workflow_fixed`, `first`, `forget_thread`, `grant_skill`, `grant_skill_for_all`, `include_agents`, `exclude_agents`, `list_agents`, `list_skills`, `list_workflows`, `max_words`, `min_words`, `open_debate`, `revoke_constraint`, `revoke_skill_for_all`, `rounds`, `scribe_max_words`, `scribe_min_words`, `select_workflow`, `stop_discussion`, `thread_history`, `usage_summary`).
 - **Seed Workflows ([`engine/workflows/`](file:///engine/workflows))**: Protected system default workflow presets (`default_review_flow.json`, `default_sandwich.json`, `parallel_dialectic_flow.json`).
 
 ### 3. Runtime & Slack UI State (`data/`) — *Managed Automatically at Runtime*
@@ -167,16 +171,16 @@ System operational parameters, security guardrails, and timeouts are managed by 
 
 | Setting Key | Shipped Value (`system_settings.json`) | Description |
 |---|---|---|
-| `default_fast_model` | `"gemini/gemini-3.8-flash"` | System-level fallback model for fast routing/parsing tasks. |
+| `default_fast_model` | `"gemini/gemini-helium"` | System-level fallback model for fast routing/parsing tasks. |
 | `default_reasoning_model` | `"mistral/mistral-large-latest"` | System-level fallback model for deep deliberation and Stage 2 revisor confirmation. |
 | `log_level` | `"INFO"` | Application log level (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
-| `strict_privacy_mode_enabled` | `true` | Enforces two-way Presidio + regex PII masking on outbound LLM prompts **and gates inbound MCP result PII masking** (when `false`, inbound MCP results still get unconditional secret scanning but are not irreversibly masked with `<PERSON_0>`-style placeholders). |
+| `strict_privacy_mode_enabled` | `true` | Enforces two-way Presidio + regex PII masking on outbound LLM prompts **and gates inbound MCP result PII masking** (when `false`, inbound MCP results still get unconditional secret scanning but are not irreversibly masked with `<PERSON_0>`-style placeholders). When `false`, outbound MCP arguments also restrict scrubbing to deterministic secrets via `PIIMasker.mask_secrets_only()` with a call-local mapping (never seeded from or propagated back to the turn's `token_mapping`), and `TurnFinalizer` skips unmasking placeholders back to plaintext. |
 | `pii_ner_models` | `["en_core_web_md"]` | Configurable list of installed spaCy NER models validated via `spacy.util.is_package()` for multilingual Presidio detection. **If changed, you must also update the spaCy model dependency in [`pyproject.toml`](file:///pyproject.toml) (and [`requirements.txt`](file:///requirements.txt)) and install the model.** |
 | `internal_revisor_enabled` | `true` | Enables Two-Stage `InternalRevisor` post-turn hallucination/contradiction verification. |
 | `shared_evidence_max_chars` | `40000` | Maximum character budget for `<shared_round_evidence>` and `<retrieved_evidence>` blocks. |
 | `debate_turn_pacing_seconds` | `3.0` | Delay between consecutive agent turns to prevent flooding. |
 | `tool_call_loop_timeout_seconds` | `60.0` | Maximum wall-clock execution time for iterative tool calling loops and bounded final tool-free synthesis. |
-| `slack_post_pause_seconds` | `2.0` | Brief pause before posting to Slack to allow human visual parsing. |
+| `slack_post_pause_seconds` | `2.0` | Brief pause after posting to Slack (before advancing to the next turn / post-turn processing) to allow human visual parsing. |
 | `max_file_size_mb` | `50.0` | Maximum allowable file size (MB) for uploads and workspace document reading. |
 | `max_write_bytes` | `1048576` | Hard ceiling in bytes (1 MB) for individual `write_document` workspace writes. |
 | `guardrail_fail_mode` | `"open"` | Prompt-injection guardrail error fallback mode (`"open"` allows turn with warning, `"closed"` blocks execution and logs `GUARDRAIL_FAIL_CLOSED_BLOCKED`). With `"closed"`, indirect screening of untrusted tool output (`screen_untrusted_tool_output`) also fails closed: content is replaced by a `[CONTENT BLOCKED: ...]` placeholder and never reaches the LLM. |
@@ -214,7 +218,7 @@ System operational parameters, security guardrails, and timeouts are managed by 
 | `retention_traces_days` | `30` | Retention window in days before `turn_traces` telemetry spans are deleted. |
 | `retention_event_dedup_days` | `1` | Retention window in days before `event_dedup` rows are purged. |
 | `retention_expired_grace_days` | `7` | Grace window in days past expiration before `hitl_approvals` and `thread_skills` rows are deleted. |
-| `retention_thread_sessions_days` | `90` | Retention window in days before inactive `thread_sessions` (and linked context/usage/notes rows) are purged (`0` disables). |
+| `retention_thread_sessions_days` | `90` | Retention window in days before aged `thread_sessions` — including abandoned `'active'` rows with no live in-process task (since v0.14.0, excluding live in-process tasks, paused threads, unexpired checkpoints, and pending HITL) — and linked `thread_context`, `thread_usage_meta`, `thread_notes_state`, `thread_retry_state`, `thread_generations` rows are purged (`0` disables). |
 | `retention_spend_ledger_days` | `0` | Opt-in retention window in days before `spend_ledger` and `test_spend_ledger` rows are deleted (`0` = disabled by default). |
 | `retention_downloads_hours` | `24` | TTL in hours before cached Slack attachments in `data/downloads/` are evicted (`0` disables). |
 | `retention_flat_histories_days` | `0` | Opt-in retention window in days before `data/flat-histories/` and `data/thread_notes/` Markdown archives are deleted (`0` = disabled by default). |
@@ -258,6 +262,25 @@ System operational parameters, security guardrails, and timeouts are managed by 
 
 ## Running the Application
 
+### One-Command Startup (Server + Cloudflare Tunnel)
+
+The tracked startup scripts launch Uvicorn and a Cloudflare tunnel together with zero edits to tracked files — all configuration comes from your gitignored `.env`:
+
+- Windows: [`scripts/start_server.bat`](file:///scripts/start_server.bat)
+- Linux / macOS: [`scripts/start_server.sh`](file:///scripts/start_server.sh)
+- Shared supervisor (stdlib-only Python): [`scripts/start_server.py`](file:///scripts/start_server.py)
+
+```bash
+# Windows
+scripts\start_server.bat
+# Linux / macOS
+./scripts/start_server.sh
+```
+
+Both wrappers auto-detect the repo root, use the `.venv` Python, and read `PORT` plus either `CLOUDFLARE_TUNNEL_TOKEN` or `CLOUDFLARE_TUNNEL_NAME` from `.env` (process environment variables take precedence over `.env`). Tunnel selection: `CLOUDFLARE_TUNNEL_TOKEN` set → remotely-managed token tunnel (token passed via `TUNNEL_TOKEN` env var, never on the CLI); else `CLOUDFLARE_TUNNEL_NAME` set → named tunnel; else → ephemeral Quick Tunnel. `--reload` is disabled automatically when `ENVIRONMENT=production` (aliases `IZVOR_ENV`/`APP_ENV`), and on exit only the `cloudflared` process the script spawned is stopped.
+
+Useful flags: `--no-tunnel` (start Uvicorn only), `--no-reload` / `--reload` (override auto-reload), `--port <int>`, `--host <addr>` (default: 127.0.0.1), `--env-file <path>`.
+
 ### Development Mode
 
 Run the server with Uvicorn:
@@ -268,7 +291,7 @@ uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 
 ### Windows Proactor Loop Notice
 
-On Windows platforms, Python's Proactor event loop can occasionally stall when no incoming HTTP sockets are active. Izvor automatically starts a background heartbeat coroutine [`keep_loop_alive`](file:///main.py#L73-L79) to keep the loop responsive without measurable CPU overhead.
+On Windows platforms, Python's Proactor event loop can occasionally stall when no incoming HTTP sockets are active. Izvor automatically starts a background heartbeat coroutine [`keep_loop_alive`](file:///main.py#L83-L90) to keep the loop responsive without measurable CPU overhead.
 
 ### Health Check Verification
 
@@ -323,6 +346,16 @@ If you manage a domain on Cloudflare, a named tunnel gives you a stable public h
    ```bash
    cloudflared tunnel run izvor-hub
    ```
+
+### Option A1: Cloudflare Zero Trust Dashboard — Remotely-Managed Token Tunnel
+If you prefer managing the tunnel from the Cloudflare dashboard instead of local config files, create a remotely-managed tunnel:
+
+1. Open the [Zero Trust Dashboard](https://one.dash.cloudflare.com/) → **Networks → Tunnels → Add a tunnel** → select **Cloudflared**, name it (e.g. `izvor-hub`), and create it.
+2. Copy the displayed tunnel token into your gitignored `.env`:
+   ```ini
+   CLOUDFLARE_TUNNEL_TOKEN=<your-secret-token>
+   ```
+3. Run [`scripts/start_server.bat`](file:///scripts/start_server.bat) (Windows) or [`scripts/start_server.sh`](file:///scripts/start_server.sh) (Linux/macOS) — the scripts pass the token to `cloudflared` via the `TUNNEL_TOKEN` environment variable (never on the command line, so it never appears in process listings or shell history) and start Uvicorn alongside it. No tracked file ever needs editing.
 
 ### Option B: Cloudflare Quick Tunnel (Zero-Account Local Testing)
 For instant local testing without a custom domain, start an ephemeral TryCloudflare tunnel:

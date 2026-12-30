@@ -334,7 +334,7 @@ class AgentSettingsManager:
         return MappingProxyType(self._agents_config)
 
     def get_challenger_agent(self) -> str:
-        if getattr(self, "_custom_challenger_agent", None):
+        if self._custom_challenger_agent:
             return self._custom_challenger_agent
         return "Challenger"
 
@@ -342,7 +342,7 @@ class AgentSettingsManager:
         self._custom_challenger_agent = agent_id
 
     def get_arbitrator_agent(self) -> str:
-        if getattr(self, "_custom_arbitrator_agent", None):
+        if self._custom_arbitrator_agent:
             return self._custom_arbitrator_agent
         return "Arbitrator"
 
@@ -622,7 +622,7 @@ class AgentSettingsManager:
         target = self.active_custom_settings_file
         if target.exists():
             return True
-        placeholder = {
+        placeholder: dict[str, Any] = {
             "removed_default_agents": [],
             "agents": {},
         }

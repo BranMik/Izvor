@@ -245,10 +245,10 @@ async def test_dynamic_slash_parsing_grant_and_revoke_for_all():
 
 
 def test_declarative_requires_admin_all_skills():
-    """Verifies that all 27 skills in the registry define a boolean requires_admin,
+    """Verifies that all 28 skills in the registry define a boolean requires_admin,
     and get_admin_skills() returns exactly the expected administrative directives."""
     all_skills = skill_registry.list_skills()
-    assert len(all_skills) >= 27
+    assert len(all_skills) >= 28
     for s in all_skills:
         assert isinstance(s.requires_admin, bool), f"Skill {s.name} requires_admin is not bool: {s.requires_admin}"
 
@@ -273,6 +273,7 @@ def test_declarative_requires_admin_all_skills():
     assert "document_reader" in non_admin_names
     assert "max_words" in non_admin_names
     assert "stop_discussion" in non_admin_names
+    assert "continue_discussion" in non_admin_names
 
 
 def test_missing_or_invalid_requires_admin_raises_integrity_error(tmp_path):

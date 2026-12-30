@@ -45,10 +45,17 @@ def test_load_baseline_pricing_from_json():
     """Verify load_baseline_pricing loads data/pricing/baseline_prices.json correctly."""
     catalog = load_baseline_pricing()
     assert isinstance(catalog, dict)
-    assert "gemini/gemini-4-hydrogen" in catalog
-    assert "openai/gpt-6.2-astra" in catalog
-    assert "anthropic/claude-opus-5-5" in catalog
+    assert "gemini/gemini-helium" in catalog
+    assert "openai/gpt-6.3-astra" in catalog
+    assert "anthropic/claude-opus-5-6" in catalog
     assert "mistral/mistral-large-latest" in catalog
+
+    # Plan 306: retired/deprecated models must be absent from the baseline pricing file
+    assert "gemini/gemini-4-argon" not in catalog
+    assert "gemini/gemini-4-hydrogen" not in catalog
+    assert "anthropic/claude-opus-5-5" not in catalog
+    assert "anthropic/claude-sonnet-5-5" not in catalog
+    assert "openai/gpt-6.2-astra" not in catalog
 
     for cfg in catalog.values():
         assert "input_price_per_1m" in cfg
@@ -66,10 +73,16 @@ def test_load_baseline_pricing_missing_file(tmp_path):
 
 
 def test_get_baseline_for_model():
-    gemini_base = get_baseline_for_model("gemini/gemini-4-hydrogen")
+    gemini_base = get_baseline_for_model("gemini/gemini-helium")
     assert gemini_base["input_price_per_1m"] == 1.50
     assert gemini_base["output_price_per_1m"] == 7.50
     assert "https://ai.google.dev/pricing" in gemini_base["source_url"]
+
+    # Plan 306: gemini-4-carbon baseline synced to the current $4.00/$20.00 paid tier
+    carbon_base = get_baseline_for_model("gemini/gemini-4-carbon")
+    assert carbon_base["input_price_per_1m"] == 4.00
+    assert carbon_base["output_price_per_1m"] == 20.00
+    assert "https://ai.google.dev/pricing" in carbon_base["source_url"]
 
     mistral_base = get_baseline_for_model("mistral/mistral-large-latest")
     assert mistral_base["input_price_per_1m"] == 0.70
@@ -119,7 +132,7 @@ def test_pricing_tool_schemas():
 def test_litellm_live_feed_lookup():
     """Verify strict canonical lookup in LiteLLM JSON without cross-provider leaks."""
     payload = {
-        "gemini/gemini-4-hydrogen": {
+        "gemini/gemini-helium": {
             "input_cost_per_token": 0.0000015,
             "output_cost_per_token": 0.0000075,
         },
@@ -131,13 +144,13 @@ def test_litellm_live_feed_lookup():
             "input_cost_per_token": 0.000009,
             "output_cost_per_token": 0.000027,
         },
-        "anthropic/claude-opus-5.5": {
+        "anthropic/claude-opus-5.6": {
             "input_cost_per_token": 0.000004,
             "output_cost_per_token": 0.000020,
         },
     }
 
-    gem = _lookup_litellm_pricing("gemini/gemini-4-hydrogen", payload)
+    gem = _lookup_litellm_pricing("gemini/gemini-helium", payload)
     assert gem is not None
     assert gem["input_price_per_1m"] == 1.50
     assert gem["output_price_per_1m"] == 7.50
@@ -152,7 +165,7 @@ def test_litellm_live_feed_lookup():
     assert _lookup_litellm_pricing("groq/openai/gpt-oss-120b", payload) is None
 
     # Anthropic dash/dot version separator normalization
-    anth = _lookup_litellm_pricing("anthropic/claude-opus-5-5", payload)
+    anth = _lookup_litellm_pricing("anthropic/claude-opus-5-6", payload)
     assert anth is not None
     assert anth["input_price_per_1m"] == 4.00
     assert anth["output_price_per_1m"] == 20.00
@@ -163,11 +176,11 @@ def test_openrouter_live_feed_lookup():
     payload = {
         "data": [
             {
-                "id": "openai/gpt-6.2-astra",
+                "id": "openai/gpt-6.3-astra",
                 "pricing": {"prompt": "0.000008", "completion": "0.00004"},
             },
             {
-                "id": "google/gemini-4-hydrogen",
+                "id": "google/gemini-helium",
                 "pricing": {"prompt": "0.0000015", "completion": "0.0000075"},
             },
             {
@@ -175,19 +188,19 @@ def test_openrouter_live_feed_lookup():
                 "pricing": {"prompt": "-1", "completion": "-1"},
             },
             {
-                "id": "google/gemini-4-hydrogen:free",
+                "id": "google/gemini-helium:free",
                 "pricing": {"prompt": "0", "completion": "0"},
             },
         ]
     }
 
-    or_res = _lookup_openrouter_pricing("openrouter/openai/gpt-6.2-astra", payload)
+    or_res = _lookup_openrouter_pricing("openrouter/openai/gpt-6.3-astra", payload)
     assert or_res is not None
     assert or_res["input_price_per_1m"] == 8.00
     assert or_res["output_price_per_1m"] == 40.00
     assert or_res["source"] == "OpenRouter Live Models API"
 
-    gem_res = _lookup_openrouter_pricing("gemini/gemini-4-hydrogen", payload)
+    gem_res = _lookup_openrouter_pricing("gemini/gemini-helium", payload)
     assert gem_res is not None
     assert gem_res["input_price_per_1m"] == 1.50
     assert gem_res["output_price_per_1m"] == 7.50
@@ -206,7 +219,7 @@ async def test_pricing_feeds_batch_cache_reuses_downloaded_payload():
         calls.append(url)
         if url == LITELLM_PRICING_JSON_URL:
             return {
-                "gemini/gemini-4-hydrogen": {
+                "gemini/gemini-helium": {
                     "input_cost_per_token": 0.0000015,
                     "output_cost_per_token": 0.0000075,
                 },
@@ -220,7 +233,7 @@ async def test_pricing_feeds_batch_cache_reuses_downloaded_payload():
         return None
 
     configure_feed_fetcher(fake_feed_fetcher)
-    r1 = await fetch_pricing_from_feeds("gemini/gemini-4-hydrogen")
+    r1 = await fetch_pricing_from_feeds("gemini/gemini-helium")
     r2 = await fetch_pricing_from_feeds("openai/gpt-6.1-terra")
 
     assert r1 is not None and r1["input_price_per_1m"] == 1.50
@@ -228,7 +241,7 @@ async def test_pricing_feeds_batch_cache_reuses_downloaded_payload():
     assert calls == [LITELLM_PRICING_JSON_URL]
 
     clear_feed_cache()
-    await fetch_pricing_from_feeds("gemini/gemini-4-hydrogen")
+    await fetch_pricing_from_feeds("gemini/gemini-helium")
     assert calls == [LITELLM_PRICING_JSON_URL, LITELLM_PRICING_JSON_URL]
 
 
@@ -239,7 +252,7 @@ async def test_fetch_pricing_with_agent_success():
         id="call_web_search_1",
         function=SimpleNamespace(
             name="web_search",
-            arguments=json.dumps({"query": "gemini-4-hydrogen API pricing per 1M tokens", "max_results": 3}),
+            arguments=json.dumps({"query": "gemini-helium API pricing per 1M tokens", "max_results": 3}),
         ),
     )
     round_1_response = SimpleNamespace(
@@ -275,7 +288,7 @@ async def test_fetch_pricing_with_agent_success():
 
     agent_json_output = json.dumps(
         {
-            "model_name": "gemini/gemini-4-hydrogen",
+            "model_name": "gemini/gemini-helium",
             "verified": True,
             "input_price_per_1m": 1.50,
             "output_price_per_1m": 7.50,
@@ -310,7 +323,7 @@ async def test_fetch_pricing_with_agent_success():
     mock_page_json = json.dumps(
         {
             "url": "https://ai.google.dev/pricing",
-            "content": "Gemini 4 Hydrogen: $1.50 per 1M input tokens, $7.50 per 1M output tokens.",
+            "content": "Gemini Helium: $1.50 per 1M input tokens, $7.50 per 1M output tokens.",
         }
     )
 
@@ -323,7 +336,7 @@ async def test_fetch_pricing_with_agent_success():
     ) as mock_search, patch(
         "services.pricing_service.fetch_web_page", new_callable=AsyncMock, return_value=mock_page_json
     ) as mock_fetch_page:
-        res = await pricing_service.fetch_pricing_with_agent("gemini/gemini-4-hydrogen")
+        res = await pricing_service.fetch_pricing_with_agent("gemini/gemini-helium")
 
         assert res["input_price_per_1m"] == 1.50
         assert res["output_price_per_1m"] == 7.50
@@ -340,7 +353,7 @@ async def test_fetch_pricing_with_agent_success():
         assert first_call_kwargs["tools"] == PRICING_TOOL_SCHEMAS
 
         mock_search.assert_called_once_with(
-            query="gemini-4-hydrogen API pricing per 1M tokens",
+            query="gemini-helium API pricing per 1M tokens",
             max_results=3,
         )
         mock_fetch_page.assert_called_once_with(
@@ -362,7 +375,7 @@ async def test_fetch_pricing_from_web_feed_priority_and_clean_fallback():
     }
     agent_mock = AsyncMock()
     res_feed = await pricing_service.fetch_pricing_from_web(
-        "gemini/gemini-4-hydrogen",
+        "gemini/gemini-helium",
         feed_fetcher=AsyncMock(return_value=feed_hit),
         agent_fetcher=agent_mock,
     )
@@ -379,7 +392,7 @@ async def test_fetch_pricing_from_web_feed_priority_and_clean_fallback():
         "updated_at": time.time(),
     }
     res_agent = await pricing_service.fetch_pricing_from_web(
-        "gemini/gemini-4-hydrogen",
+        "gemini/gemini-helium",
         feed_fetcher=AsyncMock(return_value=None),
         agent_fetcher=AsyncMock(return_value=agent_hit),
     )
@@ -388,7 +401,7 @@ async def test_fetch_pricing_from_web_feed_priority_and_clean_fallback():
 
     # Agent error returns clean baseline fallback (never regex scraping)
     res_err = await pricing_service.fetch_pricing_from_web(
-        "gemini/gemini-4-hydrogen",
+        "gemini/gemini-helium",
         feed_fetcher=AsyncMock(return_value=None),
         agent_fetcher=AsyncMock(side_effect=Exception("LiteLLM connection error")),
     )
@@ -403,7 +416,7 @@ async def test_fetch_pricing_with_agent_unverified_and_out_of_bounds_return_fall
     """Unverified or out-of-bounds agent outputs must return is_fallback=True and NOT poison cache."""
     tool_call = SimpleNamespace(
         id="call_ws",
-        function=SimpleNamespace(name="web_search", arguments=json.dumps({"query": "gemini-4-hydrogen pricing"})),
+        function=SimpleNamespace(name="web_search", arguments=json.dumps({"query": "gemini-helium pricing"})),
     )
     r1 = SimpleNamespace(
         choices=[SimpleNamespace(message=SimpleNamespace(role="assistant", content=None, tool_calls=[tool_call]))]
@@ -415,7 +428,7 @@ async def test_fetch_pricing_with_agent_unverified_and_out_of_bounds_return_fall
                     role="assistant",
                     content=json.dumps(
                         {
-                            "model_name": "gemini/gemini-4-hydrogen",
+                            "model_name": "gemini/gemini-helium",
                             "verified": False,
                             "input_price_per_1m": None,
                             "output_price_per_1m": None,
@@ -436,7 +449,7 @@ async def test_fetch_pricing_with_agent_unverified_and_out_of_bounds_return_fall
                     role="assistant",
                     content=json.dumps(
                         {
-                            "model_name": "gemini/gemini-4-hydrogen",
+                            "model_name": "gemini/gemini-helium",
                             "verified": True,
                             "input_price_per_1m": 50.0,  # > 10x baseline 1.50
                             "output_price_per_1m": 7.50,
@@ -454,7 +467,7 @@ async def test_fetch_pricing_with_agent_unverified_and_out_of_bounds_return_fall
     with patch("litellm.acompletion", new_callable=AsyncMock, side_effect=[r1, r2_unverified]), patch(
         "services.pricing_service.web_search", new_callable=AsyncMock, return_value="{}"
     ):
-        res_unverified = await pricing_service.fetch_pricing_with_agent("gemini/gemini-4-hydrogen")
+        res_unverified = await pricing_service.fetch_pricing_with_agent("gemini/gemini-helium")
     assert res_unverified["is_fallback"] is True
     assert res_unverified["input_price_per_1m"] == 1.50
 
@@ -463,7 +476,7 @@ async def test_fetch_pricing_with_agent_unverified_and_out_of_bounds_return_fall
     with patch("litellm.acompletion", new_callable=AsyncMock, side_effect=[r1, r2_oob]), patch(
         "services.pricing_service.web_search", new_callable=AsyncMock, return_value="{}"
     ):
-        res_oob = await svc.refresh_pricing("gemini/gemini-4-hydrogen")
+        res_oob = await svc.refresh_pricing("gemini/gemini-helium")
     assert res_oob["is_fallback"] is True
     assert res_oob["input_price_per_1m"] == 1.50
     assert not cache_path.exists()
@@ -471,7 +484,7 @@ async def test_fetch_pricing_with_agent_unverified_and_out_of_bounds_return_fall
 
 @pytest.mark.anyio
 async def test_7_day_cache_ttl():
-    model = "gemini/gemini-4-hydrogen"
+    model = "gemini/gemini-helium"
     now = time.time()
 
     # Pre-populate cache with an entry from 2 days ago (< 7 days)
@@ -610,7 +623,7 @@ async def test_refresh_pricing_force_overrides_disabled_weekly_update():
     from config_store.app_settings import app_settings_manager
 
     app_settings_manager.set_weekly_pricing_update_enabled(False, save=False)
-    model = "anthropic/claude-opus-5-5"
+    model = "anthropic/claude-opus-5-6"
     now = time.time()
 
     cached_data = {
@@ -652,7 +665,7 @@ async def test_cache_hygiene_rejects_poisoned_and_stale_baseline_signature():
                 "source": "Web Search Fallback",
                 "updated_at": now,
             },
-            "gemini/gemini-4-hydrogen": {
+            "gemini/gemini-helium": {
                 "input_price_per_1m": 9.99,
                 "output_price_per_1m": 19.99,
                 "currency": "USD",
@@ -683,7 +696,7 @@ async def test_cache_hygiene_rejects_poisoned_and_stale_baseline_signature():
     assert mistral["input_price_per_1m"] == 0.15
     assert mistral["output_price_per_1m"] == 0.60
 
-    gem = pricing_service.get_pricing("gemini/gemini-4-hydrogen")
+    gem = pricing_service.get_pricing("gemini/gemini-helium")
     assert gem["input_price_per_1m"] == 1.50
     assert gem["output_price_per_1m"] == 7.50
 

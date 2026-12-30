@@ -630,3 +630,81 @@ def test_panel_footer_checks_strict_skills_used_footer():
     )
     assert ok_auth is True
     assert ok_unauth is False
+
+
+# ==============================================================================
+# Plan 302 T-3 / Plan 303 R-2 — Ephemeral status placeholder filtering in
+# get_messages_for_thread
+# ==============================================================================
+
+
+def _make_bus_with_messages(texts: list[str]):
+    """Builds an OutboundEventBus pre-populated with posted messages for filter testing."""
+    from tests.e2e.protocol_client import OutboundEventBus
+
+    bus = OutboundEventBus()
+    for i, text in enumerate(texts):
+        bus.posted_messages.append(
+            {
+                "ok": True,
+                "ts": f"1700.00{i}",
+                "channel_id": "C_FILT",
+                "thread_ts": "1700.000",
+                "text": text,
+                "username": "Visionary",
+            }
+        )
+    return bus
+
+
+def test_plan303_get_messages_for_thread_excludes_ephemeral_and_cancelled_placeholders():
+    """In-flight AND cancelled placeholders are filtered; only finalized text remains."""
+    bus = _make_bus_with_messages(
+        [
+            "_⏳ *Visionary* is analyzing data..._",  # in-flight — filtered
+            "_⏹️ Stopped._",  # cancelled — filtered
+            "_:black_square_for_stop: Stopped._",  # cancelled — filtered
+            "_:stop_button: Stopped._",  # cancelled — filtered
+            "_🔍 Searching online resources..._",  # in-flight — filtered
+            "Final answer: use event sourcing.",
+        ]
+    )
+    msgs = bus.get_messages_for_thread("C_FILT", "1700.000")
+    texts = [m["text"] for m in msgs]
+    assert texts == ["Final answer: use event sourcing."]
+
+
+def test_plan302_get_messages_for_thread_retains_hitl_waiting_message():
+    """HITL waiting-for-approval messages are preserved (not cancelled placeholders)."""
+    bus = _make_bus_with_messages(
+        [
+            "_⏳ Waiting for human approval on `write_document`..._",
+            "_⏹️ Stopped._",
+        ]
+    )
+    msgs = bus.get_messages_for_thread("C_FILT", "1700.000")
+    texts = [m["text"] for m in msgs]
+    assert texts == ["_⏳ Waiting for human approval on `write_document`..._"]
+
+
+def test_plan302_chat_update_to_finalized_text_makes_placeholder_visible():
+    """Updating a placeholder in place via chat_update to finalized text causes it to appear."""
+    bus = _make_bus_with_messages(["_⏹️ Stopped._"])
+    # Simulate chat_update mutating the placeholder in place
+    bus.posted_messages[0]["text"] = "Finalized response text."
+    msgs = bus.get_messages_for_thread("C_FILT", "1700.000")
+    assert len(msgs) == 1
+    assert msgs[0]["text"] == "Finalized response text."
+
+
+def test_plan302_get_messages_for_thread_include_ephemeral_returns_raw_entries():
+    """include_ephemeral=True still returns raw placeholder entries."""
+    bus = _make_bus_with_messages(
+        [
+            "_⏳ *Visionary* is analyzing data..._",
+            "_⏹️ Stopped._",
+            "Final answer.",
+        ]
+    )
+    msgs = bus.get_messages_for_thread("C_FILT", "1700.000", include_ephemeral=True)
+    assert len(msgs) == 3
