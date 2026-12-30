@@ -516,7 +516,7 @@ class ThreadStateManager:
         from core.database import run_db_write
 
         self._touch(channel_id, thread_ts, sync_db=False)
-        result: float | None = await run_db_write(
+        result = await run_db_write(
             lambda _conn: self.discussion.record_user_event_ts_if_newer(channel_id, thread_ts, event_ts)
         )
         return result

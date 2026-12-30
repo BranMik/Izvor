@@ -85,7 +85,7 @@ To implement a new skill:
   ```
   which runs the individual gates:
   - `cmd /c .venv\Scripts\python.exe -m ruff check .` (also enforced automatically in [`test_code_hygiene.py`](file:///tests/unit/test_code_hygiene.py))
-  - `cmd /c .venv\Scripts\python.exe -m mypy engine` (full-engine type checking; strict typing on Tier 1 core & protocols)
+  - `cmd /c .venv\Scripts\python.exe -m mypy engine` (full-engine type checking with top-level `strict = true`; the only `follow_imports = "skip"` override covers `litellm`)
   - `cmd /c .venv\Scripts\python.exe -m pip_audit` and `cmd /c uv lock --check`
   - `cmd /c .venv\Scripts\python.exe -u -m pytest -n <workers> --dist loadscope` (adhering to fail-closed LLM/Slack test guards and `@pytest.mark.presidio` scoping for real spaCy/Presidio NER tests)
 

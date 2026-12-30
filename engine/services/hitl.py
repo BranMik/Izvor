@@ -342,7 +342,7 @@ async def approve_hitl_request_async(request_id: str) -> PendingHITLRequest | No
     """DAR-12: off-loop serialized wrapper for approve_hitl_request."""
     from core.database import run_db_write
 
-    result: PendingHITLRequest | None = await run_db_write(lambda _conn: approve_hitl_request(request_id))
+    result = await run_db_write(lambda _conn: approve_hitl_request(request_id))
     return result
 
 
@@ -350,7 +350,7 @@ async def deny_hitl_request_async(request_id: str) -> PendingHITLRequest | None:
     """DAR-12: off-loop serialized wrapper for deny_hitl_request."""
     from core.database import run_db_write
 
-    result: PendingHITLRequest | None = await run_db_write(lambda _conn: deny_hitl_request(request_id))
+    result = await run_db_write(lambda _conn: deny_hitl_request(request_id))
     return result
 
 
@@ -364,7 +364,7 @@ async def consume_tool_approval_async(
     """DAR-12: off-loop serialized wrapper for consume_tool_approval."""
     from core.database import run_db_write
 
-    result: bool = await run_db_write(
+    result = await run_db_write(
         lambda _conn: consume_tool_approval(channel_id, thread_ts, fn_name, fn_args, agent_name=agent_name)
     )
     return result

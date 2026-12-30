@@ -12,11 +12,13 @@ from pathlib import Path
 import queue
 import sqlite3
 import threading
-from typing import Any
+from typing import Any, TypeVar
 
 from core.paths import DB_PATH
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 BASELINE_SCHEMA_STATEMENTS = [
     # 1. Thread Sessions (Discussion state, scheduling, remaining agents, turns)
@@ -738,7 +740,7 @@ class DatabaseManager:
         if thread is not None and thread.is_alive():
             thread.join(timeout=5.0)
 
-    async def run_write(self, fn: Callable[[sqlite3.Connection], Any]) -> Any:
+    async def run_write(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
         """
         DA-206: runs fn(conn) inside a serialized BEGIN IMMEDIATE transaction on the
         dedicated writer thread, keeping blocking SQLite writes off the event loop.
@@ -749,7 +751,7 @@ class DatabaseManager:
             self.start_writer()
         q = self._writer_queue
         assert q is not None
-        cfut: concurrent.futures.Future[Any] = concurrent.futures.Future()
+        cfut: concurrent.futures.Future[_T] = concurrent.futures.Future()
         q.put((fn, cfut))
         return await asyncio.wrap_future(cfut)
 
@@ -852,7 +854,7 @@ def get_db_transaction(immediate: bool = True) -> AbstractContextManager[sqlite3
     return db_manager.transaction(immediate=immediate)
 
 
-async def run_db_write(fn: Callable[[sqlite3.Connection], Any]) -> Any:
+async def run_db_write(fn: Callable[[sqlite3.Connection], _T]) -> _T:
     """DA-206: async entry point — runs fn(conn) in a serialized BEGIN IMMEDIATE transaction
     on the dedicated off-loop writer thread, so the event loop never blocks on SQLite writes."""
     return await db_manager.run_write(fn)

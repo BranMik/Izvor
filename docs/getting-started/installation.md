@@ -89,7 +89,7 @@ Izvor utilizes:
 - `mcp` for external Model Context Protocol (`stdio` / `sse` / `streamable_http`) client integration.
 - `httpx`, `httpcore`, `ddgs`, `beautifulsoup4`, and `pypdf` for SSRF-guarded web research and document parsing.
 - `pydantic` and `pyyaml` for domain models, configuration validation, and `SKILL.md` frontmatter parsing.
-- Standard-library `sqlite3` (`WAL` mode) for zero-infrastructure ACID state persistence, plus `ruff`, `mypy`, `pytest-xdist`, and `pip-audit` (`[dependency-groups].dev` in [`pyproject.toml`](file:///pyproject.toml) and [`uv.lock`](file:///uv.lock)) for linting, full-engine type checking (strict on core and orchestration protocols), parallel tests, and dependency vulnerability auditing.
+- Standard-library `sqlite3` (`WAL` mode) for zero-infrastructure ACID state persistence, plus `ruff`, `mypy`, `pytest-xdist`, and `pip-audit` (`[dependency-groups].dev` in [`pyproject.toml`](file:///pyproject.toml) and [`uv.lock`](file:///uv.lock)) for linting, full-engine type checking (top-level `strict = true` across the whole engine, with `follow_imports = "skip"` limited to `litellm`), parallel tests, and dependency vulnerability auditing.
 
 ---
 

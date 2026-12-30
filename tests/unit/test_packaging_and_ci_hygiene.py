@@ -6,11 +6,45 @@ import importlib.util
 import shutil
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 import yaml
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
+
+
+def test_mypy_strict_full_engine_config() -> None:
+    """pyproject.toml must enforce top-level strict mypy with follow_imports skip limited to litellm."""
+    pyproject_path = PROJECT_ROOT / "pyproject.toml"
+    assert pyproject_path.exists(), "pyproject.toml is missing at repository root."
+    with pyproject_path.open("rb") as f:
+        data = tomllib.load(f)
+
+    mypy_cfg = data["tool"]["mypy"]
+    assert mypy_cfg.get("strict") is True, "strict = true must be set at top-level [tool.mypy]."
+
+    overrides = mypy_cfg.get("overrides", [])
+    assert isinstance(overrides, list)
+
+    # Positive: the follow_imports = "skip" override covers litellm only.
+    skip_modules: set[str] = set()
+    for override in overrides:
+        assert isinstance(override, dict)
+        assert "strict" not in override, (
+            "strict must live at top-level [tool.mypy], not inside [[tool.mypy.overrides]]."
+        )
+        if override.get("follow_imports") == "skip":
+            skip_modules.update(override.get("module", []))
+    assert "litellm" in skip_modules, "follow_imports skip override must include 'litellm'."
+    assert "litellm.*" in skip_modules, "follow_imports skip override must include 'litellm.*'."
+
+    # Negative: internal packages must never be follow_imports-skipped (degrades cross-module
+    # imports to Any on partial/phase-scoped mypy runs).
+    for internal in ("services.*", "agents.*", "pipeline.*", "core.*"):
+        assert internal not in skip_modules, (
+            f"internal package '{internal}' must not be follow_imports-skipped: {sorted(skip_modules)}"
+        )
 
 
 def test_uv_lockfile_exists_and_nonempty() -> None:

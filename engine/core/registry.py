@@ -1,14 +1,150 @@
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar, Token
 import logging
-from typing import Any
+from typing import Any, Protocol
 
 logger = logging.getLogger(__name__)
 
-_skill_registry_provider: Callable[[], Any] | None = None
+
+class SkillDefinitionProtocol(Protocol):
+    """Structural view of a declarative SkillDefinition (Tier 1 — no skills.* import)."""
+
+    name: str
+    display_name: str
+    description: str
+    tools: list[str]
+    instructions: str
+    scope: str
+    triggers: dict[str, Any]
+    action_handler: Callable[..., Any] | None
+    is_global: bool
+    requires_human_ITL: bool
+    requires_admin: bool
+    extraction_rule: str
+    handles_files: bool
+    mcp_server: str
+    mcp_tools: list[str]
+    content_hash: str
+
+    def get_tool_schemas(self) -> list[dict[str, Any]]: ...
+
+
+class SkillRegistryProtocol(Protocol):
+    """
+    Structural view of the SkillRegistry public API (Tier 1 — no skills.* import).
+
+    Return types use covariant Sequence/Mapping so the concrete SkillRegistry
+    (returning list[SkillDefinition] / dict[...]) structurally satisfies this protocol.
+    """
+
+    def ensure_loaded(self) -> None: ...
+
+    def reload(self) -> None: ...
+
+    def get_last_reload_warnings(self) -> list[str]: ...
+
+    def get(self, name: str) -> SkillDefinitionProtocol | None: ...
+
+    def resolve_skill(self, name_or_alias: str) -> SkillDefinitionProtocol | None: ...
+
+    def get_admin_skills(self) -> Sequence[SkillDefinitionProtocol]: ...
+
+    def filter_skills_for_caller(
+        self,
+        skill_names: list[str] | set[str] | None,
+        is_admin: bool,
+        thread_granted_skills: set[str] | list[str] | None = None,
+    ) -> list[str]: ...
+
+    def list_skills(self) -> Sequence[SkillDefinitionProtocol]: ...
+
+    def get_global_skills(self) -> list[str]: ...
+
+    def get_agent_skills(self, allowed_skills: list[str] | None = None) -> Sequence[SkillDefinitionProtocol]: ...
+
+    def get_slash_triggers(self) -> Mapping[str, tuple[SkillDefinitionProtocol, dict[str, Any]]]: ...
+
+    def get_stop_slash_triggers(self) -> list[str]: ...
+
+    def is_stop_command(self, raw_text: str) -> bool: ...
+
+    def get_continue_slash_triggers(self) -> list[str]: ...
+
+    def is_continue_command(self, raw_text: str) -> bool: ...
+
+    def get_file_handler_skill(self) -> SkillDefinitionProtocol | None: ...
+
+    def get_auto_detect_skills(self) -> Sequence[SkillDefinitionProtocol]: ...
+
+    def build_extractor_catalog_prompt(self) -> str: ...
+
+    def get_tools_for_skills(self, skill_names: list[str] | None) -> list[dict[str, Any]]: ...
+
+    def find_skill_for_tool(self, tool_name: str) -> str | None: ...
+
+    def get_skills_catalog_prompt(self, allowed_skills: list[str] | None = None) -> str: ...
+
+    def get_skill_agent_mapping(
+        self,
+        channel_id: str | None = None,
+        thread_ts: str | None = None,
+        *,
+        agents_cfg: dict[str, Any] | None = None,
+    ) -> dict[str, dict[str, Any]]: ...
+
+    def format_skills_directory_markdown(self, channel_id: str | None = None, thread_ts: str | None = None) -> str: ...
+
+    def recommend_agent_from_keys(
+        self,
+        candidate_keys: list[str] | set[str] | tuple[str, ...],
+        *,
+        channel_id: str | None = None,
+        thread_ts: str | None = None,
+        exclude_agent_key: str | None = None,
+    ) -> str | None: ...
+
+    def recommend_agent_for_skills(
+        self,
+        skill_names: list[str] | str,
+        *,
+        channel_id: str | None = None,
+        thread_ts: str | None = None,
+        exclude_agent_key: str | None = None,
+    ) -> str | None: ...
+
+    def get_skill_resolution_hint(
+        self,
+        skill_names: list[str] | str,
+        channel_id: str | None = None,
+        thread_ts: str | None = None,
+        exclude_agent_key: str | None = None,
+    ) -> str: ...
+
+    def get_skills_directory_prompt(
+        self,
+        channel_id: str | None = None,
+        thread_ts: str | None = None,
+        *,
+        agents_cfg: dict[str, Any] | None = None,
+    ) -> str: ...
+
+    async def execute_tool_async(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        authorized_skills: list[str] | str | None = None,
+        expired_skills: list[str] | None = None,
+        ttl_hours: float | None = None,
+        agent_name: Any = "",
+        token_mapping: dict[str, str] | None = None,
+        authorized_agents: set[str] | list[str] | None = None,
+    ) -> str: ...
+
+
+_skill_registry_provider: Callable[[], SkillRegistryProtocol] | None = None
 _workspace_adapter_factory: Callable[..., Any] | None = None
 _token_recorder_hook: Callable[..., dict[str, Any]] | None = None
 _initial_agents_provider: Callable[[str | None, str | None], list[str]] | None = None
@@ -40,13 +176,13 @@ def is_token_recorder_registered() -> bool:
     return _token_recorder_hook is not None
 
 
-def set_skill_registry_provider(provider: Callable[[], Any] | None) -> None:
+def set_skill_registry_provider(provider: Callable[[], SkillRegistryProtocol] | None) -> None:
     """Injectable provider for SkillRegistry to decouple core from skills layer."""
     global _skill_registry_provider
     _skill_registry_provider = provider
 
 
-def get_skill_registry() -> Any:
+def get_skill_registry() -> SkillRegistryProtocol:
     """
     Returns the global SkillRegistry instance.
     Uses registered provider if set, or raises RuntimeError if not configured.
