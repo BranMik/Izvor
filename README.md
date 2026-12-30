@@ -205,7 +205,7 @@ Copy your public HTTPS tunnel hostname (e.g., `https://izvor.yourdomain.com` or 
    MISTRAL_API_KEY=your-mistral-api-key
    ```
    **Production hardening:** on any internet-exposed deployment, set `ENVIRONMENT=production` (aliases `IZVOR_ENV`/`APP_ENV`), configure a strong `AUDIT_HMAC_SECRET` (or `AUDIT_HMAC_KEYS_JSON`), and change `ADMIN_USERNAME` away from the default `admin`. Production mode enforces HTTP Basic Auth on `/docs`, `/redoc`, and `/openapi.json`, and fails fast at startup if the audit HMAC secret is missing. Mutating `/api/*` endpoints additionally enforce same-origin browser checks (CSRF/origin validation) on top of Basic Auth.
-   Your `.env` should contain at least the API keys for the models configured for system agents and platform defaults in [`config/settings/system_settings.json`](config/settings/system_settings.json) (`default_fast_model`, `default_reasoning_model`, and `rag.embedding_model`, which default to `GEMINI_API_KEY` and `MISTRAL_API_KEY` — also used by built-in system agents such as *DiscussionScribe*, *InternalRevisor*, *Challenger*, and *Arbitrator*). Default panel agents use Mistral, Gemini, Anthropic, and OpenAI models; if an agent's configured key is missing from `.env`, it automatically falls back to `default_reasoning_model` (if its key is present) or the first available model in `.env`, adding a brief fallback footer on the Slack message.
+   Your `.env` should contain at least the API keys for the models configured for system agents and platform defaults in [`config/settings/system_settings.json`](config/settings/system_settings.json) (`default_fast_model`, `default_reasoning_model`, and `rag.embedding_model`, which default to `GEMINI_API_KEY` and `MISTRAL_API_KEY`). Built-in system agents default as follows: *DiscussionScribe* (`mistral/mistral-small-latest`), *Challenger* and *Arbitrator* (`mistral/mistral-large-latest`), and *PricingAgent* (`gemini/gemini-helium`) use `MISTRAL_API_KEY` / `GEMINI_API_KEY`; *InternalRevisor* defaults to `anthropic/claude-haiku-5-5` (`ANTHROPIC_API_KEY`, falling back to `default_reasoning_model` when unset). Default panel agents use Mistral, Gemini, Anthropic, and OpenAI models; if an agent's configured key is missing from `.env`, it automatically falls back to `default_reasoning_model` (if its key is present) or the first available model in `.env`, adding a brief fallback footer on the Slack message.
 2. Start the FastAPI server (so it can answer Slack's webhook `url_verification` challenge in Step 4). **One-command startup (recommended)** — [`scripts/start_server.bat`](scripts/start_server.bat) on Windows or [`scripts/start_server.sh`](scripts/start_server.sh) on Linux/macOS launches Uvicorn and the Cloudflare tunnel together:
    ```bash
    # Windows
@@ -213,7 +213,7 @@ Copy your public HTTPS tunnel hostname (e.g., `https://izvor.yourdomain.com` or 
    # Linux / macOS
    ./scripts/start_server.sh
    ```
-   Both wrappers auto-detect the repo root, use the `.venv` Python, and read `PORT` plus either `CLOUDFLARE_TUNNEL_TOKEN` or `CLOUDFLARE_TUNNEL_NAME` from `.env` (see [`.env.example`](.env.example)). They start `cloudflared` + Uvicorn together, disable `--reload` automatically when `ENVIRONMENT=production`, and on exit cleanly stop only the `cloudflared` process they spawned. Useful flags: `--no-tunnel` (Uvicorn only), `--no-reload` / `--reload`, `--port`, `--host`. **Manual start (custom setups)**:
+   Both wrappers auto-detect the repo root, use the `.venv` Python, and read `PORT` plus either `CLOUDFLARE_TUNNEL_TOKEN` or `CLOUDFLARE_TUNNEL_NAME` from `.env` (see [`.env.example`](.env.example)). They start `cloudflared` + Uvicorn together, disable `--reload` automatically when `ENVIRONMENT=production`, and on exit cleanly stop only the `cloudflared` process they spawned. Useful flags: `--no-tunnel` (Uvicorn only), `--no-reload` / `--reload`, `--port`, `--host`, `--env-file <path>`. **Manual start (custom setups)**:
    ```bash
    uvicorn main:app --host 0.0.0.0 --port 8000 --reload
    ```
@@ -231,7 +231,7 @@ Follow the complete [Slack App Setup Guide](docs/getting-started/slack-app-setup
    SLACK_SIGNING_SECRET=your-slack-signing-secret
    SLACK_ADMIN_USER_IDS=U0123456789
    ```
-2. Restart `uvicorn main:app --host 0.0.0.0 --port 8000 --reload`, verify `curl http://localhost:8000/health`, and invite `@Izvor` to any Slack channel (`/invite @Izvor`)!
+2. Restart via `scripts\start_server.bat` / `./scripts/start_server.sh` (or manually: `uvicorn main:app --host 0.0.0.0 --port 8000 --reload`), verify `curl http://localhost:8000/health`, and invite `@Izvor` to any Slack channel (`/invite @Izvor`)!
 
 ### Updating an Existing Installation
 
@@ -245,6 +245,11 @@ To update an existing deployment to the latest release without losing local conf
    # uv sync --frozen --no-dev
    ```
 3. **Restart & Verify Startup:** Start `uvicorn main:app --host 0.0.0.0 --port 8000` (SQLite schema migrations, incremental RAG reconciliation, startup integrity checks, and missing runtime file scaffolding run automatically on boot). Check `data/startup_warnings.md` or `GET /api/health/ready` if any configuration warnings appear.
+
+#### Upgrading from `v0.12.x` / `v0.13.x` to `v0.14.x`
+1. **Automatic SQLite Migrations 17–18:** `data/izvor.db` migrates automatically on boot — no manual intervention required.
+2. **PDF Parsing Dependency (`pypdf>=7.2.0`):** When upgrading from `< v0.12.5`, ensure `pypdf>=7.2.0` is installed (`pip install -r requirements.txt` or `uv sync`) to pick up the fix for `CVE-2026-150312`.
+3. **Legacy Model Pins:** Check gitignored `config/settings/agent_settings_custom.json` for removed legacy model pins (`gemini/gemini-4-hydrogen`, `gemini/gemini-4-argon`, `anthropic/claude-opus-5-5`) and update them to current catalog models (see `data/pricing/model_provider_catalog.json`).
 
 #### Upgrading from `v0.11.x` to `v0.12.0`
 1. **Reverse-Proxy Header Breaking Change (`TRUST_PROXY_HEADERS=true`):** Forwarded IP headers are now ignored unless the TCP peer IP matches `TRUSTED_PROXY_CIDRS` (default `127.0.0.1/8,::1/128`), and only the single header selected by `TRUSTED_IP_HEADER` (default `x-forwarded-for`) is read. Operators behind Cloudflare Tunnel must add `TRUSTED_IP_HEADER=cf-connecting-ip` to `.env`; operators behind non-loopback Docker/LAN proxies must add their proxy subnet to `TRUSTED_PROXY_CIDRS`.
@@ -416,10 +421,10 @@ Izvor ships with **28 declarative skills** defined via `SKILL.md` manifests: **4
 
 | Skill | Description | Slash Trigger(s) | Auto-Detect | Notes |
 |---|---|---|---|---|
-| [`web_research`](config/skills/web_research/SKILL.md) | Searches the live web (`web_search`) and extracts clean text from URLs (`fetch_web_page`). | `/web_research`, `/webresearch` | **Yes** (`true`) | SSRF, DNS-rebinding & Slowloris protected |
-| [`knowledge_base_rag`](config/skills/knowledge_base_rag/SKILL.md) | Hybrid LanceDB vector + BM25 search (`search_knowledge_rag`) over `config/rag_knowledge/`. | `/rag`, `/search_docs`, `/knowledge` | **Yes** (`true`) | Supports `all` and `self` scopes |
-| [`document_reader`](config/skills/document_reader/SKILL.md) | Lists (`list_documents`) and reads (`read_document`) files in `agents_resources/` or Slack attachments. | `/read_file`, `/read-file`, `/file`, `/attachment`, `/document_reader` | **Yes** (`true`) | `handles_files: true` |
-| [`document_authoring`](config/skills/document_authoring/SKILL.md) | Creates, overwrites, or appends to non-code documents (`write_document` with `mode="overwrite"` / `"append"`) inside `agents_resources/`. | `/document_authoring`, `/authoring`, `/write_document`, `/document_writer` | **Yes** (`true`) | Requires Slack **HITL** approval (`requires_human_ITL: true`) |
+| [`web_research`](config/skills/web_research/SKILL.md) | Searches the live web (`web_search`) and extracts clean text from URLs (`fetch_web_page`). | `/web_research`, `/web-research`, `/webresearch` | **Yes** (`true`) | SSRF, DNS-rebinding & Slowloris protected |
+| [`knowledge_base_rag`](config/skills/knowledge_base_rag/SKILL.md) | Hybrid LanceDB vector + BM25 search (`search_knowledge_rag`) over `config/rag_knowledge/`. | `/rag`, `/search_docs`, `/search-docs`, `/knowledge` | **Yes** (`true`) | Supports `all` and `self` scopes |
+| [`document_reader`](config/skills/document_reader/SKILL.md) | Lists (`list_documents`) and reads (`read_document`) files in `agents_resources/` or Slack attachments. | `/read_file`, `/read-file`, `/file`, `/attachment`, `/document_reader`, `/document-reader` | **Yes** (`true`) | `handles_files: true` |
+| [`document_authoring`](config/skills/document_authoring/SKILL.md) | Creates, overwrites, or appends to non-code documents (`write_document` with `mode="overwrite"` / `"append"`) inside `agents_resources/`. | `/document_authoring`, `/authoring`, `/write_document`, `/write_doc`, `/document_writer`, `/document-authoring`, `/document-writer`, `/write-document`, `/write-doc` | **Yes** (`true`) | Requires Slack **HITL** approval (`requires_human_ITL: true`) |
 
 ### 7.2 Built-in Orchestrator & Prompt-Modifier Skills (`engine/skills/builtin/`)
 
@@ -509,7 +514,10 @@ Izvor uses a **4-tier verification pyramid** — fast offline unit/integration t
 
   # Static CI quality gates (Ruff + Mypy)
   cmd /c .venv\Scripts\python.exe -m ruff check .
-  cmd /c .venv\Scripts\python.exe -m mypy engine/core engine/orchestration/protocols.py
+  cmd /c .venv\Scripts\python.exe -m mypy engine
+
+  # Full CI pipeline (wraps ruff, mypy engine, uv lock --check, pip_audit, and pytest)
+  cmd /c .venv\Scripts\python.exe scripts/ci_checks.py --stage all
   ```
 - **Tier 3 — E2E Behavioral Simulation Harness (`tests/e2e/`)**: Exercises Slack HMAC webhook ingress, Block Kit interactivity, HITL checkpoints, and topologies end-to-end (live LLMs by default, `--mock` for zero-cost offline simulation, or `--live-slack` to stream real messages, avatars, and summary threads into a live Slack test channel; live-LLM runs also sync token/USD costs into `test_spend_ledger`):
   ```bash

@@ -291,7 +291,7 @@ Everything below the closing `---` is stored as `SkillDefinition.instructions`. 
    }
    ```
 
-3. **Authorize the skill** by adding `"jira_lookup"` to an agent's `"skills"` list in [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json) (or via **Slack App Home → Agents Tab**, or per-thread via `@Izvor /grant_skill jira_lookup /[Tactician]`).
+3. **Authorize the skill** by adding `"jira_lookup"` to an agent's `"skills"` list in `config/settings/agent_settings_custom.json` (patching OOB agents or custom entries; or via **Slack App Home → Agents Tab**, or per-thread via `@Izvor /grant_skill jira_lookup /[Tactician]`).
 
 ### 3.3 Example B: Modifying an Existing Skill (`config/skills/`)
 
@@ -400,7 +400,7 @@ requires_admin: false
 *(Tip: Use `mcp_tools: ["*"]` if you want the skill to expose every tool advertised by the MCP server, and set `requires_admin: true` if only Slack admins should be able to trigger it without an explicit `/grant_skill`.)*
 
 **Step 4 — Assign & Restart:**
-1. Add `"github_ops"` to an agent's `"skills"` array in [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json) (or assign it in **Slack App Home → Agents Tab**).
+1. Add `"github_ops"` to an agent's `"skills"` array in `config/settings/agent_settings_custom.json` (or assign it in **Slack App Home → Agents Tab**).
 2. Restart Izvor (`uvicorn main:app --host 0.0.0.0 --port 8000 --reload`) so startup runs `mcp_client_manager.discover_all_enabled_servers()`.
 3. Verify discovered tools via `GET /api/skills` or `@Izvor /list_skills` in Slack.
 
@@ -418,7 +418,7 @@ Custom deliberation workflows live as JSON files in [`config/workflows/`](file:/
 
 | Field | Type | Required | Impact |
 |---|---|---|---|
-| `id` | `string` | Yes | Unique slug identifier (also used as `<id>.json` filename and in `agent_settings.json` `"workflow_config"`). Lowercase letters, digits, and underscores. |
+| `id` | `string` | Yes | Unique slug identifier (also used as `<id>.json` filename and in `data/state/agent_state.json` `"workflow_config"`). Lowercase letters, digits, and underscores. |
 | `name` | `string` | Yes | Human-readable preset name shown in **Slack App Home → Workflows Tab**. |
 | `mode` | `string` | Yes | Orchestration topology:<br>• `"fixed"`: Executes `fixed_config.chain` strictly in sequence.<br>• `"sandwich"`: Runs `sandwich_config.start_chain` → open **Middle Pool** (all other enabled agents via peer nominations and Challenger/Arbitrator convergence checks) → `sandwich_config.end_chain`.<br>• `"scatter_gather"`: Runs Turn 1 from `sandwich_config.start_chain`, fans out remaining enabled agents concurrently in isolated branches via `asyncio.TaskGroup`, then gathers all outputs into `sandwich_config.end_chain`. |
 | `description` | `string` | No (`""`) | Short summary of when to use the preset. |
@@ -475,7 +475,7 @@ Custom deliberation workflows live as JSON files in [`config/workflows/`](file:/
 
 ### 5.3 Activating & Editing Workflows
 
-- **Via Config File:** Set `"workflow_config": "security_release_gate"` in [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json). Changes to the active workflow JSON file are detected automatically by `sync_settings_if_modified()`.
+- **Via Config File:** Set `"workflow_config": "security_release_gate"` in `data/state/agent_state.json` (managed by Slack App Home). Changes to the active workflow JSON file are detected automatically by `sync_settings_if_modified()`.
 - **Via Slack App Home:** Open **App Home → Workflows Tab** to select/load presets, edit chains, and save/delete custom presets (**Slack Admin only** — `select_workflow_preset` and `load_workflow_preset_button` enforce `admin_required=True`). Note that each Slack thread freezes a workflow snapshot at Turn 1 so switching presets mid-flight never disrupts running threads.
 
 ---

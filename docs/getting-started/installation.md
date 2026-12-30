@@ -89,7 +89,7 @@ Izvor utilizes:
 - `mcp` for external Model Context Protocol (`stdio` / `sse` / `streamable_http`) client integration.
 - `httpx`, `httpcore`, `ddgs`, `beautifulsoup4`, and `pypdf` for SSRF-guarded web research and document parsing.
 - `pydantic` and `pyyaml` for domain models, configuration validation, and `SKILL.md` frontmatter parsing.
-- Standard-library `sqlite3` (`WAL` mode) for zero-infrastructure ACID state persistence, plus `ruff`, `mypy`, `pytest-xdist`, and `pip-audit` (`[dependency-groups].dev` in [`pyproject.toml`](file:///pyproject.toml) and [`uv.lock`](file:///uv.lock)) for linting, strict core/protocol type checking, parallel tests, and dependency vulnerability auditing.
+- Standard-library `sqlite3` (`WAL` mode) for zero-infrastructure ACID state persistence, plus `ruff`, `mypy`, `pytest-xdist`, and `pip-audit` (`[dependency-groups].dev` in [`pyproject.toml`](file:///pyproject.toml) and [`uv.lock`](file:///uv.lock)) for linting, full-engine type checking (strict on core and orchestration protocols), parallel tests, and dependency vulnerability auditing.
 
 ---
 
@@ -279,7 +279,7 @@ scripts\start_server.bat
 
 Both wrappers auto-detect the repo root, use the `.venv` Python, and read `PORT` plus either `CLOUDFLARE_TUNNEL_TOKEN` or `CLOUDFLARE_TUNNEL_NAME` from `.env` (process environment variables take precedence over `.env`). Tunnel selection: `CLOUDFLARE_TUNNEL_TOKEN` set → remotely-managed token tunnel (token passed via `TUNNEL_TOKEN` env var, never on the CLI); else `CLOUDFLARE_TUNNEL_NAME` set → named tunnel; else → ephemeral Quick Tunnel. `--reload` is disabled automatically when `ENVIRONMENT=production` (aliases `IZVOR_ENV`/`APP_ENV`), and on exit only the `cloudflared` process the script spawned is stopped.
 
-Useful flags: `--no-tunnel` (start Uvicorn only), `--no-reload` / `--reload` (override auto-reload), `--port <int>`, `--host <addr>`, `--env-file <path>`.
+Useful flags: `--no-tunnel` (start Uvicorn only), `--no-reload` / `--reload` (override auto-reload), `--port <int>`, `--host <addr>` (default: 127.0.0.1), `--env-file <path>`.
 
 ### Development Mode
 

@@ -40,7 +40,7 @@ If a requested solution represents poor engineering practice, an architectural a
 To introduce or customize a debate panel persona:
 1. **System Prompt**: Add a dedicated markdown prompt file in [`config/personas/`](file:///config/personas) (e.g., `config/personas/agent-10018.md`) matching the agent key.
 2. **Avatar Image**: Place the avatar PNG in [`config/avatars/`](file:///config/avatars).
-3. **Roster Registration**: Register the agent entry in [`config/settings/agent_settings.json`](file:///config/settings/agent_settings.json) under `"agents"` (and optionally add its ID to `"enabled_agents"`):
+3. **Roster Registration**: Register the agent entry in `config/settings/agent_settings_custom.json` under `"agents"` (enabled by default unless overridden in `data/state/agent_state.json` `"agent_enabled_overrides"`):
    - `username`: Canonical identifier (e.g. `DataScientist`).
    - `displayname`: Formatted title (e.g. `Data Scientist`).
    - `model`: Default LLM router string (e.g. `gemini/gemini-helium`).
@@ -85,7 +85,7 @@ To implement a new skill:
   ```
   which runs the individual gates:
   - `cmd /c .venv\Scripts\python.exe -m ruff check .` (also enforced automatically in [`test_code_hygiene.py`](file:///tests/unit/test_code_hygiene.py))
-  - `cmd /c .venv\Scripts\python.exe -m mypy engine/core engine/orchestration/protocols.py` (strict typing on Tier 1 core & protocols)
+  - `cmd /c .venv\Scripts\python.exe -m mypy engine` (full-engine type checking; strict typing on Tier 1 core & protocols)
   - `cmd /c .venv\Scripts\python.exe -m pip_audit` and `cmd /c uv lock --check`
   - `cmd /c .venv\Scripts\python.exe -u -m pytest -n auto --dist loadscope` (adhering to fail-closed LLM/Slack test guards and `@pytest.mark.presidio` scoping for real spaCy/Presidio NER tests)
 

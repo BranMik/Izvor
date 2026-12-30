@@ -106,7 +106,7 @@ The individual gates executed by those stages are:
 
 ```bash
 cmd /c .venv\Scripts\python.exe -m ruff check .
-cmd /c .venv\Scripts\python.exe -m mypy engine/core engine/orchestration/protocols.py
+cmd /c .venv\Scripts\python.exe -m mypy engine
 cmd /c .venv\Scripts\python.exe -m pip_audit
 cmd /c uv lock --check
 ```
