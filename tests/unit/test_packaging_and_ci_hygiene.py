@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import os
 import shutil
 import subprocess
 import sys
@@ -182,6 +183,15 @@ def test_shared_ci_runner_and_prepush_hook_parity() -> None:
     assert hook_text.index("refs/heads/main") < hook_text.index("git archive --format=tar"), (
         ".githooks/pre-push must reject refs/heads/main before any CI dispatch (git archive)."
     )
+    assert "refs/tags/*" in hook_text, (
+        ".githooks/pre-push must skip tag refs (refs/tags/*) for CI parity with GitHub Actions."
+    )
+    assert hook_text.index("refs/heads/main") < hook_text.index("refs/tags/*") < hook_text.index(
+        "git archive --format=tar"
+    ), (
+        ".githooks/pre-push must guard refs/heads/main first, then skip refs/tags/*, "
+        "before any CI dispatch (git archive)."
+    )
     assert "$HOME/.cache/izvor-prepush" in hook_text, (
         ".githooks/pre-push must place its workdir and run temp dir under disk-backed $HOME/.cache/izvor-prepush."
     )
@@ -280,16 +290,22 @@ def test_precommit_hook_blocks_main_and_allows_dev_and_detached(tmp_path) -> Non
     assert detached.returncode == 0, f"commit on detached HEAD must be allowed: {detached.stderr}"
 
 
+def _resolve_sh_path() -> str:
+    """Resolve a POSIX shell for behavioral hook tests (Git for Windows fallback)."""
+    sh_path = shutil.which("sh")
+    if sh_path is not None:
+        return sh_path
+    git_path = shutil.which("git")
+    assert git_path is not None, "cannot resolve a shell: neither sh nor git is on PATH."
+    return str(Path(git_path).parents[1] / "bin" / "sh.exe")
+
+
 def test_prepush_hook_failfast_blocks_main_before_ci(tmp_path) -> None:
     """Piped stdin lines prove the refs/heads/main guard fires before any CI dispatch."""
     hook_path = PROJECT_ROOT / ".githooks" / "pre-push"
     assert hook_path.exists(), ".githooks/pre-push is missing."
 
-    sh_path = shutil.which("sh")
-    if sh_path is None:
-        git_path = shutil.which("git")
-        assert git_path is not None, "cannot resolve a shell: neither sh nor git is on PATH."
-        sh_path = str(Path(git_path).parents[1] / "bin" / "sh.exe")
+    sh_path = _resolve_sh_path()
 
     zero40 = "0" * 40
     oid = "1" * 40
@@ -323,6 +339,121 @@ def test_prepush_hook_failfast_blocks_main_before_ci(tmp_path) -> None:
     delete_other = run_hook(f"(delete) {zero40} refs/heads/feat/temp {oid}\n")
     assert delete_other.returncode == 0, f"non-main deletion must pass the guard: {delete_other.stderr!r}"
     assert "skipping local CI checks" in delete_other.stdout.decode("utf-8", errors="replace")
+
+
+def test_prepush_hook_skips_tag_refs_and_preserves_branch_guards(tmp_path) -> None:
+    """Behavioral: refs/tags/* pushes skip local CI; the main guard still fires fail-fast.
+
+    GIT_CEILING_DIRECTORIES confines git's repo discovery to tmp_path's parent so
+    any non-skipping path fails cleanly at `git rev-parse --show-toplevel` instead
+    of invoking WSL2 or touching the real repository (pure env var, no monkeypatch).
+    """
+    hook_path = PROJECT_ROOT / ".githooks" / "pre-push"
+    assert hook_path.exists(), ".githooks/pre-push is missing."
+
+    sh_path = _resolve_sh_path()
+    zero40 = "0" * 40
+    oid1 = "1" * 40
+    oid2 = "2" * 40
+    branch_oid = "a" * 40
+    tag_oid = "b" * 40
+
+    env = dict(os.environ)
+    env["GIT_CEILING_DIRECTORIES"] = str(tmp_path.parent)
+
+    def run_hook(stdin_text: str) -> subprocess.CompletedProcess[bytes]:
+        # Bytes on stdin: git feeds the hook LF-terminated lines, and text mode on
+        # Windows would translate them to CRLF.
+        return subprocess.run(
+            [sh_path, str(hook_path)],
+            input=stdin_text.encode("utf-8"),
+            capture_output=True,
+            cwd=tmp_path,
+            env=env,
+            check=False,
+        )
+
+    def stdout_of(result: subprocess.CompletedProcess[bytes]) -> str:
+        return result.stdout.decode("utf-8", errors="replace")
+
+    def stderr_of(result: subprocess.CompletedProcess[bytes]) -> str:
+        return result.stderr.decode("utf-8", errors="replace")
+
+    # Positive — multi-tag push only: exits 0 via the tag-skip path, no CI dispatch.
+    tags_only = run_hook(
+        f"refs/tags/v0.10.0 {oid1} refs/tags/v0.10.0 {zero40}\n"
+        f"refs/tags/v0.14.3 {oid2} refs/tags/v0.14.3 {zero40}\n"
+    )
+    assert tags_only.returncode == 0, f"tag-only push must skip CI cleanly: {stderr_of(tags_only)}"
+    assert "Tag push only (refs/tags/*) — skipping local CI checks." in stdout_of(tags_only)
+    assert "Verifying pushed commit" not in stdout_of(tags_only)
+
+    # Positive — tag deletion only: exits 0, no CI dispatch.
+    tag_delete = run_hook(f"(delete) {zero40} refs/tags/v0.10.0 {oid1}\n")
+    assert tag_delete.returncode == 0, f"tag deletion must skip CI cleanly: {stderr_of(tag_delete)}"
+    assert "skipping local CI checks" in stdout_of(tag_delete)
+    assert "Verifying pushed commit" not in stdout_of(tag_delete)
+
+    # Positive — mixed remote branch deletion + tag push: exits 0, no CI dispatch.
+    mixed_delete = run_hook(
+        f"(delete) {zero40} refs/heads/old {oid1}\n"
+        f"refs/tags/v0.14.3 {oid2} refs/tags/v0.14.3 {zero40}\n"
+    )
+    assert mixed_delete.returncode == 0, f"delete+tag push must skip CI cleanly: {stderr_of(mixed_delete)}"
+    assert "Tag push / remote deletion only — skipping local CI checks." in stdout_of(mixed_delete)
+    assert "Verifying pushed commit" not in stdout_of(mixed_delete)
+
+    # Positive — mixed branch + tags (push.followTags=true), both stdin orders:
+    # the tag ref is skipped but the branch commit is still queued for CI, so the
+    # hook must NOT exit 0 via a skip path (it fails later at repo discovery here).
+    for label, stdin_text in (
+        (
+            "branch-first",
+            f"refs/heads/dev {branch_oid} refs/heads/dev {zero40}\n"
+            f"refs/tags/v0.10.0 {tag_oid} refs/tags/v0.10.0 {zero40}\n",
+        ),
+        (
+            "tag-first",
+            f"refs/tags/v0.10.0 {tag_oid} refs/tags/v0.10.0 {zero40}\n"
+            f"refs/heads/dev {branch_oid} refs/heads/dev {zero40}\n",
+        ),
+    ):
+        mixed = run_hook(stdin_text)
+        assert mixed.returncode != 0, f"{label}: mixed push must not exit 0 via a tag-skip path"
+        mixed_stdout = stdout_of(mixed)
+        assert "Skipping CI for tag ref(s) (refs/tags/*)" in mixed_stdout, (
+            f"{label}: mixed push must announce the tag skip: {mixed_stdout!r}"
+        )
+        assert branch_oid in mixed_stdout, f"{label}: branch oid must be queued for CI: {mixed_stdout!r}"
+        assert tag_oid not in mixed_stdout, f"{label}: tag oid must not be queued for CI: {mixed_stdout!r}"
+        assert "Tag push only" not in mixed_stdout and "deletion only" not in mixed_stdout, (
+            f"{label}: mixed push must not take an exit-0 skip path: {mixed_stdout!r}"
+        )
+
+    # Negative — tag pushed to refs/heads/main: fail-fast guard fires first.
+    tag_to_main = run_hook(f"refs/tags/v0.14.3 {tag_oid} refs/heads/main {branch_oid}\n")
+    assert tag_to_main.returncode != 0, "tag-to-main push must be rejected."
+    assert "Direct pushes to 'main'" in stderr_of(tag_to_main)
+    assert "Verifying pushed commit" not in stdout_of(tag_to_main)
+
+    # Negative — tag line followed by refs/heads/main: the tag skip must not
+    # short-circuit the fail-fast main guard.
+    tag_then_main = run_hook(
+        f"refs/tags/v0.10.0 {tag_oid} refs/tags/v0.10.0 {zero40}\n"
+        f"refs/heads/main {branch_oid} refs/heads/main {branch_oid}\n"
+    )
+    assert tag_then_main.returncode != 0, "main guard must fire even after a tag line."
+    assert "Direct pushes to 'main'" in stderr_of(tag_then_main)
+    assert "skipping local CI checks" not in stdout_of(tag_then_main)
+    assert "Verifying pushed commit" not in stdout_of(tag_then_main)
+
+    # Negative — tag pushed onto a non-main remote branch (refs/tags/v0.14.3:refs/heads/dev):
+    # matching is done on remote_ref, so this is NOT skipped and runs CI.
+    tag_to_dev = run_hook(f"refs/tags/v0.14.3 {tag_oid} refs/heads/dev {zero40}\n")
+    assert tag_to_dev.returncode != 0, "tag-to-branch push must not exit 0 via a tag-skip path."
+    tag_to_dev_stdout = stdout_of(tag_to_dev)
+    assert "skipping local CI checks" not in tag_to_dev_stdout
+    assert "Skipping CI for tag ref(s)" not in tag_to_dev_stdout
 
 
 def _load_ci_checks_module():
