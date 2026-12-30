@@ -182,6 +182,11 @@ def set_skill_registry_provider(provider: Callable[[], SkillRegistryProtocol] | 
     _skill_registry_provider = provider
 
 
+def get_skill_registry_provider() -> Callable[[], SkillRegistryProtocol] | None:
+    """Returns the registered SkillRegistry provider callable if configured."""
+    return _skill_registry_provider
+
+
 def get_skill_registry() -> SkillRegistryProtocol:
     """
     Returns the global SkillRegistry instance.

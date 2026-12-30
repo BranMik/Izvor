@@ -231,11 +231,13 @@ async def test_lifespan_fails_fast_when_system_settings_missing(tmp_path):
 
 @pytest.mark.anyio
 async def test_t38_shutdown_drains_both_task_and_future_audit_alerts():
-    """DEEP-231 (T-3.8) + R3-5: main shutdown drains both an asyncio.Task and a
-    concurrent.futures.Future security alert. A REAL bot token plus a genuinely suspending async
-    delivery hook (await asyncio.sleep) proves the alerts were still in flight when the drain
-    ran: `delivered` is empty before `_drain_active_tasks_and_close_db` and holds BOTH alerts
-    immediately after it returns (a token-less run would complete synchronously and pass hollow)."""
+    """DEEP-231 (T-3.8) + R3-5 + Plan 315 (T-1.1): main shutdown drains both an asyncio.Task and a
+    concurrent.futures.Future security alert. Deterministic asyncio.Event gates replace the former
+    wall-clock sleeps: both delivery hooks must ENTER suspending_post (both_in_flight) and stay
+    blocked there (delivered == []) until allow_delivery fires mid-drain, proving the alerts were
+    genuinely in flight when _drain_active_tasks_and_close_db ran (a token-less run would complete
+    synchronously and pass hollow). All waits are timeout-bounded so a broken path fails fast
+    instead of hanging."""
     from types import SimpleNamespace
 
     from core.config import configure_token, reset_token, set_admin_slack_user_ids_override
@@ -251,14 +253,20 @@ async def test_t38_shutdown_drains_both_task_and_future_audit_alerts():
     from services.slack.messages import configure_post_agent_response, reset_post_agent_response
 
     delivered: list[str] = []
+    allow_delivery = asyncio.Event()
+    both_in_flight = asyncio.Event()
+    entered_post_count = 0
 
     class _MockSlack:
         async def conversations_open(self, users):
-            await asyncio.sleep(0.05)  # real suspension inside open_dm_channel
             return SimpleNamespace(data={"channel": {"id": "D_MOCK_ALERT"}})
 
     async def suspending_post(channel_id, thread_ts, text, username, **kwargs):
-        await asyncio.sleep(0.2)  # real suspension: alert is genuinely in flight
+        nonlocal entered_post_count
+        entered_post_count += 1
+        if entered_post_count >= 2:
+            both_in_flight.set()
+        await allow_delivery.wait()  # deterministic gate: alert is genuinely in flight
         delivered.append(str(text))
 
     set_main_event_loop(asyncio.get_running_loop())
@@ -288,11 +296,16 @@ async def test_t38_shutdown_drains_both_task_and_future_audit_alerts():
             status="BLOCKED",
         )
 
-        # Both alerts are still in flight (suspended on the delivery hook) — none delivered yet.
+        # Both alerts have entered the delivery hook and are blocked on the gate — none delivered yet.
+        await asyncio.wait_for(both_in_flight.wait(), timeout=2.0)
         assert delivered == []
 
         # main.py shutdown path must drain both alert kinds without raising.
-        await main._drain_active_tasks_and_close_db(timeout=2.0)
+        drain_task = asyncio.create_task(main._drain_active_tasks_and_close_db(timeout=2.0))
+        await asyncio.sleep(0)
+        assert not drain_task.done()  # drain genuinely waits on the in-flight alerts
+        allow_delivery.set()
+        await asyncio.wait_for(drain_task, timeout=2.0)
 
         # Both alerts completed during the drain -> both delivery hooks fired.
         assert len(delivered) == 2
@@ -306,6 +319,7 @@ async def test_t38_shutdown_drains_both_task_and_future_audit_alerts():
         targets = {e.get("target") for e in get_audit_trail()}
         assert {"tool:task", "tool:future"} <= targets
     finally:
+        allow_delivery.set()  # release the gate first so an early failure never leaves a hanging task
         set_main_event_loop(None)
         db_manager.close_all_connections()
         db_manager.configure_paths(db_path=prev_db_path)

@@ -21,6 +21,7 @@ from core.registry import (
     SkillDefinitionProtocol,
     SkillRegistryProtocol,
     get_skill_registry,
+    get_skill_registry_provider,
     set_skill_registry_provider,
 )
 from skills.parser import SkillDefinition
@@ -69,24 +70,12 @@ _SKILL_REGISTRY_PROTOCOL_METHODS: tuple[str, ...] = (
 
 @contextmanager
 def _preserve_skill_registry_provider() -> Iterator[None]:
-    """Restores the pre-test provider behavior via the public API only (no private access).
-
-    Snapshots the registry instance the active provider returns (or None when no provider
-    is configured) and re-registers an equivalent provider on exit.
-    """
-    prior: SkillRegistryProtocol | None
-    try:
-        prior = get_skill_registry()
-    except RuntimeError:
-        prior = None
+    """Restores the exact pre-test provider callable via the public API only (no private access)."""
+    prior_provider = get_skill_registry_provider()
     try:
         yield
     finally:
-        if prior is None:
-            set_skill_registry_provider(None)
-        else:
-            restored: SkillRegistryProtocol = prior
-            set_skill_registry_provider(lambda: restored)
+        set_skill_registry_provider(prior_provider)
 
 
 def test_skill_registry_structurally_satisfies_protocol(tmp_path: Path) -> None:
@@ -133,21 +122,35 @@ def test_skill_definition_structurally_satisfies_protocol() -> None:
 
 
 def test_skill_registry_provider_round_trip() -> None:
-    """Positive: set_skill_registry_provider / get_skill_registry round-trip the injected registry."""
+    """Positive: set_skill_registry_provider / get_skill_registry_provider / get_skill_registry
+    round-trip the injected provider callable, and _preserve_skill_registry_provider restores the
+    exact pre-test callable (identity) on exit."""
+    original_provider = get_skill_registry_provider()
     with _preserve_skill_registry_provider():
         injected = SkillRegistry(auto_load=False)
-        set_skill_registry_provider(lambda: injected)
+
+        def provider() -> SkillRegistryProtocol:
+            return injected
+
+        set_skill_registry_provider(provider)
+        assert get_skill_registry_provider() is provider
         assert get_skill_registry() is injected
         # The injected registry is usable through the protocol surface.
         assert get_skill_registry().get_last_reload_warnings() == []
+    # Exiting the context restored the exact pre-test provider callable, not an equivalent wrapper.
+    assert get_skill_registry_provider() is original_provider
 
 
 def test_get_skill_registry_raises_when_provider_is_none() -> None:
-    """Negative/boundary: get_skill_registry raises RuntimeError when no provider is configured."""
+    """Negative/boundary: with the provider cleared, get_skill_registry_provider() returns None
+    and get_skill_registry raises RuntimeError; exiting restores the prior callable."""
+    original_provider = get_skill_registry_provider()
     with _preserve_skill_registry_provider():
         set_skill_registry_provider(None)
+        assert get_skill_registry_provider() is None
         with pytest.raises(RuntimeError, match="Skill registry provider not configured"):
             get_skill_registry()
+    assert get_skill_registry_provider() is original_provider
 
 
 @pytest.mark.anyio
