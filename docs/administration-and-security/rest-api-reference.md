@@ -30,7 +30,7 @@ This document provides complete technical specifications for the HTTP endpoints 
   - Username: Set by `ADMIN_USERNAME` in environment/.env (default: `admin`).
   - Password: Set by `ADMIN_PASSWORD` in environment/.env.
   - Pass credentials in standard `Authorization: Basic <base64>` header.
-  - Validated using `secrets.compare_digest` to defend against timing attacks. Emits structured non-repudiable audit events (`AUTH_SUCCESS`, `AUTH_FAILURE`).
+  - Validated using `secrets.compare_digest` to defend against timing attacks. Emits structured non-repudiable audit events on failures/lockouts (`AUTH_FAILURE`, `AUTH_RATE_LIMITED`); successful mutating routes emit action-specific audit events (e.g. `RAG_RECONCILE_COMPLETED`, `GDPR_THREAD_FORGOTTEN`).
   - **Origin/CSRF protection**: mutating (`POST`/`PUT`/`PATCH`/`DELETE`) `/api/*` requests originating from a browser are additionally validated against the request host (`Sec-Fetch-Site`, `Origin` — including rejection of `Origin: null`, and `Referer` fallback; `X-Forwarded-Host` is honored only from trusted proxies). Cross-site browser requests are rejected with HTTP `403` and an `ADMIN_CSRF_BLOCKED` audit event; non-browser clients (curl, CI, scripts) that send none of these headers are unaffected.
 - **Documentation Endpoints** (`/docs`, `/redoc`, `/openapi.json`): Open in `development` (default); require Admin Basic Auth when `ENVIRONMENT=production`.
 
@@ -47,7 +47,7 @@ This document provides complete technical specifications for the HTTP endpoints 
 | `POST` | `/slack/actions` | Slack HMAC | Inbound Slack interactive shortcuts and action handlers. |
 | `POST` | `/slack/interactivity` | Slack HMAC | Inbound Slack Block Kit actions, App Home configuration modals, and HITL approvals. |
 | `GET` | `/api/health` | Admin | Authenticated health check exposing active registered persona keys (`17` OOB personas). |
-| `GET` | `/api/health/ready` | Admin | Detailed subsystem readiness breakdown (`database`, `audit_integrity`, `pricing_cache`, `rag_sync`, `retention_prune`, `pii_masker`, `mcp_discovery`). |
+| `GET` | `/api/health/ready` | Admin | Detailed subsystem readiness breakdown (`system_settings`, `database`, `config_integrity`, `audit_integrity`, `pricing_cache`, `rag_sync`, `retention_prune`, `pii_masker`, `mcp_discovery`). |
 | `GET` | `/api/traces` | Admin | Query recorded `TurnPipeline` stage execution spans (`session_id`, `channel_id`, `thread_ts`, `agent_key`, `status`, `limit`). |
 | `GET` | `/api/metrics` | Admin | Prometheus `text/plain; version=0.0.4` metrics exposition (readiness, active tasks, telemetry, sessions, spend, checkpoints). |
 | `GET` | `/api/skills` | Admin | Returns all `28` registered dynamic skills (`4` configurable + `24` built-in), descriptions, and schemas. |
@@ -76,7 +76,7 @@ This document provides complete technical specifications for the HTTP endpoints 
 ### 1.1 Public Readiness Probe
 - **Endpoint**: `GET /health/ready`
 - **Authentication**: None
-- **Behavior**: Returns HTTP `200 OK` when startup is complete and critical subsystems (`database`) are healthy (`status` is `"ready"` or `"degraded"` for non-fatal warmup failures). Returns HTTP `503 Service Unavailable` when `"starting"` or `"unhealthy"`.
+- **Behavior**: Returns HTTP `200 OK` when startup is complete and critical subsystems (`database`, `system_settings` — both `critical=True`) are healthy (`status` is `"ready"` or `"degraded"` for non-fatal warmup failures; `config_integrity` is informational/non-critical). Returns HTTP `503 Service Unavailable` when `"starting"` or `"unhealthy"` (e.g. when `database` or `system_settings` fails).
 - **Response** (`200 OK` / `503 Service Unavailable`):
 ```json
 {
@@ -178,7 +178,7 @@ This document provides complete technical specifications for the HTTP endpoints 
 ### 5. Trigger RAG Reconciliation
 - **Endpoint**: `POST /api/rag/reconcile`
 - **Authentication**: Admin Basic Auth
-- **Audit Event**: Emits `RAG_RECONCILE_COMPLETED` event with `INFO` severity (or `RAG_RECONCILE_FAILED` with `CRITICAL` severity on error).
+- **Audit Event**: Emits `RAG_RECONCILE_COMPLETED` event with `INFO` severity (or `RAG_RECONCILE_FAILED` with `CRITICAL` severity on error; `status="PARTIAL_FAILURE"` / `severity="WARNING"` when `stats["errors"]` is non-empty).
 - **Response** (`200 OK`):
 ```json
 {
@@ -191,6 +191,7 @@ This document provides complete technical specifications for the HTTP endpoints 
   }
 }
 ```
+When `stats["errors"]` is non-empty, the response instead returns `"status": "reconciliation_partial_failure"` (still HTTP `200 OK`) with the per-file errors listed under `stats["errors"]`.
 
 ---
 
@@ -261,7 +262,7 @@ This document provides complete technical specifications for the HTTP endpoints 
 ### 7.1 Authenticated Subsystem Readiness
 - **Endpoint**: `GET /api/health/ready`
 - **Authentication**: Admin Basic Auth
-- **Behavior**: Returns HTTP `200 OK` (`status`: `"ready"` or `"degraded"` for non-fatal warmup/integrity warnings) or HTTP `503 Service Unavailable` (`"starting"` or `"unhealthy"` if `database` fails), with per-component details (`database`, `config_integrity`, `audit_integrity`, `pricing_cache`, `rag_sync`, `retention_prune`, `pii_masker`, `mcp_discovery`) plus `startup_warnings_count` and `startup_warnings`.
+- **Behavior**: Returns HTTP `200 OK` (`status`: `"ready"` or `"degraded"` for non-fatal warmup/integrity warnings) or HTTP `503 Service Unavailable` (`"starting"` or `"unhealthy"` if a critical subsystem — `database` or `system_settings` (`critical=True`) — fails), with per-component details (`system_settings`, `database`, `config_integrity` (informational/non-critical), `audit_integrity`, `pricing_cache`, `rag_sync`, `retention_prune`, `pii_masker`, `mcp_discovery`) plus `startup_warnings_count` and `startup_warnings`.
 - **Response** (`200 OK` / `503 Service Unavailable`, `AdminReadinessResponse`):
 ```json
 {
