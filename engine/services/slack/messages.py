@@ -136,16 +136,25 @@ def _strip_brackets_outside_backticks(text: str) -> str:
     return "".join(parts)
 
 
-def _sanitize_and_truncate_slack_text(text: str, max_chars: int = 3800) -> str:
-    """Ensures Slack message text neutralizes broadcast mentions and never exceeds Slack API limits (4000 characters)."""
+_SLACK_TRUNCATION_SUFFIX = "\n\n_...[truncated to fit Slack limits]_"
+
+
+def _sanitize_and_truncate_slack_text(text: str, max_chars: int = 3800, max_bytes: int = 3800) -> str:
+    """Ensures Slack message text neutralizes broadcast mentions and never exceeds Slack API limits (4000 characters / 4000 UTF-8 bytes)."""
     text = sanitize_slack_broadcast_mentions(text)
-    if len(text) <= max_chars:
+    if len(text) <= max_chars and len(text.encode("utf-8")) <= max_bytes:
         return text
-    truncated = text[:max_chars]
+    suffix = _SLACK_TRUNCATION_SUFFIX
+    suffix_bytes = len(suffix.encode("utf-8"))
+    body_max_chars = max(0, max_chars - len(suffix))
+    body_max_bytes = max(0, max_bytes - suffix_bytes)
+    truncated = text[:body_max_chars]
+    if len(truncated.encode("utf-8")) > body_max_bytes:
+        truncated = truncated.encode("utf-8")[:body_max_bytes].decode("utf-8", errors="ignore")
     last_nl = truncated.rfind("\n")
-    if last_nl > max_chars - 300:
+    if last_nl > max(0, len(truncated) - 300):
         truncated = truncated[:last_nl]
-    return f"{truncated.strip()}\n\n_...[truncated to fit Slack limits]_"
+    return f"{truncated.strip()}{suffix}"
 
 
 _PRESERVED_INTERACTIVE_ACTION_IDS: frozenset[str] = frozenset({
@@ -160,13 +169,14 @@ def _prepare_outbound_payload(
     blocks: list[dict[str, Any]] | None = None,
     user_id: str = "Izvor",
     max_chars: int = 3800,
+    max_bytes: int = 3800,
 ) -> tuple[str, list[dict[str, Any]] | None, str | None]:
     """
     Central outbound dispatch processor:
     1. Scans text and blocks for secrets (DLP). If found, blocks the message and records an audit event,
        preserving safe interactive HITL/circuit-breaker action blocks when present.
     2. Neutralizes broadcast mentions (@everyone, @channel, @here).
-    3. Truncates text cleanly within Slack character limits.
+    3. Truncates text cleanly within Slack character and UTF-8 byte limits.
     Returns (clean_text, clean_blocks, matched_dlp_rule).
     """
     clean_text = str(text or "")
@@ -196,7 +206,7 @@ def _prepare_outbound_payload(
                     preserved_actions.append(block)
         blocks = [{"type": "section", "text": {"type": "mrkdwn", "text": clean_text}}] + preserved_actions
 
-    clean_text = _sanitize_and_truncate_slack_text(clean_text, max_chars=max_chars)
+    clean_text = _sanitize_and_truncate_slack_text(clean_text, max_chars=max_chars, max_bytes=max_bytes)
     return clean_text, blocks, matched_rule
 
 
