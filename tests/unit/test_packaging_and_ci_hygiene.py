@@ -103,8 +103,14 @@ def test_shared_ci_runner_and_prepush_hook_parity() -> None:
     lint_cmds = [" ".join(step.argv) for step in stages["lint"]]
     assert "uv lock --check" in lint_cmds, f"lint stage missing 'uv lock --check': {lint_cmds}"
     assert "PY -m ruff check ." in lint_cmds, f"lint stage missing 'ruff check .': {lint_cmds}"
-    assert "PY -m mypy engine/core engine/orchestration/protocols.py" in lint_cmds, (
-        f"lint stage missing mypy gate: {lint_cmds}"
+    assert "PY -m mypy engine" in lint_cmds, (
+        f"lint stage missing full-engine mypy gate: {lint_cmds}"
+    )
+    assert "PY -m mypy engine/core engine/orchestration/protocols.py" not in lint_cmds, (
+        f"lint stage must no longer use the old partial mypy scope: {lint_cmds}"
+    )
+    assert not any(cmd.startswith("PY -m mypy engine/") for cmd in lint_cmds), (
+        f"lint stage mypy gate must cover the full engine package, not a subpath: {lint_cmds}"
     )
 
     audit_cmds = [" ".join(step.argv) for step in stages["audit"]]

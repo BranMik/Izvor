@@ -9,11 +9,14 @@ import socket
 import threading
 import time
 import urllib.parse
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from httpcore._backends.auto import AutoBackend
 import httpx
 from bs4 import BeautifulSoup
+
+if TYPE_CHECKING:
+    from config_store.system_settings import SystemSettingsManager
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +58,7 @@ def check_and_increment_web_budget() -> None:
 
 
 
-def _get_web_settings():
+def _get_web_settings() -> "SystemSettingsManager | None":
     try:
         from config_store.system_settings import system_settings_manager
         return system_settings_manager
@@ -78,7 +81,7 @@ def get_web_fetch_timeout() -> float:
     return mgr.get_web_fetch_timeout_seconds() if mgr else 12.0
 
 
-def get_web_security_limits() -> dict[str, int]:
+def get_web_security_limits() -> dict[str, Any]:
     mgr = _get_web_settings()
     return mgr.get_web_security() if mgr else {
         "max_url_length": 2048,
@@ -145,7 +148,7 @@ async def _web_search_inner(query: str, max_results: int = 5) -> str:
                         "href": ".//div[contains(@class, 'Title')]//a/@href | .//a/@href",
                         "body": ".//div[contains(@class, 'Text') or contains(@class, 'grp-tsrc')]//text()",
                     }
-                    yahoo_cls._izvor_dual_xpath = True
+                    setattr(yahoo_cls, "_izvor_dual_xpath", True)
             except Exception as cfg_err:  # noqa: BLE001
                 logger.debug(f"[WEB_SEARCH] Could not tune ddgs engines: {cfg_err}")
 
@@ -253,8 +256,9 @@ async def web_search(query: str, max_results: int = 5) -> str:
     if _web_search_override is not None:
         res = _web_search_override(query, max_results=max_results)
         if inspect.isawaitable(res):
-            return await res
-        return res
+            res = await res
+        result: str = res
+        return result
     return await _web_search_inner(query, max_results)
 
 
@@ -284,7 +288,7 @@ class PinnedIPBackend(AutoBackend):
             raise ValueError(f"PinnedIPBackend refuses blocked/non-global IP address: '{ip_obj}'.")
         self._pinned_ip = str(ip_obj)
 
-    async def connect_tcp(self, host: str, port: int, *args, **kwargs):
+    async def connect_tcp(self, host: str, port: int, *args: Any, **kwargs: Any) -> Any:
         return await super().connect_tcp(self._pinned_ip, port, *args, **kwargs)
 
 
@@ -293,7 +297,7 @@ class PinnedIPTransport(httpx.AsyncHTTPTransport):
     AsyncHTTPTransport configured to use PinnedIPBackend for connection establishment.
     """
 
-    def __init__(self, pinned_ip: str, **kwargs):
+    def __init__(self, pinned_ip: str, **kwargs: Any) -> None:
         super().__init__(**kwargs)
         if not (hasattr(self, "_pool") and hasattr(self._pool, "_network_backend")):
             raise RuntimeError(
@@ -490,14 +494,14 @@ def validate_url_security(url: str) -> tuple[bool, str, str | None, str | None]:
         pass
 
     # Resolve hostname via DNS and check all resolved IP addresses
-    primary_ip = None
+    primary_ip: str | None = None
     try:
         addr_info = socket.getaddrinfo(hostname_lower, None, proto=socket.IPPROTO_TCP)
         if not addr_info:
             return False, cleaned_url, f"Could not resolve host '{hostname_lower}'.", None
         for entry in addr_info:
             sockaddr = entry[4]
-            ip_str = sockaddr[0]
+            ip_str = str(sockaddr[0])
             ip = ipaddress.ip_address(ip_str)
             if is_ip_blocked(ip):
                 return False, cleaned_url, f"Host '{hostname_lower}' resolved to restricted IP address '{ip}'.", None
@@ -690,8 +694,10 @@ async def _fetch_web_page_inner(url: str, max_chars: int = 4000) -> str:
             title = ""
             if soup.title and soup.title.string:
                 title = soup.title.string.strip()
-            elif soup.find("h1"):
-                title = soup.find("h1").get_text(strip=True)
+            else:
+                h1_tag = soup.find("h1")
+                if h1_tag is not None:
+                    title = h1_tag.get_text(strip=True)
 
             # Remove noisy and non-content elements
             for tag in soup(
@@ -763,8 +769,9 @@ async def fetch_web_page(url: str, max_chars: int = 4000) -> str:
     if _web_fetch_override is not None:
         res = _web_fetch_override(url, max_chars=max_chars)
         if inspect.isawaitable(res):
-            return await res
-        return res
+            res = await res
+        result: str = res
+        return result
     return await _fetch_web_page_inner(url, max_chars)
 
 

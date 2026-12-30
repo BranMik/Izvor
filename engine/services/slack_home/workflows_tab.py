@@ -1,5 +1,6 @@
 import hashlib
 import logging
+from collections.abc import Mapping
 from typing import Any
 
 from core.models import OrchestrationMode, REQUIRED_DEFAULT_WORKFLOW_IDS
@@ -15,7 +16,7 @@ def build_workflows_blocks(
     workflows: list[Any],
     sandwich_cfg: dict[str, Any],
     fixed_cfg: dict[str, Any],
-    agents_cfg: dict[str, Any],
+    agents_cfg: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
     """Builds workflow preset selection, orchestration mode, and chain configuration blocks."""
     blocks: list[dict[str, Any]] = []

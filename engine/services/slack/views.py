@@ -105,7 +105,8 @@ async def publish_app_home(
             _LAST_PUBLISHED_VIEW_HASH[user_id] = view_hash
 
             logger.info(f"[SLACK] Published App Home view for user {user_id}")
-            return response.data if hasattr(response, "data") else dict(response)
+            response_data = getattr(response, "data", None)
+            return response_data if isinstance(response_data, dict) else {"ok": True}
         except SlackApiError as e:
             err_msg = e.response.get("error", str(e)) if isinstance(e.response, dict) else str(e)
             logger.error(f"Error publishing App Home view to user {user_id}: {err_msg}")

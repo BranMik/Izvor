@@ -2,6 +2,7 @@ import logging
 from typing import Any
 
 from core.config import is_slack_admin
+from core.models import CircuitBreakerConfig
 from services.slack_home.agents_tab import (
     _get_example_agent_username,
     _get_example_agent_names,
@@ -23,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 def build_app_home_view(
     enabled_agents: set[str] | None = None,
-    circuit_breaker_config: dict[str, Any] | None = None,
+    circuit_breaker_config: dict[str, Any] | CircuitBreakerConfig | None = None,
     scribe_enabled: bool | None = None,
     weekly_pricing_update_enabled: bool | None = None,
     convergence_fast_forward_enabled: bool | None = None,
@@ -94,8 +95,9 @@ def build_app_home_view(
     if enabled_agents is None:
         enabled_agents = get_enabled_agents()
 
-    if circuit_breaker_config is None:
-        circuit_breaker_config = get_circuit_breaker_config()
+    cb_config: dict[str, Any] | CircuitBreakerConfig = (
+        circuit_breaker_config if circuit_breaker_config is not None else get_circuit_breaker_config()
+    )
 
     if scribe_enabled is None:
         scribe_on = is_scribe_enabled()
@@ -125,10 +127,11 @@ def build_app_home_view(
 
     skill_filter_status_str = "🟢 *Enabled (ON)*" if skill_filter_on else "🔴 *Disabled (OFF)*"
 
-    if hasattr(circuit_breaker_config, "to_dict"):
-        cb_dict = circuit_breaker_config.to_dict()
-    elif isinstance(circuit_breaker_config, dict):
-        cb_dict = circuit_breaker_config
+    to_dict_fn = getattr(cb_config, "to_dict", None)
+    if callable(to_dict_fn):
+        cb_dict: dict[str, Any] = to_dict_fn()
+    elif isinstance(cb_config, dict):
+        cb_dict = cb_config
     else:
         cb_dict = {}
 

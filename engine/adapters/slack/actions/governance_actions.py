@@ -124,16 +124,17 @@ async def _handle_resume_sequence(
 
         if tripped:
             limit_val = effective_limit if effective_limit is not None else threshold
-            background_tasks.add_task(
-                post_ephemeral_to_slack,
-                channel_id=channel_id,
-                user_id=user_id,
-                text=(
-                    f"The budget limit (${limit_val:.5f}) is still too low compared to "
-                    f"current cost (${current_cost:.5f}). Please raise it first."
-                ),
-                thread_ts=thread_ts,
-            )
+            if user_id:
+                background_tasks.add_task(
+                    post_ephemeral_to_slack,
+                    channel_id=channel_id,
+                    user_id=user_id,
+                    text=(
+                        f"The budget limit (${limit_val:.5f}) is still too low compared to "
+                        f"current cost (${current_cost:.5f}). Please raise it first."
+                    ),
+                    thread_ts=thread_ts,
+                )
             return None
 
         active_hitl = turn_checkpoint_store.get_latest_checkpoint_for_thread(

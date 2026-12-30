@@ -90,7 +90,7 @@ def build_stage_steps(
             CheckStep(name="ruff check", argv=(python_executable, "-m", "ruff", "check", ".")),
             CheckStep(
                 name="mypy",
-                argv=(python_executable, "-m", "mypy", "engine/core", "engine/orchestration/protocols.py"),
+                argv=(python_executable, "-m", "mypy", "engine"),
             ),
         ),
         "audit": (

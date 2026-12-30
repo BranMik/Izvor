@@ -217,8 +217,9 @@ async def post_agent_response(
         except TypeError:
             res = _post_agent_response_override(channel_id, thread_ts, text, username, icon_url=icon_url)
         if inspect.isawaitable(res):
-            return await res
-        return res
+            res = await res
+        result: dict[str, Any] = res
+        return result
 
     text, blocks, matched_rule = _prepare_outbound_payload(text, blocks, user_id=username)
 
@@ -323,8 +324,9 @@ async def post_system_message(
         clean_text, _, _ = _prepare_outbound_payload(sanitized_text, user_id=final_username)
         res = _post_system_message_override(channel_id, thread_ts, clean_text, username=final_username, icon_url=final_icon)
         if inspect.isawaitable(res):
-            return await res
-        return res
+            res = await res
+        result: dict[str, Any] = res
+        return result
 
     return await post_agent_response(
         channel_id=channel_id,
@@ -348,8 +350,9 @@ async def fetch_thread_history(
     if _fetch_thread_history_override is not None and not _BYPASS_FETCH_HISTORY_OVERRIDE.get():
         res = _fetch_thread_history_override(channel_id, thread_ts, bot_user_id=bot_user_id, max_messages=max_messages)
         if inspect.isawaitable(res):
-            return await res
-        return res
+            res = await res
+        result: list[dict[str, str]] = res
+        return result
 
     bot_token = get_slack_bot_token()
     if not bot_token or bot_token == "xoxb-your-bot-user-oauth-token":
@@ -372,13 +375,14 @@ async def fetch_thread_history(
 
             await slack_rate_limiter.acquire()
             response = await client.conversations_replies(**kwargs)
-            page_messages = response.get("messages", [])
+            page_messages: list[dict[str, Any]] = response.get("messages", [])
             messages.extend(page_messages)
 
             if not response.get("has_more"):
                 break
 
-            cursor = response.get("response_metadata", {}).get("next_cursor")
+            metadata: dict[str, Any] = response.get("response_metadata", {})
+            cursor = metadata.get("next_cursor")
             if not cursor:
                 break
 

@@ -441,7 +441,7 @@ async def post_hitl_approval_card(
     agent_display = entity_resolver.get_username(req.agent_name)
     args_str = str(fn_args).replace("```", "'''")[:1000]
     initiator_note = f"\n*Initiator:* <@{req.initiator_user_id}>" if req.initiator_user_id else ""
-    blocks = [
+    blocks: list[dict[str, Any]] = [
         {
             "type": "section",
             "text": {

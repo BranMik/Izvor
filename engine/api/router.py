@@ -24,6 +24,7 @@ from api.schemas import (
     SkillItemResponse,
     SkillsListResponse,
     ThreadDeleteResponse,
+    TurnTraceItemResponse,
     TurnTracesResponse,
 )
 from core.config import AGENTS_CONFIG
@@ -276,7 +277,10 @@ async def list_turn_traces(
         status=trace_status,
         limit=limit,
     )
-    return TurnTracesResponse(count=len(rows), traces=rows)
+    return TurnTracesResponse(
+        count=len(rows),
+        traces=[TurnTraceItemResponse.model_validate(row) for row in rows],
+    )
 
 
 @api_router.get(

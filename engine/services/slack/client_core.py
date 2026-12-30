@@ -9,9 +9,9 @@ from slack_sdk.web.async_client import AsyncWebClient
 from core.config import (
     USAGE_CHANNEL_ID,
     USAGE_CHANNEL_NAME,
-    get_slack_bot_token,
+    get_slack_bot_token as get_slack_bot_token,
 )
-from services.rate_limiter import slack_rate_limiter
+from services.rate_limiter import slack_rate_limiter as slack_rate_limiter
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +19,7 @@ logger = logging.getLogger(__name__)
 _client_lock = threading.RLock()
 _raw_slack_async_client: AsyncWebClient | None = None
 _raw_slack_async_client_token: str | None = None
-_slack_async_client_override: Any = None
+_slack_async_client_override: AsyncWebClient | None = None
 
 
 def configure_slack_async_client(client: Any) -> None:
@@ -102,10 +102,10 @@ async def get_channel_name(channel_id: str) -> str:
         await slack_rate_limiter.acquire()
         client = get_slack_async_client()
         res = await client.conversations_info(channel=channel_id)
-        ch_info = res.get("channel", {})
-        name = ch_info.get("name")
-        if name:
-            formatted = f"#{name}"
+        ch_info: dict[str, Any] = res.get("channel", {})
+        channel_name = ch_info.get("name")
+        if channel_name:
+            formatted = f"#{channel_name}"
             CHANNEL_NAME_CACHE[channel_id] = (formatted, now)
             return formatted
     except SlackApiError as e:
@@ -148,7 +148,7 @@ async def get_or_create_usage_channel() -> str | None:
 
     try:
         client = get_slack_async_client()
-        cursor = None
+        cursor: str | None = None
         while True:
             await slack_rate_limiter.acquire()
             res = await client.conversations_list(
@@ -156,10 +156,10 @@ async def get_or_create_usage_channel() -> str | None:
                 limit=200,
                 cursor=cursor,
             )
-            channels = res.get("channels", [])
+            channels: list[dict[str, Any]] = res.get("channels", [])
             for ch in channels:
                 if ch.get("name", "").lower() == target_name:
-                    ch_id = ch.get("id")
+                    ch_id: str | None = ch.get("id")
                     _RESOLVED_USAGE_CHANNEL_ID = ch_id
                     logger.info(
                         f"[SLACK] Found existing usage channel '{target_name}' with ID: {ch_id}"
@@ -181,7 +181,8 @@ async def get_or_create_usage_channel() -> str | None:
                             )
                     return ch_id
 
-            cursor = res.get("response_metadata", {}).get("next_cursor")
+            metadata: dict[str, Any] = res.get("response_metadata", {})
+            cursor = metadata.get("next_cursor")
             if not cursor:
                 break
 
@@ -193,14 +194,14 @@ async def get_or_create_usage_channel() -> str | None:
             name=target_name,
             is_private=False,
         )
-        created_ch = create_res.get("channel", {})
-        ch_id = created_ch.get("id")
-        if ch_id:
-            _RESOLVED_USAGE_CHANNEL_ID = ch_id
+        created_ch: dict[str, Any] = create_res.get("channel", {})
+        created_id: str | None = created_ch.get("id")
+        if created_id:
+            _RESOLVED_USAGE_CHANNEL_ID = created_id
             logger.info(
-                f"[SLACK] Successfully created usage channel '{target_name}' with ID: {ch_id}"
+                f"[SLACK] Successfully created usage channel '{target_name}' with ID: {created_id}"
             )
-            return ch_id
+            return created_id
 
     except SlackApiError as e:
         err = e.response.get("error", "")
@@ -219,7 +220,8 @@ async def get_or_create_usage_channel() -> str | None:
                         if ch.get("name", "").lower() == target_name:
                             _RESOLVED_USAGE_CHANNEL_ID = ch.get("id")
                             return _RESOLVED_USAGE_CHANNEL_ID
-                    cursor = res.get("response_metadata", {}).get("next_cursor")
+                    retry_metadata: dict[str, Any] = res.get("response_metadata", {})
+                    cursor = retry_metadata.get("next_cursor")
                     if not cursor:
                         break
             except SlackApiError as err:
@@ -290,7 +292,8 @@ async def post_ephemeral_to_slack(
         await slack_rate_limiter.acquire()
         client = get_slack_async_client()
         res = await client.chat_postEphemeral(**kwargs)
-        return res.data
+        data = res.data
+        return data if isinstance(data, dict) else {"ok": True}
     except SlackApiError as e:
         logger.error(f"Slack API error posting ephemeral message: {e}")
         return {"ok": False, "error": str(e)}
