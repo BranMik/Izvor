@@ -47,7 +47,7 @@ This document provides complete technical specifications for the HTTP endpoints 
 | `POST` | `/slack/actions` | Slack HMAC | Inbound Slack interactive shortcuts and action handlers. |
 | `POST` | `/slack/interactivity` | Slack HMAC | Inbound Slack Block Kit actions, App Home configuration modals, and HITL approvals. |
 | `GET` | `/api/health` | Admin | Authenticated health check exposing active registered persona keys (`17` OOB personas). |
-| `GET` | `/api/health/ready` | Admin | Detailed subsystem readiness breakdown (`system_settings`, `database`, `config_integrity`, `audit_integrity`, `pricing_cache`, `rag_sync`, `retention_prune`, `pii_masker`, `mcp_discovery`). |
+| `GET` | `/api/health/ready` | Admin | Detailed subsystem readiness breakdown (`system_settings`, `database`, `config_integrity`, `audit_integrity`, `pricing_cache`, `rag_sync`, `retention_prune`, `pii_masker`, `guardrail_seed`, `mcp_discovery`). |
 | `GET` | `/api/traces` | Admin | Query recorded `TurnPipeline` stage execution spans (`session_id`, `channel_id`, `thread_ts`, `agent_key`, `status`, `limit`). |
 | `GET` | `/api/metrics` | Admin | Prometheus `text/plain; version=0.0.4` metrics exposition (readiness, active tasks, telemetry, sessions, spend, checkpoints). |
 | `GET` | `/api/skills` | Admin | Returns all `28` registered dynamic skills (`4` configurable + `24` built-in), descriptions, and schemas. |
@@ -262,7 +262,7 @@ When `stats["errors"]` is non-empty, the response instead returns `"status": "re
 ### 7.1 Authenticated Subsystem Readiness
 - **Endpoint**: `GET /api/health/ready`
 - **Authentication**: Admin Basic Auth
-- **Behavior**: Returns HTTP `200 OK` (`status`: `"ready"` or `"degraded"` for non-fatal warmup/integrity warnings) or HTTP `503 Service Unavailable` (`"starting"` or `"unhealthy"` if a critical subsystem — `database` or `system_settings` (`critical=True`) — fails), with per-component details (`system_settings`, `database`, `config_integrity` (informational/non-critical), `audit_integrity`, `pricing_cache`, `rag_sync`, `retention_prune`, `pii_masker`, `mcp_discovery`) plus `startup_warnings_count` and `startup_warnings`.
+- **Behavior**: Returns HTTP `200 OK` (`status`: `"ready"` or `"degraded"` for non-fatal warmup/integrity warnings) or HTTP `503 Service Unavailable` (`"starting"` or `"unhealthy"` if a critical subsystem — `database` or `system_settings` (`critical=True`) — fails), with per-component details (`system_settings`, `database`, `config_integrity` (informational/non-critical), `audit_integrity`, `pricing_cache`, `rag_sync`, `retention_prune`, `pii_masker`, `guardrail_seed`, `mcp_discovery`) plus `startup_warnings_count` and `startup_warnings`.
 - **Response** (`200 OK` / `503 Service Unavailable`, `AdminReadinessResponse`):
 ```json
 {

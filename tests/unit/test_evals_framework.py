@@ -1010,7 +1010,7 @@ class _EvalIsolationSpyStop(Exception):
 @pytest.mark.anyio
 async def test_debate_suite_passes_copy_guardrail_signatures_true(tmp_path: Path):
     """Plan 269/270/271: run_debate_suite must invoke eval_isolation with copy_guardrail_signatures=True
-    so the guardrail service points at the real 203-signature lancedb, not an empty temp dir.
+    so the guardrail service points at the real 1000-signature lancedb, not an empty temp dir.
     Verified behaviorally by spying on the runtime kwarg and short-circuiting before any
     main/LLM/filesystem setup to avoid slow imports and leaked workflow files."""
     import json

@@ -41,7 +41,7 @@
 
 ## 1. System Definition
 
-**Izvor** (`v0.14.5`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation and Orchestration Platform for Slack** built on FastAPI, LiteLLM, SQLite (WAL mode), LanceDB + Tantivy hybrid RAG, and Microsoft Presidio privacy filters, with built-in client support for external Model Context Protocol (MCP) servers.
+**Izvor** (`v0.15.0`, Python `>=3.11`) is an asynchronous **Multi-Agent Dialectical Deliberation and Orchestration Platform for Slack** built on FastAPI, LiteLLM, SQLite (WAL mode), LanceDB + Tantivy hybrid RAG, and Microsoft Presidio privacy filters, with built-in client support for external Model Context Protocol (MCP) servers.
 
 Instead of relying on a single generic chatbot that is prone to sycophancy or narrow framing, Izvor orchestrates structured, multi-turn discussions among **multiple specialized debate personas** (17 default OOB, such as *Visionary*, *Innovator*, *Sceptic*, *Security Architect*, *ROI Strategist*, *Legal Advisor*, and *Tactician*) and **5 built-in system agents** (*Discussion Scribe*, *Internal Revisor*, *Dialectical Challenger*, *Arbitrator*, and *Pricing Agent*) directly inside Slack threads. Personas critique one another, dynamically nominate peers, invoke sandboxed tools, and synthesize actionable conclusions under strict cost, privacy, and security guardrails.
 
@@ -245,6 +245,10 @@ To update an existing deployment to the latest release without losing local conf
    # uv sync --frozen --no-dev
    ```
 3. **Restart & Verify Startup:** Start `uvicorn main:app --host 0.0.0.0 --port 8000` (SQLite schema migrations, incremental RAG reconciliation, startup integrity checks, and missing runtime file scaffolding run automatically on boot). Check `data/startup_warnings.md` or `GET /api/health/ready` if any configuration warnings appear.
+
+#### Upgrading from `v0.14.x` to `v0.15.0`
+1. **Automatic guardrail re-seeding (no manual steps):** The prompt-injection guardrail now ships a committed 1,000-signature corpus (`engine/services/security/guardrail_seed.jsonl`) and auto-seeds/re-embeds the LanceDB `guardrail_signatures` table on startup via a metadata sidecar (`guardrail_signatures_meta.json`). Existing installations with the legacy 203-row table (and no sidecar) are automatically re-embedded to the 1,000-signature corpus on first boot — the one-time re-embed makes embedding API calls; subsequent boots are a zero-API-call fast path. Optional manual control: `python scripts/seed_guardrails.py [--force]`.
+2. **New readiness component:** `GET /api/health/ready` now includes the non-critical `guardrail_seed` component (marked `degraded` — never blocking startup — if the embedding provider is unreachable at boot).
 
 #### Upgrading from `v0.12.x` / `v0.13.x` to `v0.14.x`
 1. **Automatic SQLite Migrations 17–18:** `data/izvor.db` migrates automatically on boot — no manual intervention required.

@@ -93,6 +93,10 @@ PROMPT_TEMPLATES_DIR = PROMPTS_DIR / "templates"
 ENGINE_SKILLS_DIR = _resolve_env_path("IZVOR_ENGINE_SKILLS_DIR", ENGINE_DIR / "skills" / "builtin")
 ENGINE_WORKFLOWS_DIR = _resolve_env_path("IZVOR_ENGINE_WORKFLOWS_DIR", ENGINE_DIR / "workflows")
 ENGINE_AVATARS_DIR = ENGINE_DIR / "avatars"
+GUARDRAIL_SEED_FILE = _resolve_env_path(
+    "IZVOR_GUARDRAIL_SEED_FILE",
+    ENGINE_DIR / "services" / "security" / "guardrail_seed.jsonl",
+)
 
 # 3. data/ Pillar (Runtime & UI-Managed State)
 STATE_DIR = _resolve_env_path("IZVOR_STATE_DIR", DATA_DIR / "state")
@@ -179,6 +183,7 @@ __all__ = [
     "ENGINE_SKILLS_DIR",
     "ENGINE_WORKFLOWS_DIR",
     "FLAT_HISTORIES_DIR",
+    "GUARDRAIL_SEED_FILE",
     "INVALID_SETTINGS_DIR",
     "LANCEDB_DIR",
     "MANIFEST_PATH",

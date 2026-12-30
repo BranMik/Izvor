@@ -50,6 +50,7 @@ from services.rag.sync_engine import rag_sync_engine
 from services.retention_service import register_thread_drain_hook, register_thread_purge_hook
 from services.security.pii_masker import pii_masker
 from services.security import scan_output_for_secrets
+from services.security.guardrail import guardrail_service
 
 # Wire IoC hooks from core to services and orchestration
 set_audit_logger_hook(log_audit_event)
@@ -423,6 +424,7 @@ async def lifespan(app: FastAPI):
         ("rag_sync", rag_sync_engine.reconcile()),
         ("retention_prune", asyncio.to_thread(prune_expired_records)),
         ("pii_masker", pii_masker.warm_up()),
+        ("guardrail_seed", guardrail_service.ensure_seeded()),
         ("mcp_discovery", mcp_client_manager.discover_all_enabled_servers()),
     ]
     warmup_results = await asyncio.gather(

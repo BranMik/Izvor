@@ -262,6 +262,8 @@ System operational parameters, security guardrails, and timeouts are managed by 
 
 ## Running the Application
 
+> **Automatic first-boot guardrail seeding:** On first startup, Izvor automatically seeds the prompt-injection guardrail's LanceDB `guardrail_signatures` table from the committed 1,000-signature corpus `engine/services/security/guardrail_seed.jsonl` (no manual seeding or HuggingFace `datasets` install required). A metadata sidecar (`guardrail_signatures_meta.json`) triggers automatic re-embedding if the embedding model/dim or seed corpus ever changes. To seed manually or force a re-embed, run `python scripts/seed_guardrails.py [--force]`.
+
 ### One-Command Startup (Server + Cloudflare Tunnel)
 
 The tracked startup scripts launch Uvicorn and a Cloudflare tunnel together with zero edits to tracked files — all configuration comes from your gitignored `.env`:
