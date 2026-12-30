@@ -654,7 +654,8 @@ class E2ETestRunner:
         return results
 
 
-def main() -> None:
+def build_arg_parser() -> argparse.ArgumentParser:
+    """Build the E2E runner CLI argument parser (shared by main() and unit tests)."""
     parser = argparse.ArgumentParser(description="E2E Behavioural Test Suite Runner")
     parser.add_argument("--case", type=str, help="Specific Scenario ID to execute (e.g. TC-06)")
     parser.add_argument(
@@ -666,7 +667,6 @@ def main() -> None:
         help="Runs offline in-memory simulation without real Slack or LLM APIs (DEFAULT is live authentic execution)",
     )
     parser.add_argument(
-        "--hybrid--mocked-llm",
         "--hybrid-mocked-llm",
         dest="hybrid_mocked_llm",
         action="store_true",
@@ -715,7 +715,11 @@ def main() -> None:
         type=str,
         help="Custom testing round identifier prefix (e.g. TEST_RUN_1)",
     )
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> None:
+    args = build_arg_parser().parse_args()
 
     channel_id = args.channel or SLACK_TEST_CHANNEL_ID or None
 

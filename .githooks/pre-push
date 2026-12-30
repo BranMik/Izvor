@@ -76,6 +76,7 @@ env -i \
     UV_PROJECT_ENVIRONMENT="$VENV_DIR" \
     SKIP_PIP_AUDIT="$SKIP_AUDIT" \
     uv sync --frozen --group dev
+echo "[pre-push] ($OID) python: $(env -i PATH=\"$SCRUB_PATH\" HOME=\"$HOME\" UV_PROJECT_ENVIRONMENT=\"$VENV_DIR\" uv run --no-sync python --version 2>&1)"
 echo "[pre-push] ($OID) scripts/ci_checks.py --stage all"
 env -i \
     PATH="$SCRUB_PATH" \

@@ -177,6 +177,25 @@ def _find_doc_markdown_link_issues(
     return broken_links, untracked_links, absolute_uri_links, links_checked
 
 
+def _format_untracked_doc_links_error(untracked_links: list[str]) -> str:
+    """Format the failure message for doc links pointing at git-untracked targets.
+
+    Returns "" when there are no untracked links. Otherwise returns a header stating
+    the count and clean-CI-checkout impact, the repo convention (plain backticks for
+    gitignored/runtime-generated files; markdown links only for git-tracked files),
+    and the newline-joined offending entries.
+    """
+    if not untracked_links:
+        return ""
+    return (
+        f"Found {len(untracked_links)} file link(s) in documentation pointing at git-untracked targets "
+        "(they would be missing on a clean CI checkout).\n"
+        "Convention: use plain backticks (e.g. `path/to/file`) for gitignored or runtime-generated "
+        "files, and markdown links ([...](...)) only for git-tracked repository files.\n"
+        + "\n".join(untracked_links)
+    )
+
+
 def test_all_docs_markdown_file_links_exist_on_disk():
     """
     Scans all Markdown documentation files under docs/ and root README.md and verifies that every
@@ -201,10 +220,8 @@ def test_all_docs_markdown_file_links_exist_on_disk():
     assert not broken_links, f"Found {len(broken_links)} broken file link(s) in documentation:\n" + "\n".join(
         broken_links
     )
-    assert not untracked_links, (
-        f"Found {len(untracked_links)} file link(s) in documentation pointing at git-untracked targets "
-        "(they would be missing on a clean CI checkout):\n" + "\n".join(untracked_links)
-    )
+    untracked_msg = _format_untracked_doc_links_error(untracked_links)
+    assert not untracked_links, untracked_msg
     assert not absolute_uri_links, (
         f"Found {len(absolute_uri_links)} absolute machine-specific file:/// URI(s) in documentation "
         "(use repo-relative links like file:///path instead):\n" + "\n".join(absolute_uri_links)
@@ -269,6 +286,22 @@ def test_doc_markdown_link_validator_flags_untracked_and_broken_links(tmp_path):
     assert untracked_ng == []
     assert sorted(broken_ng) == sorted(broken)
     assert absolute_ng == absolute
+
+
+def test_format_untracked_doc_links_error_convention_message():
+    """T-2.3 Positive: _format_untracked_doc_links_error includes the offending entries and
+    states the tracked-link vs. backtick-for-gitignored convention explicitly."""
+    msg = _format_untracked_doc_links_error(["docs/index.md -> file:///data/state/runtime.json"])
+    assert "docs/index.md -> file:///data/state/runtime.json" in msg
+    assert "plain backticks" in msg
+    assert "gitignored" in msg
+    assert "git-tracked" in msg
+    assert "clean CI checkout" in msg
+
+
+def test_format_untracked_doc_links_error_empty_returns_empty_string():
+    """T-2.3 Negative: _format_untracked_doc_links_error([]) returns \"\" (no message)."""
+    assert _format_untracked_doc_links_error([]) == ""
 
 
 def test_no_unittest_mock_introspection_in_production_code():

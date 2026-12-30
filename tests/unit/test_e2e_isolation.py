@@ -309,3 +309,19 @@ def test_t41_eval_isolation_mid_setup_failure_restores_everything(tmp_path) -> N
     restored_llm_file = get_llm_settings_file_override()
     assert restored_llm_file is not None and restored_llm_file.exists()
     assert db_manager.db_path == prev_db_path
+
+
+def test_t2_2_e2e_runner_parser_accepts_canonical_flag_rejects_typo_alias():
+    """T-2.2 Positive + Negative: build_arg_parser() accepts the canonical
+    --hybrid-mocked-llm flag and rejects the legacy --hybrid--mocked-llm typo
+    alias with SystemExit code 2 (argparse unrecognized argument)."""
+    from tests.e2e.runner import build_arg_parser
+
+    # Positive: canonical flag parses cleanly and sets hybrid_mocked_llm=True.
+    args = build_arg_parser().parse_args(["--hybrid-mocked-llm"])
+    assert args.hybrid_mocked_llm is True
+
+    # Negative: the legacy double-dash typo alias is rejected (SystemExit code 2).
+    with pytest.raises(SystemExit) as exc_info:
+        build_arg_parser().parse_args(["--hybrid--mocked-llm"])
+    assert exc_info.value.code == 2

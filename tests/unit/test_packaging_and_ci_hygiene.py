@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import io
 import shutil
 import subprocess
 import sys
@@ -322,4 +323,130 @@ def test_prepush_hook_failfast_blocks_main_before_ci(tmp_path) -> None:
     delete_other = run_hook(f"(delete) {zero40} refs/heads/feat/temp {oid}\n")
     assert delete_other.returncode == 0, f"non-main deletion must pass the guard: {delete_other.stderr!r}"
     assert "skipping local CI checks" in delete_other.stdout.decode("utf-8", errors="replace")
+
+
+def _load_ci_checks_module():
+    """Load scripts/ci_checks.py as a module (shared by _run_step tests)."""
+    runner_path = PROJECT_ROOT / "scripts" / "ci_checks.py"
+    assert runner_path.exists(), "scripts/ci_checks.py is missing."
+    spec = importlib.util.spec_from_file_location("ci_checks_run_step", runner_path)
+    assert spec is not None and spec.loader is not None, "cannot load scripts/ci_checks.py as a module."
+    ci_checks = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = ci_checks
+    spec.loader.exec_module(ci_checks)
+    return ci_checks
+
+
+def test_ci_run_step_replays_failure_tail_to_stderr():
+    """T-2.1 Positive (failure): a subprocess printing 10 lines and exiting 1 with
+    failure_tail_lines=5 streams all 10 lines to stdout, replays only the last 5
+    (plus header/footer) to stderr, and returns 1."""
+    ci_checks = _load_ci_checks_module()
+
+    script = (
+        "import sys\n"
+        "for i in range(1, 11):\n"
+        "    print(f'line {i}')\n"
+        "print('FAILED tests/unit/test_example.py::test_boom')\n"
+        "sys.exit(1)\n"
+    )
+    step = ci_checks.CheckStep(name="pytest", argv=(sys.executable, "-c", script))
+    stdout_stream = io.StringIO()
+    stderr_stream = io.StringIO()
+
+    returncode = ci_checks._run_step(
+        step,
+        failure_tail_lines=5,
+        stdout_stream=stdout_stream,
+        stderr_stream=stderr_stream,
+    )
+
+    assert returncode == 1, f"expected return code 1, got {returncode}"
+
+    stdout_text = stdout_stream.getvalue()
+    # All 11 lines (10 numbered + FAILED line) must appear in stdout.
+    for i in range(1, 11):
+        assert f"line {i}\n" in stdout_text, f"stdout missing 'line {i}': {stdout_text!r}"
+    assert "FAILED tests/unit/test_example.py::test_boom\n" in stdout_text
+
+    stderr_text = stderr_stream.getvalue()
+    # Header + footer must be present.
+    assert "--- last 5 line(s) of failing step 'pytest' output ---" in stderr_text
+    assert "--- end of 'pytest' output ---" in stderr_text
+    # The last 5 lines (lines 7-10 + FAILED) must be in stderr.
+    assert "line 7\n" in stderr_text
+    assert "line 8\n" in stderr_text
+    assert "line 9\n" in stderr_text
+    assert "line 10\n" in stderr_text
+    assert "FAILED tests/unit/test_example.py::test_boom\n" in stderr_text
+    # Lines 1-6 must NOT be in the stderr tail.
+    assert "line 1\n" not in stderr_text
+    assert "line 2\n" not in stderr_text
+    assert "line 3\n" not in stderr_text
+    assert "line 4\n" not in stderr_text
+    assert "line 5\n" not in stderr_text
+    assert "line 6\n" not in stderr_text
+
+
+def test_ci_run_step_success_writes_nothing_to_stderr():
+    """T-2.1 Negative (success): a subprocess exiting 0 streams output to stdout,
+    writes nothing to stderr, and returns 0."""
+    ci_checks = _load_ci_checks_module()
+
+    script = "print('all good')\n"
+    step = ci_checks.CheckStep(name="ruff check", argv=(sys.executable, "-c", script))
+    stdout_stream = io.StringIO()
+    stderr_stream = io.StringIO()
+
+    returncode = ci_checks._run_step(
+        step,
+        stdout_stream=stdout_stream,
+        stderr_stream=stderr_stream,
+    )
+
+    assert returncode == 0, f"expected return code 0, got {returncode}"
+    assert "all good\n" in stdout_stream.getvalue()
+    assert stderr_stream.getvalue() == "", (
+        f"stderr must be empty on success, got: {stderr_stream.getvalue()!r}"
+    )
+
+
+def test_ci_run_step_missing_executable_returns_1_with_actionable_error():
+    """T-2.1 Boundary: a nonexistent executable triggers the FileNotFoundError path,
+    writes an actionable error to stderr, and returns 1."""
+    ci_checks = _load_ci_checks_module()
+
+    step = ci_checks.CheckStep(
+        name="nonexistent-tool",
+        argv=("nonexistent-executable-xyz-12345", "--version"),
+    )
+    stdout_stream = io.StringIO()
+    stderr_stream = io.StringIO()
+
+    returncode = ci_checks._run_step(
+        step,
+        stdout_stream=stdout_stream,
+        stderr_stream=stderr_stream,
+    )
+
+    assert returncode == 1, f"expected return code 1, got {returncode}"
+    stderr_text = stderr_stream.getvalue()
+    assert "not found on PATH" in stderr_text, f"expected actionable error, got: {stderr_text!r}"
+    assert "nonexistent-executable-xyz-12345" in stderr_text
+
+
+def test_prepush_hook_logs_python_version_and_stays_lf_only():
+    """T-2.1 Boundary: .githooks/pre-push remains LF-only and logs the clean-Linux
+    venv Python version before invoking scripts/ci_checks.py."""
+    hook_path = PROJECT_ROOT / ".githooks" / "pre-push"
+    assert hook_path.exists(), ".githooks/pre-push is missing."
+    raw_hook = hook_path.read_bytes()
+    assert b"\r\n" not in raw_hook, ".githooks/pre-push must have LF-only line endings (no CRLF)."
+    hook_text = raw_hook.decode("utf-8")
+    assert "python --version" in hook_text, (
+        ".githooks/pre-push must log the clean-Linux venv Python version (python --version)."
+    )
+    assert "[pre-push] ($OID) python:" in hook_text, (
+        ".githooks/pre-push must emit a '[pre-push] ($OID) python:' banner."
+    )
 

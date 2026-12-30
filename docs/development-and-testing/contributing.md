@@ -91,6 +91,8 @@ To implement a new skill:
 
 **Memory-Aware pytest-xdist Worker Sizing:** the `test` stage does not unconditionally use `-n auto`. [`scripts/ci_checks.py`](file:///scripts/ci_checks.py) (`resolve_pytest_workers()`) sizes the `-n` value from Linux `/proc/meminfo` so memory-constrained hosts (e.g. a 3.7 GiB WSL2 VM) do not spawn enough xdist workers to trip the OOM killer while loading spaCy/Presidio/LanceDB/pyarrow simultaneously: **<6 GiB → `-n 2`**, **6–10 GiB → `-n 4`**, **≥10 GiB or non-Linux (MemTotal unavailable) → `-n auto`**. Override the sizing explicitly with `cmd /c .venv\Scripts\python.exe scripts/ci_checks.py --stage all --pytest-workers <N|auto>` (or the `IZVOR_PYTEST_WORKERS` environment variable), and skip the optional dependency audit with `--skip-audit` (same as `SKIP_PIP_AUDIT=1`). The same memory-aware sizing applies inside the clean-Linux pre-push hook below — override it per push with `IZVOR_PYTEST_WORKERS=<N|auto> git push`.
 
+**CI Diagnostics:** [`scripts/ci_checks.py`](file:///scripts/ci_checks.py) prints the active Python version banner before running any stage and, when a step fails, replays the last 80 lines of that step's output to `stderr` — so IDE Git Sync surfaces failing pytest tracebacks even when the hook's stdout is hidden.
+
 ---
 
 ## 🪝 Clean-Linux Pre-Push Hook (Local CI Parity)

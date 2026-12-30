@@ -123,7 +123,6 @@ def pytest_addoption(parser):
         help="Runs offline in-memory simulation for E2E scenarios (default is live LLM execution)",
     )
     parser.addoption(
-        "--hybrid--mocked-llm",
         "--hybrid-mocked-llm",
         dest="hybrid_mocked_llm",
         action="store_true",
