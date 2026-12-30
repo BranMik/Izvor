@@ -25,6 +25,7 @@ from orchestration.stages.turn_finalizer import (
     TurnFinalizer,
     build_completion_kwargs,
     ensure_all_tool_calls_responded,
+    strip_tool_bound_thinking_blocks,
 )
 from orchestration.thread_state import thread_state_manager
 from services.local_tools import execute_local_tool
@@ -497,11 +498,23 @@ class ToolLoopRunner:
                                         f"[EXECUTION] Failed on-demand MCP discovery for '{skill_def.mcp_server}': {e}"
                                     )
 
-                            self.control_plane_handler.unlock_tools(
+                            added_tools = self.control_plane_handler.unlock_tools(
                                 skill_def=skill_def,
                                 ctx=ctx,
                                 active_tools=active_tools,
                             )
+                            if added_tools > 0:
+                                # The tools list just grew; providers that bind signed thinking
+                                # blocks to the tools list would reject the follow-up request,
+                                # so strip them from all prior assistant messages now (this also
+                                # sanitizes any HITL/circuit-breaker checkpoint saved later).
+                                stripped = strip_tool_bound_thinking_blocks(ctx.messages)
+                                if stripped > 0:
+                                    logger.debug(
+                                        f"[EXECUTION] Stripped tool-bound thinking blocks from {stripped} "
+                                        f"assistant message(s) after unlocking {added_tools} new tool schema(s) "
+                                        f"for skill '{skill_name}' in {ctx.input.channel_id}:{ctx.input.thread_ts}."
+                                    )
                     else:
                         from services.local_tools import is_agent_authorized_for_tool
 

@@ -1,5 +1,6 @@
 import json
 import asyncio
+import copy
 
 import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -1321,5 +1322,187 @@ async def test_r35_resume_tolerates_malformed_active_tools_and_retains_valid_too
         names = {t["function"]["name"] for t in sent_tools}
         # The valid permitted tool is retained.
         assert "load_skill" in names
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+# ---------- Plan 316 (Phase 1): thinking-block sanitization on tool-list mutation at resume ----------
+
+
+def _p316_thinking_assistant_msg() -> dict:
+    """Assistant message carrying every tool-bound thinking artifact plus Gemini
+    thought_signature values that MUST survive sanitization."""
+    return {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "plain trace", "signature": "sig-anthropic"},
+            {"type": "text", "text": "I will search."},
+        ],
+        "thinking_blocks": [{"type": "thinking", "thinking": "notes", "signature": "sig-anthropic"}],
+        "reasoning_content": "reasoning trace",
+        "provider_specific_fields": {
+            "thinking_blocks": [{"type": "thinking", "signature": "sig-anthropic"}],
+            "thought_signature": "msg-thought-sig",
+        },
+        "tool_calls": [
+            {
+                "id": "call_ws_1",
+                "type": "function",
+                "function": {"name": "web_search", "arguments": '{"query": "x"}'},
+                "provider_specific_fields": {"thought_signature": "tc-thought-sig"},
+            }
+        ],
+    }
+
+
+def _p316_resume_messages() -> list[dict]:
+    return [
+        {"role": "user", "content": "Search for x"},
+        _p316_thinking_assistant_msg(),
+        {"role": "tool", "tool_call_id": "call_ws_1", "name": "web_search", "content": "results"},
+    ]
+
+
+def _p316_capturing_exec(captured: list[dict]):
+    """LLM executor that deep-copies every kwargs payload at call time and returns a
+    final no-tool-call message."""
+
+    async def mock_exec(func, kwargs, **rest):
+        captured.append(copy.deepcopy(kwargs))
+        return MagicMock(choices=[MagicMock(message=MagicMock(content="done", tool_calls=None))], usage=None)
+
+    return mock_exec
+
+
+def _p316_first_call_with_assistant(captured: list[dict]) -> dict:
+    """Returns the first captured LLM payload whose messages include an assistant message
+    (the resumed tool-loop call)."""
+    for kwargs in captured:
+        msgs = kwargs.get("messages") or []
+        if any(isinstance(m, dict) and m.get("role") == "assistant" for m in msgs):
+            return kwargs
+    raise AssertionError("no captured LLM call contained an assistant message")
+
+
+@pytest.mark.anyio
+async def test_plan316_resume_strips_thinking_blocks_when_revoked_tool_filtered():
+    """Plan 316 Phase 1 positive: when resume_from_checkpoint filters out a revoked tool
+    (len(active_tools) < len(chk.active_tools)), thinking_blocks, nested
+    provider_specific_fields['thinking_blocks'], thinking content parts, and
+    reasoning_content are stripped from ctx.messages before the resumed LLM call, while
+    Gemini thought_signature (message-level and tool-call-level) and tool_calls stay intact."""
+    from services.thread_skills_store import ThreadSkillsManager
+
+    channel_id = "C_P316_POS"
+    thread_ts = "779.001"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    mgr = ThreadSkillsManager()
+    mgr.grant_skills(channel_id, thread_ts, ["web_research"])
+    mgr.revoke_skills(channel_id, thread_ts, ["web_research"])  # revoked before resume
+
+    chk = TurnCheckpoint(
+        checkpoint_id="chk_p316_pos",
+        session_id=f"{channel_id}:{thread_ts}",
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        agent_key="agent-10001",
+        pause_reason="hitl",
+        messages=_p316_resume_messages(),
+        pending_tool_call=None,
+        active_tools=[
+            _da325_schema("load_skill"),
+            _da325_schema("web_search"),
+            _da325_schema("nominate_next_speaker"),
+        ],
+    )
+    turn_checkpoint_store.save_checkpoint(chk)
+
+    captured: list[dict] = []
+    pipeline = TurnPipeline(
+        llm_executor=_p316_capturing_exec(captured),
+        slack_poster=AsyncMock(return_value={"ok": True, "ts": "1"}),
+    )
+
+    try:
+        res = await pipeline.resume_from_checkpoint(checkpoint="chk_p316_pos", tool_result=None, user_id="U_USER")
+        assert res.get("ok") is True
+
+        sent = _p316_first_call_with_assistant(captured)
+        # The revoked tool was filtered out of the resumed tools payload.
+        sent_tool_names = {t["function"]["name"] for t in (sent.get("tools") or [])}
+        assert "web_search" not in sent_tool_names
+        assert "load_skill" in sent_tool_names
+
+        sent_assistant = next(m for m in sent["messages"] if m.get("role") == "assistant")
+        # Tool-bound thinking artifacts are stripped.
+        assert "thinking_blocks" not in sent_assistant
+        assert "reasoning_content" not in sent_assistant
+        assert "thinking_blocks" not in sent_assistant["provider_specific_fields"]
+        assert sent_assistant["content"] == [{"type": "text", "text": "I will search."}]
+        # Gemini thought_signature and tool_calls are preserved untouched.
+        assert sent_assistant["provider_specific_fields"]["thought_signature"] == "msg-thought-sig"
+        assert sent_assistant["tool_calls"][0]["provider_specific_fields"]["thought_signature"] == "tc-thought-sig"
+        assert sent_assistant["tool_calls"][0]["function"]["name"] == "web_search"
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_plan316_resume_preserves_thinking_blocks_when_tools_unchanged():
+    """Plan 316 Phase 1 negative: when resume_from_checkpoint retains every checkpoint tool
+    (standard HITL resume, no tool filtered out), the assistant message reaches the resumed
+    LLM call with thinking_blocks, reasoning_content, thinking content parts, and
+    thought_signature byte-for-byte identical to the persisted checkpoint payload."""
+    from services.thread_skills_store import ThreadSkillsManager
+
+    channel_id = "C_P316_NEG"
+    thread_ts = "779.002"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    ThreadSkillsManager().grant_skills(channel_id, thread_ts, ["web_research"])  # still active
+
+    original_assistant = _p316_thinking_assistant_msg()
+    chk = TurnCheckpoint(
+        checkpoint_id="chk_p316_neg",
+        session_id=f"{channel_id}:{thread_ts}",
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        agent_key="agent-10001",
+        pause_reason="hitl",
+        messages=[
+            {"role": "user", "content": "Search for x"},
+            original_assistant,
+            {"role": "tool", "tool_call_id": "call_ws_1", "name": "web_search", "content": "results"},
+        ],
+        pending_tool_call=None,
+        active_tools=[
+            _da325_schema("load_skill"),
+            _da325_schema("web_search"),
+            _da325_schema("nominate_next_speaker"),
+        ],
+    )
+    turn_checkpoint_store.save_checkpoint(chk)
+
+    captured: list[dict] = []
+    pipeline = TurnPipeline(
+        llm_executor=_p316_capturing_exec(captured),
+        slack_poster=AsyncMock(return_value={"ok": True, "ts": "1"}),
+    )
+
+    try:
+        res = await pipeline.resume_from_checkpoint(checkpoint="chk_p316_neg", tool_result=None, user_id="U_USER")
+        assert res.get("ok") is True
+
+        sent = _p316_first_call_with_assistant(captured)
+        # All three tools were retained, so no sanitization was triggered.
+        sent_tool_names = {t["function"]["name"] for t in (sent.get("tools") or [])}
+        assert {"load_skill", "web_search", "nominate_next_speaker"} <= sent_tool_names
+
+        sent_assistant = next(m for m in sent["messages"] if m.get("role") == "assistant")
+        # Byte-for-byte identical to the persisted checkpoint payload (JSON round-trip).
+        assert sent_assistant == json.loads(json.dumps(original_assistant))
+        assert sent_assistant["thinking_blocks"][0]["signature"] == "sig-anthropic"
+        assert sent_assistant["reasoning_content"] == "reasoning trace"
+        assert sent_assistant["provider_specific_fields"]["thought_signature"] == "msg-thought-sig"
+        assert sent_assistant["tool_calls"][0]["provider_specific_fields"]["thought_signature"] == "tc-thought-sig"
     finally:
         thread_state_manager.cleanup_thread(channel_id, thread_ts)

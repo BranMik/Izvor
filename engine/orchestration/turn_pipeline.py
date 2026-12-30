@@ -40,6 +40,7 @@ from orchestration.stages import (
     ValidationStage,
 )
 from orchestration.stages.execution import should_allow_immediate_503_retry
+from orchestration.stages.turn_finalizer import strip_tool_bound_thinking_blocks
 from orchestration.thread_state import thread_state_manager
 
 logger = logging.getLogger(__name__)
@@ -1005,6 +1006,18 @@ class TurnPipeline:
                 return bool(parsed and parsed[0] in authorized_mcp_servers)
 
             active_tools = [t for t in (chk.active_tools or []) if _is_retained_checkpoint_tool(t)]
+            if len(active_tools) != len(chk.active_tools or []):
+                # Revoked/expired tools were stripped from the resumed tools list; providers
+                # that bind signed thinking blocks to the tools list would reject the resumed
+                # request, so strip them from the restored messages. When the tool list is
+                # unchanged (standard HITL resume), thinking blocks stay byte-for-byte intact.
+                stripped = strip_tool_bound_thinking_blocks(ctx.messages)
+                if stripped > 0:
+                    logger.debug(
+                        f"[CHECKPOINT] Stripped tool-bound thinking blocks from {stripped} assistant "
+                        f"message(s) on resume of '{chk.checkpoint_id}' after filtering "
+                        f"{len(chk.active_tools or []) - len(active_tools)} revoked/expired tool schema(s)."
+                    )
 
             pending_tool = chk.pending_tool_call
             if tool_result is not None and pending_tool:

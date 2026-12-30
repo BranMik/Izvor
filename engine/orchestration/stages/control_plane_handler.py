@@ -19,8 +19,11 @@ def unlock_skill_tools(
     skill_def: Any,
     ctx: TurnContext,
     active_tools: list[dict[str, Any]],
-) -> None:
-    """Appends schemas unlocked by load_skill, scoping control_plane nominations to non-self peers."""
+) -> int:
+    """Appends schemas unlocked by load_skill, scoping control_plane nominations to non-self peers.
+
+    Returns the number of newly appended schemas (0 when all were already present).
+    """
     if skill_def.name == "control_plane":
         from skills.builtin.control_plane.tools import build_control_plane_tool_schemas
 
@@ -54,6 +57,7 @@ def unlock_skill_tools(
         for s in active_tools
         if isinstance(s, dict) and "function" in s
     }
+    added_count = 0
     for s_schema in candidate_schemas:
         s_name = s_schema.get("function", {}).get("name")
         if s_name == "signal_consensus_convergence" and not is_convergence_fast_forward_enabled():
@@ -62,8 +66,11 @@ def unlock_skill_tools(
             if s_name not in existing_names:
                 active_tools.append(s_schema)
                 existing_names.add(s_name)
+                added_count += 1
         elif s_schema not in active_tools:
             active_tools.append(s_schema)
+            added_count += 1
+    return added_count
 
 
 class ControlPlaneHandler:
@@ -78,9 +85,12 @@ class ControlPlaneHandler:
         skill_def: Any,
         ctx: TurnContext,
         active_tools: list[dict[str, Any]],
-    ) -> None:
-        """Unlocks schemas declared by a loaded skill into active_tools."""
-        unlock_skill_tools(skill_def=skill_def, ctx=ctx, active_tools=active_tools)
+    ) -> int:
+        """Unlocks schemas declared by a loaded skill into active_tools.
+
+        Returns the number of newly appended schemas (0 when all were already present).
+        """
+        return unlock_skill_tools(skill_def=skill_def, ctx=ctx, active_tools=active_tools)
 
     def apply_tool_effect(
         self,
