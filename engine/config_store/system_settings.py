@@ -4,6 +4,7 @@ from collections.abc import Mapping
 import copy
 import fnmatch
 import logging
+import math
 import os
 import re
 import time
@@ -22,6 +23,11 @@ logger = logging.getLogger(__name__)
 BACKUP_INTERVAL_SECONDS = 7 * 86400
 
 DEFAULT_PII_NER_MODELS: tuple[str, ...] = ("en_core_web_md",)
+
+# SSOT for the semantic prompt-injection guardrail threshold (Plan 318: calibrated 0.85 -> 0.70).
+DEFAULT_GUARDRAIL_THRESHOLD: float = 0.70
+_GUARDRAIL_THRESHOLD_MIN: float = 0.05
+_GUARDRAIL_THRESHOLD_MAX: float = 1.0
 
 DEFAULT_PROTECTED_WRITE_PATHS: list[str] = [
     ".env",
@@ -82,6 +88,22 @@ def _clamp_output_max_words(val: Any, default: int) -> int:
     return max(min_b, min(max_b, parsed))
 
 
+def _clamp_guardrail_threshold(val: Any) -> float:
+    """Clamps a configured guardrail threshold into [0.05, 1.0].
+
+    Falls back to DEFAULT_GUARDRAIL_THRESHOLD on non-numeric, non-finite, or bool input.
+    """
+    if isinstance(val, bool) or val is None:
+        return DEFAULT_GUARDRAIL_THRESHOLD
+    try:
+        parsed = float(val)
+    except (TypeError, ValueError):
+        return DEFAULT_GUARDRAIL_THRESHOLD
+    if not math.isfinite(parsed):
+        return DEFAULT_GUARDRAIL_THRESHOLD
+    return max(_GUARDRAIL_THRESHOLD_MIN, min(_GUARDRAIL_THRESHOLD_MAX, parsed))
+
+
 class McpServerConfig(BaseModel):
     enabled: bool = True
     transport: str = "stdio"
@@ -114,7 +136,7 @@ class SystemSettingsModel(BaseModel):
             "embedding_dim": 3072,
             "embedding_batch_size": 32,
             "pii_masking": "AT_RETRIEVAL",
-            "guardrail_threshold": 0.85,
+            "guardrail_threshold": DEFAULT_GUARDRAIL_THRESHOLD,
         }
     )
     workspace_write_blacklist_additional: list[str] = Field(default_factory=list)
@@ -330,7 +352,7 @@ class SystemSettingsManager:
             "embedding_dim": 3072,
             "embedding_batch_size": 32,
             "pii_masking": "AT_RETRIEVAL",
-            "guardrail_threshold": 0.85,
+            "guardrail_threshold": DEFAULT_GUARDRAIL_THRESHOLD,
         }
 
         self._last_loaded_mtime: float = 0.0
@@ -456,7 +478,9 @@ class SystemSettingsManager:
                 "embedding_dim": int(_get("embedding_dim", 3072)),
                 "embedding_batch_size": int(_get("embedding_batch_size", 32)),
                 "pii_masking": str(_get("pii_masking", "AT_RETRIEVAL")),
-                "guardrail_threshold": float(_get("guardrail_threshold", 0.85)),
+                "guardrail_threshold": _clamp_guardrail_threshold(
+                    _get("guardrail_threshold", DEFAULT_GUARDRAIL_THRESHOLD)
+                ),
             }
 
     def _parse_output_constraints(self, raw_oc: Any) -> None:
@@ -1194,6 +1218,19 @@ class SystemSettingsManager:
         if save:
             self.save()
 
+    def get_guardrail_threshold(self) -> float:
+        self.load()
+        return _clamp_guardrail_threshold(self.rag_config.get("guardrail_threshold"))
+
+    def set_guardrail_threshold(self, val: float, save: bool = True) -> None:
+        self.load()
+        self.rag_config["guardrail_threshold"] = _clamp_guardrail_threshold(val)
+        if save:
+            self.save()
+        logger.info(
+            f"[SYSTEM_SETTINGS] Set guardrail_threshold to {self.rag_config['guardrail_threshold']}."
+        )
+
     def get_guardrail_chunk_chars(self) -> int:
         self.load()
         return int(self.guardrail_chunk_chars)
@@ -1656,6 +1693,14 @@ def get_guardrail_fail_mode() -> str:
 
 def set_guardrail_fail_mode(mode: str, save: bool = True) -> None:
     system_settings_manager.set_guardrail_fail_mode(mode, save=save)
+
+
+def get_guardrail_threshold() -> float:
+    return system_settings_manager.get_guardrail_threshold()
+
+
+def set_guardrail_threshold(val: float, save: bool = True) -> None:
+    system_settings_manager.set_guardrail_threshold(val, save=save)
 
 
 def get_guardrail_chunk_chars() -> int:

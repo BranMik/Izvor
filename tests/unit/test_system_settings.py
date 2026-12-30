@@ -10,6 +10,8 @@ import os
 import tempfile
 from pathlib import Path
 
+import pytest
+
 from config_store.system_settings import (
     SystemSettingsManager,
     get_default_fast_model,
@@ -427,6 +429,33 @@ def test_system_settings_snapshot_and_p2_fields_persistence_and_clamping(tmp_pat
     fresh_snap = mgr2.get_snapshot()
     assert fresh_snap.pii_ner_models == ["en_core_web_md", "fr_core_news_sm"]
     assert fresh_snap.audit_hmac_key_id == "key-2026-q4"
+
+
+def test_guardrail_threshold_defaults_clamping_and_persistence(tmp_path):
+    """Plan 318: guardrail_threshold SSOT default 0.70, clamping to [0.05, 1.0],
+    non-finite fallback, and round-trip persistence."""
+    from config_store.system_settings import DEFAULT_GUARDRAIL_THRESHOLD
+
+    sys_file = tmp_path / "system_settings_threshold.json"
+    mgr = SystemSettingsManager(settings_file=sys_file, auto_load=True)
+
+    assert DEFAULT_GUARDRAIL_THRESHOLD == pytest.approx(0.70)
+    assert mgr.get_guardrail_threshold() == pytest.approx(0.70)
+
+    mgr.set_guardrail_threshold(0.82)
+    assert mgr.get_guardrail_threshold() == pytest.approx(0.82)
+
+    # Reload from disk
+    mgr2 = SystemSettingsManager(settings_file=sys_file, auto_load=True)
+    assert mgr2.get_guardrail_threshold() == pytest.approx(0.82)
+
+    # Clamping + non-finite fallback
+    mgr2.set_guardrail_threshold(1.5, save=False)
+    assert mgr2.get_guardrail_threshold() == pytest.approx(1.0)
+    mgr2.set_guardrail_threshold(0.0, save=False)
+    assert mgr2.get_guardrail_threshold() == pytest.approx(0.05)
+    mgr2.set_guardrail_threshold(float("nan"), save=False)
+    assert mgr2.get_guardrail_threshold() == pytest.approx(DEFAULT_GUARDRAIL_THRESHOLD)
 
 
 def test_system_settings_p3_retention_defaults_persistence_and_clamping(tmp_path):

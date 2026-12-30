@@ -226,7 +226,7 @@ System operational parameters, security guardrails, and timeouts are managed by 
 | `retention_invalid_settings_days` | `30` | Retention window in days before credential-redacted archives in `data/invalid_settings/` are pruned (`0` disables). |
 | `retention_prune_interval_seconds` | `86400.0` | Background interval in seconds between scheduled `prune_expired_records()` runs (24 hours). |
 | `workspace_write_blacklist_additional` | `[]` | Additional filename patterns blocked from workspace `write_document` operations. |
-| `rag` | `{...}` | Chunking and LanceDB embedding settings (`max_chunk_chars: 1500`, `chunk_overlap_chars: 300`, `min_chunk_chars: 80`, `default_top_k: 3`, `embedding_model: "gemini/gemini-embedding-001"`, `embedding_dim: 3072`, `embedding_batch_size: 32`, `pii_masking: "AT_RETRIEVAL"`, `guardrail_threshold: 0.85`). See [configuration-guide.md](configuration-guide.md#63-tuning-rag--security-parameters-configsettingssystem_settingsjson) for per-key details. |
+| `rag` | `{...}` | Chunking and LanceDB embedding settings (`max_chunk_chars: 1500`, `chunk_overlap_chars: 300`, `min_chunk_chars: 80`, `default_top_k: 3`, `embedding_model: "gemini/gemini-embedding-001"`, `embedding_dim: 3072`, `embedding_batch_size: 32`, `pii_masking: "AT_RETRIEVAL"`, `guardrail_threshold: 0.70`). See [configuration-guide.md](configuration-guide.md#63-tuning-rag--security-parameters-configsettingssystem_settingsjson) for per-key details. |
 | `mcp_servers` | `{}` | External MCP server configurations (`stdio`, `sse`, `streamable_http` transports). See [configuration-guide.md](configuration-guide.md#41-mcp_servers-configuration-reference-configsettingssystem_settingsjson) for all server fields. |
 
 #### `web_security` Sub-Keys

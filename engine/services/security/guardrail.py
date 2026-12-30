@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 from typing import Any
 
-from services.rag.config import GUARDRAIL_THRESHOLD, LANCEDB_DIR
+from services.rag.config import LANCEDB_DIR, get_guardrail_threshold
 
 logger = logging.getLogger(__name__)
 
@@ -238,19 +238,27 @@ class GuardrailService:
     def __init__(
         self,
         db_dir: Path | str = LANCEDB_DIR,
-        threshold: float = GUARDRAIL_THRESHOLD,
+        threshold: float | None = None,
         connect_fn: Callable[[str], Any] | None = None,
         table: Any = None,
     ) -> None:
         self.default_db_dir = db_dir
         self.default_table = table
         self.db_dir = db_dir
-        self.threshold = threshold
+        self._threshold_override: float | None = threshold
         self.table_name = "guardrail_signatures"
         self._table = table
         self._connect_fn = connect_fn
         self._table_missing = False
         self._missing_checks = 0
+
+    @property
+    def threshold(self) -> float:
+        """Live semantic similarity threshold: explicit constructor override wins,
+        otherwise resolved dynamically from the SSOT (env > system_settings.json > default)."""
+        if self._threshold_override is not None:
+            return self._threshold_override
+        return get_guardrail_threshold()
 
     def configure_paths(self, db_dir: Path | str | None = None, table: Any = None) -> None:
         """Configures isolated LanceDB path or in-memory table override for tests."""

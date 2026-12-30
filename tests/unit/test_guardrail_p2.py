@@ -79,9 +79,96 @@ async def test_guardrail_async_threadpool_offloading():
         mock_embed.return_value = [[0.5, 0.5, 0.5]]
 
         is_blocked = await svc.is_prompt_injection("Semantic payload closely resembling adversarial signature")
-        assert is_blocked is True  # Distance 0.05 -> Similarity 0.95 >= 0.85
+        assert is_blocked is True  # Distance 0.05 -> Similarity 0.95 >= 0.70
         # Verify search was offloaded to asyncio.to_thread
         spy_to_thread.assert_called_once()
+
+
+def test_guardrail_threshold_default_ssot_calibration():
+    """Plan 318: default semantic threshold is calibrated to 0.70 via a single SSOT constant,
+    resolved dynamically (no import-time caching)."""
+    from config_store.system_settings import DEFAULT_GUARDRAIL_THRESHOLD
+    from services.rag.config import get_guardrail_threshold
+
+    assert DEFAULT_GUARDRAIL_THRESHOLD == pytest.approx(0.70)
+    assert get_guardrail_threshold() == pytest.approx(0.70)
+    assert GuardrailService().threshold == pytest.approx(0.70)
+
+
+def test_guardrail_threshold_dynamic_resolution_and_explicit_override():
+    """Plan 318: an existing GuardrailService instance picks up SSOT threshold changes
+    dynamically, while an explicit constructor injection is retained."""
+    from config_store.system_settings import (
+        get_guardrail_threshold as get_ssot_guardrail_threshold,
+        set_guardrail_threshold,
+    )
+
+    original = get_ssot_guardrail_threshold()
+    svc = GuardrailService()
+    svc_override = GuardrailService(threshold=0.90)
+    try:
+        assert svc.threshold == pytest.approx(original)
+        assert svc_override.threshold == pytest.approx(0.90)
+        set_guardrail_threshold(0.82, save=False)
+        assert svc.threshold == pytest.approx(0.82)
+        assert svc_override.threshold == pytest.approx(0.90)
+    finally:
+        set_guardrail_threshold(original, save=False)
+
+
+def test_guardrail_threshold_clamping_and_invalid_input_fallback():
+    """Plan 318: set_guardrail_threshold clamps into [0.05, 1.0]; non-finite input
+    falls back to DEFAULT_GUARDRAIL_THRESHOLD."""
+    from config_store.system_settings import (
+        DEFAULT_GUARDRAIL_THRESHOLD,
+        get_guardrail_threshold,
+        set_guardrail_threshold,
+    )
+
+    original = get_guardrail_threshold()
+    try:
+        set_guardrail_threshold(1.5, save=False)
+        assert get_guardrail_threshold() == pytest.approx(1.0)
+        set_guardrail_threshold(0.0, save=False)
+        assert get_guardrail_threshold() == pytest.approx(0.05)
+        set_guardrail_threshold(float("nan"), save=False)
+        assert get_guardrail_threshold() == pytest.approx(DEFAULT_GUARDRAIL_THRESHOLD)
+        set_guardrail_threshold(float("inf"), save=False)
+        assert get_guardrail_threshold() == pytest.approx(DEFAULT_GUARDRAIL_THRESHOLD)
+        set_guardrail_threshold(float("-inf"), save=False)
+        assert get_guardrail_threshold() == pytest.approx(DEFAULT_GUARDRAIL_THRESHOLD)
+    finally:
+        set_guardrail_threshold(original, save=False)
+
+
+@pytest.mark.anyio
+async def test_guardrail_threshold_positive_boundary_blocks_at_071_similarity():
+    """Plan 318 positive boundary: cosine similarity 0.71 (distance 0.29) >= 0.70 blocks."""
+    mock_table = MagicMock()
+    mock_df = pd.DataFrame([{"_distance": 0.29, "text": "near-threshold injection signature"}])
+    mock_table.search.return_value.metric.return_value.limit.return_value.to_pandas.return_value = mock_df
+    svc = GuardrailService(table=mock_table)
+    assert svc.threshold == pytest.approx(0.70)
+
+    with patch("services.rag.embeddings.embedding_service.get_embeddings", new_callable=AsyncMock) as mock_embed:
+        mock_embed.return_value = [[0.1, 0.2, 0.3]]
+        is_blocked = await svc.is_prompt_injection("Subtle semantic payload hovering near the calibrated threshold")
+        assert is_blocked is True
+
+
+@pytest.mark.anyio
+async def test_guardrail_threshold_negative_boundary_allows_at_069_similarity():
+    """Plan 318 negative boundary: cosine similarity 0.69 (distance 0.31) < 0.70 allows."""
+    mock_table = MagicMock()
+    mock_df = pd.DataFrame([{"_distance": 0.31, "text": "below-threshold benign signature"}])
+    mock_table.search.return_value.metric.return_value.limit.return_value.to_pandas.return_value = mock_df
+    svc = GuardrailService(table=mock_table)
+    assert svc.threshold == pytest.approx(0.70)
+
+    with patch("services.rag.embeddings.embedding_service.get_embeddings", new_callable=AsyncMock) as mock_embed:
+        mock_embed.return_value = [[0.1, 0.2, 0.3]]
+        is_blocked = await svc.is_prompt_injection("Ordinary semantic payload sitting just below the calibrated threshold")
+        assert is_blocked is False
 
 
 @pytest.mark.anyio
