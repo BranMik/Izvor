@@ -138,7 +138,7 @@ Izvor uses the modern async context manager lifespan pattern in [`main.py`](file
 ### 5. Data Retention & Privacy Pruner (`periodic_retention_prune`)
 - **File**: [`services/retention_service.py`](file:///engine/services/retention_service.py)
 - **Schedule**: Runs immediately at startup and periodically at `retention_prune_interval_seconds` (default: `86400.0` seconds / 24 hours).
-- **Behavior**: Executes `prune_expired_records()`, pruning expired `turn_checkpoints` (`retention_checkpoints_days`: 7d), `turn_traces` (`retention_traces_days`: 30d), `event_dedup` (`retention_event_dedup_days`: 1d), `hitl_approvals` and `thread_skills` (`retention_expired_grace_days`: 7d past expiration), inactive `thread_sessions` and linked context/usage/notes/retry/generation rows (`retention_thread_sessions_days`: 90d), opt-in `spend_ledger` and `test_spend_ledger` (`retention_spend_ledger_days`: 0 = disabled), cached downloads (`retention_downloads_hours`: 24h), opt-in `data/flat-histories/` and `data/thread_notes/` Markdown archives (`retention_flat_histories_days`: 0 = disabled), credential-redacted `data/invalid_settings/` archives (`retention_invalid_settings_days`: 30d, `0` = disabled), and safe closed-month `audit_anchors` compaction (`retention_audit_anchors_compact_enabled`: `true`). Also provides channel-scoped GDPR `forget_thread(channel_id, thread_ts)` erasure (purging DB tables, telemetry traces, flat histories, Scribe notes, `data/downloads/<cid>_<tts>/`, guardrail LRU embeddings, and registered purge hooks).
+- **Behavior**: Executes `prune_expired_records()`, pruning expired `turn_checkpoints` (`retention_checkpoints_days`: 7d), `turn_traces` (`retention_traces_days`: 30d), `event_dedup` (`retention_event_dedup_days`: 1d), `hitl_approvals` and `thread_skills` (`retention_expired_grace_days`: 7d past expiration), aged `thread_sessions` — including abandoned `'active'` rows with no live in-process task (since v0.14.0, excluding live in-process tasks, paused threads, unexpired checkpoints, and pending HITL) — cascaded across all 6 tables (`thread_context`, `thread_usage_meta`, `thread_notes_state`, `thread_retry_state`, `thread_generations`, `thread_sessions`) (`retention_thread_sessions_days`: 90d), opt-in `spend_ledger` and `test_spend_ledger` (`retention_spend_ledger_days`: 0 = disabled), cached downloads (`retention_downloads_hours`: 24h), opt-in `data/flat-histories/` and `data/thread_notes/` Markdown archives (`retention_flat_histories_days`: 0 = disabled), credential-redacted `data/invalid_settings/` archives (`retention_invalid_settings_days`: 30d, `0` = disabled), and safe closed-month `audit_anchors` compaction (`retention_audit_anchors_compact_enabled`: `true`). Also provides channel-scoped GDPR `forget_thread(channel_id, thread_ts)` erasure (purging DB tables, telemetry traces, flat histories, Scribe notes, `data/downloads/<cid>_<tts>/`, guardrail LRU embeddings, and registered purge hooks).
 
 ### 6. Model Pricing Cache Warmup (`warm_up_pricing_cache`)
 - **File**: [`services/pricing_service.py`](file:///engine/services/pricing_service.py)
@@ -170,7 +170,7 @@ Izvor enforces a strict 3-tier architectural separation to isolate **implementer
      - `config/rag_knowledge/` — Per-agent and shared knowledge base documents indexed by the RAG engine.
 2. **`engine/` (Immutable Core Engine & Built-ins Tier)**:
    - Contains core application packages (**167 `.py` files** across **11 packages** enforced by a 5-tier unidirectional DAG) and built-in engine definitions:
-     - `engine/settings/system_agent_settings.json` — Engine-level configuration for the `orchestrator` and internal `system_agents` (`InternalRevisor`, `Challenger`, `Arbitrator`, `DiscussionScribe`).
+     - `engine/settings/system_agent_settings.json` — Engine-level configuration for the `orchestrator` and internal `system_agents` (`InternalRevisor`, `Challenger`, `Arbitrator`, `DiscussionScribe`, `PricingAgent`).
      - `engine/workflows/` — Immutable seed workflow templates (`default_review_flow.json`, `default_sandwich.json`, `parallel_dialectic_flow.json`) used for integrity validation and factory resets.
      - `engine/skills/builtin/` — **24 built-in** orchestration modifier, directive, and control-plane skills (`control_plane`, `continue_discussion`, `first`, `forget_thread`, `rounds`, `max_words`, `min_words`, `open_debate`, `grant_skill`, `revoke_constraint`, `stop_discussion`, `usage_summary`, etc.).
      - `engine/avatars/` — Built-in fallback avatar assets (`image_99.png`).
@@ -191,7 +191,7 @@ Izvor enforces a strict 3-tier architectural separation to isolate **implementer
 Izvor/
 ├── config/                         # PILLAR 1: Implementer Configuration (Customizable)
 │   ├── avatars/                    # Persona avatar images (image_01.png .. image_99.png)
-│   ├── personas/                   # Debate persona system prompts (agent-10001.md .. agent-10016.md)
+│   ├── personas/                   # Debate persona system prompts (agent-10001.md .. agent-10017.md)
 │   ├── rag_knowledge/              # Per-agent & shared RAG knowledge documents
 │   ├── settings/                   # agent_settings.json, agent_settings_custom.json (gitignored) & system_settings.json
 │   ├── skills/                     # Configurable agent tool skills (web_research, knowledge_base_rag, etc.)
@@ -229,8 +229,8 @@ Izvor/
 │   ├── thread_notes/               # Channel-scoped Scribe live & conclusion note exports
 │   └── izvor.db                    # SQLite WAL state engine (14 tables)
 └── tests/                          # Test suites (unit/, integration/, e2e/, evals/)
-    ├── unit/                       # Isolated component tests, parsers, and static checkers (83 files)
+    ├── unit/                       # Isolated component tests, parsers, and static checkers (85 files)
     ├── integration/                # Multi-component, pipeline, SQLite, and Slack API tests (46 files)
-    ├── e2e/                        # Synthetic Slack event and multi-turn behavioral simulation harness (8 files)
-    └── evals/                      # Live AI evaluation & rating suite (8 top-level modules + 4 suite runners)
+    ├── e2e/                        # Synthetic Slack event and multi-turn behavioral simulation harness (10 files)
+    └── evals/                      # Live AI evaluation & rating suite (7 top-level modules + 4 suite runners)
 ```

@@ -71,7 +71,7 @@ Initiated via `/open_debate <Agent>` (or `/open-debate`, `/opendebate`):
 
 ## ⚖️ Consensus Convergence Fast-Forward & Conditional Arbitrator Gate
 
-To prevent premature groupthink while saving tokens once genuine consensus is reached, Izvor implements a two-stage **Dialectical Stress-Test & Arbitrator Verdict Gate** (configured via `fast_forward_on_convergence` in App Home and `dialectical_stress_test` in `config/settings/system_settings.json`, with `enabled: true` and `consecutive_threshold: 3`):
+To prevent premature groupthink while saving tokens once genuine consensus is reached, Izvor implements a two-stage **Dialectical Stress-Test & Arbitrator Verdict Gate** (configured via `convergence_fast_forward_enabled` in App Home and `dialectical_stress_test` in `config/settings/system_settings.json`, with `enabled: true` and `consecutive_threshold: 3`):
 
 1. **Convergence Signaling (`signal_consensus_convergence`)**:
    - Any persona can invoke the `control_plane` tool `signal_consensus_convergence(summary_of_agreement, confidence)` when they observe that the panel has converged.
@@ -157,4 +157,4 @@ To prevent LLM API rate-limit spikes and avoid overwhelming Slack users with an 
    - An asynchronous sleep between consecutive agent turns in a thread.
 2. **`slack_post_pause_seconds`** (default: `2.0`):
    - Configured in [`config/settings/system_settings.json`](file:///config/settings/system_settings.json).
-   - A brief deliberate pause immediately before posting to Slack, giving the visual appearance of real-time typing and conversational cadence.
+   - A brief deliberate pause after posting to Slack (before advancing to the next turn / post-turn processing), giving the visual appearance of real-time typing and conversational cadence.

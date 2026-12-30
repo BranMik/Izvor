@@ -180,7 +180,7 @@ System operational parameters, security guardrails, and timeouts are managed by 
 | `shared_evidence_max_chars` | `40000` | Maximum character budget for `<shared_round_evidence>` and `<retrieved_evidence>` blocks. |
 | `debate_turn_pacing_seconds` | `3.0` | Delay between consecutive agent turns to prevent flooding. |
 | `tool_call_loop_timeout_seconds` | `60.0` | Maximum wall-clock execution time for iterative tool calling loops and bounded final tool-free synthesis. |
-| `slack_post_pause_seconds` | `2.0` | Brief pause before posting to Slack to allow human visual parsing. |
+| `slack_post_pause_seconds` | `2.0` | Brief pause after posting to Slack (before advancing to the next turn / post-turn processing) to allow human visual parsing. |
 | `max_file_size_mb` | `50.0` | Maximum allowable file size (MB) for uploads and workspace document reading. |
 | `max_write_bytes` | `1048576` | Hard ceiling in bytes (1 MB) for individual `write_document` workspace writes. |
 | `guardrail_fail_mode` | `"open"` | Prompt-injection guardrail error fallback mode (`"open"` allows turn with warning, `"closed"` blocks execution and logs `GUARDRAIL_FAIL_CLOSED_BLOCKED`). With `"closed"`, indirect screening of untrusted tool output (`screen_untrusted_tool_output`) also fails closed: content is replaced by a `[CONTENT BLOCKED: ...]` placeholder and never reaches the LLM. |
@@ -218,7 +218,7 @@ System operational parameters, security guardrails, and timeouts are managed by 
 | `retention_traces_days` | `30` | Retention window in days before `turn_traces` telemetry spans are deleted. |
 | `retention_event_dedup_days` | `1` | Retention window in days before `event_dedup` rows are purged. |
 | `retention_expired_grace_days` | `7` | Grace window in days past expiration before `hitl_approvals` and `thread_skills` rows are deleted. |
-| `retention_thread_sessions_days` | `90` | Retention window in days before inactive `thread_sessions` (and linked context/usage/notes rows) are purged (`0` disables). |
+| `retention_thread_sessions_days` | `90` | Retention window in days before aged `thread_sessions` — including abandoned `'active'` rows with no live in-process task (since v0.14.0, excluding live in-process tasks, paused threads, unexpired checkpoints, and pending HITL) — and linked `thread_context`, `thread_usage_meta`, `thread_notes_state`, `thread_retry_state`, `thread_generations` rows are purged (`0` disables). |
 | `retention_spend_ledger_days` | `0` | Opt-in retention window in days before `spend_ledger` and `test_spend_ledger` rows are deleted (`0` = disabled by default). |
 | `retention_downloads_hours` | `24` | TTL in hours before cached Slack attachments in `data/downloads/` are evicted (`0` disables). |
 | `retention_flat_histories_days` | `0` | Opt-in retention window in days before `data/flat-histories/` and `data/thread_notes/` Markdown archives are deleted (`0` = disabled by default). |

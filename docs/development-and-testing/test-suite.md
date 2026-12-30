@@ -27,7 +27,7 @@ tests/
 │   ├── test_intent_extractor.py               # Unified pre-flight NLP directive & language detection
 │   ├── test_pricing_service.py                # Token cost lookup, price bounds & fail-expensive fallback
 │   ├── test_rate_limiter.py                   # Token bucket / rate limiter tests
-│   └── ...                                    # (83 unit test files total)
+│   └── ...                                    # (85 unit test files total)
 ├── integration/                               # Tier 2: Multi-component & lifecycle integration tests
 │   ├── test_db_migrations.py                  # SQLite PRAGMA user_version numbered MIGRATIONS tests
 │   ├── test_discussion_loop.py                # DiscussionLoop multi-turn routing & continuation tests

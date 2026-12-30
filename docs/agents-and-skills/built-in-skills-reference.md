@@ -71,6 +71,7 @@ This document provides a complete reference guide for all **28 platform skills a
 - **Location**: [`skills/document_authoring/SKILL.md`](file:///config/skills/document_authoring/SKILL.md)
 - **Tool Name**: `write_document(rel_path: str, content: str)`
 - **Security & HITL Gate**: Configured with `requires_human_ITL: true`. Invoking `write_document` pauses the turn via `TurnCheckpointStore` and posts an interactive Approve/Deny prompt to Slack. Writes atomically via temp file + `os.replace()`, confined to `agents_resources/`, blocked from writing to `DEFAULT_PROTECTED_WRITE_PATHS` or Windows reserved device names, and capped at `max_write_bytes` (1 MB).
+- **Stage-1 File-Read Exclusion**: Configured with `handles_files: false`, so `document_authoring` is excluded from Stage-1 automatic file-read context loading via `_is_file_read_action()` — write-only skills never trigger automatic attachment ingestion.
 
 ### `min_words` & `max_words`
 - **Locations**: [`skills/min_words/SKILL.md`](file:///engine/skills/builtin/min_words/SKILL.md), [`skills/max_words/SKILL.md`](file:///engine/skills/builtin/max_words/SKILL.md)

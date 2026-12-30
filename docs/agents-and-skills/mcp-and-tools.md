@@ -29,7 +29,7 @@ Izvor provides two distinct, defense-in-depth tool execution layers:
 1. **Local Sandboxed Tools ([`services/local_tools.py`](file:///engine/services/local_tools.py))**:
    Built-in, in-process tools for reading/writing documents in `agents_resources/` and web tools ([`services/web_tools.py`](file:///engine/services/web_tools.py)) with strict SSRF defenses.
 2. **External Model Context Protocol (MCP) Client Subsystem ([`services/mcp/`](file:///engine/services/mcp/)):**
-   Full external MCP client integration connecting Izvor to external MCP servers (via `stdio` or `sse`), discovering tools dynamically, and converting them to LiteLLM-compatible function schemas.
+   Full external MCP client integration connecting Izvor to external MCP servers (via `stdio`, `sse`, or `streamable_http`), discovering tools dynamically, and converting them to LiteLLM-compatible function schemas.
 
 ```mermaid
 graph TD
@@ -52,7 +52,7 @@ graph TD
         HITLMCP -->|Yes & Unapproved| SaveCP
         HITLMCP -->|Approved / Read-Only| SecBridge["Security Bridge: services/mcp/security_bridge.py"]
         SecBridge --> OutboundSanitize["Outbound Masking: PII / Secret Stripping"]
-        OutboundSanitize --> MCPClientMgr["McpClientManager Dispatch: Stdio / SSE"]
+        OutboundSanitize --> MCPClientMgr["McpClientManager Dispatch: Stdio / SSE / Streamable HTTP"]
         MCPClientMgr --> InboundSanitize["Inbound Sanitization: Secret Leak Scanning"]
         LocalExec --> IndirectScreen["Indirect Injection Screening (screen_untrusted_tool_output)"]
         InboundSanitize --> IndirectScreen
@@ -198,3 +198,5 @@ Posting immediate status messages for every tool call creates Slack notification
    > _🔍 *Visionary* is searching the web for industry benchmarks..._
 3. **In-Place Resolution**:
    When the tool completes, Izvor calls Slack’s `chat.update` API to edit the placeholder in-place with the final markdown response. This leaves zero redundant messages in the Slack thread.
+
+**Ephemeral Status Filtering**: Intermediate status placeholders are centrally filtered from `fetch_thread_history` re-ingestion via `EPHEMERAL_STATUS_PREFIXES` / `is_ephemeral_status_message()` ([`services/slack/messages.py`](file:///engine/services/slack/messages.py)), including stop-button ephemeral confirmations (`_:black_square_for_stop:`), so transient UI artifacts never pollute agent context on subsequent turns.

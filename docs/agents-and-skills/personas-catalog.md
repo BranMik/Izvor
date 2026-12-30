@@ -70,7 +70,7 @@ In addition to the 17-persona debate roster in `config/settings/agent_settings.j
 - **Role**: Synthesizes structured live briefs and comprehensive dialectical conclusion notes with strict speaker attribution verification.
 
 ### 7. Internal Revisor (`InternalRevisor`)
-- **Role**: Inline validation barrier running at the end of `TurnPipeline.run()` and `resume_from_checkpoint()` with a 3.5s timeout, evaluating responses against user constraints and injecting `[Internal Revisor Warning]` feedback into accumulated history for subsequent speakers.
+- **Role**: Inline validation barrier running at the end of `TurnPipeline.run()` and `resume_from_checkpoint()` via `run_internal_revisor` with a `system_agent_inference_timeout_seconds` timeout (default `20.0`s), evaluating responses against user constraints and injecting `[Internal Revisor Warning]` feedback into accumulated history for subsequent speakers.
 - **Service**: Implemented in [`orchestration/revisor_service.py`](file:///engine/orchestration/revisor_service.py).
 
 ### 8. Thread Notes Agent (`Thread_Notes_Agent`)

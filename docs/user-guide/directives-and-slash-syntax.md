@@ -8,6 +8,9 @@ This guide details slash command syntax, parameter clamping boundaries, Slack Ad
 
 Users control debates using explicit slash commands embedded within messages or standalone turns. Multiple directives can be combined in a single turn.
 
+> [!NOTE]
+> **Mention-Adjacent Slash Parsing** ([`core/slash_boundary.py`](file:///engine/core/slash_boundary.py)): Slash commands directly following Slack/app mentions (`<@U123>/stop`, `@Izvor/continue`) are accepted, while email-like prefixes (`user@Izvor/stop`) are rejected to prevent accidental directive triggering.
+
 ### 1. Word Count Constraints
 Control verbosity and prevent runaway token expenditure. Clamping bounds are enforced centrally by `INT_MODIFIER_BOUNDS` in [`core/models.py`](file:///engine/core/models.py#L147-L153).
 

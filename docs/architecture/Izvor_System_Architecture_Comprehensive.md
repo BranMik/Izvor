@@ -14,7 +14,7 @@
   - [3.1 Startup Initialization & Lifespan Daemons (main.py)](#31-startup-initialization--lifespan-daemons-mainpy)
 - [4. Agent Roster: Debate Personas & System Agents](#4-agent-roster-debate-personas--system-agents)
   - [4.1 The 17 Debate Panel Personas (config/settings/agent_settings.json)](#41-the-17-debate-panel-personas-configsettingsagent_settingsjson)
-  - [4.2 The 4 System Agents & Orchestrator (engine/settings/system_agent_settings.json)](#42-the-4-system-agents--orchestrator-enginesettingssystem_agent_settingsjson)
+  - [4.2 The 5 System Agents & Orchestrator (engine/settings/system_agent_settings.json)](#42-the-5-system-agents--orchestrator-enginesettingssystem_agent_settingsjson)
 - [5. Orchestration Engine: `DiscussionLoop` & 5-Stage `TurnPipeline`](#5-orchestration-engine-discussionloop--5-stage-turnpipeline)
   - [5.1 `DiscussionLoop` (engine/orchestration/discussion_loop.py)](#51-discussionloop-engineorchestrationdiscussion_looppy)
   - [Diagram 3: The 5-Stage `TurnPipeline` & Two-Stage `InternalRevisor` Barrier](#diagram-3-the-5-stage-turnpipeline--two-stage-internalrevisor-barrier)
@@ -51,7 +51,7 @@ Conventional single-agent chat assistants suffer from three structural limitatio
 3. **Unbounded Operational Risk**: Unmonitored tool loops, unmasked PII/secrets sent to third-party APIs, and runaway token spend create compliance and budget hazards.
 
 ### 1.2 How Izvor Solves It
-Izvor replaces isolated prompt-response pairs with structured **dialectical panels** of **multiple domain-specialized personas** (17 default OOB) and **4 built-in system agents**:
+Izvor replaces isolated prompt-response pairs with structured **dialectical panels** of **multiple domain-specialized personas** (17 default OOB) and **5 built-in system agents**:
 - **Structured Topologies**: Supports *Sandwich*, *Parallel Dialectic (Scatter-Gather)*, *Fixed Chain*, *Open Debate*, and *Ad-Hoc Tagged* workflows.
 - **Adversarial Stress-Testing**: Intercepts premature agreement streaks with a mandatory **Challenger → Arbitrator** gate before allowing a debate to conclude.
 - **Cascading Hallucination Prevention**: Runs a post-turn **Two-Stage `InternalRevisor`** barrier that verifies every agent turn against isolated ground truth (`<initial_user_prompt>` and `<retrieved_evidence>`), preventing inter-agent hallucination contagion.
@@ -79,7 +79,7 @@ flowchart TD
         L3["Tier 3: Orchestration & Support Agents (engine/orchestration/, engine/agents/)\nAgentRouter, DiscussionLoop, 5-Stage TurnPipeline (+ ToolLoopRunner/ControlPlaneHandler/TurnFinalizer), ThreadStateManager, RevisorService, ThreadNotesAgent, UsageAgent"]
         L2["Tier 2: Pipeline, Services, Skills, NLP & Prompts (engine/pipeline/, engine/services/, engine/skills/, engine/nlp/, engine/prompts/)\nDirectiveParser, SandwichOrchestrator, SpendGovernance, DiscussionScribe, ThreadSkillsManager, RAGService, McpClientManager, GuardrailService, PIIMasker, AuditLogger, ReadinessRegistry, Metrics, Telemetry Flusher, HITL, SkillRegistry, PromptBuilder"]
         L15["Tier 1.5: Config Store (engine/config_store/)\nAgentSettingsManager, AppSettingsManager, SystemSettingsManager, WorkflowManager, JsonSettingsStore, ConfigIntegrityValidator, StartupDiagnosticsManager"]
-        L1["Tier 1: Core Domain & Infrastructure (engine/core/)\nZero Upward Imports — paths.py, config.py, database.py, domain.py, models.py, model_catalog.py, llm_utils.py, registry.py, slack_security.py, security_utils.py, logging_filters.py, task_utils.py, thread_locks.py"]
+        L1["Tier 1: Core Domain & Infrastructure (engine/core/)\nZero Upward Imports — paths.py, config.py, database.py, domain.py, models.py, model_catalog.py, llm_utils.py, registry.py, slack_security.py, slash_boundary.py, security_utils.py, logging_filters.py, task_utils.py, thread_locks.py"]
 
         L4 --> L3 --> L2 --> L15 --> L1
         L4 -.-> L2 & L15 & L1
@@ -171,7 +171,7 @@ During FastAPI `lifespan` startup and shutdown, Izvor executes fail-fast checks,
    - `keep_loop_alive()` (Windows `win32` only): Wakes `ProactorEventLoop` every `0.5s` so idle sockets never freeze.
    - `periodic_thread_state_cleanup()`: Runs every `600s` (`thread_cleanup_interval_seconds`) to evict expired **in-memory** thread tracking/evidence entries (`ttl_seconds=3600s`, `max_tracked_threads=500` — RAM-only since v0.14.0; SQLite thread state is pruned exclusively by `periodic_retention_prune`) and purge cached Slack downloads older than `retention_downloads_hours` (default `24h`).
    - `periodic_audit_integrity_guard()`: Runs every `43,200s` (12 hours, `audit_integrity_check_interval_seconds`) to verify cryptographic hash continuity and SQLite `audit_anchors` head hashes.
-   - `periodic_retention_prune()`: Runs at `retention_prune_interval_seconds` (default `86,400s` / 24 hours) via [retention_service.py](../../engine/services/retention_service.py) across all 10 centralized retention policies (`turn_checkpoints`: 7d, `turn_traces`: 30d, `event_dedup`: 1d, `hitl_approvals`/`thread_skills` expired grace: 7d, inactive `thread_sessions` cascade: 90d, safe closed-month `audit_anchors` compaction, `data/downloads/`: 24h, credential-redacted `data/invalid_settings/` archives: `retention_invalid_settings_days` 30d, plus opt-in `spend_ledger`/`test_spend_ledger` and `flat-histories`/`thread_notes` defaulting to `0`).
+   - `periodic_retention_prune()`: Runs at `retention_prune_interval_seconds` (default `86,400s` / 24 hours) via [retention_service.py](../../engine/services/retention_service.py) across all 10 centralized retention policies (`turn_checkpoints`: 7d, `turn_traces`: 30d, `event_dedup`: 1d, `hitl_approvals`/`thread_skills` expired grace: 7d, aged `thread_sessions` cascade across 6 tables (`thread_context`, `thread_usage_meta`, `thread_notes_state`, `thread_retry_state`, `thread_generations`, `thread_sessions`) since v0.14.0 excluding live in-process tasks, paused threads, unexpired checkpoints, and pending HITL: 90d, safe closed-month `audit_anchors` compaction, `data/downloads/`: 24h, credential-redacted `data/invalid_settings/` archives: `retention_invalid_settings_days` 30d, plus opt-in `spend_ledger`/`test_spend_ledger` and `flat-histories`/`thread_notes` defaulting to `0`).
    - `periodic_skill_exclusions_sync()`: Runs every `86,400s` (24 hours, `skill_exclusions_sync_interval_seconds`) to reload `SkillRegistry` and synchronize skill/tool names into `data/state/presidio_skill_exclusions.json` so Presidio NER never masks legitimate skill or persona identifiers.
 
 ---
@@ -201,13 +201,14 @@ Each persona is defined by a Markdown system prompt in [config/personas/](../../
 | `agent-10016` | `CreativeAdvisor` | Creative Advisor | `gemini/gemini-helium` | No | `document_authoring`, `document_reader`, `knowledge_base_rag`, `web_research` |
 | `agent-10017` | `EngineeringLead` | Engineering Lead | `gemini/gemini-helium` | No | `document_authoring`, `document_reader`, `knowledge_base_rag`, `web_research` |
 
-### 4.2 The 4 System Agents & Orchestrator ([engine/settings/system_agent_settings.json](../../engine/settings/system_agent_settings.json))
+### 4.2 The 5 System Agents & Orchestrator ([engine/settings/system_agent_settings.json](../../engine/settings/system_agent_settings.json))
 System agents handle dialectical governance, verification, and synthesis, with prompt templates stored in [engine/prompts/system_agents/](../../engine/prompts/system_agents):
 1. **`Challenger` (*Dialectical Challenger*, `mistral/mistral-large-latest`)**: Turn-taking dialectical system agent equipped with `document_reader`, `knowledge_base_rag`, and `control_plane`. Injected automatically when premature consensus is reached to attack unexamined assumptions.
 2. **`Arbitrator` (*Arbitrator*, `mistral/mistral-large-latest`)**: Turn-taking dialectical judge equipped with `document_reader`, `knowledge_base_rag`, and `control_plane`. Evaluates the *Challenger*'s critique and renders **Verdict A** (consensus upheld → fast-forward to `end_chain`) or **Verdict B** (consensus failed → return to open debate).
 3. **`InternalRevisor` (*Internal Revisor*, `anthropic/claude-haiku-5-5`)**: Post-turn fact-checker that screens every completed turn against `<authoritative_ground_truth>` and escalates flagged hallucinations to the reasoning confirmation model (`orchestrator.reasoning_model`).
 4. **`DiscussionScribe` (*Discussion Scribe*, `mistral/mistral-small-latest`)**: Generates live pinned thread briefs (`Discussion_Scribe_Live.md`) and final structured conclusion notes (`Discussion_Scribe_Conclusion.md`), persisted to SQLite `thread_notes_state` and `data/thread_notes/` (channel-scoped filenames).
-5. **Auxiliary NLP & Pricing Prompts**: `Intent_Extractor.md` ([intent_extractor.py](../../engine/nlp/intent_extractor.py)), `Language_Detector.md` ([language_detector.py](../../engine/nlp/language_detector.py)), and `Pricing_Agent.md` ([pricing_service.py](../../engine/services/pricing_service.py)), driven by `orchestrator.fast_model` (`gemini/gemini-helium`) and `orchestrator.reasoning_model` (`mistral/mistral-large-latest`).
+5. **`PricingAgent` (*Pricing Agent*, `gemini/gemini-helium`)**: Autonomous background pricing researcher that inspects official provider rate tables and structured JSON feeds to determine token pricing for new models (validated within `$0.005–$500.00/1M` bounds).
+6. **Auxiliary NLP Prompts**: `Intent_Extractor.md` ([intent_extractor.py](../../engine/nlp/intent_extractor.py)) and `Language_Detector.md` ([language_detector.py](../../engine/nlp/language_detector.py)), driven by `orchestrator.fast_model` (`gemini/gemini-helium`) and `orchestrator.reasoning_model` (`mistral/mistral-large-latest`).
 
 ---
 
@@ -227,7 +228,7 @@ flowchart TD
 
     subgraph S1["Stage 1: ValidationStage (stages/validation.py)"]
         S1_Branch{"ctx.input.is_bot_trigger?"}
-        S1_Human["User Turn Only:\n1. Heuristic + Sliding-Window Prompt Injection Guardrail\n2. Fetch Slack thread files & Hybrid DirectiveParser\n3. Admin/Slash Directives (/forget_thread GDPR purge, /grant_skill)\n4. Snapshot workflow & lock thread language\n5. Resolve initial target agent & pure-skill task filtering"]
+        S1_Human["User Turn Only:\n1. Heuristic + Sliding-Window Prompt Injection Guardrail\n2. Fetch Slack thread files & Hybrid DirectiveParser\n3. Admin/Slash Directives (/forget_thread GDPR purge, /grant_skill)\n4. Snapshot workflow & detect/update thread language\n5. Resolve initial target agent & pure-skill task filtering"]
         S1_Bot["Bot-Triggered Turn:\nZero-token fast path (skips guardrail, LLM intent\nextraction & file fetch).\nResolves next nominated/queued agent from remaining pool."]
         S1_Branch -->|"False (Human)"| S1_Human
         S1_Branch -->|"True (Agent)"| S1_Bot
@@ -281,7 +282,7 @@ flowchart TD
     S5_Post --> Trace5["Record 'post_record' span in turn_traces"]
 
     subgraph Rev["Post-Turn Barrier: Two-Stage InternalRevisor (revisor_service.py)"]
-        R1["Stage 1 Fast Screen (mistral-small-latest):\nVerify <target_message_to_verify> strictly against\n<initial_user_prompt> & <retrieved_evidence>"]
+        R1["Stage 1 Fast Screen (anthropic/claude-haiku-5-5):\nVerify <target_message_to_verify> strictly against\n<initial_user_prompt> & <retrieved_evidence>"]
         R2{"Flagged\nATTENTION?"}
         R3["Stage 2 Confirmation (mistral-large-latest):\nFilter false positives; if confirmed, post warning\nto Slack & append [Internal Revisor Warning] to history"]
         R1 --> R2
@@ -387,7 +388,7 @@ stateDiagram-v2
 `ThreadStateManager` coordinates four specialized domain stores in [engine/orchestration/state/](../../engine/orchestration/state/__init__.py) backed by SQLite WAL transactions:
 1. **`DiscussionStateStore` ([discussion_store.py](../../engine/orchestration/state/discussion_store.py))**: Tracks active `asyncio.Task` handles, `remaining_agents` (nullable to distinguish uninitialized vs. exhausted queues), `custom_flow`, `open_debate`, `stop_requested`, `rounds`, `round_sequence`, `workflow_snapshot`, `consensus_reached`, `convergence_speakers`, `initial_prompt`, `active_prompt`, and `is_pure_skill_task`.
 2. **`TurnRetryStateStore` ([retry_store.py](../../engine/orchestration/state/retry_store.py))**: Manages per-thread generation counters (`get_generation`, `increment_generation`), 429 rate-limit retry queues, and 503 high-demand error tracking.
-3. **`ThreadContextStore` ([context_store.py](../../engine/orchestration/state/context_store.py))**: Persists `/history` window cutoffs (`HistoryLimitConfig`), `max_words`, `min_words`, `scribe_max_words`, `scribe_min_words`, locked thread `language`, `excluded_agents`, `included_agents`, `format_modifiers`, and attached `file_context` (`FileContext`).
+3. **`ThreadContextStore` ([context_store.py](../../engine/orchestration/state/context_store.py))**: Persists `/history` window cutoffs (`HistoryLimitConfig`), `max_words`, `min_words`, `scribe_max_words`, `scribe_min_words`, active thread `language`, `excluded_agents`, `included_agents`, `format_modifiers`, and attached `file_context` (`FileContext`).
 4. **`RoundEvidenceStore` ([evidence_store.py](../../engine/orchestration/state/evidence_store.py))**: Caches read-only tool outputs (`web_search`, `fetch_web_page`, `read_document`, `list_documents`, `search_knowledge_rag`) per round so downstream agents and `InternalRevisor` share verified evidence without redundant tool calls.
 
 ### Diagram 5: 3-Tier Memory Architecture & 14-Table SQLite Schema (`data/izvor.db`)
@@ -545,7 +546,7 @@ sequenceDiagram
 
 ### 10.1 Spend Governance & Autonomous Pricing ([pricing_service.py](../../engine/services/pricing_service.py), [circuit_breaker.py](../../engine/pipeline/spend_governance/circuit_breaker.py))
 - **Token & USD Accounting (Dual-Ledger Isolation)**: Every production LLM completion and embedding batch records prompt/completion tokens and USD cost into `spend_ledger`, while live-LLM E2E (`tests/e2e/runner.py`) and Eval (`tests/evals/isolation.py`, `tests/evals/scorers.py`) runs sync into `test_spend_ledger` on teardown so test expenses never trip production budgets.
-- **3-Tier Pricing Resolution**: Resolves per-token rates from (1) `data/pricing/model_pricing_cache.json` (7-day TTL refreshed asynchronously by `Pricing_Agent`), (2) `litellm.model_cost`, and (3) `data/pricing/baseline_prices.json`.
+- **3-Tier Pricing Resolution**: Resolves per-token rates from (1) `data/pricing/model_pricing_cache.json` (7-day TTL refreshed asynchronously by `PricingAgent` via structured JSON feeds in `pricing_feeds.py`), (2) exact/bare `data/pricing/baseline_prices.json`, (3) `litellm.model_cost`, then (4) prefix/substring `data/pricing/baseline_prices.json`, with a `$15.00`/`$75.00` fail-expensive fallback.
 - **Two-Tiered Circuit Breaker & Zero-LLM `/usage`**: Enforces per-thread limits (`circuit_breaker_threshold_usd`, default `$1.50`) and `IZVOR_TIMEZONE`-aligned global workspace daily caps (`daily_budget_usd`, default `$10.00`), including mid-turn tool-loop budget checks (`_is_mid_turn_budget_exceeded` in [tool_loop_runner.py](../../engine/orchestration/stages/tool_loop_runner.py)) and atomic `$0.05` branch reservations during Scatter-Gather execution. Users can query deterministic Production/Testing summaries anytime via `/usage`.
 
 ### 10.2 Slack App Home Control Plane ([engine/services/slack_home/](../../engine/services/slack_home/__init__.py))
@@ -578,8 +579,8 @@ Workspace administrators (`SLACK_ADMIN_USER_IDS`) manage the platform live insid
 
 ## 11. Test Suite Architecture & Verification Harness
 
-Izvor maintains a 4-tier automated test hierarchy in [tests/](../../tests) (**129** default unit + integration modules, plus **10** opt-in E2E modules and the live `tests/evals/` suite) enforced in GitHub Actions CI ([.github/workflows/ci.yml](../../.github/workflows/ci.yml)) via `ruff check .`, full-engine `mypy engine` (strict on `core.*` and `orchestration.protocols`), `pip-audit`, `uv lock --check`, and parallel `pytest -n auto --dist loadscope`:
-1. **Unit Tests (`tests/unit/` — 83 modules)**: Fast, isolated tests verifying parsers, domain models, prompt construction, 5-tier AST layer invariants ([test_architecture_layers.py](../../tests/unit/test_architecture_layers.py)), documentation link and source hygiene ([test_code_hygiene.py](../../tests/unit/test_code_hygiene.py)), PII masking, nominate repair, and word-limit truncation.
+Izvor maintains a 4-tier automated test hierarchy in [tests/](../../tests) (**131** default unit + integration modules, plus **10** opt-in E2E modules and the live `tests/evals/` suite) enforced in GitHub Actions CI ([.github/workflows/ci.yml](../../.github/workflows/ci.yml)) via `ruff check .`, full-engine `mypy engine` (strict on `core.*` and `orchestration.protocols`), `pip-audit`, `uv lock --check`, and parallel `pytest -n auto --dist loadscope`:
+1. **Unit Tests (`tests/unit/` — 85 modules)**: Fast, isolated tests verifying parsers, domain models, prompt construction, 5-tier AST layer invariants ([test_architecture_layers.py](../../tests/unit/test_architecture_layers.py)), documentation link and source hygiene ([test_code_hygiene.py](../../tests/unit/test_code_hygiene.py)), PII masking, nominate repair, and word-limit truncation.
 2. **Integration Tests (`tests/integration/` — 46 modules)**: Multi-component tests validating the 5-stage `TurnPipeline`, `DiscussionLoop`, SQLite WAL migrations, HITL checkpoint resumption, RAG indexing/search, MCP client sessions, and FastAPI endpoints using dependency injection (`PipelineDeps`, `configure_paths()`, `IZVOR_*` overrides), fail-closed LLM/Slack guards, scoped `@pytest.mark.presidio` markers, and automatic `Discussion_Scribe_*` prompt interception in `make_mock_acompletion()`.
 3. **End-to-End Behavioral Harness (`tests/e2e/` — 10 modules)**: Synthetic Slack webhook and multi-turn deliberation simulation harness ([docs/development-and-testing/e2e-testing-harness.md](../../docs/development-and-testing/e2e-testing-harness.md)) capable of exercising both mocked and live multi-provider LLM topologies.
 
