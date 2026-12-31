@@ -16,7 +16,7 @@ from core.config import (
     get_pricing_agent_prompt,
     get_system_agent_model,
 )
-from core.llm_utils import execute_llm_with_retry
+from core.llm_utils import MaskedTextCache, execute_llm_with_retry, strip_signed_thinking_blocks
 from core.paths import BASELINE_PRICES_FILE, PRICING_CACHE_FILE
 
 from .pricing_feeds import (
@@ -447,6 +447,12 @@ class PricingService:
         executed_any_tool = False
         final_text: str | None = None
 
+        # Plan 320: share one token mapping and masked-text cache across every round of this
+        # invocation so strict-privacy masking stays consistent (no cross-round NER drift or
+        # redundant full-history re-scans).
+        pricing_token_mapping: dict[str, str] = {}
+        pricing_masked_cache: MaskedTextCache = {}
+
         for _round in range(MAX_PRICING_AGENT_TOOL_ROUNDS):
             resp = await execute_llm_with_retry(
                 func=litellm.acompletion,
@@ -459,6 +465,8 @@ class PricingService:
                 agent_key="pricing_agent",
                 thread_key=("system", f"pricing_{model_name}"),
                 max_attempts=2,
+                turn_token_mapping=pricing_token_mapping,
+                masked_text_cache=pricing_masked_cache,
             )
             if not resp or not getattr(resp, "choices", None):
                 return _fallback_payload()
@@ -520,6 +528,10 @@ class PricingService:
             if not executed_any_tool:
                 return _fallback_payload()
 
+            # Plan 320: the tool-free json_object fallback drops `tools` and adds
+            # `response_format`; strip signed thinking blocks bound to the previous tools
+            # list so providers do not reject the follow-up request with HTTP 400.
+            strip_signed_thinking_blocks(messages)
             final_resp = await execute_llm_with_retry(
                 func=litellm.acompletion,
                 kwargs={
@@ -530,6 +542,8 @@ class PricingService:
                 agent_key="pricing_agent",
                 thread_key=("system", f"pricing_{model_name}"),
                 max_attempts=2,
+                turn_token_mapping=pricing_token_mapping,
+                masked_text_cache=pricing_masked_cache,
             )
             if not final_resp or not getattr(final_resp, "choices", None):
                 return _fallback_payload()
