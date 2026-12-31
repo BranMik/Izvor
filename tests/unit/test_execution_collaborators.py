@@ -596,13 +596,14 @@ def _p316_assistant_msg() -> dict:
     }
 
 
-def test_plan316_strip_tool_bound_thinking_blocks_sanitizes_only_thinking_artifacts():
-    """Plan 316 Phase 1 positive: strip_tool_bound_thinking_blocks removes top-level
-    thinking_blocks, provider_specific_fields['thinking_blocks'], thinking/redacted_thinking
-    content parts, and reasoning_content (only on sanitized messages) while preserving
-    text parts, tool_calls, and Gemini thought_signature at both message and tool-call level.
+def test_strip_signed_thinking_blocks_sanitizes_only_thinking_artifacts():
+    """Plan 320 positive: core.llm_utils.strip_signed_thinking_blocks (canonical L1 helper,
+    relocated from turn_finalizer) removes top-level thinking_blocks,
+    provider_specific_fields['thinking_blocks'], thinking/redacted_thinking content parts,
+    and reasoning_content (only on sanitized messages) while preserving text parts,
+    tool_calls, and Gemini thought_signature at both message and tool-call level.
     Returns the exact sanitized message count."""
-    from orchestration.stages.turn_finalizer import strip_tool_bound_thinking_blocks
+    from core.llm_utils import strip_signed_thinking_blocks
 
     full = _p316_assistant_msg()
     # Assistant message whose ONLY artifact is reasoning_content: nothing tool-bound was
@@ -626,7 +627,7 @@ def test_plan316_strip_tool_bound_thinking_blocks_sanitizes_only_thinking_artifa
     tool_msg = {"role": "tool", "tool_call_id": "call_1", "name": "load_skill", "content": "ok"}
 
     messages = [user_msg, full, reasoning_only, thinking_only_with_tools, thinking_only_no_tools, tool_msg, "not-a-dict"]
-    count = strip_tool_bound_thinking_blocks(messages)
+    count = strip_signed_thinking_blocks(messages)
 
     # Exactly 3 assistant messages carried tool-bound thinking artifacts.
     assert count == 3
@@ -657,6 +658,45 @@ def test_plan316_strip_tool_bound_thinking_blocks_sanitizes_only_thinking_artifa
     assert messages[3]["content"] is None
     assert messages[3]["tool_calls"][0]["id"] == "c9"
     assert messages[4]["content"] == ""
+
+
+def test_has_signed_thinking_blocks_detects_every_artifact_form():
+    """Plan 320 positive/negative: has_signed_thinking_blocks returns True exactly when an
+    assistant message dict carries signed thinking artifacts (top-level thinking_blocks,
+    nested provider_specific_fields['thinking_blocks'], or thinking/redacted_thinking
+    content parts) and False for non-assistant roles, non-dict entries, plain assistant
+    messages, and thought_signature-only messages."""
+    from core.llm_utils import has_signed_thinking_blocks
+
+    # Positive: every artifact form is detected.
+    assert has_signed_thinking_blocks({"role": "assistant", "thinking_blocks": [{"type": "thinking"}]}) is True
+    assert has_signed_thinking_blocks(
+        {"role": "assistant", "provider_specific_fields": {"thinking_blocks": [{"type": "thinking"}]}}
+    ) is True
+    assert has_signed_thinking_blocks(
+        {"role": "assistant", "content": [{"type": "thinking", "thinking": "t"}]}
+    ) is True
+    assert has_signed_thinking_blocks(
+        {"role": "assistant", "content": [{"type": "redacted_thinking", "data": "x"}]}
+    ) is True
+    assert has_signed_thinking_blocks(_p316_assistant_msg()) is True
+
+    # Negative: non-assistant roles, non-dict entries, and artifact-free messages are False.
+    assert has_signed_thinking_blocks({"role": "user", "thinking_blocks": [{"type": "thinking"}]}) is False
+    assert has_signed_thinking_blocks({"role": "tool", "content": [{"type": "thinking"}]}) is False
+    assert has_signed_thinking_blocks("not-a-dict") is False
+    assert has_signed_thinking_blocks(None) is False
+    assert has_signed_thinking_blocks({"role": "assistant", "content": "plain answer"}) is False
+    assert has_signed_thinking_blocks({"role": "assistant", "content": [{"type": "text", "text": "hi"}]}) is False
+    # thought_signature alone is NOT a signed thinking block and must never trigger stripping.
+    assert has_signed_thinking_blocks(
+        {"role": "assistant", "provider_specific_fields": {"thought_signature": "sig"}}
+    ) is False
+    # Empty artifact containers do not count.
+    assert has_signed_thinking_blocks({"role": "assistant", "thinking_blocks": []}) is False
+    assert has_signed_thinking_blocks(
+        {"role": "assistant", "provider_specific_fields": {"thinking_blocks": []}}
+    ) is False
 
 
 def _p316_load_skill_runner(

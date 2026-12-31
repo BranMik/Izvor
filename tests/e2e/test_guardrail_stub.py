@@ -42,6 +42,33 @@ def test_seed_guardrail_lancedb_dir_creates_sentinel_table(tmp_path):
 
 
 @pytest.mark.anyio
+async def test_seed_guardrail_lancedb_dir_writes_matching_metadata_sidecar(tmp_path):
+    """Plan 319: the stub sidecar must let ensure_seeded() hit the zero-API-call
+    "up_to_date" fast path so tests running main.lifespan() never re-embed the
+    committed 1,000-row corpus."""
+    from services.security.guardrail import GUARDRAIL_META_FILENAME, GuardrailService
+
+    target_dir = tmp_path / "seeded_lance"
+    seed_guardrail_lancedb_dir(target_dir)
+
+    meta_path = target_dir / GUARDRAIL_META_FILENAME
+    assert meta_path.is_file(), "stub must write the guardrail metadata sidecar"
+
+    calls = {"n": 0}
+
+    async def counting_embed(texts):
+        calls["n"] += 1
+        return [[0.1] * 8 for _ in texts]
+
+    svc = GuardrailService(db_dir=target_dir)
+    res = await svc.ensure_seeded(embed_fn=counting_embed)
+
+    assert res["status"] == "up_to_date"
+    assert calls["n"] == 0, "fast path must make zero embedding calls"
+    assert res["row_count"] == 1
+
+
+@pytest.mark.anyio
 async def test_deterministic_embeddings_are_orthogonal_unit_vectors():
     EmbeddingService.configure_embeddings_fn(deterministic_embeddings_fn())
     try:

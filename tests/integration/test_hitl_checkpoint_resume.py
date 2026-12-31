@@ -1448,11 +1448,13 @@ async def test_plan316_resume_strips_thinking_blocks_when_revoked_tool_filtered(
 
 
 @pytest.mark.anyio
-async def test_plan316_resume_preserves_thinking_blocks_when_tools_unchanged():
-    """Plan 316 Phase 1 negative: when resume_from_checkpoint retains every checkpoint tool
-    (standard HITL resume, no tool filtered out), the assistant message reaches the resumed
-    LLM call with thinking_blocks, reasoning_content, thinking content parts, and
-    thought_signature byte-for-byte identical to the persisted checkpoint payload."""
+async def test_resume_strips_signed_thinking_blocks_even_when_tools_unchanged():
+    """Plan 320 positive (refactored from the Plan 316 negative): standard HITL resume with
+    an UNCHANGED tools list now strips signed thinking blocks unconditionally — the
+    conversation prefix may have mutated underneath them while paused (PII re-masking
+    drift on the restored messages, a model switch, or a provider fallback), and providers
+    reject stale signed blocks with HTTP 400 — while preserving tool_calls, text content,
+    and Gemini thought_signature (message-level and per-tool-call)."""
     from services.thread_skills_store import ThreadSkillsManager
 
     channel_id = "C_P316_NEG"
@@ -1493,18 +1495,209 @@ async def test_plan316_resume_preserves_thinking_blocks_when_tools_unchanged():
         assert res.get("ok") is True
 
         sent = _p316_first_call_with_assistant(captured)
-        # All three tools were retained, so no sanitization was triggered.
+        # All three tools were retained (no revoked-tool filtering happened).
         sent_tool_names = {t["function"]["name"] for t in (sent.get("tools") or [])}
         assert {"load_skill", "web_search", "nominate_next_speaker"} <= sent_tool_names
 
         sent_assistant = next(m for m in sent["messages"] if m.get("role") == "assistant")
-        # Byte-for-byte identical to the persisted checkpoint payload (JSON round-trip).
-        assert sent_assistant == json.loads(json.dumps(original_assistant))
-        assert sent_assistant["thinking_blocks"][0]["signature"] == "sig-anthropic"
-        assert sent_assistant["reasoning_content"] == "reasoning trace"
+        # Signed thinking artifacts are stripped even though no tool was filtered out.
+        assert "thinking_blocks" not in sent_assistant
+        assert "reasoning_content" not in sent_assistant
+        assert "thinking_blocks" not in sent_assistant["provider_specific_fields"]
+        assert sent_assistant["content"] == [{"type": "text", "text": "I will search."}]
+        # Gemini thought_signature and tool_calls are preserved untouched.
         assert sent_assistant["provider_specific_fields"]["thought_signature"] == "msg-thought-sig"
         assert sent_assistant["tool_calls"][0]["provider_specific_fields"]["thought_signature"] == "tc-thought-sig"
+        assert sent_assistant["tool_calls"][0]["function"]["name"] == "web_search"
     finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_circuit_breaker_resume_strips_signed_thinking_blocks_preserving_thought_signature():
+    """Plan 320 positive: circuit-breaker checkpoint resume (pause_reason='circuit_breaker',
+    tools unchanged) also strips signed thinking blocks unconditionally, while preserving
+    Gemini thought_signature (message-level and per-tool-call), tool_calls, and text
+    content."""
+    from services.thread_skills_store import ThreadSkillsManager
+
+    channel_id = "C_P320_CB"
+    thread_ts = "779.010"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    ThreadSkillsManager().grant_skills(channel_id, thread_ts, ["web_research"])
+
+    chk = TurnCheckpoint(
+        checkpoint_id="chk_p320_cb",
+        session_id=f"{channel_id}:{thread_ts}",
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        agent_key="agent-10001",
+        pause_reason="circuit_breaker",
+        messages=_p316_resume_messages(),
+        pending_tool_call=None,
+        active_tools=[
+            _da325_schema("load_skill"),
+            _da325_schema("web_search"),
+            _da325_schema("nominate_next_speaker"),
+        ],
+    )
+    turn_checkpoint_store.save_checkpoint(chk)
+
+    captured: list[dict] = []
+    pipeline = TurnPipeline(
+        llm_executor=_p316_capturing_exec(captured),
+        slack_poster=AsyncMock(return_value={"ok": True, "ts": "1"}),
+    )
+
+    try:
+        res = await pipeline.resume_from_checkpoint(checkpoint="chk_p320_cb", tool_result=None, user_id="U_USER")
+        assert res.get("ok") is True
+
+        sent = _p316_first_call_with_assistant(captured)
+        sent_tool_names = {t["function"]["name"] for t in (sent.get("tools") or [])}
+        assert {"load_skill", "web_search", "nominate_next_speaker"} <= sent_tool_names
+
+        sent_assistant = next(m for m in sent["messages"] if m.get("role") == "assistant")
+        assert "thinking_blocks" not in sent_assistant
+        assert "reasoning_content" not in sent_assistant
+        assert "thinking_blocks" not in sent_assistant["provider_specific_fields"]
+        assert sent_assistant["content"] == [{"type": "text", "text": "I will search."}]
+        assert sent_assistant["provider_specific_fields"]["thought_signature"] == "msg-thought-sig"
+        assert sent_assistant["tool_calls"][0]["provider_specific_fields"]["thought_signature"] == "tc-thought-sig"
+        assert sent_assistant["tool_calls"][0]["function"]["name"] == "web_search"
+    finally:
+        thread_state_manager.cleanup_thread(channel_id, thread_ts)
+
+
+@pytest.mark.anyio
+async def test_plan320_live_reproduction_strict_privacy_resume_strips_thinking_blocks_after_masking_drift():
+    """Plan 320 positive (live-reproduction regression): end-to-end strict-privacy HITL
+    resume driven through the REAL execute_llm_with_retry, where a Croatian tool result in
+    chk.messages shifts under a second masking pass (a previously missed entity is newly
+    classified on resume). Verifies zero signed thinking blocks remain in the resumed
+    outbound LLM call while Gemini thought_signature and tool_calls survive."""
+    from core.llm_utils import (
+        execute_llm_with_retry,
+        set_pii_masker_instance,
+        set_privacy_mode_provider,
+    )
+    from services.security.pii_masker import PIIMasker, pii_masker as default_masker
+    from services.thread_skills_store import ThreadSkillsManager
+
+    channel_id = "C_P320_LIVE"
+    thread_ts = "779.020"
+    thread_state_manager.cleanup_thread(channel_id, thread_ts)
+    ThreadSkillsManager().grant_skills(channel_id, thread_ts, ["web_research"])
+
+    class _SecondPassDriftMasker:
+        """Simulates Presidio NER drift on a second masking pass over already-masked
+        checkpoint text: a previously missed entity (Ulaganje) is newly classified."""
+
+        def __init__(self) -> None:
+            self._inner = PIIMasker(enable_ner=False)
+            self.ner_enabled = False
+
+        async def async_mask(self, text: str, existing_mapping: dict | None = None):
+            masked, mapping = await self._inner.async_mask(text, existing_mapping=existing_mapping)
+            if "Ulaganje" in masked:
+                masked = masked.replace("Ulaganje", "<PERSON_6>")
+                mapping["<PERSON_6>"] = "Ulaganje"
+            return masked, mapping
+
+        def remask_with_mapping(self, text: str, token_mapping: dict) -> str:
+            return self._inner.remask_with_mapping(text, token_mapping)
+
+        def unmask(self, text: str, token_mapping: dict) -> str:
+            return self._inner.unmask(text, token_mapping)
+
+    drift_masker = _SecondPassDriftMasker()
+    set_privacy_mode_provider(lambda: True)
+    set_pii_masker_instance(drift_masker)
+
+    # Checkpoint state as persisted at pause time: the tool result was remasked with
+    # <LOCATION_0> (Fazu), but the first-pass NER miss left "Ulaganje" in plaintext.
+    chk = TurnCheckpoint(
+        checkpoint_id="chk_p320_live",
+        session_id=f"{channel_id}:{thread_ts}",
+        channel_id=channel_id,
+        thread_ts=thread_ts,
+        agent_key="agent-10001",
+        pause_reason="hitl",
+        messages=[
+            {"role": "user", "content": "Istrazi dokumente"},
+            _p316_thinking_assistant_msg(),
+            {
+                "role": "tool",
+                "tool_call_id": "call_ws_1",
+                "name": "web_search",
+                "content": "Rezultat: <LOCATION_0> i Ulaganje.",
+            },
+        ],
+        pending_tool_call=None,
+        active_tools=[
+            _da325_schema("load_skill"),
+            _da325_schema("web_search"),
+            _da325_schema("nominate_next_speaker"),
+        ],
+        token_mapping={"<LOCATION_0>": "Fazu"},
+    )
+    turn_checkpoint_store.save_checkpoint(chk)
+
+    captured_payloads: list[dict] = []
+
+    async def capturing_acompletion(**call_kwargs):
+        captured_payloads.append(copy.deepcopy(call_kwargs))
+        resp = MagicMock()
+        choice = MagicMock()
+        choice.message.content = "done"
+        choice.message.tool_calls = None
+        resp.choices = [choice]
+        resp.usage = None
+        return resp
+
+    pipeline = TurnPipeline(
+        llm_executor=execute_llm_with_retry,
+        slack_poster=AsyncMock(return_value={"ok": True, "ts": "1"}),
+    )
+
+    try:
+        with patch("litellm.acompletion", new=capturing_acompletion):
+            res = await pipeline.resume_from_checkpoint(
+                checkpoint="chk_p320_live", tool_result=None, user_id="U_USER"
+            )
+        assert res.get("ok") is True
+        assert len(captured_payloads) >= 1
+
+        # Zero signed thinking blocks remain in ANY resumed outbound LLM call.
+        for payload in captured_payloads:
+            for m in payload.get("messages") or []:
+                if not (isinstance(m, dict) and m.get("role") == "assistant"):
+                    continue
+                assert "thinking_blocks" not in m
+                assert "reasoning_content" not in m
+                assert "thinking_blocks" not in (m.get("provider_specific_fields") or {})
+                content = m.get("content")
+                if isinstance(content, list):
+                    assert all(
+                        not (isinstance(p, dict) and p.get("type") in ("thinking", "redacted_thinking"))
+                        for p in content
+                    )
+
+        # Gemini thought_signature and tool_calls survive the sanitization.
+        sent = _p316_first_call_with_assistant(captured_payloads)
+        sent_assistant = next(m for m in sent["messages"] if m.get("role") == "assistant")
+        assert sent_assistant["provider_specific_fields"]["thought_signature"] == "msg-thought-sig"
+        assert sent_assistant["tool_calls"][0]["provider_specific_fields"]["thought_signature"] == "tc-thought-sig"
+        assert sent_assistant["tool_calls"][0]["function"]["name"] == "web_search"
+
+        # The second masking pass really shifted the Croatian tool result (drift
+        # reproduced): the previously missed entity was newly classified on resume.
+        sent_tool = next(m for m in sent["messages"] if m.get("role") == "tool")
+        assert "<PERSON_6>" in sent_tool["content"]
+        assert "Ulaganje" not in sent_tool["content"]
+    finally:
+        set_pii_masker_instance(default_masker)
+        set_privacy_mode_provider(None)
         thread_state_manager.cleanup_thread(channel_id, thread_ts)
 
 

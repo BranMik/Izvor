@@ -1015,3 +1015,244 @@ async def test_should_allow_immediate_503_retry_multi_agent_skips_when_candidate
     ctx.remaining = None
     assert should_allow_immediate_503_retry(ctx, already_503_errored=False) is True
 
+
+# ---------- Plan 320: bounded single-shot recovery for signed thinking-block 400 rejections ----------
+
+
+_P320_THINKING_400_MESSAGE = (
+    "messages.7.content.0: Invalid 'signature' in 'thinking' block. The block is bound to a "
+    "different conversation. Remove the block, or set `thinking.type` to `enabled`. Content "
+    "before this block differs from when it was created, first at messages.6.content.1."
+)
+
+
+def _p320_thinking_assistant_msg() -> dict:
+    """Assistant message carrying every signed thinking artifact plus Gemini
+    thought_signature values that MUST survive sanitization."""
+    return {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "plain trace", "signature": "sig-anthropic"},
+            {"type": "redacted_thinking", "data": "redacted"},
+            {"type": "text", "text": "I will search."},
+        ],
+        "thinking_blocks": [{"type": "thinking", "thinking": "notes", "signature": "sig-anthropic"}],
+        "reasoning_content": "reasoning trace",
+        "provider_specific_fields": {
+            "thinking_blocks": [{"type": "thinking", "signature": "sig-anthropic"}],
+            "thought_signature": "msg-thought-sig",
+        },
+        "tool_calls": [
+            {
+                "id": "call_ws_1",
+                "type": "function",
+                "function": {"name": "web_search", "arguments": '{"query": "x"}'},
+                "provider_specific_fields": {"thought_signature": "tc-thought-sig"},
+            }
+        ],
+    }
+
+
+@pytest.mark.anyio
+async def test_execute_llm_with_retry_thinking_block_400_triggers_single_clean_recovery_retry():
+    """Plan 320 positive: a signed thinking-block 400 rejection triggers exactly one clean
+    recovery retry whose deep-copied payload has every signed thinking artifact stripped
+    (Gemini thought_signature and tool_calls survive), the caller's kwargs are never
+    mutated, and the successful recovery response is unmasked normally."""
+    import copy
+
+    import litellm
+
+    from config_store.system_settings import system_settings_manager
+    from core.llm_utils import set_privacy_mode_provider
+
+    calls: list[dict] = []
+
+    async def mock_llm(**call_kwargs):
+        calls.append(copy.deepcopy(call_kwargs))
+        if len(calls) == 1:
+            raise litellm.exceptions.BadRequestError(
+                message=_P320_THINKING_400_MESSAGE,
+                llm_provider="anthropic",
+                model="anthropic/claude-opus-5-6",
+            )
+        resp = MagicMock()
+        choice = MagicMock()
+        choice.message.content = "Recovered answer for <EMAIL_0>."
+        choice.message.tool_calls = None
+        resp.choices = [choice]
+        return resp
+
+    # Pre-populated turn mapping + already-masked user text: strict-mode step-1 masking is
+    # a no-op here, so the FIRST dispatch still carries the signed thinking blocks and the
+    # 400 rejection (not the prefix guard) is what triggers the recovery.
+    turn_mapping: dict[str, str] = {"<EMAIL_0>": "alice@example.com"}
+    kwargs = {
+        "model": "anthropic/claude-opus-5-6",
+        "messages": [
+            {"role": "user", "content": "Contact <EMAIL_0> for details."},
+            _p320_thinking_assistant_msg(),
+        ],
+    }
+    snapshot = copy.deepcopy(kwargs)
+
+    set_privacy_mode_provider(lambda: True)
+    try:
+        res = await execute_llm_with_retry(
+            mock_llm,
+            kwargs,
+            agent_key="TestAgent",
+            thread_key=("C", "T"),
+            max_attempts=3,
+            turn_token_mapping=turn_mapping,
+        )
+    finally:
+        set_privacy_mode_provider(lambda: system_settings_manager.is_strict_privacy_mode_enabled())
+
+    # Exactly 2 invocations: the failed original + one clean recovery retry (never 3+).
+    assert len(calls) == 2
+
+    # The failed first attempt still carried the signed thinking blocks.
+    first_assistant = next(m for m in calls[0]["messages"] if m.get("role") == "assistant")
+    assert "thinking_blocks" in first_assistant
+    assert first_assistant["reasoning_content"] == "reasoning trace"
+
+    # The recovery payload has every signed thinking artifact stripped...
+    recovered_assistant = next(m for m in calls[1]["messages"] if m.get("role") == "assistant")
+    assert "thinking_blocks" not in recovered_assistant
+    assert "reasoning_content" not in recovered_assistant
+    assert "thinking_blocks" not in recovered_assistant["provider_specific_fields"]
+    assert recovered_assistant["content"] == [{"type": "text", "text": "I will search."}]
+    # ...while Gemini thought_signature (message + tool-call level) and tool_calls survive.
+    assert recovered_assistant["provider_specific_fields"]["thought_signature"] == "msg-thought-sig"
+    assert recovered_assistant["tool_calls"][0]["function"]["name"] == "web_search"
+    assert recovered_assistant["tool_calls"][0]["provider_specific_fields"]["thought_signature"] == "tc-thought-sig"
+    # Non-thinking content is untouched by the recovery copy.
+    assert calls[1]["messages"][0]["content"] == "Contact <EMAIL_0> for details."
+
+    # The caller's original kwargs are never mutated.
+    assert kwargs == snapshot
+    assert "thinking_blocks" in kwargs["messages"][1]
+
+    # The recovery response is finalized normally: strict-mode unmasking applied.
+    assert turn_mapping.get("<EMAIL_0>") == "alice@example.com"
+    assert res.choices[0].message.content == "Recovered answer for alice@example.com."
+
+
+@pytest.mark.anyio
+async def test_execute_llm_with_retry_thinking_block_400_recovery_failure_raises_without_extra_retries():
+    """Plan 320 positive: when the single clean recovery retry also fails with a
+    thinking-block 400, the exception propagates immediately after exactly 2 invocations
+    (never 3+), and the caller's kwargs messages are never mutated even outside
+    strict-privacy mode (the recovery payload is a deep copy)."""
+    import copy
+
+    import litellm
+
+    from config_store.system_settings import system_settings_manager
+    from core.llm_utils import set_privacy_mode_provider
+
+    calls: list[dict] = []
+
+    async def mock_llm(**call_kwargs):
+        calls.append(copy.deepcopy(call_kwargs))
+        raise litellm.exceptions.BadRequestError(
+            message=_P320_THINKING_400_MESSAGE,
+            llm_provider="anthropic",
+            model="anthropic/claude-opus-5-6",
+        )
+
+    # Non-strict mode: call_kwargs is a shallow copy of the caller's kwargs, so the
+    # recovery deep copy is the only thing protecting the caller's messages from
+    # in-place stripping.
+    set_privacy_mode_provider(lambda: False)
+    try:
+        kwargs = {
+            "model": "anthropic/claude-opus-5-6",
+            "messages": [
+                {"role": "user", "content": "Search for x"},
+                _p320_thinking_assistant_msg(),
+            ],
+        }
+        snapshot = copy.deepcopy(kwargs)
+
+        with pytest.raises(litellm.exceptions.BadRequestError):
+            await execute_llm_with_retry(
+                mock_llm,
+                kwargs,
+                agent_key="TestAgent",
+                thread_key=("C", "T"),
+                max_attempts=3,
+            )
+
+        assert len(calls) == 2
+        # Caller's messages still carry every signed thinking artifact, byte-for-byte.
+        assert kwargs == snapshot
+        assert "thinking_blocks" in kwargs["messages"][1]
+        assert kwargs["messages"][1]["reasoning_content"] == "reasoning trace"
+    finally:
+        set_privacy_mode_provider(lambda: system_settings_manager.is_strict_privacy_mode_enabled())
+
+
+@pytest.mark.anyio
+async def test_execute_llm_with_retry_ordinary_400_does_not_trigger_thinking_recovery():
+    """Plan 320 negative: an ordinary 400 (schema error with no thinking-binding marker)
+    is non-retryable and never triggers the thinking-block recovery retry."""
+    import litellm
+
+    call_count = 0
+
+    async def mock_llm(**call_kwargs):
+        nonlocal call_count
+        call_count += 1
+        raise litellm.exceptions.BadRequestError(
+            message="400 invalid parameter value: malformed response_format schema",
+            llm_provider="openai",
+            model="openai/gpt-5.6-sol",
+        )
+
+    with pytest.raises(litellm.exceptions.BadRequestError):
+        await execute_llm_with_retry(
+            mock_llm,
+            {"model": "openai/gpt-5.6-sol", "messages": [{"role": "user", "content": "hi"}]},
+            agent_key="TestAgent",
+            thread_key=("C", "T"),
+            max_attempts=3,
+        )
+    assert call_count == 1
+
+
+@pytest.mark.anyio
+async def test_execute_llm_with_retry_thinking_400_without_thinking_blocks_does_not_retry():
+    """Plan 320 negative: a thinking-block 400 when the payload carries ZERO signed thinking
+    blocks (and no thinking parameter) has nothing to strip, so it raises immediately
+    after exactly 1 invocation."""
+    import litellm
+
+    call_count = 0
+
+    async def mock_llm(**call_kwargs):
+        nonlocal call_count
+        call_count += 1
+        raise litellm.exceptions.BadRequestError(
+            message=_P320_THINKING_400_MESSAGE,
+            llm_provider="anthropic",
+            model="anthropic/claude-opus-5-6",
+        )
+
+    with pytest.raises(litellm.exceptions.BadRequestError):
+        await execute_llm_with_retry(
+            mock_llm,
+            {
+                "model": "anthropic/claude-opus-5-6",
+                "messages": [
+                    {"role": "user", "content": "Search for x"},
+                    {"role": "assistant", "content": "plain answer without thinking artifacts"},
+                ],
+            },
+            agent_key="TestAgent",
+            thread_key=("C", "T"),
+            max_attempts=3,
+        )
+    assert call_count == 1
+

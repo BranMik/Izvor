@@ -523,7 +523,7 @@ Under `"rag"` in [`config/settings/system_settings.json`](file:///config/setting
 | `embedding_dim` | `3072` | Vector dimensionality stored in LanceDB. |
 | `embedding_batch_size` | `32` | Number of chunks embedded per API batch call. |
 | `pii_masking` | `"AT_RETRIEVAL"` | `"AT_RETRIEVAL"` (masks PII when excerpts enter agent context), `"AT_INGESTION"` (masks before embedding with shared per-doc `token_mapping`), or `"NONE"`. |
-| `guardrail_threshold` | `0.85` | Cosine similarity threshold for prompt-injection guardrail checks. |
+| `guardrail_threshold` | `0.75` | Cosine similarity threshold for prompt-injection guardrail checks. |
 
 Top-level P2/P3 guardrail, PII NER, audit keyring, and retention keys configurable in `system_settings.json` (with `SystemSettingsModel` defaults):
 - `guardrail_chunk_chars` (`800`), `guardrail_chunk_overlap_chars` (`200`), `guardrail_max_chunks` (`8`), `guardrail_indirect_embedding_enabled` (`false`), `pii_ner_models` (`["en_core_web_md"]` — if changed, also update the spaCy model wheel in [`pyproject.toml`](file:///pyproject.toml) / [`requirements.txt`](file:///requirements.txt) and install the model), `audit_hmac_key_id` (`"default"`), `skill_exclusions_sync_interval_seconds` (`86400.0`).

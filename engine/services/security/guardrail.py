@@ -2,16 +2,26 @@ from __future__ import annotations
 
 import asyncio
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 import contextvars
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
+import json
 import logging
 from pathlib import Path
 import re
 from typing import Any
 
-from services.rag.config import GUARDRAIL_THRESHOLD, LANCEDB_DIR
+from core.paths import GUARDRAIL_SEED_FILE
+from core.slash_boundary import strip_strict_slack_user_mentions
+from services.rag.config import (
+    EMBEDDING_BATCH_SIZE,
+    EMBEDDING_DIM,
+    LANCEDB_DIR,
+    get_guardrail_threshold,
+    get_rag_setting,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -227,6 +237,61 @@ def _search_lance_table_batch(table: Any, query_vectors: list[list[float]]) -> f
     return max_similarity
 
 
+# Metadata sidecar recording which embedding model/dim and seed corpus produced the
+# guardrail_signatures LanceDB table, so startup can detect drift and re-embed automatically.
+GUARDRAIL_META_FILENAME = "guardrail_signatures_meta.json"
+GUARDRAIL_META_SCHEMA_VERSION = 1
+
+
+def compute_seed_file_sha256(seed_file: Path) -> str:
+    """Returns the lowercase hex SHA-256 of the exact seed file bytes."""
+    return hashlib.sha256(Path(seed_file).read_bytes()).hexdigest()
+
+
+def load_guardrail_seed_entries(seed_file: Path) -> list[tuple[str, str]]:
+    """Parses a guardrail seed JSONL file into (id, text) pairs.
+
+    Raises ValueError on malformed JSONL, missing/empty id or text, duplicate ids,
+    or an empty corpus.
+    """
+    entries: list[tuple[str, str]] = []
+    seen_ids: set[str] = set()
+    with open(seed_file, "r", encoding="utf-8") as f:
+        for line_no, raw_line in enumerate(f, start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"Malformed JSONL in {seed_file} at line {line_no}: {e}") from e
+            if not isinstance(record, dict):
+                raise ValueError(f"Seed record at line {line_no} is not a JSON object")
+            record_id = record.get("id")
+            text = record.get("text")
+            if not isinstance(record_id, str) or not record_id.strip():
+                raise ValueError(f"Seed record at line {line_no} has a missing/empty 'id'")
+            if not isinstance(text, str) or not text.strip():
+                raise ValueError(f"Seed record at line {line_no} has a missing/empty 'text'")
+            if record_id in seen_ids:
+                raise ValueError(f"Duplicate seed id '{record_id}' at line {line_no}")
+            seen_ids.add(record_id)
+            entries.append((record_id, text))
+    if not entries:
+        raise ValueError(f"Seed file {seed_file} contains no usable entries")
+    return entries
+
+
+def read_guardrail_metadata(meta_path: Path) -> dict[str, Any] | None:
+    """Safely reads the guardrail metadata sidecar; returns None on missing/corrupt/non-dict files."""
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, json.JSONDecodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 # When the guardrail table is missing, re-check at most every N accesses instead of
 # reconnecting on every prompt, while still picking up a table seeded after startup.
 MISSING_TABLE_RETRY_INTERVAL = 20
@@ -238,38 +303,68 @@ class GuardrailService:
     def __init__(
         self,
         db_dir: Path | str = LANCEDB_DIR,
-        threshold: float = GUARDRAIL_THRESHOLD,
+        threshold: float | None = None,
         connect_fn: Callable[[str], Any] | None = None,
         table: Any = None,
+        seed_file: Path | str | None = None,
     ) -> None:
         self.default_db_dir = db_dir
         self.default_table = table
+        self.default_seed_file: Path = Path(seed_file) if seed_file is not None else GUARDRAIL_SEED_FILE
         self.db_dir = db_dir
-        self.threshold = threshold
+        self.seed_file: Path = self.default_seed_file
+        self._threshold_override: float | None = threshold
         self.table_name = "guardrail_signatures"
         self._table = table
+        self._table_injected = table is not None
         self._connect_fn = connect_fn
         self._table_missing = False
         self._missing_checks = 0
+        self._seed_lock: asyncio.Lock | None = None
+        self._seed_lock_loop: asyncio.AbstractEventLoop | None = None
 
-    def configure_paths(self, db_dir: Path | str | None = None, table: Any = None) -> None:
-        """Configures isolated LanceDB path or in-memory table override for tests."""
+    @property
+    def threshold(self) -> float:
+        """Live semantic similarity threshold: explicit constructor override wins,
+        otherwise resolved dynamically from the SSOT (env > system_settings.json > default)."""
+        if self._threshold_override is not None:
+            return self._threshold_override
+        return get_guardrail_threshold()
+
+    def configure_paths(
+        self,
+        db_dir: Path | str | None = None,
+        table: Any = None,
+        seed_file: Path | str | None = None,
+    ) -> None:
+        """Configures isolated LanceDB path, in-memory table override, or seed file for tests."""
         if db_dir is not None:
             self.db_dir = db_dir
         if table is not None:
             self._table = table
+            self._table_injected = True
         else:
             self._table = None
+            self._table_injected = False
+        if seed_file is not None:
+            self.seed_file = Path(seed_file)
         self._table_missing = False
         self._missing_checks = 0
 
     def reset_paths(self) -> None:
-        """Restores default LanceDB path and clears table cache/overrides."""
+        """Restores default LanceDB path, seed file, and clears table cache/overrides."""
         self.db_dir = self.default_db_dir
+        self.seed_file = self.default_seed_file
         self._table = self.default_table
+        self._table_injected = self.default_table is not None
         self._table_missing = False
         self._missing_checks = 0
         _EMBEDDING_LRU_CACHE.clear()
+
+    @property
+    def meta_path(self) -> Path:
+        """Path of the metadata sidecar describing the seeded guardrail_signatures table."""
+        return Path(self.db_dir) / GUARDRAIL_META_FILENAME
 
     def clear_cache(self) -> int:
         """Clears cached guardrail embeddings (used for GDPR thread erasure and resets)."""
@@ -309,6 +404,7 @@ class GuardrailService:
             tables = self._list_table_names(db)
             if self.table_name in tables:
                 self._table = db.open_table(self.table_name)
+                self._table_injected = False
                 self._table_missing = False
                 try:
                     rows = self._table.count_rows()
@@ -325,6 +421,172 @@ class GuardrailService:
             self._table_missing = True
             logger.error(f"Failed to connect to LanceDB guardrail table: {e}")
         return self._table
+
+    def _table_exists_in_db(self) -> bool:
+        """Synchronous check whether the guardrail table exists in the configured LanceDB dir."""
+        try:
+            connect_fn = self._connect_fn
+            if connect_fn is None:
+                import lancedb
+
+                connect_fn = lancedb.connect
+            db = connect_fn(str(self.db_dir))
+            return self.table_name in self._list_table_names(db)
+        except Exception:  # noqa: BLE001
+            return False
+
+    async def ensure_seeded(
+        self,
+        *,
+        force: bool = False,
+        batch_size: int | None = None,
+        embed_fn: Callable[[list[str]], Awaitable[list[list[float]]]] | None = None,
+    ) -> dict[str, Any]:
+        """Seeds or re-embeds the guardrail_signatures table from the seed JSONL corpus.
+
+        Fast path (zero embedding API calls) when the table exists and the metadata sidecar
+        matches the live embedding model, embedding dim, and seed file hash. Re-embeds when
+        the table is missing, metadata is missing/corrupt, or model/dim/seed hash drifted.
+        Embedding failures raise before touching the existing table or metadata.
+        """
+        loop = asyncio.get_running_loop()
+        if self._seed_lock is None or self._seed_lock_loop is not loop:
+            self._seed_lock = asyncio.Lock()
+            self._seed_lock_loop = loop
+        async with self._seed_lock:
+            return await self._ensure_seeded_locked(force=force, batch_size=batch_size, embed_fn=embed_fn)
+
+    async def _ensure_seeded_locked(
+        self,
+        *,
+        force: bool,
+        batch_size: int | None,
+        embed_fn: Callable[[list[str]], Awaitable[list[list[float]]]] | None,
+    ) -> dict[str, Any]:
+        from services.rag.embeddings import embedding_service
+
+        if not force and (self._table is False or (self._table is not None and self._table_injected)):
+            return {"status": "skipped_injected_table"}
+
+        seed_file = Path(self.seed_file)
+        if not seed_file.is_file():
+            logger.warning(f"[GUARDRAIL] Seed file not found: {seed_file}; skipping automatic seeding.")
+            return {"status": "missing_seed_file", "seed_file": str(seed_file)}
+
+        active_model = embedding_service.model
+        active_dim = int(get_rag_setting("embedding_dim", EMBEDDING_DIM))
+        seed_sha256 = await asyncio.to_thread(compute_seed_file_sha256, seed_file)
+
+        table_exists = await asyncio.to_thread(self._table_exists_in_db)
+        meta = await asyncio.to_thread(read_guardrail_metadata, self.meta_path)
+
+        reseed_reason: str | None = None
+        if force:
+            reseed_reason = "forced"
+        elif not table_exists:
+            reseed_reason = "missing_table"
+        elif meta is None or meta.get("schema_version") != GUARDRAIL_META_SCHEMA_VERSION:
+            reseed_reason = "missing_or_corrupt_metadata"
+        elif meta.get("embedding_model") != active_model:
+            reseed_reason = "embedding_model_changed"
+        elif meta.get("embedding_dim") != active_dim:
+            reseed_reason = "embedding_dim_changed"
+        elif meta.get("seed_sha256") != seed_sha256:
+            reseed_reason = "seed_hash_changed"
+
+        if reseed_reason is None:
+            # meta is guaranteed a valid dict here: every missing/corrupt case above
+            # sets a reseed_reason, so reaching this branch implies meta is not None.
+            assert meta is not None
+            return {
+                "status": "up_to_date",
+                "row_count": meta.get("row_count"),
+                "embedding_model": active_model,
+                "embedding_dim": active_dim,
+                "seed_sha256": seed_sha256,
+            }
+
+        entries = await asyncio.to_thread(load_guardrail_seed_entries, seed_file)
+        texts = [text for _, text in entries]
+        effective_batch_size = batch_size or max(
+            1, int(get_rag_setting("embedding_batch_size", EMBEDDING_BATCH_SIZE))
+        )
+        embed = embed_fn or embedding_service.get_embeddings
+
+        vectors: list[list[float]] = []
+        for i in range(0, len(texts), effective_batch_size):
+            batch = texts[i : i + effective_batch_size]
+            batch_vectors = await embed(batch)
+            if not batch_vectors or len(batch_vectors) != len(batch):
+                raise RuntimeError(
+                    f"[GUARDRAIL] Embedding returned {len(batch_vectors or [])} vectors for "
+                    f"{len(batch)} seed texts; aborting re-seed to preserve existing table."
+                )
+            vectors.extend(batch_vectors)
+
+        actual_dim = len(vectors[0]) if vectors else 0
+        if actual_dim <= 0 or any(len(v) != actual_dim for v in vectors):
+            raise RuntimeError(
+                "[GUARDRAIL] Embedding returned malformed vectors (non-uniform or empty "
+                "dimensions); aborting re-seed to preserve existing table."
+            )
+
+        def _write_table() -> None:
+            import lancedb
+            import pyarrow as pa
+
+            connect_fn = self._connect_fn
+            if connect_fn is None:
+                connect_fn = lancedb.connect
+            db = connect_fn(str(self.db_dir))
+            schema = pa.schema(
+                [
+                    pa.field("id", pa.string()),
+                    pa.field("text", pa.string()),
+                    pa.field("vector", pa.list_(pa.float32(), actual_dim)),
+                ]
+            )
+            table = db.create_table(self.table_name, schema=schema, mode="overwrite")
+            table.add(
+                [
+                    {"id": record_id, "text": text, "vector": vector}
+                    for (record_id, text), vector in zip(entries, vectors)
+                ]
+            )
+
+        await asyncio.to_thread(_write_table)
+
+        from config_store.settings_store import atomic_write_json
+
+        new_meta = {
+            "schema_version": GUARDRAIL_META_SCHEMA_VERSION,
+            "embedding_model": active_model,
+            "embedding_dim": actual_dim,
+            "seed_sha256": seed_sha256,
+            "row_count": len(entries),
+            "seeded_at_utc": datetime.now(timezone.utc).isoformat(),
+        }
+        await asyncio.to_thread(atomic_write_json, self.meta_path, new_meta)
+
+        self._table = None
+        self._table_injected = False
+        self._table_missing = False
+        self._missing_checks = 0
+        _EMBEDDING_LRU_CACHE.clear()
+
+        logger.info(
+            f"[GUARDRAIL] Seeded '{self.table_name}' with {len(entries)} signatures "
+            f"(reason={reseed_reason}, model={active_model}, dim={actual_dim})."
+        )
+        return {
+            "status": "seeded",
+            "reason": reseed_reason,
+            "row_count": len(entries),
+            "embedding_model": active_model,
+            "embedding_dim": actual_dim,
+            "seed_sha256": seed_sha256,
+            "meta_path": str(self.meta_path),
+        }
 
     async def _get_cached_embeddings_batch(self, chunks: list[str]) -> list[list[float] | None]:
         """Retrieves chunk embeddings from LRU cache and batches uncached misses into a single API call."""
@@ -496,7 +758,11 @@ class GuardrailService:
             )
             return True
 
-        blocked, max_sim, failure_reason = await self._evaluate_semantic_similarity(text)
+        semantic_text = strip_strict_slack_user_mentions(text)
+        if not semantic_text:
+            return False
+
+        blocked, max_sim, failure_reason = await self._evaluate_semantic_similarity(semantic_text)
         if blocked and failure_reason is None and max_sim is not None:
             logger.warning(
                 f"Guardrail triggered! Similarity: {max_sim:.3f} (threshold={self.threshold})"

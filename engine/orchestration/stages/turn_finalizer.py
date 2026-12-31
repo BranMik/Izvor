@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any
 import litellm
 
 from config_store.system_settings import get_tool_call_loop_timeout_seconds, system_settings_manager
-from core.llm_utils import execute_llm_with_retry
+from core.llm_utils import execute_llm_with_retry, strip_signed_thinking_blocks
 from orchestration.protocols import PipelineDeps
 from prompts.builder import render_prompt_template
 
@@ -80,52 +80,6 @@ def ensure_all_tool_calls_responded(ctx: TurnContext) -> None:
                 }
             )
             responded_ids.add(tc_id)
-
-
-def strip_tool_bound_thinking_blocks(messages: list[dict[str, Any]]) -> int:
-    """Strips provider signed thinking/reasoning blocks from assistant messages in place.
-
-    Providers that cryptographically bind signed thinking blocks to the conversation
-    prefix (including the ``tools`` list) reject follow-up requests when the tool list
-    changes while earlier assistant messages retain those blocks. This helper removes
-    every tool-bound thinking artifact so the sanitized messages are valid for any
-    subsequent tool-list mutation. It is fully model- and provider-agnostic: Gemini
-    ``thought_signature`` values (message-level and per-tool-call) and all other
-    provider-specific fields are preserved untouched.
-
-    Returns the number of assistant messages that were sanitized.
-    """
-    count = 0
-    for msg in messages:
-        if not isinstance(msg, dict) or msg.get("role") != "assistant":
-            continue
-        stripped = False
-        if "thinking_blocks" in msg:
-            val = msg.pop("thinking_blocks", None)
-            if val:
-                stripped = True
-        psf = msg.get("provider_specific_fields")
-        if isinstance(psf, dict) and "thinking_blocks" in psf:
-            psf_val = psf.pop("thinking_blocks", None)
-            if psf_val:
-                stripped = True
-        content = msg.get("content")
-        if isinstance(content, list):
-            remaining = [
-                part
-                for part in content
-                if not (isinstance(part, dict) and part.get("type") in ("thinking", "redacted_thinking"))
-            ]
-            if len(remaining) != len(content):
-                stripped = True
-                if remaining:
-                    msg["content"] = remaining
-                else:
-                    msg["content"] = None if msg.get("tool_calls") else ""
-        if stripped:
-            msg.pop("reasoning_content", None)
-            count += 1
-    return count
 
 
 class TurnFinalizer:
@@ -201,7 +155,7 @@ class TurnFinalizer:
         )
         # Tool-free synthesis drops `tools` to None; strip signed thinking blocks that were
         # bound to the previous tools list so providers do not reject the follow-up request.
-        strip_tool_bound_thinking_blocks(ctx.messages)
+        strip_signed_thinking_blocks(ctx.messages)
         synthesis_kwargs = build_completion_kwargs(
             model=ctx.agent_cfg.get("model", ""),
             messages=ctx.messages,

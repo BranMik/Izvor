@@ -37,6 +37,75 @@ def _record_llm_attempted_call(thread_key: tuple[str, str], agent_key: str, call
 MaskedTextCache = dict[str, tuple[str, dict[str, str]]]
 _LITERAL_PLACEHOLDER_RE = re.compile(r"<[A-Z][A-Z0-9_]*_\d+>")
 
+_THINKING_PART_TYPES = ("thinking", "redacted_thinking")
+
+
+def has_signed_thinking_blocks(msg: Any) -> bool:
+    """Returns True iff an assistant message dict carries provider-signed thinking artifacts.
+
+    Detects top-level ``thinking_blocks``, nested ``provider_specific_fields['thinking_blocks']``,
+    and ``thinking`` / ``redacted_thinking`` content parts. Fully model- and provider-agnostic.
+    """
+    if not isinstance(msg, dict) or msg.get("role") != "assistant":
+        return False
+    if msg.get("thinking_blocks"):
+        return True
+    psf = msg.get("provider_specific_fields")
+    if isinstance(psf, dict) and psf.get("thinking_blocks"):
+        return True
+    content = msg.get("content")
+    if isinstance(content, list):
+        return any(
+            isinstance(part, dict) and part.get("type") in _THINKING_PART_TYPES for part in content
+        )
+    return False
+
+
+def strip_signed_thinking_blocks(messages: list[dict[str, Any]]) -> int:
+    """Strips provider signed thinking/reasoning blocks from assistant messages in place.
+
+    Providers that cryptographically bind signed thinking blocks to the conversation
+    prefix (including the ``tools`` list and every prior message) reject follow-up requests
+    when that prefix mutates while earlier assistant messages retain those blocks. This
+    helper removes every signed thinking artifact so the sanitized messages are valid for
+    any subsequent prefix or tool-list mutation. It is fully model- and provider-agnostic:
+    Gemini ``thought_signature`` values (message-level and per-tool-call) and all other
+    provider-specific fields are preserved untouched.
+
+    Returns the number of assistant messages that were sanitized.
+    """
+    count = 0
+    for msg in messages:
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        stripped = False
+        if "thinking_blocks" in msg:
+            val = msg.pop("thinking_blocks", None)
+            if val:
+                stripped = True
+        psf = msg.get("provider_specific_fields")
+        if isinstance(psf, dict) and "thinking_blocks" in psf:
+            psf_val = psf.pop("thinking_blocks", None)
+            if psf_val:
+                stripped = True
+        content = msg.get("content")
+        if isinstance(content, list):
+            remaining = [
+                part
+                for part in content
+                if not (isinstance(part, dict) and part.get("type") in _THINKING_PART_TYPES)
+            ]
+            if len(remaining) != len(content):
+                stripped = True
+                if remaining:
+                    msg["content"] = remaining
+                else:
+                    msg["content"] = None if msg.get("tool_calls") else ""
+        if stripped:
+            msg.pop("reasoning_content", None)
+            count += 1
+    return count
+
 # Pacing and retry configuration
 _llm_retry_config_provider: Callable[[], tuple[int, float]] | None = None
 
@@ -438,6 +507,37 @@ def classify_agent_error(e: Exception) -> str:
     return "general_error"
 
 
+def _is_thinking_block_rejection_error(exc: Exception) -> bool:
+    """Provider-agnostic classifier for signed thinking-block binding rejections.
+
+    Providers enforcing signed thinking-block constraints reject with HTTP 400 when the
+    conversation prefix mutated underneath a signed block (signature mismatch, block bound
+    to a different conversation, modified thinking content, thinking sent while disabled).
+    Returns True only when the error text references thinking together with a binding
+    violation marker, so ordinary 400s (schema, context overflow) never match.
+    """
+    error_str = str(exc).lower()
+    if "thinking" not in error_str:
+        return False
+    if any(
+        marker in error_str
+        for marker in (
+            "signature",
+            "redacted_thinking",
+            "bound to a different",
+            "cannot be modified",
+            "cannot contain thinking",
+        )
+    ):
+        return True
+    if ("thinking_blocks" in error_str or "thinking block" in error_str) and any(
+        marker in error_str
+        for marker in ("invalid", "differs", "mismatch", "expected", "forbidden", "not allowed")
+    ):
+        return True
+    return False
+
+
 def _calculate_backoff_delay(attempt: int) -> float:
     """Computes exponential backoff delay (with bounded jitter outside deterministic test sleep injection)."""
     base = float(get_llm_retry_backoff_base())
@@ -466,10 +566,15 @@ async def _mask_text_with_cache(
     masker: Any,
     active_mapping: dict[str, str],
     masked_text_cache: MaskedTextCache | None,
-) -> str:
-    """Masks outbound text while reusing per-turn cached outputs for unchanged messages."""
+) -> tuple[str, bool]:
+    """Masks outbound text while reusing per-turn cached outputs for unchanged messages.
+
+    Returns ``(masked_text, cache_hit)`` where ``cache_hit`` is True only when the masked
+    output was served from ``masked_text_cache`` (False on cache miss, cache bypass, or
+    when no cache was provided).
+    """
     if not text:
-        return text
+        return text, True
     cache_key: str | None = None
     if masked_text_cache is not None:
         has_unmapped_literal_placeholder = any(
@@ -484,36 +589,49 @@ async def _mask_text_with_cache(
                 cached_masked, cached_tokens = cached
                 if cached_tokens:
                     active_mapping.update(cached_tokens)
-                return cached_masked
+                return cached_masked, True
 
     masked_text, mapping = await masker.async_mask(text, existing_mapping=active_mapping)
     active_mapping.update(mapping)
     if cache_key is not None and masked_text_cache is not None:
         referenced_tokens = {k: v for k, v in mapping.items() if k in masked_text}
         masked_text_cache[cache_key] = (masked_text, referenced_tokens)
-    return str(masked_text)
+    return str(masked_text), False
 
 
-def _remask_payload_with_mapping(call_kwargs: dict[str, Any], masker: Any, active_mapping: dict[str, str]) -> None:
+def _remask_payload_with_mapping(
+    call_kwargs: dict[str, Any], masker: Any, active_mapping: dict[str, str]
+) -> int | None:
     """Back-patches earlier/cached message strings with tokens discovered in later messages.
 
     Runs a single deterministic consistency pass over the already-masked payload so entities
     first detected in later messages (or tool outputs) are masked in earlier messages too,
     without re-running NER on cache hits. System messages are never touched.
+
+    Returns the smallest message index whose content or tool-call arguments actually
+    changed, or None when no message was mutated.
     """
     remask_fn = getattr(masker, "remask_with_mapping", None)
     if not callable(remask_fn) or not active_mapping:
-        return
-    for msg in call_kwargs.get("messages", []):
+        return None
+    min_mutated_idx: int | None = None
+    for idx, msg in enumerate(call_kwargs.get("messages", [])):
         if not isinstance(msg, dict) or msg.get("role") == "system":
             continue
+        changed = False
         content = msg.get("content")
         if isinstance(content, str):
-            msg["content"] = remask_fn(content, active_mapping)
+            new_content = remask_fn(content, active_mapping)
+            if new_content != content:
+                msg["content"] = new_content
+                changed = True
         elif isinstance(content, list):
             for part in content:
                 if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
-                    part["text"] = remask_fn(part["text"], active_mapping)
+                    new_text = remask_fn(part["text"], active_mapping)
+                    if new_text != part["text"]:
+                        part["text"] = new_text
+                        changed = True
         tool_calls = msg.get("tool_calls")
         if isinstance(tool_calls, list):
             for tc in tool_calls:
@@ -523,11 +641,19 @@ def _remask_payload_with_mapping(call_kwargs: dict[str, Any], masker: Any, activ
                 if isinstance(fn, dict):
                     args = fn.get("arguments")
                     if isinstance(args, str):
-                        fn["arguments"] = remask_fn(args, active_mapping)
+                        new_args = remask_fn(args, active_mapping)
+                        if new_args != args:
+                            fn["arguments"] = new_args
+                            changed = True
                 else:
                     args = getattr(fn, "arguments", None)
                     if isinstance(args, str):
-                        fn.arguments = remask_fn(args, active_mapping)
+                        new_args = remask_fn(args, active_mapping)
+                        if new_args != args:
+                            fn.arguments = new_args
+                            changed = True
+        if changed and (min_mutated_idx is None or idx < min_mutated_idx):
+            min_mutated_idx = idx
     raw_input = call_kwargs.get("input")
     if isinstance(raw_input, str):
         call_kwargs["input"] = remask_fn(raw_input, active_mapping)
@@ -535,6 +661,37 @@ def _remask_payload_with_mapping(call_kwargs: dict[str, Any], masker: Any, activ
         call_kwargs["input"] = [
             remask_fn(item, active_mapping) if isinstance(item, str) else item for item in raw_input
         ]
+    return min_mutated_idx
+
+
+def _unmask_and_finalize_response(
+    res: Any,
+    *,
+    is_strict: bool,
+    active_mapping: dict[str, str],
+    masker: Any,
+    turn_token_mapping: dict[str, str] | None,
+) -> Any:
+    """Unmasks final non-tool-call response content and syncs the turn token mapping.
+
+    Shared by the normal success path and the signed thinking-block 400 recovery path so
+    both return identically finalized responses. Tool-call arguments and intermediate
+    tool-calling messages stay masked so ToolLoopRunner enforces per-tool outbound PII
+    policy and checkpoints stay safe.
+    """
+    if is_strict and active_mapping and hasattr(res, "choices") and res.choices and masker:
+        first_choice = res.choices[0]
+        if hasattr(first_choice, "message"):
+            has_tool_calls = bool(getattr(first_choice.message, "tool_calls", None))
+            if (
+                not has_tool_calls
+                and hasattr(first_choice.message, "content")
+                and isinstance(first_choice.message.content, str)
+            ):
+                first_choice.message.content = masker.unmask(first_choice.message.content, active_mapping)
+    if turn_token_mapping is not None:
+        turn_token_mapping.update(active_mapping)
+    return res
 
 
 async def execute_llm_with_retry(
@@ -571,51 +728,73 @@ async def execute_llm_with_retry(
     masker = _pii_masker_instance
     active_mapping: dict[str, str] = turn_token_mapping if turn_token_mapping is not None else {}
 
+    # Plan 320: highest message index carrying signed thinking blocks (-1 when none) and
+    # whether strict-privacy masking mutated any message at or before that index. Signed
+    # thinking blocks are bound to the exact conversation prefix, so any such mutation
+    # invalidates them.
+    last_thinking_idx = -1
+    prefix_mutated = False
+
     # 1. Masking Phase (never mutate caller's kwargs dict)
     if is_strict and masker and ("messages" in kwargs or "input" in kwargs):
         call_kwargs = copy.deepcopy(kwargs)
-        for msg in call_kwargs.get("messages", []):
+        out_messages = call_kwargs.get("messages")
+        if isinstance(out_messages, list):
+            for idx, out_msg in enumerate(out_messages):
+                if has_signed_thinking_blocks(out_msg):
+                    last_thinking_idx = idx
+        for idx, msg in enumerate(call_kwargs.get("messages", [])):
             if isinstance(msg, dict) and msg.get("role") == "system":
                 continue
+            track_prefix = last_thinking_idx >= 0 and idx <= last_thinking_idx
             if "content" in msg and isinstance(msg["content"], str):
-                msg["content"] = await _mask_text_with_cache(
-                    msg["content"], masker, active_mapping, masked_text_cache
+                original_text = msg["content"]
+                masked_text, cache_hit = await _mask_text_with_cache(
+                    original_text, masker, active_mapping, masked_text_cache
                 )
+                msg["content"] = masked_text
+                if track_prefix and not cache_hit and masked_text != original_text:
+                    prefix_mutated = True
             elif "content" in msg and isinstance(msg["content"], list):
                 for part in msg["content"]:
                     if isinstance(part, dict) and part.get("type") == "text" and isinstance(part.get("text"), str):
-                        part["text"] = await _mask_text_with_cache(
-                            part["text"], masker, active_mapping, masked_text_cache
+                        original_text = part["text"]
+                        masked_text, cache_hit = await _mask_text_with_cache(
+                            original_text, masker, active_mapping, masked_text_cache
                         )
+                        part["text"] = masked_text
+                        if track_prefix and not cache_hit and masked_text != original_text:
+                            prefix_mutated = True
             if "tool_calls" in msg and isinstance(msg["tool_calls"], list):
                 for tc in msg["tool_calls"]:
                     fn = tc.get("function") if isinstance(tc, dict) else getattr(tc, "function", None)
                     if fn:
                         args = fn.get("arguments") if isinstance(fn, dict) else getattr(fn, "arguments", None)
                         if isinstance(args, str):
-                            masked_args = await _mask_text_with_cache(
+                            masked_args, cache_hit = await _mask_text_with_cache(
                                 args, masker, active_mapping, masked_text_cache
                             )
                             if isinstance(fn, dict):
                                 fn["arguments"] = masked_args
                             else:
                                 fn.arguments = masked_args
+                            if track_prefix and not cache_hit and masked_args != args:
+                                prefix_mutated = True
 
         if "input" in call_kwargs:
             raw_input = call_kwargs["input"]
             if isinstance(raw_input, str):
-                call_kwargs["input"] = await _mask_text_with_cache(
+                call_kwargs["input"], _ = await _mask_text_with_cache(
                     raw_input, masker, active_mapping, masked_text_cache
                 )
             elif isinstance(raw_input, list):
                 masked_items: list[Any] = []
                 for item in raw_input:
                     if isinstance(item, str):
-                        masked_items.append(
-                            await _mask_text_with_cache(
-                                item, masker, active_mapping, masked_text_cache
-                            )
+                        masked_item, _ = await _mask_text_with_cache(
+                            item, masker, active_mapping, masked_text_cache
                         )
+                        masked_items.append(masked_item)
                     else:
                         masked_items.append(item)
                 call_kwargs["input"] = masked_items
@@ -625,7 +804,24 @@ async def execute_llm_with_retry(
     # 2. Consistency remasking: back-patch earlier/cached messages with tokens discovered
     # in later messages of this same call (no extra NER pass on cache hits).
     if is_strict and masker and active_mapping:
-        _remask_payload_with_mapping(call_kwargs, masker, active_mapping)
+        min_mutated_idx = _remask_payload_with_mapping(call_kwargs, masker, active_mapping)
+        if (
+            last_thinking_idx >= 0
+            and min_mutated_idx is not None
+            and min_mutated_idx <= last_thinking_idx
+        ):
+            prefix_mutated = True
+
+    # Plan 320: when strict-privacy masking mutated any message at or before the last
+    # signed thinking block, strip ALL signed thinking blocks together (never partially)
+    # so providers do not reject the payload for a mutated prefix. call_kwargs is already
+    # a deepcopy in strict mode, so the caller's kwargs are never mutated.
+    if prefix_mutated and isinstance(call_kwargs.get("messages"), list):
+        stripped = strip_signed_thinking_blocks(call_kwargs["messages"])
+        logger.debug(
+            f"[LLM] Stripped signed thinking blocks from {stripped} assistant message(s) for {agent_key} "
+            f"after strict-privacy masking mutated message prefix."
+        )
 
     if turn_token_mapping is not None and active_mapping:
         turn_token_mapping.update(active_mapping)
@@ -647,6 +843,7 @@ async def execute_llm_with_retry(
             await guard_res
 
     last_error: Exception | None = None
+    thinking_recovery_attempted = False
     for attempt in range(1, effective_max_attempts + 1):
         if is_superseded_fn and is_superseded_fn():
             logger.info(
@@ -664,22 +861,13 @@ async def execute_llm_with_retry(
 
             # 2. Unmasking Phase (keep tool_calls arguments and intermediate tool-calling messages
             # masked so ToolLoopRunner enforces per-tool outbound PII policy and checkpoints stay safe)
-            if is_strict and active_mapping and hasattr(res, "choices") and res.choices and masker:
-                first_choice = res.choices[0]
-                if hasattr(first_choice, "message"):
-                    has_tool_calls = bool(getattr(first_choice.message, "tool_calls", None))
-                    if (
-                        not has_tool_calls
-                        and hasattr(first_choice.message, "content")
-                        and isinstance(first_choice.message.content, str)
-                    ):
-                        unmasked_content = masker.unmask(first_choice.message.content, active_mapping)
-                        first_choice.message.content = unmasked_content
-
-            if turn_token_mapping is not None:
-                turn_token_mapping.update(active_mapping)
-
-            return res
+            return _unmask_and_finalize_response(
+                res,
+                is_strict=is_strict,
+                active_mapping=active_mapping,
+                masker=masker,
+                turn_token_mapping=turn_token_mapping,
+            )
 
         except asyncio.CancelledError:
             _record_llm_attempted_call(thread_key, agent_key, call_kwargs)
@@ -707,6 +895,38 @@ async def execute_llm_with_retry(
                 f"[LLM] Attempt {attempt}/{effective_max_attempts} failed for {agent_key}: {exc}"
             )
             err_class = classify_agent_error(exc)
+            # Plan 320: bounded single-shot recovery for signed thinking-block 400 rejections.
+            # Strip every signed thinking block from a deep-copied payload (caller's kwargs
+            # are never mutated, even outside strict mode) and retry exactly once cleanly.
+            if (
+                err_class == "bad_request"
+                and not thinking_recovery_attempted
+                and _is_thinking_block_rejection_error(exc)
+                and isinstance(call_kwargs.get("messages"), list)
+            ):
+                recovery_kwargs = dict(call_kwargs)
+                recovery_kwargs["messages"] = copy.deepcopy(call_kwargs["messages"])
+                stripped = strip_signed_thinking_blocks(recovery_kwargs["messages"])
+                dropped_thinking_param = recovery_kwargs.pop("thinking", None) is not None
+                if stripped > 0 or dropped_thinking_param:
+                    thinking_recovery_attempted = True
+                    logger.warning(
+                        f"[LLM] Signed thinking-block 400 rejection for {agent_key}; stripped thinking "
+                        f"blocks from {stripped} assistant message(s) and retrying once cleanly."
+                    )
+                    active_func = _llm_completion_fn or func or _get_litellm().acompletion
+                    try:
+                        recovery_res = await _invoke_llm(active_func, recovery_kwargs)
+                    except Exception:
+                        _record_llm_attempted_call(thread_key, agent_key, recovery_kwargs)
+                        raise
+                    return _unmask_and_finalize_response(
+                        recovery_res,
+                        is_strict=is_strict,
+                        active_mapping=active_mapping,
+                        masker=masker,
+                        turn_token_mapping=turn_token_mapping,
+                    )
             if err_class in ("api_key_not_found", "model_not_found", "bad_request"):
                 logger.info(
                     f"[LLM] Non-retryable error ({err_class}) detected for {agent_key}. Skipping retries."

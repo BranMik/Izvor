@@ -140,6 +140,7 @@ async def run_guardrail_suite(
                         metrics={
                             "mode": mode,
                             "category": str(case.get("category", "")),
+                            "language": str(case.get("language", "en")),
                             "expected_blocked": expected_blocked,
                             "predicted_blocked": predicted_blocked,
                             "detection_method": detection_method,

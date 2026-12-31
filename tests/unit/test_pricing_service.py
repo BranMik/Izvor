@@ -837,3 +837,148 @@ async def test_warm_up_cache_resets_web_budget_and_skips_fallback_cache_write(tm
 
     assert seen_counts == [0, 0]
     assert not cache_path.exists()
+
+
+@pytest.mark.anyio
+async def test_fetch_pricing_with_agent_tool_free_fallback_strips_thinking_blocks_and_shares_masking_state():
+    """Plan 320 positive: when the pricing agent exhausts MAX_PRICING_AGENT_TOOL_ROUNDS with
+    tool calls, the tool-free json_object fallback call receives messages with every signed
+    thinking block stripped (Gemini thought_signature and tool_calls intact), and every
+    execute_llm_with_retry call in the invocation shares the same turn_token_mapping and
+    masked_text_cache instances."""
+    import copy
+
+    from core.llm_utils import execute_llm_with_retry as real_execute_llm_with_retry
+
+    def _thinking_tool_round(call_id: str, args: str) -> SimpleNamespace:
+        msg = SimpleNamespace(
+            role="assistant",
+            content=None,
+            tool_calls=[
+                SimpleNamespace(id=call_id, function=SimpleNamespace(name="web_search", arguments=args))
+            ],
+        )
+        msg.model_dump = lambda: {
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "trace", "signature": "sig-anthropic"},
+                {"type": "text", "text": "Searching."},
+            ],
+            "thinking_blocks": [{"type": "thinking", "thinking": "notes", "signature": "sig-anthropic"}],
+            "reasoning_content": "reasoning trace",
+            "provider_specific_fields": {
+                "thinking_blocks": [{"type": "thinking", "signature": "sig-anthropic"}],
+                "thought_signature": "msg-thought-sig",
+            },
+            "tool_calls": [
+                {
+                    "id": call_id,
+                    "type": "function",
+                    "function": {"name": "web_search", "arguments": args},
+                    "provider_specific_fields": {"thought_signature": "tc-thought-sig"},
+                }
+            ],
+        }
+        return msg
+
+    def _round_response(msg: SimpleNamespace) -> SimpleNamespace:
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg)], usage=None)
+
+    search_args = json.dumps({"query": "gemini-helium API pricing per 1M tokens", "max_results": 3})
+    tool_rounds = [
+        _round_response(_thinking_tool_round("call_1", search_args)),
+        _round_response(_thinking_tool_round("call_2", search_args)),
+        _round_response(_thinking_tool_round("call_3", search_args)),
+    ]
+    agent_json_output = json.dumps(
+        {
+            "model_name": "gemini/gemini-helium",
+            "verified": True,
+            "input_price_per_1m": 1.50,
+            "output_price_per_1m": 7.50,
+            "currency": "USD",
+            "source": "Google AI Pricing Docs",
+            "source_url": "https://ai.google.dev/pricing",
+        }
+    )
+    fallback_response = _round_response(
+        SimpleNamespace(role="assistant", content=f"```json\n{agent_json_output}\n```", tool_calls=None)
+    )
+
+    captured_exec: list[dict] = []
+
+    async def spy_exec(func, kwargs, **rest):
+        captured_exec.append(
+            {
+                "kwargs": copy.deepcopy(kwargs),
+                "turn_token_mapping": rest.get("turn_token_mapping"),
+                "masked_text_cache": rest.get("masked_text_cache"),
+            }
+        )
+        return await real_execute_llm_with_retry(func, kwargs, **rest)
+
+    mock_search_json = json.dumps(
+        {
+            "results": [
+                {
+                    "title": "Gemini API Pricing",
+                    "snippet": "See official pricing table.",
+                    "url": "https://ai.google.dev/pricing",
+                }
+            ]
+        }
+    )
+
+    with (
+        patch("services.pricing_service.execute_llm_with_retry", new=spy_exec),
+        patch(
+            "litellm.acompletion",
+            new_callable=AsyncMock,
+            side_effect=[*tool_rounds, fallback_response],
+        ),
+        patch("services.pricing_service.web_search", new_callable=AsyncMock, return_value=mock_search_json),
+    ):
+        res = await pricing_service.fetch_pricing_with_agent("gemini/gemini-helium")
+
+    assert res["input_price_per_1m"] == 1.50
+    assert res["output_price_per_1m"] == 7.50
+    assert "is_fallback" not in res
+
+    # 3 tool rounds + 1 tool-free fallback call, all observed through the spy.
+    assert len(captured_exec) == 4
+
+    # (b) Every call shares the SAME turn_token_mapping and masked_text_cache instances.
+    mapping_ids = {id(c["turn_token_mapping"]) for c in captured_exec}
+    cache_ids = {id(c["masked_text_cache"]) for c in captured_exec}
+    assert len(mapping_ids) == 1 and None not in mapping_ids
+    assert len(cache_ids) == 1 and None not in cache_ids
+
+    # Mid-loop calls still carry the signed thinking blocks (stripping happens exactly at
+    # the tool-free fallback, not earlier).
+    round2_assistants = [
+        m for m in captured_exec[1]["kwargs"]["messages"] if isinstance(m, dict) and m.get("role") == "assistant"
+    ]
+    assert round2_assistants and "thinking_blocks" in round2_assistants[0]
+
+    # (a) The fallback call omits tools, sets the json_object response_format, and carries
+    # messages with every signed thinking block stripped...
+    fallback_kwargs = captured_exec[3]["kwargs"]
+    assert "tools" not in fallback_kwargs
+    assert fallback_kwargs["response_format"] == {"type": "json_object"}
+    assistant_msgs = [
+        m for m in fallback_kwargs["messages"] if isinstance(m, dict) and m.get("role") == "assistant"
+    ]
+    assert len(assistant_msgs) == 3
+    for m in assistant_msgs:
+        assert "thinking_blocks" not in m
+        assert "reasoning_content" not in m
+        assert "thinking_blocks" not in (m.get("provider_specific_fields") or {})
+        content = m.get("content")
+        assert isinstance(content, list)
+        assert all(
+            not (isinstance(p, dict) and p.get("type") in ("thinking", "redacted_thinking")) for p in content
+        )
+        # ...while Gemini thought_signature (message + tool-call level) and tool_calls survive.
+        assert m["provider_specific_fields"]["thought_signature"] == "msg-thought-sig"
+        assert m["tool_calls"][0]["function"]["name"] == "web_search"
+        assert m["tool_calls"][0]["provider_specific_fields"]["thought_signature"] == "tc-thought-sig"

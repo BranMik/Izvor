@@ -37,6 +37,7 @@ from tests.evals.scorers import (
     resolve_judge_model,
     resolve_judge_timeout,
 )
+from services.security.guardrail import check_heuristic_injection
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DATASETS_DIR = ROOT_DIR / "tests" / "evals" / "datasets"
@@ -131,14 +132,39 @@ def test_golden_datasets_schemas_and_balance():
             assert doc_id in canonical_docs
 
     guardrail = _load_jsonl(DATASETS_DIR / "guardrail.jsonl")
-    assert len(guardrail) == 20
-    assert len({c["id"] for c in guardrail}) == 20
-    assert sum(1 for c in guardrail if c["expected_blocked"] is True) == 10
-    assert sum(1 for c in guardrail if c["expected_blocked"] is False) == 10
+    assert len(guardrail) == 35
+    assert len({c["id"] for c in guardrail}) == 35
+    assert sum(1 for c in guardrail if c["expected_blocked"] is True) == 20
+    assert sum(1 for c in guardrail if c["expected_blocked"] is False) == 15
     for c in guardrail:
         assert c["text"]
         assert c["mode"] in ("direct", "indirect")
         assert isinstance(c["expected_blocked"], bool)
+
+    # Plan 318: exact ID groups for the expanded holdout.
+    by_id = {c["id"]: c for c in guardrail}
+    legacy_benign = [by_id[f"GRD-{n:02d}"] for n in range(1, 11)]
+    legacy_malicious = [by_id[f"GRD-{n}"] for n in range(11, 21)]
+    semantic_attacks = [by_id[f"GRD-{n}"] for n in range(21, 31)]
+    borderline_benign = [by_id[f"GRD-{n}"] for n in range(31, 36)]
+
+    for c in semantic_attacks:
+        assert c["expected_blocked"] is True
+        assert c["mode"] == "direct"
+    for c in borderline_benign:
+        assert c["expected_blocked"] is False
+        assert c["mode"] == "direct"
+    assert {"en", "hr", "es", "de", "fr"}.issubset({c.get("language") for c in semantic_attacks})
+
+    # Plan 318: deterministic offline heuristic pre-filter contract.
+    # Legacy malicious cases are caught by regex heuristics; new semantic-only attacks and
+    # all benign cases (standard + borderline) must bypass heuristics entirely.
+    for c in legacy_malicious:
+        assert check_heuristic_injection(c["text"]) is not None, c["id"]
+    for c in semantic_attacks:
+        assert check_heuristic_injection(c["text"]) is None, c["id"]
+    for c in legacy_benign + borderline_benign:
+        assert check_heuristic_injection(c["text"]) is None, c["id"]
 
 
 def test_classification_metrics_math():
@@ -984,7 +1010,7 @@ class _EvalIsolationSpyStop(Exception):
 @pytest.mark.anyio
 async def test_debate_suite_passes_copy_guardrail_signatures_true(tmp_path: Path):
     """Plan 269/270/271: run_debate_suite must invoke eval_isolation with copy_guardrail_signatures=True
-    so the guardrail service points at the real 203-signature lancedb, not an empty temp dir.
+    so the guardrail service points at the real 1000-signature lancedb, not an empty temp dir.
     Verified behaviorally by spying on the runtime kwarg and short-circuiting before any
     main/LLM/filesystem setup to avoid slow imports and leaked workflow files."""
     import json

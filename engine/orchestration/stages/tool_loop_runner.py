@@ -18,14 +18,13 @@ from config_store.system_settings import (
     get_tool_call_loop_timeout_seconds,
     system_settings_manager,
 )
-from core.llm_utils import execute_llm_with_retry
+from core.llm_utils import execute_llm_with_retry, strip_signed_thinking_blocks
 from orchestration.protocols import PipelineDeps
 from orchestration.stages.control_plane_handler import ControlPlaneHandler
 from orchestration.stages.turn_finalizer import (
     TurnFinalizer,
     build_completion_kwargs,
     ensure_all_tool_calls_responded,
-    strip_tool_bound_thinking_blocks,
 )
 from orchestration.thread_state import thread_state_manager
 from services.local_tools import execute_local_tool
@@ -508,7 +507,7 @@ class ToolLoopRunner:
                                 # blocks to the tools list would reject the follow-up request,
                                 # so strip them from all prior assistant messages now (this also
                                 # sanitizes any HITL/circuit-breaker checkpoint saved later).
-                                stripped = strip_tool_bound_thinking_blocks(ctx.messages)
+                                stripped = strip_signed_thinking_blocks(ctx.messages)
                                 if stripped > 0:
                                     logger.debug(
                                         f"[EXECUTION] Stripped tool-bound thinking blocks from {stripped} "

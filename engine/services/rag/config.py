@@ -11,7 +11,11 @@ from core.paths import (
     RAG_KNOWLEDGE_DIR,
     SYSTEM_SETTINGS_FILE,
 )
-from config_store.system_settings import system_settings_manager
+from config_store.system_settings import (
+    DEFAULT_GUARDRAIL_THRESHOLD,
+    _clamp_guardrail_threshold,
+    system_settings_manager,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -22,6 +26,7 @@ __all__ = [
     "RAG_CACHE_DIR",
     "RAG_KNOWLEDGE_DIR",
     "SYSTEM_SETTINGS_FILE",
+    "get_guardrail_threshold",
     "get_rag_setting",
 ]
 
@@ -104,5 +109,11 @@ CITATION_INSTRUCTIONS_PATH = (
     Path(__file__).resolve().parent / "citation_instructions.md"
 ).resolve()
 
-# Guardrail Threshold
-GUARDRAIL_THRESHOLD = float(get_rag_setting("guardrail_threshold", 0.85))
+# Guardrail Threshold (dynamic resolution, never cached at import time)
+def get_guardrail_threshold() -> float:
+    """Returns the live semantic prompt-injection threshold, clamped to [0.05, 1.0].
+
+    Precedence: RAG_GUARDRAIL_THRESHOLD env var > system_settings.json `rag.guardrail_threshold`
+    > DEFAULT_GUARDRAIL_THRESHOLD.
+    """
+    return _clamp_guardrail_threshold(get_rag_setting("guardrail_threshold", DEFAULT_GUARDRAIL_THRESHOLD))

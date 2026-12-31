@@ -4,7 +4,11 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from core.models import INT_MODIFIER_BOUNDS, ActionDirective, ExtractedIntent, MediaAttachment, coerce_int_modifier
-from core.slash_boundary import SLASH_CMD_LEFT_BOUNDARY, slash_cmd_start
+from core.slash_boundary import (
+    SLASH_CMD_LEFT_BOUNDARY,
+    slash_cmd_start,
+    strip_strict_mentions_for_control_check,
+)
 
 from .slash_parser import (
     has_substantive_prompt,
@@ -31,6 +35,104 @@ _STANDALONE_EXCLUSIVE_ACTIONS = frozenset({
     "usage_summary",
     "create_workflow_fixed",
 })
+
+# Strictly deterministic built-in control commands whose handlers take bounded,
+# structured parameters (never free-form LLM prose) and halt without invoking any
+# debate/scribe LLM when no substantive prompt text remains.
+# Intentionally excludes `create_workflow_fixed` (persists arbitrary user-authored
+# definitions) and all prompt-modifier / debate directives (`/max_words`, `/rounds`,
+# `/exclude`, `/include`, `/first`, `/history`, `/open_debate`, `/file`).
+_GUARDRAIL_SAFE_CONTROL_ACTIONS: frozenset[str] = frozenset({
+    "list_skills",
+    "list_agents",
+    "list_workflows",
+    "revoke_constraint",
+    "forget_thread",
+    "usage_summary",
+    "continue_discussion",
+    "grant_skill",
+    "grant_skill_for_all",
+    "revoke_skill_for_all",
+    "select_workflow",
+})
+
+
+def is_standalone_control_command(raw_text: str) -> bool:
+    """
+    Returns True when raw_text consists strictly of one or more allowlisted deterministic
+    built-in control commands (and optional strict Slack/app mentions) with zero residual
+    free-form prose. Synchronous, zero-LLM, zero-side-effect.
+    """
+    if not raw_text or not raw_text.strip():
+        return False
+
+    try:
+        from core.registry import get_skill_registry
+
+        skill_registry = get_skill_registry()
+        slash_triggers = skill_registry.get_slash_triggers()
+        sorted_triggers = sorted(slash_triggers.items(), key=lambda x: len(x[0]), reverse=True)
+        known_skill_names: set[str] | None = None
+        known_wfs: Any = None
+        wf_loaded = False
+
+        text_cleaned = raw_text
+        matched_skills: set[str] = set()
+
+        for slash_cmd, (skill_def, trg_cfg) in sorted_triggers:
+            if skill_def.name not in _GUARDRAIL_SAFE_CONTROL_ACTIONS or skill_def.name in matched_skills:
+                continue
+
+            arg_type = trg_cfg.get("arg_type")
+            matched = False
+
+            if arg_type in ("token", "str", "string"):
+                matched, _target, text_cleaned = parse_token(slash_cmd, text_cleaned)
+            elif arg_type == "grant_skill" or skill_def.name == "grant_skill":
+                matched, _sk_name, _ag_list, text_cleaned = parse_grant_skill(slash_cmd, text_cleaned)
+            elif arg_type == "list":
+                if known_skill_names is None:
+                    known_skill_names = {s.name.lower() for s in skill_registry.list_skills()}
+                matched, _items_list, text_cleaned = parse_list(
+                    slash_cmd, text_cleaned, known_items=known_skill_names
+                )
+            elif arg_type == "token_list":
+                raw_allowed = trg_cfg.get("allowed_tokens")
+                allowed_set = (
+                    {str(t).strip().lower() for t in raw_allowed}
+                    if isinstance(raw_allowed, list)
+                    else None
+                )
+                max_toks = int(trg_cfg.get("max_tokens", 2))
+                matched, _tokens_list, text_cleaned = parse_token_list(
+                    slash_cmd,
+                    text_cleaned,
+                    allowed_tokens=allowed_set,
+                    max_tokens=max_toks,
+                )
+            elif arg_type == "workflow_target":
+                if not wf_loaded:
+                    wf_loaded = True
+                    try:
+                        from config_store.agent_settings import settings_manager
+
+                        known_wfs = settings_manager.workflow_manager.list_workflows()
+                    except Exception:  # noqa: BLE001
+                        known_wfs = None
+                matched, _target, text_cleaned = parse_workflow_target(
+                    slash_cmd, text_cleaned, known_workflows=known_wfs
+                )
+            elif arg_type in ("none", "flag"):
+                matched, text_cleaned = parse_bare_flag(slash_cmd, text_cleaned)
+
+            if matched:
+                matched_skills.add(skill_def.name)
+
+        if not matched_skills:
+            return False
+        return not bool(strip_strict_mentions_for_control_check(text_cleaned))
+    except (AttributeError, KeyError, re.error, TypeError, ValueError, IndexError):
+        return False
 
 _FILE_READ_ACTION_NAMES: frozenset[str] = frozenset({"document_reader", "read_file", "file"})
 

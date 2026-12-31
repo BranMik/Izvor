@@ -628,3 +628,320 @@ async def test_execute_llm_with_retry_cross_whitespace_backpatch_and_revisor_tok
             assert preserved in all_payload_text
     finally:
         set_privacy_mode_provider(None)
+
+
+# ---------- Plan 320: signed thinking-block prefix-mutation guard in execute_llm_with_retry ----------
+
+
+def _p320_thinking_assistant_msg() -> dict:
+    """Assistant message carrying every signed thinking artifact plus Gemini
+    thought_signature values that MUST survive sanitization."""
+    return {
+        "role": "assistant",
+        "content": [
+            {"type": "thinking", "thinking": "plain trace", "signature": "sig-anthropic"},
+            {"type": "text", "text": "I will search."},
+        ],
+        "thinking_blocks": [{"type": "thinking", "thinking": "notes", "signature": "sig-anthropic"}],
+        "reasoning_content": "reasoning trace",
+        "provider_specific_fields": {
+            "thinking_blocks": [{"type": "thinking", "signature": "sig-anthropic"}],
+            "thought_signature": "msg-thought-sig",
+        },
+        "tool_calls": [
+            {
+                "id": "call_ws_1",
+                "type": "function",
+                "function": {"name": "web_search", "arguments": '{"query": "x"}'},
+                "provider_specific_fields": {"thought_signature": "tc-thought-sig"},
+            }
+        ],
+    }
+
+
+@pytest.mark.presidio
+@pytest.mark.anyio
+async def test_execute_llm_with_retry_remask_backpatch_strips_signed_thinking_blocks():
+    """Plan 320 positive: when a later tool message makes NER discover an entity that an
+    earlier cached message missed, _remask_payload_with_mapping back-patches the earlier
+    message (prefix mutation at an index <= the last signed thinking block), so
+    execute_llm_with_retry strips ALL signed thinking blocks from the outbound payload
+    while preserving Gemini thought_signature and tool_calls — and never mutates the
+    caller's kwargs."""
+    import copy
+
+    from core.llm_utils import set_pii_masker_instance
+    from services.security.pii_masker import pii_masker as default_masker
+
+    class _BacktickMissMasker:
+        """First async_mask call runs with NER disabled (backtick-wrapped name missed);
+        later calls use NER and discover the entity."""
+
+        def __init__(self) -> None:
+            self._ner_off = PIIMasker(enable_ner=False)
+            self._ner_on = PIIMasker(enable_ner=True)
+            self.ner_enabled = True
+            self.calls: list[str] = []
+
+        async def async_mask(self, text: str, existing_mapping: dict[str, str] | None = None):
+            self.calls.append(text)
+            inner = self._ner_off if len(self.calls) == 1 else self._ner_on
+            return await inner.async_mask(text, existing_mapping=existing_mapping)
+
+        def remask_with_mapping(self, text: str, token_mapping: dict[str, str]) -> str:
+            return self._ner_on.remask_with_mapping(text, token_mapping)
+
+        def unmask(self, text: str, token_mapping: dict[str, str]) -> str:
+            return self._ner_on.unmask(text, token_mapping)
+
+    spy_masker = _BacktickMissMasker()
+    sent_payloads: list[dict] = []
+    set_privacy_mode_provider(lambda: True)
+    set_pii_masker_instance(spy_masker)
+    try:
+        turn_mapping: dict[str, str] = {}
+        turn_cache: dict[str, tuple[str, dict[str, str]]] = {}
+
+        async def mock_litellm(**call_kwargs):
+            sent_payloads.append(copy.deepcopy(call_kwargs))
+            resp = MagicMock()
+            choice = MagicMock()
+            choice.message.content = "Acknowledged."
+            choice.message.tool_calls = None
+            resp.choices = [choice]
+            return resp
+
+        # Call 1: NER miss on backticks -> msg1 goes out (and is cached) with plaintext name.
+        msg1 = {"role": "user", "content": "Verify `Elena Vance` approved."}
+        await execute_llm_with_retry(
+            func=mock_litellm,
+            kwargs={"messages": [msg1]},
+            agent_key="test_agent",
+            thread_key=("C1", "T1"),
+            turn_token_mapping=turn_mapping,
+            masked_text_cache=turn_cache,
+        )
+        assert len(spy_masker.calls) == 1
+        assert "<PERSON_0>" not in turn_mapping
+
+        # Call 2: signed-thinking assistant message + a tool message whose NER scan
+        # discovers "Elena Vance" -> <PERSON_0>, forcing a back-patch of the cached msg1.
+        assistant_msg = _p320_thinking_assistant_msg()
+        tool_msg = {
+            "role": "tool",
+            "tool_call_id": "call_ws_1",
+            "name": "web_search",
+            "content": "Owner: Elena Vance",
+        }
+        kwargs2 = {"messages": [msg1, assistant_msg, tool_msg]}
+        snapshot2 = copy.deepcopy(kwargs2)
+
+        await execute_llm_with_retry(
+            func=mock_litellm,
+            kwargs=kwargs2,
+            agent_key="test_agent",
+            thread_key=("C1", "T1"),
+            turn_token_mapping=turn_mapping,
+            masked_text_cache=turn_cache,
+        )
+
+        assert turn_mapping.get("<PERSON_0>") == "Elena Vance"
+        assert len(sent_payloads) == 2
+        call2_messages = sent_payloads[1]["messages"]
+
+        # (a) The earlier cache-hit message was back-patched with <PERSON_0>.
+        assert call2_messages[0]["content"] == "Verify `<PERSON_0>` approved."
+
+        # (b) Signed thinking artifacts are stripped from the outbound assistant message.
+        sent_assistant = call2_messages[1]
+        assert "thinking_blocks" not in sent_assistant
+        assert "reasoning_content" not in sent_assistant
+        assert "thinking_blocks" not in sent_assistant["provider_specific_fields"]
+        assert sent_assistant["content"] == [{"type": "text", "text": "I will search."}]
+
+        # (c) Gemini thought_signature (message + tool-call level) and tool_calls survive.
+        assert sent_assistant["provider_specific_fields"]["thought_signature"] == "msg-thought-sig"
+        assert sent_assistant["tool_calls"][0]["function"]["name"] == "web_search"
+        assert sent_assistant["tool_calls"][0]["provider_specific_fields"]["thought_signature"] == "tc-thought-sig"
+
+        # (d) The caller's original kwargs are never mutated.
+        assert kwargs2 == snapshot2
+        assert "thinking_blocks" in kwargs2["messages"][1]
+    finally:
+        set_pii_masker_instance(default_masker)
+        set_privacy_mode_provider(None)
+
+
+@pytest.mark.anyio
+async def test_execute_llm_with_retry_uncached_step1_remashing_strips_signed_thinking_blocks():
+    """Plan 320 positive: checkpoint-resume scenario — messages restored with a populated
+    token mapping but an EMPTY masked_text_cache. Step 1 re-masking newly masks a token in
+    messages[0] (index <= the last signed thinking block) on a cache miss, so signed
+    thinking blocks are stripped before dispatch while thought_signature and tool_calls
+    are preserved and the caller's kwargs stay untouched."""
+    import copy
+
+    from core.llm_utils import set_pii_masker_instance
+    from services.security.pii_masker import pii_masker as default_masker
+
+    regex_masker = PIIMasker(enable_ner=False)
+    sent_payloads: list[dict] = []
+    set_privacy_mode_provider(lambda: True)
+    set_pii_masker_instance(regex_masker)
+    try:
+        # Checkpoint-style state: token mapping restored from the checkpoint, cache empty.
+        turn_mapping: dict[str, str] = {"<EMAIL_0>": "bob@corp.org"}
+        turn_cache: dict[str, tuple[str, dict[str, str]]] = {}
+
+        async def mock_litellm(**call_kwargs):
+            sent_payloads.append(copy.deepcopy(call_kwargs))
+            resp = MagicMock()
+            choice = MagicMock()
+            choice.message.content = "Acknowledged."
+            choice.message.tool_calls = None
+            resp.choices = [choice]
+            return resp
+
+        assistant_msg = _p320_thinking_assistant_msg()
+        kwargs = {
+            "messages": [
+                {"role": "user", "content": "Reach <EMAIL_0> or alice@example.com."},
+                assistant_msg,
+            ]
+        }
+        snapshot = copy.deepcopy(kwargs)
+
+        await execute_llm_with_retry(
+            func=mock_litellm,
+            kwargs=kwargs,
+            agent_key="test_agent",
+            thread_key=("C1", "T1"),
+            turn_token_mapping=turn_mapping,
+            masked_text_cache=turn_cache,
+        )
+
+        assert len(sent_payloads) == 1
+        sent = sent_payloads[0]["messages"]
+
+        # Step 1 newly masked the previously-missed email in messages[0] (cache miss).
+        assert sent[0]["content"] == "Reach <EMAIL_0> or <EMAIL_1>."
+        assert turn_mapping.get("<EMAIL_1>") == "alice@example.com"
+
+        # Signed thinking blocks are stripped before dispatch...
+        sent_assistant = sent[1]
+        assert "thinking_blocks" not in sent_assistant
+        assert "reasoning_content" not in sent_assistant
+        assert "thinking_blocks" not in sent_assistant["provider_specific_fields"]
+        assert sent_assistant["content"] == [{"type": "text", "text": "I will search."}]
+        # ...while Gemini thought_signature and tool_calls are preserved.
+        assert sent_assistant["provider_specific_fields"]["thought_signature"] == "msg-thought-sig"
+        assert sent_assistant["tool_calls"][0]["function"]["name"] == "web_search"
+        assert sent_assistant["tool_calls"][0]["provider_specific_fields"]["thought_signature"] == "tc-thought-sig"
+
+        # The caller's original kwargs are never mutated.
+        assert kwargs == snapshot
+        assert "thinking_blocks" in kwargs["messages"][1]
+    finally:
+        set_pii_masker_instance(default_masker)
+        set_privacy_mode_provider(None)
+
+
+@pytest.mark.anyio
+async def test_execute_llm_with_retry_stable_cached_prefix_preserves_signed_thinking_blocks():
+    """Plan 320 negative: when earlier messages hit the masking cache unchanged and the only
+    new PII appears in a LATER tool message (index > the last signed thinking block), no
+    prefix mutation occurs and the signed thinking blocks are preserved byte-for-byte."""
+    import copy
+
+    from core.llm_utils import set_pii_masker_instance
+    from services.security.pii_masker import pii_masker as default_masker
+
+    class _CountingMasker:
+        def __init__(self) -> None:
+            self._inner = PIIMasker(enable_ner=False)
+            self.ner_enabled = False
+            self.calls: list[str] = []
+
+        async def async_mask(self, text: str, existing_mapping: dict[str, str] | None = None):
+            self.calls.append(text)
+            return await self._inner.async_mask(text, existing_mapping=existing_mapping)
+
+        def remask_with_mapping(self, text: str, token_mapping: dict[str, str]) -> str:
+            return self._inner.remask_with_mapping(text, token_mapping)
+
+        def unmask(self, text: str, token_mapping: dict[str, str]) -> str:
+            return self._inner.unmask(text, token_mapping)
+
+    spy_masker = _CountingMasker()
+    sent_payloads: list[dict] = []
+    set_privacy_mode_provider(lambda: True)
+    set_pii_masker_instance(spy_masker)
+    try:
+        turn_mapping: dict[str, str] = {}
+        turn_cache: dict[str, tuple[str, dict[str, str]]] = {}
+
+        async def mock_litellm(**call_kwargs):
+            sent_payloads.append(copy.deepcopy(call_kwargs))
+            resp = MagicMock()
+            choice = MagicMock()
+            choice.message.content = "Acknowledged."
+            choice.message.tool_calls = None
+            resp.choices = [choice]
+            return resp
+
+        # Call 1: mask and cache msg1.
+        msg1 = {"role": "user", "content": "Reach alice@example.com for details."}
+        await execute_llm_with_retry(
+            func=mock_litellm,
+            kwargs={"messages": [msg1]},
+            agent_key="test_agent",
+            thread_key=("C1", "T1"),
+            turn_token_mapping=turn_mapping,
+            masked_text_cache=turn_cache,
+        )
+        assert len(spy_masker.calls) == 1
+        assert turn_mapping.get("<EMAIL_0>") == "alice@example.com"
+
+        # Call 2: cache-hit msg1 + signed-thinking assistant + tool message whose brand-new
+        # PII (bob@corp.org) appears nowhere in msg1 or the assistant message.
+        assistant_msg = _p320_thinking_assistant_msg()
+        tool_msg = {
+            "role": "tool",
+            "tool_call_id": "call_ws_1",
+            "name": "web_search",
+            "content": "Confirmed bob@corp.org.",
+        }
+        kwargs2 = {"messages": [msg1, assistant_msg, tool_msg]}
+        snapshot2 = copy.deepcopy(kwargs2)
+
+        await execute_llm_with_retry(
+            func=mock_litellm,
+            kwargs=kwargs2,
+            agent_key="test_agent",
+            thread_key=("C1", "T1"),
+            turn_token_mapping=turn_mapping,
+            masked_text_cache=turn_cache,
+        )
+
+        assert len(sent_payloads) == 2
+        # msg1 hit the cache: its text was never re-scanned by the masker.
+        assert spy_masker.calls.count("Reach alice@example.com for details.") == 1
+        # The new PII was discovered only in the later tool message.
+        assert turn_mapping.get("<EMAIL_1>") == "bob@corp.org"
+
+        call2 = sent_payloads[1]["messages"]
+        # The cache-hit prefix goes out as the cached masked text.
+        assert call2[0]["content"] == "Reach <EMAIL_0> for details."
+        # No prefix mutation -> the signed thinking blocks are preserved untouched.
+        assert call2[1] == snapshot2["messages"][1]
+        assert call2[1]["thinking_blocks"][0]["signature"] == "sig-anthropic"
+        assert call2[1]["reasoning_content"] == "reasoning trace"
+        assert call2[1]["provider_specific_fields"]["thought_signature"] == "msg-thought-sig"
+        assert call2[1]["tool_calls"][0]["provider_specific_fields"]["thought_signature"] == "tc-thought-sig"
+        # The new PII is masked only in the later tool message.
+        assert call2[2]["content"] == "Confirmed <EMAIL_1>."
+        # The caller's original kwargs are never mutated.
+        assert kwargs2 == snapshot2
+    finally:
+        set_pii_masker_instance(default_masker)
+        set_privacy_mode_provider(None)

@@ -218,7 +218,7 @@ def _standalone_cli_isolation(mock: bool = False) -> Iterator[None]:
     from services.rag.config import LANCEDB_DIR as REAL_LANCEDB_DIR
     from services.rag.embeddings import EmbeddingService
     from services.security import configure_security_settings_file
-    from services.security.guardrail import guardrail_service
+    from services.security.guardrail import GUARDRAIL_META_FILENAME, guardrail_service
     from services.security.pii_masker import pii_masker
     from services.thread_notes_writer import (
         configure_paths as configure_note_paths,
@@ -328,6 +328,9 @@ def _standalone_cli_isolation(mock: bool = False) -> Iterator[None]:
                     temp_lancedb / "guardrail_signatures.lance",
                     dirs_exist_ok=True,
                 )
+                real_guardrail_meta = REAL_LANCEDB_DIR / GUARDRAIL_META_FILENAME
+                if real_guardrail_meta.exists():
+                    shutil.copy2(real_guardrail_meta, temp_lancedb / GUARDRAIL_META_FILENAME)
             EmbeddingService.reset_embeddings_fn()
         try:
             yield
