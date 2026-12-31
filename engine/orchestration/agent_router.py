@@ -320,12 +320,25 @@ async def process_and_respond(
         # Guardrail Check for user inputs
         if not is_bot_trigger and not guardrail_checked:
             try:
+                skipped_semantic_for_control = False
                 if _guardrail_checker_override is not None:
                     is_injection = await _guardrail_checker_override(raw_text)
                 else:
+                    from pipeline.directive_parser import is_standalone_control_command
                     from services.security.guardrail import guardrail_service
 
-                    is_injection = await guardrail_service.is_prompt_injection(raw_text)
+                    if is_standalone_control_command(raw_text):
+                        if guardrail_service.check_heuristic_injection(raw_text) is not None:
+                            # Short-circuits on heuristic pre-filter (emits PROMPT_INJECTION_BLOCKED audit, zero embeddings).
+                            is_injection = await guardrail_service.is_prompt_injection(raw_text)
+                        else:
+                            logger.debug(
+                                f"[GUARDRAIL] Skipping semantic embedding check for standalone control directive in {channel_id}:{thread_ts}"
+                            )
+                            is_injection = False
+                            skipped_semantic_for_control = True
+                    else:
+                        is_injection = await guardrail_service.is_prompt_injection(raw_text)
                 if is_injection:
                     logger.warning(f"[GUARDRAIL] Blocked malicious request in {channel_id}")
                     post_sys_fn = getattr(active_deps, "post_system_message_fn", None) or post_system_message
@@ -342,7 +355,7 @@ async def process_and_respond(
                 # DA-302: fail-open is preserved, but a semantic-layer failure during this
                 # evaluation must be loud — Slack notice + CRITICAL audit — so "guardrail
                 # errored" is distinguishable from "guardrail clean".
-                if _guardrail_checker_override is None:
+                if _guardrail_checker_override is None and not skipped_semantic_for_control:
                     from services.security.guardrail import guardrail_service
 
                     failure_reason = guardrail_service.consume_last_evaluation_failure()

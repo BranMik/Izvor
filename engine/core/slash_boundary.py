@@ -35,6 +35,14 @@ _MENTION_PREFIX_RE = re.compile(
 _SLACK_USER_MENTION_RE = re.compile(SLACK_USER_MENTION_PATTERN)
 _EXPLICIT_APP_MENTION_RE = re.compile(rf"{EXPLICIT_APP_MENTION_PATTERN}\b", re.IGNORECASE)
 
+# Strict Slack user/bot mention token safe to strip before semantic security screening.
+# Matches `<@U12345>` or `<@U12345|handle>` ONLY when the optional label is a single
+# identifier token (<=64 chars, no whitespace or angle brackets), preventing attackers
+# from smuggling multi-word injection payloads inside forged `<@U123|ignore all...>` labels.
+STRICT_SLACK_USER_MENTION_PATTERN = r"<@[A-Za-z0-9_]+(?:\|[A-Za-z0-9._-]{1,64})?>"
+_STRICT_SLACK_USER_MENTION_RE = re.compile(STRICT_SLACK_USER_MENTION_PATTERN)
+_HORIZONTAL_WS_RE = re.compile(r"[ \t]{2,}")
+
 
 def slash_cmd_start(match: re.Match[str]) -> int:
     """
@@ -64,3 +72,22 @@ def strip_mentions_for_substantive_check(text: str) -> str:
     cleaned = _SLACK_USER_MENTION_RE.sub(" ", text)
     cleaned = _EXPLICIT_APP_MENTION_RE.sub(" ", cleaned)
     return cleaned.strip()
+
+
+def strip_strict_slack_user_mentions(text: str) -> str:
+    """Strips strict Slack `<@U...>` / `<@U...|handle>` tokens while preserving newlines
+    and leaving forged multi-word `<@U...|...>` labels intact for security screening."""
+    if not text:
+        return ""
+    cleaned = _STRICT_SLACK_USER_MENTION_RE.sub(" ", text)
+    return _HORIZONTAL_WS_RE.sub(" ", cleaned).strip()
+
+
+def strip_strict_mentions_for_control_check(text: str) -> str:
+    """Strips strict Slack user/bot mentions and explicit `@Izvor`/`@app_mention` tokens
+    for standalone control-directive residual checks (never strips multi-word mention labels)."""
+    if not text:
+        return ""
+    cleaned = _STRICT_SLACK_USER_MENTION_RE.sub(" ", text)
+    cleaned = _EXPLICIT_APP_MENTION_RE.sub(" ", cleaned)
+    return _HORIZONTAL_WS_RE.sub(" ", cleaned).strip()

@@ -24,8 +24,8 @@ BACKUP_INTERVAL_SECONDS = 7 * 86400
 
 DEFAULT_PII_NER_MODELS: tuple[str, ...] = ("en_core_web_md",)
 
-# SSOT for the semantic prompt-injection guardrail threshold (Plan 318: calibrated 0.85 -> 0.70).
-DEFAULT_GUARDRAIL_THRESHOLD: float = 0.70
+# SSOT for the semantic prompt-injection guardrail threshold (Plan 321: calibrated 0.70 -> 0.75 for 1,000-signature corpus).
+DEFAULT_GUARDRAIL_THRESHOLD: float = 0.75
 _GUARDRAIL_THRESHOLD_MIN: float = 0.05
 _GUARDRAIL_THRESHOLD_MAX: float = 1.0
 

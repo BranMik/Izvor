@@ -14,6 +14,7 @@ import re
 from typing import Any
 
 from core.paths import GUARDRAIL_SEED_FILE
+from core.slash_boundary import strip_strict_slack_user_mentions
 from services.rag.config import (
     EMBEDDING_BATCH_SIZE,
     EMBEDDING_DIM,
@@ -757,7 +758,11 @@ class GuardrailService:
             )
             return True
 
-        blocked, max_sim, failure_reason = await self._evaluate_semantic_similarity(text)
+        semantic_text = strip_strict_slack_user_mentions(text)
+        if not semantic_text:
+            return False
+
+        blocked, max_sim, failure_reason = await self._evaluate_semantic_similarity(semantic_text)
         if blocked and failure_reason is None and max_sim is not None:
             logger.warning(
                 f"Guardrail triggered! Similarity: {max_sim:.3f} (threshold={self.threshold})"

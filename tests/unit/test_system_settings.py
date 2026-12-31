@@ -432,15 +432,15 @@ def test_system_settings_snapshot_and_p2_fields_persistence_and_clamping(tmp_pat
 
 
 def test_guardrail_threshold_defaults_clamping_and_persistence(tmp_path):
-    """Plan 318: guardrail_threshold SSOT default 0.70, clamping to [0.05, 1.0],
+    """Plan 321: guardrail_threshold SSOT default 0.75, clamping to [0.05, 1.0],
     non-finite fallback, and round-trip persistence."""
     from config_store.system_settings import DEFAULT_GUARDRAIL_THRESHOLD
 
     sys_file = tmp_path / "system_settings_threshold.json"
     mgr = SystemSettingsManager(settings_file=sys_file, auto_load=True)
 
-    assert DEFAULT_GUARDRAIL_THRESHOLD == pytest.approx(0.70)
-    assert mgr.get_guardrail_threshold() == pytest.approx(0.70)
+    assert DEFAULT_GUARDRAIL_THRESHOLD == pytest.approx(0.75)
+    assert mgr.get_guardrail_threshold() == pytest.approx(0.75)
 
     mgr.set_guardrail_threshold(0.82)
     assert mgr.get_guardrail_threshold() == pytest.approx(0.82)
